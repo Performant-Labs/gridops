@@ -110,7 +110,7 @@ function PoolOverviewTab() {
       <PropertiesPanel>
         <PropertyGroup title="Status">
           <PropertyRow label="State"><StatusDot status={pool.paused ? "paused" : pool.state} />{statusLabel(pool.paused ? "paused" : pool.state)}</PropertyRow>
-          <PropertyRow label="Runners"><CapacityMeter busy={busy} className="flex w-full" desired={pool.desiredCount} online={online} /></PropertyRow>
+          <PropertyRow label="Runners"><CapacityMeter busy={busy} className="flex w-full" desired={pool.desiredCount} online={online} spelled /></PropertyRow>
           <PropertyRow label="Range"><span className="tabular">{pool.minCount}–{pool.maxCount} runners</span></PropertyRow>
           <PropertyRow label="Autoscaling">{pool.autoscalingEnabled ? `On · idle after ${pool.idleTimeoutMinutes}m` : "Off"}</PropertyRow>
         </PropertyGroup>
@@ -121,7 +121,7 @@ function PoolOverviewTab() {
           </PropertyRow>
           <PropertyRow label="Mode"><span className="capitalize">{pool.mode}</span></PropertyRow>
           {providers.includes("docker") ? <PropertyRow label="Image" title={dockerImage}><span className="whitespace-normal font-mono text-xs [overflow-wrap:anywhere] sm:truncate">{dockerImage}</span></PropertyRow> : null}
-          {providers.includes("tart") && pool.macosRuntime !== "native" ? <PropertyRow label="Base VM" title={pool.tartImage}><span className="truncate font-mono text-xs">{pool.tartImage}</span></PropertyRow> : null}
+          {providers.includes("tart") && pool.macosRuntime !== "native" ? <PropertyRow label="Base VM" title={pool.tartImage}><span className="whitespace-normal font-mono text-xs [overflow-wrap:anywhere] sm:truncate">{pool.tartImage}</span></PropertyRow> : null}
           <PropertyRow label="Per runner"><span className="tabular">{formatRunnerShape(pool.cpuLimit, pool.memoryLimitMb)}</span></PropertyRow>
           <PropertyRow label="Labels">
             {pool.labels.length ? <span className="flex flex-wrap gap-1">{pool.labels.map((label) => <Badge key={label} variant="outline">{label}</Badge>)}</span> : <span className="text-faint">None</span>}

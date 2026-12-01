@@ -10,6 +10,8 @@ import { cn } from "~/lib/utils";
 
 /** Selected chips shown before the rest collapse into "+N more". */
 const CHIP_LIMIT = 12;
+/** Why a locked chip has no remove button; said under the chips too, as a phone can't hover. */
+const LOCKED_HINT = "Kept as it is";
 
 /**
  * An option of the multi-select. The extra fields are optional, so plain
@@ -310,10 +312,10 @@ export function SearchableMultiSelect<TValue extends SearchableSelectValue>({
             <span
               className="inline-flex h-6 max-w-full items-center gap-1 rounded-full border border-border bg-panel-subtle px-2 text-2xs font-medium text-muted-foreground"
               key={String(option.value)}
-              title="Kept as it is"
+              title={LOCKED_HINT}
             >
               {option.icon ? <span className="shrink-0">{option.icon}</span> : null}
-              <span className="max-w-56 truncate">{option.label}</span>
+              <span className="max-w-56 [overflow-wrap:anywhere] sm:truncate">{option.label}</span>
             </span>
           ) : (
             <button
@@ -324,7 +326,7 @@ export function SearchableMultiSelect<TValue extends SearchableSelectValue>({
               onClick={() => toggle(option.value)}
               type="button"
             >
-              <span className="max-w-56 truncate">{option.label}</span>
+              <span className="max-w-56 [overflow-wrap:anywhere] sm:truncate">{option.label}</span>
               <X className="size-3 text-muted-foreground" />
             </button>
           ))}
@@ -337,6 +339,7 @@ export function SearchableMultiSelect<TValue extends SearchableSelectValue>({
               {showAllChips ? "Show less" : `+${selectedOptions.length - CHIP_LIMIT} more`}
             </button>
           ) : null}
+          {selectedOptions.some((option) => option.locked) ? <p className="w-full text-2xs text-muted-foreground">A chip without × is {LOCKED_HINT.toLowerCase()}: it can't be removed here.</p> : null}
         </div>
       ) : null}
 

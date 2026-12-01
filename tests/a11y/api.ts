@@ -18,6 +18,7 @@ type Fixtures = Record<string, Recorded>;
 /**
  * Changes an API answer before the page gets it, by the request's path and query: how a screen is
  * checked with data the recording lacks (long messages, more rows). Edited answers are never recorded.
+ * For a request the recording lacks, `edit` gets `undefined`: what it returns (not `undefined`) answers it.
  */
 export type EditAnswer = (path: string, body: unknown) => unknown;
 
@@ -84,11 +85,14 @@ export async function serveApi(page: Page, role: Role, edit?: EditAnswer) {
     const key = fixtureKey(role, request);
     // Exact matches only (query included): a scan of one window never gets another's answer.
     const answer = fixtures[key];
+    const url = new URL(request.url());
     if (!answer) {
+      // An edit may answer a request the recording lacks (it gets no body), as for a job's log.
+      const made = edit?.(`${url.pathname}${url.search}`, undefined);
+      if (made !== undefined) return fulfilEdited(route, 200, made);
       await route.fulfill({ status: 404, json: { error: `Not recorded: ${key}`, code: "not_found" } });
       return;
     }
-    const url = new URL(request.url());
     await fulfilEdited(route, answer.status, edit ? edit(`${url.pathname}${url.search}`, structuredClone(answer.body)) : answer.body);
   });
 }

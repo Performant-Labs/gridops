@@ -37,10 +37,13 @@ export function RunRow({ run, meta, trailing, className }: { run: RunRowData; me
         {repositoryName}{run.runNumber ? <span className="text-faint"> #{run.runNumber}</span> : null}
       </span>
       <span className="min-w-0 flex-1">
-        <span className="block truncate font-medium text-foreground">{run.workflow}</span>
+        <span className="block font-medium text-foreground [overflow-wrap:anywhere] sm:truncate">{run.workflow}</span>
         {/* Narrow screens drop the repository column, so it moves under the title. */}
-        <span className="block truncate text-2xs text-muted-foreground sm:hidden">
+        <span className="block text-2xs text-muted-foreground [overflow-wrap:anywhere] sm:hidden">
           {repositoryName}{run.runNumber ? ` #${run.runNumber}` : null}{run.branch ? ` · ${run.branch}` : null}
+          {/* The waiting count and priority columns are hidden on a phone, so they're said here. */}
+          {run.waitingJobs && run.status !== "completed" ? <span className="text-warning-text"> · {run.waitingJobs} waiting</span> : null}
+          {run.prioritised && run.status !== "completed" ? <span className="font-medium text-foreground"> · Priority</span> : null}
         </span>
       </span>
       {meta}

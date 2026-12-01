@@ -22,7 +22,7 @@ async function page(page: Page, body: string, allowed?: Parameters<typeof findMo
   return findMobileProblems(page, allowed);
 }
 
-const NONE = { sideways: [], smallTargets: [], smallText: [], squeezed: [], truncated: [] };
+const NONE = { sideways: [], smallTargets: [], smallText: [], squeezed: [], truncated: [], hoverOnly: [] };
 
 test("a page with none of the problems passes", async ({ page: p }) => {
   expect(await page(p, `
@@ -127,6 +127,28 @@ const cut = (hiddenPx: number, attributes = "") => `<p class="truncate" ${attrib
 test("an ellipsis hiding 3 characters or fewer passes, and 4 or more fails", async ({ page: p }) => {
   expect((await page(p, cut(30))).truncated).toEqual([]);
   expect((await page(p, cut(40))).truncated).toEqual(['<p> "x" hides about 4 characters']);
+});
+
+test("it catches a short name squeezed out of sight, or mostly hidden", async ({ page: p }) => {
+  const header = (width: number) => `<h1 style="display: flex; width: ${width}px; margin: 0; font-size: 16px"><span style="flex: none; width: 16px">#</span><span class="truncate" style="min-width: 0">io</span></h1>`;
+  expect((await page(p, `${header(16)}<span class="sr-only truncate">for screen readers</span>`)).truncated).toEqual(['<span> "io" is squeezed out of sight']);
+  expect((await page(p, header(20))).truncated).toEqual([expect.stringMatching(/^<span> "io" hides about \d characters$/)]);
+  expect((await page(p, header(60))).truncated).toEqual([]);
+});
+
+test("it catches a title that says something the screen doesn't, not one it shows or an exact time", async ({ page: p }) => {
+  const body = `
+    <span title="Its pool is starting a runner.">Runner starting</span>
+    <span title="acme/app">acme/app</span>
+    <time title="2026-11-26T12:04:00Z">3h ago</time>
+    <span data-known title="Open it to see why.">5 failed</span>`;
+  expect((await page(p, body)).hoverOnly).toEqual([
+    '<span> "Runner starting" says only on hover: "its pool is starting a runner."',
+    '<span> "5 failed" says only on hover: "open it to see why."',
+  ]);
+  expect((await findMobileProblems(p, [], [{ selector: "[data-known]", reason: "its page says why" }])).hoverOnly).toEqual([
+    '<span> "Runner starting" says only on hover: "its pool is starting a runner."',
+  ]);
 });
 
 test("the allow-list exempts only the element its selector names", async ({ page: p }) => {

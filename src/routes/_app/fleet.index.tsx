@@ -113,6 +113,10 @@ function MachineRow({ host }: { host: HostReadV1 }) {
                 Not accepting new runners
               </Badge>
             ) : null}
+            {/* A phone can't hover for why; the machine's page says when it's reconsidered. */}
+            {full.startGate ? (
+              <p className="w-full text-xs text-muted-foreground sm:hidden">{full.startGate.message}</p>
+            ) : null}
             {failuresLastHourLabel(full.failedPlacementsLastHour) ? (
               <Badge title="Placements on this machine failed. Open it to see why." variant="destructive">
                 {failuresLastHourLabel(full.failedPlacementsLastHour)}

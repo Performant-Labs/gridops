@@ -59,7 +59,9 @@ function render(element: ReactElement) {
   act(() => root.render(element));
 }
 
-const rows = () => [...container.querySelectorAll("tbody tr")];
+/** Each job's own row; a phone-only row under it says why it waits. */
+const rows = () => [...container.querySelectorAll("tbody tr[data-reason]")];
+const hints = () => [...container.querySelectorAll("tbody tr[data-reason-hint]")].map((row) => row.textContent);
 
 describe("queued jobs list", () => {
   it("says nothing is queued instead of showing an empty table", () => {
@@ -93,6 +95,12 @@ describe("queued jobs list", () => {
     expect(second?.textContent).toContain("30s");
     expect(second?.textContent).toContain("Pool is at its runner limit");
     expect(second?.querySelector("a[href='/runner-pools/pool-b']")).not.toBeNull();
+    // Why each waits, on screen for a phone (no hover), in the job's own body under its row.
+    expect(hints()).toEqual([
+      "Its pool has room and will start or free a runner for it.",
+      "Every pool that can run this job is using all of its runners, so it waits for one to finish.",
+    ]);
+    expect(container.querySelectorAll("tbody")).toHaveLength(2);
   });
 
   it("marks a job that no pool can run", () => {

@@ -36,12 +36,12 @@ export function CategoryLegend({ data }: FleetHealthViewProps) {
           const hours = cpuHours.get(category) ?? 0;
           const share = totalCpuHours > 0 ? Math.round((hours / totalCpuHours) * 100) : null;
           return (
-            <li className="flex min-w-0 items-baseline gap-2 py-1.5" key={category}>
+            <li className="flex min-w-0 flex-wrap items-baseline gap-x-2 py-1.5 sm:flex-nowrap" key={category}>
               <span aria-hidden className="size-2 shrink-0 self-center rounded-full" style={{ backgroundColor: categoryColor(category) }} />
               <span className="shrink-0 text-sm font-medium text-foreground">{categoryLabel(category)}</span>
-              <span className="min-w-0 flex-1 text-xs text-muted-foreground sm:truncate" data-category-description={category} title={CATEGORY_DESCRIPTIONS[category]}>{CATEGORY_DESCRIPTIONS[category]}</span>
+              <span className="order-last min-w-0 basis-full pl-4 text-xs text-muted-foreground sm:order-none sm:basis-auto sm:flex-1 sm:truncate sm:pl-0" data-category-description={category} title={CATEGORY_DESCRIPTIONS[category]}>{CATEGORY_DESCRIPTIONS[category]}</span>
               {share !== null ? (
-                <span className="tabular shrink-0 text-xs text-faint" title={`${hours} CPU hours in the window`}>{share}% of CPU time</span>
+                <span className="tabular ml-auto shrink-0 text-xs text-faint sm:ml-0" title={`${hours} CPU hours`}>{share}% of CPU time<span className="sm:hidden"> · {hours} CPU hours</span></span>
               ) : null}
             </li>
           );

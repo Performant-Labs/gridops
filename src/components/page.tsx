@@ -9,7 +9,11 @@ import { cn, formatCount } from "~/lib/utils";
 
 type Crumb = { label: string; to?: LinkProps["to"]; params?: LinkProps["params"] };
 
-/** The 44px bar at the top of every view: breadcrumbs on the left, view actions on the right. */
+/**
+ * The 44px bar at the top of every view: breadcrumbs on the left, view actions on the right. On a
+ * phone, actions that don't fit beside the title go below it, so the title is never squeezed out
+ * (#272), and a long title wraps.
+ */
 export function PageHeader({
   title,
   icon: Icon,
@@ -32,37 +36,39 @@ export function PageHeader({
 }) {
   useDocumentTitle(documentTitle === false ? undefined : documentTitle ?? (typeof title === "string" ? title : undefined));
   return (
-    <header className={cn("flex h-11 shrink-0 items-center gap-2 border-b border-border px-3 sm:px-4", className)}>
-      <MobileNavButton />
-      <nav aria-label="Breadcrumb" className="flex min-w-0 flex-1 items-center gap-1 text-sm">
-        {breadcrumbs.map((crumb) => (
-          <span className="flex shrink-0 items-center gap-1" key={crumb.label}>
-            {crumb.to ? (
-              <Link
-                // A breadcrumb names an ancestor, never the current page (that crumb has no `to`).
-                // The router's default prefix match would mark `/fleet` as aria-current="page" on
-                // `/fleet/machines/<id>`, so a breadcrumb is router-active only on an exact match.
-                activeOptions={{ exact: true }}
-                className="flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-muted-foreground hover:bg-hover hover:text-foreground"
-                params={crumb.params}
-                to={crumb.to}
-              >
-                {crumb.label}
-              </Link>
-            ) : (
-              <span className="px-1.5 text-muted-foreground">{crumb.label}</span>
-            )}
-            <ChevronRight className="size-3.5 text-faint" />
-          </span>
-        ))}
-        <h1 className="flex min-w-0 items-center gap-2 px-1.5 font-medium text-foreground">
-          {Icon ? <Icon className="size-4 shrink-0 text-muted-foreground" /> : null}
-          <span className="truncate">{title}</span>
-          {count !== undefined ? <span className="tabular shrink-0 text-xs font-normal text-faint">{formatCount(count)}</span> : null}
-        </h1>
-        {children}
-      </nav>
-      {actions ? <div className="flex shrink-0 items-center gap-1.5">{actions}</div> : null}
+    <header className={cn("flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-1.5 sm:h-11 sm:flex-nowrap sm:px-4 sm:py-0", className)}>
+      <div className="flex min-w-0 flex-auto items-center gap-2 sm:flex-1">
+        <MobileNavButton />
+        <nav aria-label="Breadcrumb" className="flex min-w-0 flex-1 items-center gap-1 text-sm">
+          {breadcrumbs.map((crumb) => (
+            <span className="flex shrink-0 items-center gap-1" key={crumb.label}>
+              {crumb.to ? (
+                <Link
+                  // A breadcrumb names an ancestor, never the current page (that crumb has no `to`).
+                  // The router's default prefix match would mark `/fleet` as aria-current="page" on
+                  // `/fleet/machines/<id>`, so a breadcrumb is router-active only on an exact match.
+                  activeOptions={{ exact: true }}
+                  className="flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-muted-foreground hover:bg-hover hover:text-foreground"
+                  params={crumb.params}
+                  to={crumb.to}
+                >
+                  {crumb.label}
+                </Link>
+              ) : (
+                <span className="px-1.5 text-muted-foreground">{crumb.label}</span>
+              )}
+              <ChevronRight className="size-3.5 text-faint" />
+            </span>
+          ))}
+          <h1 className="flex min-w-0 items-center gap-2 px-1.5 font-medium text-foreground">
+            {Icon ? <Icon className="size-4 shrink-0 text-muted-foreground" /> : null}
+            <span className="min-w-0 [overflow-wrap:anywhere] sm:truncate">{title}</span>
+            {count !== undefined ? <span className="tabular shrink-0 text-xs font-normal text-faint">{formatCount(count)}</span> : null}
+          </h1>
+          {children}
+        </nav>
+      </div>
+      {actions ? <div className="ml-auto flex shrink-0 items-center gap-1.5">{actions}</div> : null}
     </header>
   );
 }
@@ -263,7 +269,7 @@ export function PropertyRow({ label, children, title }: { label: string; childre
   return (
     <div className="grid min-h-8 grid-cols-[96px_minmax(0,1fr)] items-center gap-2 rounded-md text-sm">
       <dt className="text-muted-foreground">{label}</dt>
-      <dd className="flex min-w-0 items-center gap-1.5 truncate text-foreground" title={title}>{children}</dd>
+      <dd className="flex min-w-0 items-center gap-1.5 text-foreground [overflow-wrap:anywhere] sm:truncate" title={title}>{children}</dd>
     </div>
   );
 }

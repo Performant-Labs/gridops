@@ -2,8 +2,9 @@
  * #269 (epic #268): every screen at phone width (360 and 390 px), light and dark, in each of its
  * states (empty, loaded, a row expanded, a dialog open), checked for what a script can check: no sideways
  * scrolling, targets of at least 24 px (WCAG 2.2 2.5.8), no text under 11 px, no text squeezed
- * into a sliver, and no ellipsis
- * hiding text that has no other form. The checks are in `mobile-checks.ts`; `mobile-checks.spec.ts`
+ * into a sliver, no ellipsis hiding text that has no other form (nor text squeezed out of sight),
+ * and no `title` saying what the screen doesn't, since a phone can't hover. After each state,
+ * Escape (or the state's `close`) must close what it opened. The checks are in `mobile-checks.ts`; `mobile-checks.spec.ts`
  * shows each one catching its problem.
  *
  * One entry per route in `src/routes`. A screen that fails today is `fixme` with the epic issue
@@ -30,7 +31,8 @@ const THEMES: Theme[] = ["light", "dark"];
 const POOL = "/runner-pools/0f000004-0000-4000-8000-000000000001";
 const IO = "/fleet/machines/0f000001-0000-4000-8000-000000000001";
 
-type State = { name: string; act: (page: Page) => Promise<void> };
+/** `close` stands in for Escape, for a dialog that ignores it on purpose (a secret shown once). */
+type State = { name: string; act: (page: Page) => Promise<void>; close?: (page: Page) => Promise<void> };
 type Screen = {
   /** The epic issue that owns the screen. */
   issue: number;
@@ -137,6 +139,155 @@ const githubRepositories: EditAnswer = (path, body) => {
   return new Replaced(200, { authenticated: true, items, total: items.length, page: 1, perPage: 50, query: "" });
 };
 
+/** Opens a confirmation (GridOps' own dialog) with the first `name` button. */
+const confirmation = (name: string | RegExp): State["act"] => async (page) => {
+  await page.getByRole("button", { name, disabled: false }).first().click();
+  await expect(page.locator('[role="alertdialog"]:visible, [role="dialog"]:visible').first()).toBeVisible();
+};
+
+const pathOf = (path: string) => path.split("?")[0] ?? path;
+const at = (minutesAgo: number) => new Date(Date.parse("2026-11-26T20:15:00Z") - minutesAgo * 60_000).toISOString();
+
+/** A made-up machine name long enough to wrap (#272); the recorded one, "io", is too short to show a cut. */
+const LONG_MACHINE = "io-build-and-test-machine-in-the-second-rack";
+const AGENT_LINE = `runner 0a000004 failed to pull ghcr.io/acme/very-long-image-name-used-by-the-integration-suite:${"0123456789abcdef".repeat(4)}; retrying in 30s`;
+
+/** The machine's page with a long name and agent log lines that need wrapping (#272). Made up. */
+const longMachine: EditAnswer = (path, body) => {
+  const pathname = pathOf(path);
+  if (pathname === `/api/v1${IO.replace("/fleet/machines", "/fleet/hosts")}`) {
+    const host = body as { item: { name: string } };
+    host.item.name = LONG_MACHINE;
+    return host;
+  }
+  if (pathname === `/api/v1${IO.replace("/fleet/machines", "/fleet/hosts")}/logs`) {
+    const levels = ["error", "warn", "info"] as const;
+    return { items: levels.map((level, index) => ({ id: index + 1, loggedAt: Date.parse(at(index + 1)), level, target: "gridops_host_agent::runner", message: AGENT_LINE })) };
+  }
+  return body;
+};
+
+const START_GATE = "4 runner starts failed here in the last hour, so GridOps sends new runners to other machines for now.";
+
+/** The machine list with every badge a machine can have, and a long name (#272). Made up. */
+const busyFleet: EditAnswer = (path, body) => {
+  if (pathOf(path) !== "/api/v1/fleet/hosts") return body;
+  const list = body as { items: Array<Record<string, unknown>> };
+  const host = list.items[0];
+  if (host) Object.assign(host, {
+    name: LONG_MACHINE, failedPlacementsLastHour: 5,
+    startGate: { failures: 4, windowMinutes: 60, since: at(50), until: at(-10), message: START_GATE },
+  });
+  return list;
+};
+
+const TART_IMAGE = "ghcr.io/cirruslabs/macos-sequoia-xcode:16.2-made-up-tag-long-enough-to-wrap";
+
+/** The pool with a Tart platform, so its Base VM line shows (#273). Made up. */
+const tartPool: EditAnswer = (path, body) => {
+  if (pathOf(path) !== `/api/v1${POOL}`) return body;
+  return { ...(body as object), providers: ["docker", "tart"], macosRuntime: "vm", tartImage: TART_IMAGE };
+};
+
+/** Every reason a job waits, with long names, as made-up queued jobs (#274). */
+const everyQueueReason: EditAnswer = (path, body) => {
+  if (pathOf(path) !== "/api/v1/overview/queued-jobs") return body;
+  const page = body as { items: Array<Record<string, unknown>>; total: number };
+  const template = page.items[0];
+  if (!template) return body;
+  const job = (id: number, waitingReason: string, extra: Record<string, unknown> = {}) => ({
+    ...template, id, runId: id, waitingReason, name: `integration tests (shard ${id % 10} of 8, with the browser matrix)`,
+    repository: "acme/infrastructure-terraform-modules-for-every-environment", workflow: "Nightly end-to-end and upgrade checks", ...extra,
+  });
+  page.items = [
+    job(970001, "waiting_for_runner"),
+    job(970002, "runner_starting"),
+    job(970003, "pool_at_capacity"),
+    job(970004, "manual_pool"),
+    job(970005, "pool_not_visible", { matchedPool: null }),
+    job(970006, "no_matching_pool", { matchedPool: null, labels: ["self-hosted", "gpu-a100-80gb"], missingLabels: ["gpu-a100-80gb"] }),
+    job(970007, "no_matching_pool", { matchedPool: null, missingLabels: [] }),
+  ];
+  page.total = page.items.length;
+  return page;
+};
+
+const LONG_WORKFLOW = "Nightly end-to-end, upgrade and migration checks";
+const LONG_BRANCH = "feature/make-the-remaining-screens-readable-on-a-phone";
+const LONG_JOB = "integration tests (shard 3 of 8, with the browser matrix)";
+const LOG_LINE = `Error: expected ${"0123456789".repeat(14)} to equal the snapshot in tests/e2e/__snapshots__/checkout-flow.spec.ts.snap`;
+
+/** One job's log: steps, annotations and lines longer than a phone (#275). Made up. */
+const jobLog = (jobId: number) => ({
+  id: jobId, runId: 960002, runNumber: 960002, workflowName: LONG_WORKFLOW, repository: "acme/infrastructure-terraform-modules-for-every-environment",
+  name: LONG_JOB, status: "completed", conclusion: "failure", startedAt: at(12), completedAt: at(2), source: "github", truncated: false,
+  metadataWarning: null, hiddenDiagnosticLines: 0, lineCount: 4,
+  annotations: [{ level: "error", message: LOG_LINE, stepNumber: 2, stepName: "Run the end-to-end suite against every supported browser" }],
+  steps: [
+    { number: 1, name: "Set up job", status: "completed", conclusion: "success", startedAt: at(12), completedAt: at(11), lines: [{ timestamp: null, text: "Runner name: testdata-runner-1000960002", level: "output" }] },
+    { number: 2, name: "Run the end-to-end suite against every supported browser", status: "completed", conclusion: "failure", startedAt: at(11), completedAt: at(2), lines: [
+      { timestamp: null, text: "npx playwright test --project=chromium --project=firefox --project=webkit --reporter=line", level: "command" },
+      { timestamp: null, text: LOG_LINE, level: "error" },
+      { timestamp: null, text: `    at ${"node_modules/@playwright/test/lib/".repeat(3)}worker.js:123:45`, level: "output" },
+    ] },
+  ],
+});
+
+/** Workflow runs, a run's page and its log, with long names and a prioritised run (#275). Made up. */
+const longRuns: EditAnswer = (path, body) => {
+  const pathname = pathOf(path);
+  if (pathname === "/api/v1/workflow-runs") {
+    const page = body as { items: Array<Record<string, unknown>> };
+    if (page.items[0]) Object.assign(page.items[0], { prioritised: true, waitingJobs: 2, workflowName: LONG_WORKFLOW, headBranch: LONG_BRANCH, repository: "acme/infrastructure-terraform-modules-for-every-environment" });
+    return page;
+  }
+  if (pathname === "/api/v1/workflow-runs/960002") {
+    const run = body as { jobs: Array<Record<string, unknown>> } & Record<string, unknown>;
+    Object.assign(run, { workflowName: LONG_WORKFLOW, headBranch: LONG_BRANCH, repository: "acme/infrastructure-terraform-modules-for-every-environment" });
+    if (run.jobs[0]) run.jobs[0].name = LONG_JOB;
+    return run;
+  }
+  if (/^\/api\/v1\/workflow-jobs\/\d+\/logs$/.test(pathname)) return jobLog(Number(pathname.split("/")[4]));
+  return body;
+};
+
+/** Live logs with a long job in the list, and its log (#275). Made up; the recording has none. */
+const liveLogs: EditAnswer = (path, body) => {
+  const pathname = pathOf(path);
+  if (pathname === "/api/v1/log-streams") {
+    const item = {
+      id: "a11y-log-1", runnerId: "0a000004-0000-4000-8000-0000000ea602", name: "testdata-runner-1000960002", status: "online", busy: false,
+      containerId: null, updatedAt: at(2), poolName: "linux-docker", repository: "acme/infrastructure-terraform-modules-for-every-environment",
+      kind: "archive", jobId: 960002, runId: 960002, jobName: LONG_JOB, jobStatus: "completed", jobConclusion: "failure", runNumber: 960002,
+      workflowName: LONG_WORKFLOW, machine: { id: IO.split("/").pop(), name: LONG_MACHINE, os: "linux", architecture: "x64", runtime: "docker" },
+    };
+    return { authenticated: true, items: [item], page: 1, perPage: 25, total: 1 };
+  }
+  return longRuns(path, body);
+};
+
+/** The job categories preview with a filled "Most common in other" (#279). Made up. */
+const categoriesPreview: EditAnswer = (path, body) => {
+  if (pathOf(path) !== "/api/v1/settings/job-categories/preview") return body;
+  return { ...(body as object), other: [
+    { name: LONG_JOB, jobs: 31 }, { name: "notify-the-release-channel-when-a-tag-is-pushed", jobs: 12 }, { name: "lint", jobs: 4 },
+  ] };
+};
+
+/** Opens each platform's form in Add connection, checks it, and goes back (#279). */
+const everyConnectionForm: State["act"] = async (page) => {
+  await dialog("Add connection")(page);
+  const chooser = page.getByRole("dialog");
+  const platforms = await chooser.locator("button.text-left .font-medium").allInnerTexts();
+  expect(platforms.length).toBeGreaterThan(0);
+  for (const platform of platforms) {
+    await chooser.getByRole("button", { name: new RegExp(`^${platform}`) }).click();
+    await expect(chooser.getByRole("button", { name: "Back" })).toBeVisible();
+    await expectReadableOnPhone(page, `Add connection › ${platform}`);
+    await chooser.getByRole("button", { name: "Back" }).click();
+  }
+};
+
 export const SCREENS: Screen[] = [
   // #270: the app shell, navigation and sign-in.
   { issue: 270, route: "login.tsx", path: "/login", ready: heading("Log in to GridOps"), role: "anonymous" },
@@ -167,21 +318,50 @@ export const SCREENS: Screen[] = [
   }] },
   // #272: fleet machines and a machine's page.
   { issue: 272, route: "_app/fleet.index.tsx", path: "/fleet", ready: heading("Machines"), states: [{ name: "add machine open", act: dialog("Add machine") }] },
+  { issue: 272, route: "_app/fleet.index.tsx", path: "/fleet", ready: heading("Machines"), variant: "every badge", edit: busyFleet, states: [{ name: "why it takes no runners", act: async (page) => {
+    // The start gate's message is a hover title on a wider screen; a phone shows it under the badges.
+    await expect(page.getByText(START_GATE)).toBeVisible();
+    await expect(page.getByText("5 failed in the last hour").first()).toBeVisible();
+  } }] },
   { issue: 272, route: "_app/fleet.machines.$hostId.tsx", path: IO, ready: heading("io"), states: [{ name: "agent log open", act: dialog("Agent log") }] },
+  { issue: 272, route: "_app/fleet.machines.$hostId.tsx", path: IO, ready: heading(LONG_MACHINE), variant: "long", edit: longMachine, states: [{ name: "agent log open", act: async (page) => {
+    await dialog("Agent log")(page);
+    await expect(page.getByRole("dialog").getByText(AGENT_LINE).first()).toBeVisible();
+  } }] },
   // #273: runner pools.
   { issue: 273, route: "_app/runner-pools.index.tsx", path: "/runner-pools", ready: heading("Runner pools") },
   { issue: 273, route: "_app/runner-pools.new.tsx", path: "/runner-pools/new", ready: heading("New pool") },
   { issue: 273, route: "_app/runner-pools.$poolId.tsx", path: POOL, ready: heading("linux-docker") },
   { issue: 273, route: "_app/runner-pools.$poolId.index.tsx", path: POOL, ready: heading("linux-docker") },
+  { issue: 273, route: "_app/runner-pools.$poolId.index.tsx", path: POOL, ready: `#main :text-is("${TART_IMAGE}"):visible`, variant: "tart" , edit: tartPool },
   { issue: 273, route: "_app/runner-pools.$poolId.activity.tsx", path: `${POOL}/activity`, ready: heading("linux-docker") },
   { issue: 273, route: "_app/runner-pools.$poolId.settings.tsx", path: `${POOL}/settings`, ready: heading("linux-docker") },
   // #274: runners and queued jobs.
   { issue: 274, route: "_app/runners.tsx", path: "/runners", ready: heading("Runners") },
   { issue: 274, route: "_app/queued-jobs.tsx", path: "/queued-jobs", ready: heading("Queued jobs") },
+  { issue: 274, route: "_app/queued-jobs.tsx", path: "/queued-jobs", ready: heading("Queued jobs"), variant: "every reason", edit: everyQueueReason, states: [{ name: "why each job waits", act: async (page) => {
+    // Each reason's explanation is a hover title on a wider screen; a phone shows it under the job.
+    await expect(page.locator("[data-reason-hint]:visible")).toHaveCount(7);
+    await expect(page.getByText("Its pool has room and will start or free a runner for it.")).toBeVisible();
+  } }] },
   // #275: workflow runs, a run's page and live logs.
   { issue: 275, route: "_app/workflow-runs.index.tsx", path: "/workflow-runs", ready: heading("Workflow runs") },
+  { issue: 275, route: "_app/workflow-runs.index.tsx", path: "/workflow-runs", ready: heading("Workflow runs"), variant: "long", edit: longRuns, states: [{ name: "waiting and priority shown", act: async (page) => {
+    // Their columns are hidden on a phone, so the run's second line says them.
+    await expect(page.getByText("· 2 waiting")).toBeVisible();
+    await expect(page.getByText("· Priority")).toBeVisible();
+  } }] },
   { issue: 275, route: "_app/workflow-runs.$runId.tsx", path: "/workflow-runs/960002", ready: "h1" },
+  { issue: 275, route: "_app/workflow-runs.$runId.tsx", path: "/workflow-runs/960002", ready: `h1:has-text("${LONG_WORKFLOW}"):visible`, variant: "long", edit: longRuns, states: [{ name: "a job's log open", act: async (page) => {
+    await dialog(/^Show logs for/)(page);
+    await expect(page.getByRole("dialog").getByText(LOG_LINE).first()).toBeVisible();
+  } }] },
   { issue: 275, route: "_app/live-logs.tsx", path: "/live-logs", ready: heading("Live logs") },
+  { issue: 275, route: "_app/live-logs.tsx", path: "/live-logs", ready: `#main :text-is("${LONG_JOB}"):visible`, variant: "long", edit: liveLogs, states: [{ name: "a log open", act: async (page) => {
+    await page.getByRole("button", { name: LONG_JOB }).click();
+    await expect(page.getByText(LOG_LINE).first()).toBeVisible();
+    await page.getByRole("button", { name: "Run the end-to-end suite against every supported browser" }).first().waitFor();
+  } }] },
   // #276: agent runs.
   { issue: 276, route: "_app/agent-runs.tsx", path: "/agent-runs", ready: heading("Agent runs"), states: [{ name: "run open", act: async (page) => {
       await dialog(/^Show agent run for/)(page);
@@ -195,7 +375,10 @@ export const SCREENS: Screen[] = [
   // #277: repositories, platform connections and webhooks.
   { issue: 277, route: "_app/repositories.tsx", path: "/repositories", ready: '#main :text-is("infrastructure-terraform-modules-for-every-environment"):visible', edit: githubRepositories },
   { issue: 277, route: "_app/platform-connections.tsx", path: "/platform-connections", lands: "/settings/connections", ready: 'h2:has-text("Connections")' },
-  { issue: 277, route: "settings.connections.tsx", path: "/settings/connections", ready: 'h2:has-text("Connections")', states: [{ name: "add connection open", act: dialog("Add connection") }] },
+  { issue: 277, route: "settings.connections.tsx", path: "/settings/connections", ready: 'h2:has-text("Connections")', states: [
+    { name: "add connection open", act: dialog("Add connection") },
+    { name: "each platform's form", act: everyConnectionForm },
+  ] },
   { issue: 277, route: "settings.github.tsx", path: "/settings/github", lands: "/settings/connections", ready: 'h2:has-text("Connections")' },
   { issue: 277, route: "settings.integrations.tsx", path: "/settings/integrations", lands: "/settings/connections", ready: 'h2:has-text("Connections")' },
   { issue: 277, route: "_app/webhooks.tsx", path: "/webhooks", ready: heading("Webhooks"), states: [{ name: "a delivery inspected", act: dialog(/^Inspect delivery/) }] },
@@ -203,10 +386,17 @@ export const SCREENS: Screen[] = [
   { issue: 278, route: "_app/audit-log.tsx", path: "/audit-log", ready: heading("Audit log"), states: [{ name: "an event expanded", act: expand("Toggle event details") }] },
   // #279: settings.
   { issue: 279, route: "settings.index.tsx", path: "/settings", lands: "/settings/general", ready: heading("General") },
-  { issue: 279, route: "settings.general.tsx", path: "/settings/general", ready: heading("General") },
+  { issue: 279, route: "settings.general.tsx", path: "/settings/general", ready: heading("General"), edit: categoriesPreview, states: [{ name: "preview filled", act: async (page) => {
+    await expect(page.getByText("notify-the-release-channel-when-a-tag-is-pushed")).toBeVisible();
+    await expect(page.getByText("The number beside each rule")).toBeVisible();
+  } }] },
   { issue: 279, route: "settings.preferences.tsx", path: "/settings/preferences", ready: heading("Preferences") },
-  { issue: 279, route: "settings.members.tsx", path: "/settings/members", ready: heading("Members") },
-  { issue: 279, route: "settings.api-tokens.tsx", path: "/settings/api-tokens", ready: heading("API tokens"), states: [{ name: "a new token's secret shown", act: createToken }] },
+  { issue: 279, route: "settings.members.tsx", path: "/settings/members", ready: heading("Members"), states: [{ name: "a role change confirmed", act: confirmation(/^Make (admin|member)$/) }] },
+  { issue: 279, route: "settings.api-tokens.tsx", path: "/settings/api-tokens", ready: heading("API tokens"), states: [
+    { name: "a revoke confirmed", act: confirmation(/^Revoke /) },
+    // The secret is shown once, so its dialog ignores Escape and closes only by its button.
+    { name: "a new token's secret shown", act: createToken, close: (page) => page.getByRole("dialog").getByRole("button", { name: /stored it, close/ }).click() },
+  ] },
   { issue: 279, route: "settings.runner-host.tsx", path: "/settings/runner-host", ready: heading("Runner host") },
   { issue: 279, route: "settings.ai.tsx", path: "/settings/ai", ready: heading("AI agent") },
   // #280: fleet health (fixed by #281).
@@ -241,6 +431,7 @@ async function expectReadableOnPhone(page: Page, state: string) {
   expect.soft(problems.smallText, `${state}: text under 11 px`).toEqual([]);
   expect.soft(problems.squeezed, `${state}: text squeezed into a sliver`).toEqual([]);
   expect.soft(problems.truncated, `${state}: text cut off`).toEqual([]);
+  expect.soft(problems.hoverOnly, `${state}: readable only by hovering`).toEqual([]);
 }
 
 for (const theme of THEMES) {
@@ -262,7 +453,9 @@ for (const theme of THEMES) {
             await state.act(page);
             await expectReadableOnPhone(page, state.name);
             if (SHOTS) await saveScreens(page, SHOTS, `${base}-${state.name.replace(/\W+/g, "_")}`);
-            await page.keyboard.press("Escape");
+            await (state.close ? state.close(page) : page.keyboard.press("Escape"));
+            // Escape closes what the state opened, so the next state starts from the screen.
+            await expect(page.locator('[role="dialog"]:visible, [role="alertdialog"]:visible')).toHaveCount(0);
           }
         });
       }

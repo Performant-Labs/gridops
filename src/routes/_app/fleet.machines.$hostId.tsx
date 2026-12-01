@@ -180,10 +180,12 @@ function MachineDetail({ host }: { host: HostItem }) {
         </PropertyGroup>
         <PropertyGroup title="Health">
           <PropertyRow label="Heartbeat"><FreshnessBadge value={host.heartbeatFreshness} /></PropertyRow>
-          <PropertyRow label="Last seen" title={host.lastHeartbeatAt ?? undefined}>{host.lastHeartbeatAt ? formatRelativeTime(host.lastHeartbeatAt) : "Never"}</PropertyRow>
+          <PropertyRow label="Last seen">{host.lastHeartbeatAt ? <time dateTime={host.lastHeartbeatAt} title={formatDateTime(host.lastHeartbeatAt)}>{formatRelativeTime(host.lastHeartbeatAt)}</time> : "Never"}</PropertyRow>
           <PropertyRow label="Pressure"><PressureBadge value={host.pressure} /></PropertyRow>
-          <PropertyRow label="Hardware report" title={host.lastInventoryAt ?? undefined}>
+          <PropertyRow label="Hardware report">
             {host.inventoryEvidence.state === "current" ? "Current" : host.inventoryEvidence.state === "stale" ? "Out of date" : "Not received"}
+            {/* When it came, on screen: a phone can't hover for it. */}
+            {host.lastInventoryAt ? <time className="text-muted-foreground" dateTime={host.lastInventoryAt} title={formatDateTime(host.lastInventoryAt)}>· {formatRelativeTime(host.lastInventoryAt)}</time> : null}
           </PropertyRow>
         </PropertyGroup>
         <PropertyGroup title="Capacity">
@@ -562,9 +564,9 @@ function UnconfirmedSection({ hostId }: { hostId: string }) {
           {items.map((item) => (
             <li className="flex flex-col gap-2 p-3 sm:flex-row sm:items-start sm:justify-between" key={item.placementId}>
               <div className="min-w-0 space-y-1 text-sm">
-                <p className="truncate font-medium">{item.runnerName ?? item.runnerId ?? "Runner"}{item.poolName ? <span className="font-normal text-muted-foreground"> · {item.poolName}</span> : null}</p>
-                <p className="text-muted-foreground" title={formatDateTime(new Date(item.since).toISOString())}>
-                  Became unconfirmed {since(item.since)}.
+                <p className="font-medium [overflow-wrap:anywhere] sm:truncate">{item.runnerName ?? item.runnerId ?? "Runner"}{item.poolName ? <span className="font-normal text-muted-foreground"> · {item.poolName}</span> : null}</p>
+                <p className="text-muted-foreground">
+                  Became unconfirmed <time dateTime={new Date(item.since).toISOString()} title={formatDateTime(new Date(item.since).toISOString())}>{since(item.since)}</time>.
                   {item.command ? ` ${commandLabel[item.command.kind] ?? item.command.kind.replaceAll("_", " ")} ${item.command.interrupted ? "was cut off on the machine" : "got no answer"}.` : ""}
                 </p>
                 <p className="text-xs text-muted-foreground">{repairEffect[item.repair]}</p>
@@ -858,7 +860,7 @@ function EventsSection({ items, query }: { items?: HostEventReadV1[]; query: { i
         <ol className="divide-y divide-border rounded-lg border border-border bg-panel">
           {recent.map((event) => (
             <li className={cn("flex items-center justify-between gap-3 px-4 py-2.5 text-sm", event.kind === "inventory_conflict" && "text-danger")} key={event.id}>
-              <span className="min-w-0 truncate">{eventLabel[event.kind]}</span>
+              <span className="min-w-0 [overflow-wrap:anywhere] sm:truncate">{eventLabel[event.kind]}</span>
               <time className="shrink-0 text-xs text-muted-foreground" dateTime={event.occurredAt} title={formatDateTime(event.occurredAt)}>{formatRelativeTime(event.occurredAt)}</time>
             </li>
           ))}
@@ -876,7 +878,7 @@ function MeasurementGroup({ host }: { host: HostItem }) {
   const value = (input: number | null, format: (value: number) => string) => input === null ? "Unknown" : format(input);
   return (
     <PropertyGroup title="Latest measurement">
-      <PropertyRow label="Taken" title={measurement.observedAt}>{formatRelativeTime(measurement.observedAt)}{measurement.coverage !== "complete" ? <Badge variant="outline">{measurement.coverage}</Badge> : null}</PropertyRow>
+      <PropertyRow label="Taken"><time dateTime={measurement.observedAt} title={formatDateTime(measurement.observedAt)}>{formatRelativeTime(measurement.observedAt)}</time>{measurement.coverage !== "complete" ? <Badge variant="outline">{measurement.coverage}</Badge> : null}</PropertyRow>
       <PropertyRow label="CPU used">{value(measurement.cpuUsedMillis, formatCores)}</PropertyRow>
       <PropertyRow label="Memory used">{value(measurement.memoryUsedMib, formatMib)}</PropertyRow>
       <PropertyRow label="Disk free">{value(measurement.diskFreeBytes, formatBytes)}</PropertyRow>
