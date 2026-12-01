@@ -16,6 +16,7 @@
         "npm run lint",
         "npm test",
         "npm run validate:openapi",
+        "sh scripts/test-install.sh",
         "cargo fmt --all -- --check",
         "cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl",
         "cargo test --workspace --locked",
@@ -28,6 +29,7 @@
       "timeoutMs": 900000,
       "script": [
         "npx playwright install --only-shell chromium",
+        "npm run build",
         "npm run test:a11y"
       ]
     }
