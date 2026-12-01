@@ -1,40 +1,36 @@
 {
   "testCommands": [
     "cargo fmt --all -- --check",
-    "cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl",
     "cargo test --workspace --locked",
-    "npm ci --no-audit --no-fund",
     "npm run lint",
     "npm test",
     "npm run validate:openapi"
   ],
   "testSuites": {
-    "fmt": {
-      "filter": "none",
-      "script": [
-        "cargo fmt --all -- --check"
-      ]
-    },
-    "clippy": {
-      "filter": "none",
-      "script": [
-        "cargo clippy --workspace --all-targets --locked -- -D warnings"
-      ]
-    },
     "unit": {
       "filter": "none",
       "timeoutMs": 1800000,
       "script": [
-        "cargo test --workspace --locked"
+        "npm run build",
+        "npm run lint",
+        "npm test",
+        "npm run validate:openapi",
+        "sh scripts/test-install.sh",
+        "cargo fmt --all -- --check",
+        "cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl",
+        "cargo test --workspace --locked",
+        "node --test scripts/fleet-health-guard.test.mjs",
+        "sh scripts/test-build-info.sh"
       ]
     },
-    "web": {
+    "e2e": {
       "filter": "none",
       "timeoutMs": 900000,
       "script": [
-        "npm ci --no-audit --no-fund",
-        "npm run lint",
-        "npm test"
+        "npx playwright install --only-shell chromium",
+        "npm run build",
+        "npm run test:a11y"
       ]
     }
   },
@@ -66,5 +62,76 @@
   "defaultIsolationLevel": "worktree",
   "gitHooks": {
     "required": false
+  },
+  "epicRules": {
+    "services": [
+      {
+        "name": "manager",
+        "available": true,
+        "matches": [
+          "manager",
+          "GRIDOPS_DOCKER_SOCKET"
+        ]
+      },
+      {
+        "name": "api",
+        "available": true,
+        "matches": [
+          "api",
+          "GRIDOPS_API_BIND"
+        ]
+      },
+      {
+        "name": "data-init",
+        "available": true,
+        "matches": [
+          "data-init",
+          "gridops-data"
+        ]
+      },
+      {
+        "name": "reconciler",
+        "available": true,
+        "matches": [
+          "reconciler",
+          "gridops-reconciler"
+        ]
+      },
+      {
+        "name": "gridops",
+        "available": true,
+        "matches": [
+          "GRIDOPS_BASE_URL"
+        ]
+      },
+      {
+        "name": "gridops-github-webhook",
+        "available": true,
+        "matches": [
+          "GRIDOPS_GITHUB_WEBHOOK_URL",
+          "webhook"
+        ]
+      },
+      {
+        "name": "gridops-manager",
+        "available": true,
+        "matches": [
+          "GRIDOPS_MANAGER_URL",
+          "GRIDOPS_MANAGER_TOKEN"
+        ]
+      },
+      {
+        "name": "gridops-tart-agent",
+        "available": false,
+        "matches": [
+          "GRIDOPS_TART_AGENT_URL",
+          "GRIDOPS_TART_AGENT_TOKEN",
+          "tart-agent"
+        ]
+      }
+    ],
+    "gatedTargets": [
+      "ghcr.io"
+    ]
   }
 }

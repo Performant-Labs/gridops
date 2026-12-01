@@ -1,0 +1,18 @@
+## Coding pipeline (Aftersight)
+
+This project runs its stories with an Aftersight coding pipeline through the loader in your client
+configuration; nothing of it is in this repository. Before you set it up or run a story, read the runbook
+and follow it. The repository is private, so fetch it with your `gh` login:
+`gh api repos/Performant-Labs/aftersight/contents/docs/runbooks/pipeline-for-agents.md --jq .content | base64 -d`
+
+- Server: the Aftersight server on Callisto, project `gridops`. From Callisto itself it is `https://127.0.0.1:3443`;
+  on any other machine that address is a different server. Before each run, check the host (`hostname`) and
+  the server your link names (`aftersight link --list`); run a story only on Callisto's. The operator sets
+  `AFTERSIGHT_API_TOKEN`, you never do.
+- The `aftersight` command is one file of a product release, fetched and checked as the runbook's R7 says
+  (`gh release download <tag> -R Performant-Labs/aftersight -p aftersight.mjs -p SHA256SUMS`, then
+  the named-file `sha256sum --check --strict` of R7, which fails when the file is missing); do not clone or build Aftersight to get it.
+- Run a story only when the operator names the issue and the rigor.
+- Never print or store a token or key; never edit gate settings or credentials, force, or move a tag.
+- Check `Closes` or `Refs` in the body of a pipeline pull request.
+- A failing check is a stop: report the row and message, and ask.
