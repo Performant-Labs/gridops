@@ -14,11 +14,15 @@
  * - `truncated`: an element that cuts its text off with an ellipsis, hiding more than a few
  *   characters, or clamps it to a number of lines (`line-clamp`) and hides any, unless it is on the
  *   allow-list below (its full text is shown or reachable some other way). The hidden amount is
- *   estimated from the overflow width at half the font size per character.
+ *   estimated from the overflow width at half the font size per character. Text squeezed out of
+ *   sight, or with more hidden than shown, fails however short it is (a two-letter machine name).
+ * - `hoverOnly`: a `title` that says something the screen doesn't show. A phone has no hover. The
+ *   exact time behind a relative one (`<time>`) is exempt; anything else needs the allow-list.
+ *   Text in a `Tooltip` component isn't in the page until it opens, so it is still checked by hand.
  */
 import type { Page } from "@playwright/test";
 
-export type MobileProblems = { sideways: string[]; smallTargets: string[]; smallText: string[]; squeezed: string[]; truncated: string[] };
+export type MobileProblems = { sideways: string[]; smallTargets: string[]; smallText: string[]; squeezed: string[]; truncated: string[]; hoverOnly: string[] };
 
 /**
  * Ellipsis that is fine on a phone: each entry's full text is visible, or a tap away, elsewhere.
@@ -26,20 +30,30 @@ export type MobileProblems = { sideways: string[]; smallTargets: string[]; small
  */
 export const TRUNCATION_ALLOWED: { selector: string; reason: string }[] = [];
 
+/** Hover text that is fine on a phone: what it says is a tap away, or repeats the element in other words. */
+export const HOVER_ALLOWED: { selector: string; reason: string }[] = [
+  { selector: 'a[target="_blank"][title^="Open "]', reason: "Names where the link goes (GitHub); its external-link icon says so on screen." },
+  { selector: '[data-missing="true"]', reason: "A label no pool provides: the job's reason, beside it, names the labels no pool provides." },
+  { selector: 'code[title^="The first characters of the token"]', reason: "Says what the gat_… prefix is; the prefix is there to recognise the token by, and reads as its start." },
+  { selector: "tr:has(a[href^='/fleet/machines/']) [title]", reason: "A machine list badge: the machine's page, one tap on its name away, explains it in full." },
+  { selector: "[data-component-key]", reason: "A score bar: expanding the machine (a tap on its row) shows each score and the reason behind it." },
+  { selector: 'input[aria-label^="Image for "]', reason: "A field's hint; the field is labelled, and its value is the image itself." },
+];
+
 /** Hidden characters at or under this are fine (a word's last letters). */
 const HIDDEN_CHARS_ALLOWED = 3;
 const MIN_TARGET = 24;
 const MIN_TEXT_PX = 11;
 
 /** Checks the page; `allowed` stands in for `TRUNCATION_ALLOWED` (the self-test passes its own). */
-export async function findMobileProblems(page: Page, allowed: { selector: string; reason: string }[] = TRUNCATION_ALLOWED): Promise<MobileProblems> {
+export async function findMobileProblems(page: Page, allowed: { selector: string; reason: string }[] = TRUNCATION_ALLOWED, hoverAllowed: { selector: string; reason: string }[] = HOVER_ALLOWED): Promise<MobileProblems> {
   // Measure where things come to rest: a sheet still sliding in pokes past the edge. Endless
   // animations (spinners) are left alone, or this would never return.
   await page.evaluate(() => Promise.all(document.getAnimations()
     .filter((animation) => Number.isFinite(Number(animation.effect?.getComputedTiming().endTime)))
     .map((animation) => animation.finished.catch(() => undefined))));
   return page.evaluate(
-    ({ allowed, hiddenCharsAllowed, minTarget, minText }) => {
+    ({ allowed, hoverAllowed, hiddenCharsAllowed, minTarget, minText }) => {
       const describe = (element: Element) => {
         const id = element.id ? `#${element.id}` : "";
         const label = (element.getAttribute("aria-label") ?? (element as HTMLElement).innerText ?? element.textContent ?? "").trim().replace(/\s+/g, " ").slice(0, 40);
@@ -170,18 +184,39 @@ export async function findMobileProblems(page: Page, allowed: { selector: string
           truncated.push(`${describe(element)} clamped to ${clamp} lines hides about ${Math.max(1, Math.round((element.scrollHeight - element.clientHeight) / lineHeight))} more`);
           continue;
         }
-        if (style.textOverflow !== "ellipsis" || !visible(element)) continue;
+        if (style.textOverflow !== "ellipsis") continue;
+        // Squeezed to nothing: `visible` takes a box this thin for one hidden on purpose, but
+        // that is absolutely positioned (sr-only); this one is in the layout with no room left.
+        const thin = element.getBoundingClientRect().width <= 1;
+        if (thin && style.position !== "absolute" && element.scrollWidth > 1 && element.textContent?.trim()
+          && element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) && !element.closest(".sr-only")
+          && !allowed.some((entry) => element.closest(entry))) {
+          truncated.push(`${describe(element)} is squeezed out of sight`);
+          continue;
+        }
+        if (!visible(element)) continue;
         const hidden = element.scrollWidth - element.clientWidth;
         if (hidden <= 1) continue;
         const chars = Math.round(hidden / (parseFloat(style.fontSize) * 0.5));
-        if (chars <= hiddenCharsAllowed) continue;
+        if (chars <= hiddenCharsAllowed && hidden <= element.clientWidth) continue;
         if (allowed.some((entry) => element.closest(entry))) continue;
         truncated.push(`${describe(element)} hides about ${chars} characters`);
       }
 
-      return { sideways, smallTargets, smallText: [...smallText], squeezed: [...squeezed], truncated };
+      // 5. A `title` whose words are nowhere on the screen.
+      const plain = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase();
+      const shown = plain(document.body.innerText);
+      const hoverOnly: string[] = [];
+      for (const element of document.querySelectorAll("body [title]")) {
+        const title = plain(element.getAttribute("title") ?? "");
+        if (!title || element.tagName === "TIME" || !visible(element) || shown.includes(title)) continue;
+        if (hoverAllowed.some((entry) => element.closest(entry))) continue;
+        hoverOnly.push(`${describe(element)} says only on hover: "${title.slice(0, 80)}"`);
+      }
+
+      return { sideways, smallTargets, smallText: [...smallText], squeezed: [...squeezed], truncated, hoverOnly };
     },
-    { allowed: allowed.map((entry) => entry.selector), hiddenCharsAllowed: HIDDEN_CHARS_ALLOWED, minTarget: MIN_TARGET, minText: MIN_TEXT_PX },
+    { allowed: allowed.map((entry) => entry.selector), hoverAllowed: hoverAllowed.map((entry) => entry.selector), hiddenCharsAllowed: HIDDEN_CHARS_ALLOWED, minTarget: MIN_TARGET, minText: MIN_TEXT_PX },
   );
 }
 

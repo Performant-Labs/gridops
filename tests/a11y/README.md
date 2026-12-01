@@ -7,10 +7,15 @@ answer every `/api/v1` request from `api-fixtures.json`. CI runs them in the web
   settings, light and dark at 360 and 1280 px.
 - `mobile.spec.ts` (#269, epic #268): every route in `src/routes` at 360 and 390 px, light and
   dark, in each of its states, checked for sideways scrolling, targets under 24 px (WCAG 2.2 2.5.8),
-  text under 11 px, text squeezed into a sliver a few characters wide, and text cut off by an ellipsis or a line clamp. A screen that fails today is `fixme` with the
-  epic issue that fixes it; that issue removes the `fixme`.
+  text under 11 px, text squeezed into a sliver a few characters wide, text cut off by an ellipsis
+  or a line clamp (or squeezed out of sight altogether, as a two-letter name can be), and a `title`
+  saying something the screen doesn't show, since a phone can't hover. Text in the `Tooltip`
+  component isn't in the page until it opens, so it is still checked by hand. A screen that fails
+  today is `fixme` with the epic issue that fixes it; that issue removes the `fixme`. After each
+  state, Escape (or the state's own `close`) must close what it opened.
   An entry's `edit` changes the recorded answers, to check a screen with data the recording lacks
-  (the Overview's "busy" variant: long activity, machine speeds, many kinds of failure).
+  (long names, every reason a job waits, a Tart pool, log lines). It can also answer a request the
+  recording lacks (it gets no body), as for a job's log. All of it is made up.
 - `mobile-checks.spec.ts`: each of those checks catching its problem on a small test page.
 
 ## Options

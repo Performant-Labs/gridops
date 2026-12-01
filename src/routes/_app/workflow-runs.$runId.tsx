@@ -91,8 +91,8 @@ function WorkflowRunDetailPage() {
                 <StatusBadge status={state} />
                 {run.waitingJobs ? <span className="tabular text-xs text-warning-text">{run.waitingJobs} waiting</span> : null}
               </PropertyRow>
-              <PropertyRow label="Repository" title={run.repository}><span className="truncate">{run.repository}</span></PropertyRow>
-              <PropertyRow label="Branch" title={run.headBranch ?? "detached"}><GitBranch className="size-3.5 shrink-0 text-muted-foreground" /><span className="truncate font-mono text-xs">{run.headBranch ?? "detached"}</span></PropertyRow>
+              <PropertyRow label="Repository" title={run.repository}><span className="min-w-0 sm:truncate">{run.repository}</span></PropertyRow>
+              <PropertyRow label="Branch" title={run.headBranch ?? "detached"}><GitBranch className="size-3.5 shrink-0 text-muted-foreground" /><span className="min-w-0 font-mono text-xs sm:truncate">{run.headBranch ?? "detached"}</span></PropertyRow>
               <PropertyRow label="Commit"><GitCommitHorizontal className="size-3.5 shrink-0 text-muted-foreground" /><span className="font-mono text-xs">{run.headSha.slice(0, 7)}</span></PropertyRow>
               <PropertyRow label="Trigger"><span className="font-mono text-xs">{run.event}</span></PropertyRow>
               <PropertyRow label="Actor"><Avatar name={run.actorLogin ?? "github"} size={16} src={githubAvatar(run.actorLogin)} />{run.actorLogin ?? "GitHub Actions"}</PropertyRow>
@@ -143,7 +143,7 @@ function JobRow({ job, onOpen, selected }: { job: Job; onOpen: () => void; selec
       <div className={cn(listRowClassName, "relative border-b-0", selected && "bg-selected")}>
         <button aria-label={`Show logs for ${job.name}`} className="absolute inset-0 outline-none" data-list-row="" onClick={onOpen} type="button" />
         <Tooltip content={statusLabel(state)}><span className="relative inline-flex"><RunStatusIcon status={state} /></span></Tooltip>
-        <span className="min-w-0 flex-1 truncate font-medium">{job.name}</span>
+        <span className="min-w-0 flex-1 font-medium [overflow-wrap:anywhere] sm:truncate">{job.name}</span>
         <span className="hidden max-w-60 items-center gap-1 overflow-hidden md:flex">
           {job.labels.slice(0, 3).map((label) => <Badge key={label} variant="outline">{label}</Badge>)}
           {job.labels.length > 3 ? <span className="text-2xs text-faint">+{job.labels.length - 3}</span> : null}

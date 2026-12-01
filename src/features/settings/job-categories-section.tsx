@@ -43,6 +43,9 @@ type Preview = {
   other: Array<{ name: string; jobs: number }>;
 };
 
+/** What the number beside each rule is; said on screen, since a phone can't hover (#279). */
+const MATCHES_HINT = "The number beside each rule: jobs completed in the last 7 days it would classify.";
+
 const selectClassName = cn(inputClassName, "w-auto pr-7");
 
 const utf8 = new TextEncoder();
@@ -207,6 +210,7 @@ export function JobCategoriesSection() {
       {loadError ? <p className="px-4 py-3 text-sm text-danger">{loadError}</p> : null}
       {!loaded && !loadError ? <p className="px-4 py-3 text-sm text-muted-foreground">Loading the rules…</p> : null}
       {limits.list ? <p className="px-4 py-3 text-sm text-danger">{limits.list}</p> : null}
+      {rules.length ? <p className="px-4 pt-3 text-xs text-muted-foreground">{MATCHES_HINT}</p> : null}
       {rules.map((rule, index) => {
         const rowError = rowErrors[index] ?? limits.rows[index] ?? previewRowErrors[index];
         return (
@@ -241,7 +245,7 @@ export function JobCategoriesSection() {
                 onChange={(event) => edit(index, { pattern: event.target.value })}
                 value={rule.pattern}
               />
-              <span className="w-14 shrink-0 text-right text-xs tabular-nums text-muted-foreground" title="Jobs completed in the last 7 days this rule would classify">
+              <span className="w-14 shrink-0 text-right text-xs tabular-nums text-muted-foreground" title={MATCHES_HINT}>
                 {overLimits ? "—" : preview?.rules[index]?.matches ?? "—"}
               </span>
               {/* Each name carries the rule's number, as the fields' do, so a screen reader says which rule it acts on (#258). */}
