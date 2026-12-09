@@ -18,7 +18,11 @@
 //! `GRIDOPS_AGENT_HELPER_SOCKET` (use a separate privileged helper; otherwise
 //! the runtime runs in-process), `GRIDOPS_AGENT_DOCKER_NETWORK` and
 //! `GRIDOPS_AGENT_DOCKER_SOCKET` (share this socket with profiles granted
-//! Docker access).
+//! Docker access), `GRIDOPS_AGENT_GIT_CACHE_LISTEN` (an address this
+//! machine's runner containers reach, such as the docker0 gateway: turns on
+//! the Git cache, which `run` serves there from `git-cache` in the state
+//! directory) and `GRIDOPS_AGENT_GIT_CACHE_MAX_GB` (its size limit, default
+//! 20).
 
 use std::{
     env,
@@ -34,6 +38,7 @@ use gridops_host_agent::{
     client::Client,
     dispatch::Trust,
     docker::DockerRuntime,
+    git_cache,
     journal::Journal,
     logs::LogBuffer,
     native::NativeRuntime,
@@ -197,6 +202,11 @@ async fn serve(journal: Journal) -> Result<ExitCode> {
     let stop = match env::var("GRIDOPS_AGENT_HELPER_SOCKET") {
         #[cfg(unix)]
         Ok(socket) => {
+            if env::var_os("GRIDOPS_AGENT_GIT_CACHE_LISTEN").is_some() {
+                tracing::warn!(
+                    "GRIDOPS_AGENT_GIT_CACHE_LISTEN is ignored with GRIDOPS_AGENT_HELPER_SOCKET: the Git cache runs only beside an in-process runtime"
+                );
+            }
             supervisor
                 .with_runtime(SocketHelper::new(socket.into()), trust)
                 .run(shutdown)
@@ -204,7 +214,7 @@ async fn serve(journal: Journal) -> Result<ExitCode> {
         }
         _ => {
             supervisor
-                .with_runtime(host_runtime()?, trust)
+                .with_runtime(host_runtime_with(start_git_cache().await)?, trust)
                 .run(shutdown)
                 .await?
         }
@@ -300,10 +310,62 @@ async fn helper(_socket: String) -> Result<ExitCode> {
 }
 
 fn host_runtime() -> Result<HostRuntime> {
+    host_runtime_with(None)
+}
+
+/// The in-process runtime, its GitHub runners using `git_cache` if given.
+fn host_runtime_with(git_cache: Option<git_cache::Handle>) -> Result<HostRuntime> {
+    let docker = match git_cache {
+        Some(cache) => docker_runtime().with_git_cache(cache),
+        None => docker_runtime(),
+    };
     Ok(HostRuntime::new(
-        docker_runtime(),
+        docker,
         NativeRuntime::new(state_dir()?.join("native")),
     ))
+}
+
+/// The Git cache when `GRIDOPS_AGENT_GIT_CACHE_LISTEN` is set (#297). It runs
+/// only in `run`'s own process, beside the runtime it serves: with a separate
+/// helper (`GRIDOPS_AGENT_HELPER_SOCKET`) the runtime can't see it. A cache
+/// that can't start is logged and the agent runs without it.
+async fn start_git_cache() -> Option<git_cache::Handle> {
+    let listen = env::var("GRIDOPS_AGENT_GIT_CACHE_LISTEN").ok()?;
+    let Ok(listen) = listen.trim().parse::<std::net::SocketAddr>() else {
+        tracing::error!(
+            "GRIDOPS_AGENT_GIT_CACHE_LISTEN={listen:?} is not an address and port (such as 172.17.0.1:7878); running without the Git cache"
+        );
+        return None;
+    };
+    let max_bytes =
+        env::var("GRIDOPS_AGENT_GIT_CACHE_MAX_GB").map_or(git_cache::DEFAULT_MAX_BYTES, |value| {
+            let bytes = value
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .and_then(|gb| gb.checked_mul(git_cache::GIB));
+            bytes.unwrap_or_else(|| {
+                tracing::warn!(
+                    "GRIDOPS_AGENT_GIT_CACHE_MAX_GB={value:?} is not a number of GB; using {} GB",
+                    git_cache::DEFAULT_MAX_BYTES / git_cache::GIB
+                );
+                git_cache::DEFAULT_MAX_BYTES
+            })
+        });
+    let root = match state_dir() {
+        Ok(state) => state.join("git-cache"),
+        Err(error) => {
+            tracing::error!("running without the Git cache: {error:#}");
+            return None;
+        }
+    };
+    match git_cache::start(git_cache::Config::new(root, listen).with_max_bytes(max_bytes)).await {
+        Ok(cache) => Some(cache),
+        Err(error) => {
+            tracing::error!("running without the Git cache: {error:#}");
+            None
+        }
+    }
 }
 
 fn docker_runtime() -> DockerRuntime {
