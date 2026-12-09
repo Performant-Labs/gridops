@@ -59,3 +59,10 @@
   - `handoff-F.md` Tier 1: fmt is clean; CI's clippy exits 0; the 10 target tests are GREEN, and `git_cache` passed 3 more repeats; `cargo test --workspace --locked` exits 0.
   - A scratch probe (in `$TMPDIR`): the CA reloads and verifies under openssl; a non-GitHub CONNECT is refused; a real-GitHub depth-1 fetch is refreshed once and served from the mirror twice, and `fsck` is clean.
   - `evidence.md`: 3 source facts.
+
+## T (Phase 7, GREEN + Tier 2)
+- **Decided:** PASS. The authored suite is GREEN (git_cache 7, docker_runtime 3, docker_gitlab 11); no test was changed.
+- **Decided:** two mutations in a scratch copy (skip the authorization check; drop refresh serialization) each fail the test that pins them and no other.
+- **Assumed:** the one `gridops-api` failure in the first full workspace run is load-related flakiness: that crate is untouched by the diff, the test passed 3 of 3 alone, and a second full run had no failure.
+- **Hedged:** gzip path, TTL, maintenance/eviction and `main.rs` wiring remain untested (listed in the RED handoff).
+- **Evidence:** `handoff-T-green.md`; evidence.md excerpts verified against source.
