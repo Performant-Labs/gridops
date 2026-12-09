@@ -4,7 +4,7 @@
 - Closes (PR body): #299
 - Rigor: in-session
 
-The issue body follows, verbatim; it is the spec. It was amended after the first architecture review (BLOCK on the total disk cap and the last-use signal); the amendments resolve both blocks and adopt the warn findings.
+The issue body follows, verbatim; it is the spec. It was amended after architecture review rounds 1 and 2: round 1's two blocks (total cap, last-use signal) and round 2's block (lifecycle of per-runner tool folders) are resolved as the reviewer suggested, and the warn findings are adopted.
 
 ## Problem
 
@@ -32,6 +32,10 @@ All of it is opt-in with one agent setting, `GRIDOPS_AGENT_RUNNER_CACHE=on`. Uns
 - **Per runner:** a writable directory `<state dir>/runner-cache/tools/runners/<environment id>` (mode 0777, because it belongs to that one runner and the job may run as a non-root user), mounted into the container and named by `RUNNER_TOOL_CACHE` and `AGENT_TOOLSDIRECTORY`. **In Prepare** (which has the time budget; Start has 30 s), the agent copies each store entry into it **while hashing every file**, and keeps only entries whose hashes match their manifest. A mismatched entry is evicted from the store and not copied. After a good copy it writes the `<arch>.complete` marker that `@actions/tool-cache` checks. Start only mounts the folder. If the folder is missing at Start, the runner gets an empty one; Start never fails over it. Profiles that share the Docker socket already keep their tool cache in `<work folder>/_tool` (`shared_socket_args`). For them, Start renames the prepared folder to `<work folder>/_tool` right after the work folder is created (one rename on the same file system) and adds no second pair of variables.
 - **Harvest:** at runner cleanup, each `<tool>/<version>/<arch>` in the runner's tool cache that has its `.complete` marker and is not in the store is hashed into a manifest and moved into the store (staged, then renamed). Then the runner's directory is removed.
 - No directory is shared writable between running jobs, so there are no concurrent-write problems.
+- **Per-runner folders are transient and belong to their runner:**
+  - **Cleanup** finds the folder through the same `docker inspect` that gives the image: `parse_shared_folders_leftover` also recognises a direct child of `<runner-cache>/tools/runners/` (the root is passed in; it depends on the state dir and is not a core constant). Harvest runs first, then `remove_shared_folders` removes it.
+  - **Every Start failure path** removes it, together with the other `folders`.
+  - **The hourly pass** removes a per-runner folder that is older than one hour and whose environment has no container of the agent (the container listing lives in `docker.rs`, like `check_package_cache` on #298). It tries `remove_tree` first, because a folder no job ever mounted holds only agent-owned copies, and falls back to `remove_shared_folder` with the last runner image, as #298 does.
 
 ### 3. Verify and prune pass (hourly, in the agent), for this slice's caches only
 
@@ -39,7 +43,7 @@ All of it is opt-in with one agent setting, `GRIDOPS_AGENT_RUNNER_CACHE=on`. Uns
 - **Last use, recorded from real use:**
   - **Action archives:** at cleanup, the agent touches `<sha>.tar.gz.used` for each action the runner's worker log names (the same lines it reads to queue new archives). Confirm against actions/runner's `ActionManager` that the line is logged when the archive cache serves the action too; if it is not, use the mtime of the queue entry instead and say so in the docs. An archive not used for 14 days is evicted.
   - **Tools:** there is no reliable signal that a job read a tool, so a tool-store entry **expires 30 days after it was harvested** (its manifest's mtime). A job that still needs that version downloads it, and harvest stores it again, verified. Document this.
-- **Disk cap for this slice only:** `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` (default 10), over `<state dir>/runner-cache/` only. Over the cap: action archives least recently used first, then tool entries oldest harvest first, until under 90% of the cap. #297's Git mirrors and #298's package cache keep their own caps (`GRIDOPS_AGENT_GIT_CACHE_MAX_GB`, `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB`), and this slice never deletes in their folders. The docs give the three caps and their sum as the machine's worst case.
+- **Disk cap for this slice only:** `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` (default 10). It measures only what it can evict, `runner-cache/actions/` and `runner-cache/tools/store/`; per-runner folders and staging are not counted and never cause an eviction. Over the cap: action archives least recently used first, then tool entries oldest harvest first, until under 90% of the cap. #297's Git mirrors and #298's package cache keep their own caps (`GRIDOPS_AGENT_GIT_CACHE_MAX_GB`, `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB`), and this slice never deletes in their folders. The docs give the machine's worst case: the three caps plus one tool-store copy per running runner.
 - Every eviction is logged at info with the entry, the reason (`hash-mismatch`, `no-manifest`, `unused`, `expired`, `over-cap`) and the bytes freed, plus one summary line per pass.
 
 The integrity pass for #298's package cache (npm `cache verify`, Cargo `.crate` checksums) is a follow-up issue in #298's own `package_cache` module after #298 merges, under that module's lock. It is not in this slice.
@@ -76,7 +80,8 @@ The integrity pass for #298's package cache (npm `cache verify`, Cargo `.crate` 
 7. Last use: an archive named in a cleaned-up runner's worker log has its `.used` refreshed, and one not named does not (test). A tool entry older than 30 days since harvest is evicted (test).
 8. The cap evicts least recently used archives first, then the oldest-harvested tools, and never touches anything outside `runner-cache/` (test).
 9. Harvest refuses an entry containing an absolute symlink, a link that leads outside it, or a FIFO, and never follows links (test). Worker-log owner, repository and SHA that fail validation are dropped (test).
-10. `cargo clippy --workspace --all-targets -- -D warnings` and the workspace tests pass. The docs are updated.
+10. A per-runner tool folder with no container of its environment and older than one hour is removed by the pass, and one in use is kept; per-runner folders do not count toward the cap (test). A Start failure removes the folder (test).
+11. `cargo clippy --workspace --all-targets -- -D warnings` and the workspace tests pass. The docs are updated.
 
 ## Notes for the implementor
 

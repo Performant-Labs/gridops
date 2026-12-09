@@ -55,3 +55,29 @@
   - Read: the amended brief and its diff against f9e09a8; `docker.rs` (prepare, start, Cleanup, the shared-folder helpers, `shared_socket_args`, `shared_runner`, `link_out_of`, `remove_tree`, `docker()`); `main.rs` (`state_dir`, wiring); `supervisor.rs:480-500`; `gridops-core/src/fleet/work_folder.rs`; `gridops-reconciler/src/fleet.rs` (deadlines, `expire_registering`, `register_and_start`, `finish`, the Cleanup issue); `deploy/systemd/gridops-host-agent.service`.
   - On the siblings: `git diff decc23d..feat/298-package-cache` and `git diff decc23d..feat/297-git-cache` for `docker.rs` and `main.rs`, plus the function index of #297's `git_cache/store.rs`.
   - Upstream: `actions/runner` `ActionManager.cs:1183-1300` and `ExecutionContext.cs:1101-1122`.
+
+## Phase 3 Architecture (A, up-front plan review, round 3) - 2026-12-09T23:20:55+00:00
+- **Decided:** BLOCK, with 1 block finding (correctness) and 3 warn findings (docs/handoffs/0299-runner-cache/handoff-A.md). The round-2 block is resolved.
+  - Resolved, round-2 block 1 (per-runner tool folders): they are now removed at Cleanup (found through the mounts), on every Start failure path, and by the hourly pass. The cap measures only `actions/` and `tools/store/`. AC10 tests it.
+  - New block [correctness]: §1 and §3 read `_diag/Worker_*.log` for `Download action repository … (SHA:…)` lines. A release runner writes that line only to the job log (`executionContext.Output`, the paging logger), and the job-log pages are deleted after upload.
+    - Effect: the parser matches nothing, so no archive is queued or built and no `.used` is touched.
+    - Fix: use the Info trace `Check if action archive '<owner>/<repo>@<sha>' already exists in cache directory` that does reach `Worker_*.log`, drop the queue-mtime fallback, and adjust AC6's fixtures.
+  - Warns:
+    - (2) Per-runner removal in the pass needs the lock Start holds and `docker ps -a` keyed by environment, as in #298's `check_package_cache`.
+    - (3) For a socket profile, harvest must read `<work folder>/_tool`.
+    - (4) The brief's header says the warn findings were adopted, but round-2 warns 2, 4, 5, 6 and 7 are not in its text.
+- **Assumed:**
+  - pl-runner runs a release build of actions/runner, with no `GITHUB_ACTIONS_RUNNER_TRACE`. Nothing in the repository sets it.
+  - The siblings are unmerged (`master` is decc23d), and their S-passed heads are the pattern baseline: #297 3f9323b, #298 d2dcf8b.
+- **Hedged:**
+  - The block was round-2 warn 3. It is raised to a block because the round-2 hedge ("not run against a live pl-runner") is now settled from source:
+    - `ExecutionContext.Write` makes no trace call, and `QueueWebConsoleLine` does not trace;
+    - the trace level is Info in a release build;
+    - pages are deleted on upload.
+  - The brief also did not change for that warn, while saying it had.
+  - Not run against a live runner. F should still take the AC6 fixtures from a real `Worker_*.log`.
+  - This is the third review, so only correctness blocks. Warns 2 to 4 are advisory.
+- **Evidence:**
+  - Read: the amended brief and its diff against db00e50; `docker.rs` (`start`, the Cleanup arm, the shared-folder helpers, `shared_socket_args`).
+  - On the siblings: #298 d2dcf8b `docker.rs` `check_package_cache` and `main.rs`; #297 3f9323b `main.rs`.
+  - Upstream: `actions/runner` f9900d8 (`ActionManager.cs` `DownloadRepositoryActionAsync`, `ExecutionContext.cs` `Write`, `JobServerQueue.cs`, `TraceSetting.cs`, `Logging.cs`).
