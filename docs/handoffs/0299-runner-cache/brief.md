@@ -4,7 +4,7 @@
 - Closes (PR body): #299
 - Rigor: in-session
 
-The issue body follows, verbatim; it is the spec.
+The issue body follows, verbatim; it is the spec. It was amended after the first architecture review (BLOCK on the total disk cap and the last-use signal); the amendments resolve both blocks and adopt the warn findings.
 
 ## Problem
 
@@ -13,7 +13,7 @@ Third slice of making a slow-uplink machine (Io: lossy, about 2 MB/s) usable for
 - **Every action it uses.** aftersight's CI uses `actions/checkout@v5` and `actions/setup-node@v5` in 13 jobs each, plus `actions/upload-artifact@v7`. The runner fetches each action's tarball from GitHub per job.
 - **Tool versions.** `actions/setup-node` downloads the requested Node release (about 30 MB) into the runner's tool cache, which is empty in a fresh container.
 
-The operator's rule for every cache: **every cached item is integrity-checked by hash, and a mismatch refreshes it instead of breaking the job. A job never runs on unverified content.** That also applies to #298's package cache, which this slice gives a verify pass.
+The operator's rule for every cache: **every cached item is integrity-checked by hash, and a mismatch refreshes it instead of breaking the job. A job never runs on unverified content.**
 
 ## Design
 
@@ -29,31 +29,41 @@ All of it is opt-in with one agent setting, `GRIDOPS_AGENT_RUNNER_CACHE=on`. Uns
 ### 2. Tool cache (`RUNNER_TOOL_CACHE`)
 
 - A **verified store** of completed tool directories: `<state dir>/runner-cache/tools/store/<tool>/<version>/<arch>/`, each with a manifest `<arch>.sha256` listing the SHA-256 of every file and symlink target (sorted relative paths, file mode included) and a hash of that list.
-- **Per runner:** a writable directory `<state dir>/runner-cache/tools/runners/<environment id>`, mounted into the container and named by `RUNNER_TOOL_CACHE` (and `AGENT_TOOLSDIRECTORY`). At start the agent copies each store entry into it **while hashing every file**, and keeps only entries whose hashes match their manifest. A mismatched entry is evicted from the store and not copied. It writes the `<arch>.complete` marker that `@actions/tool-cache` checks after a successful copy. Profiles that share the Docker socket already keep their tool cache in `<work folder>/_tool` (see the existing "Docker actions and container jobs" section); use that same directory for them and copy into it.
+- **Per runner:** a writable directory `<state dir>/runner-cache/tools/runners/<environment id>` (mode 0777, because it belongs to that one runner and the job may run as a non-root user), mounted into the container and named by `RUNNER_TOOL_CACHE` and `AGENT_TOOLSDIRECTORY`. **In Prepare** (which has the time budget; Start has 30 s), the agent copies each store entry into it **while hashing every file**, and keeps only entries whose hashes match their manifest. A mismatched entry is evicted from the store and not copied. After a good copy it writes the `<arch>.complete` marker that `@actions/tool-cache` checks. Start only mounts the folder. If the folder is missing at Start, the runner gets an empty one; Start never fails over it. Profiles that share the Docker socket already keep their tool cache in `<work folder>/_tool` (`shared_socket_args`). For them, Start renames the prepared folder to `<work folder>/_tool` right after the work folder is created (one rename on the same file system) and adds no second pair of variables.
 - **Harvest:** at runner cleanup, each `<tool>/<version>/<arch>` in the runner's tool cache that has its `.complete` marker and is not in the store is hashed into a manifest and moved into the store (staged, then renamed). Then the runner's directory is removed.
 - No directory is shared writable between running jobs, so there are no concurrent-write problems.
 
-### 3. Verify and prune pass (hourly, in the agent)
+### 3. Verify and prune pass (hourly, in the agent), for this slice's caches only
 
-- **Action archives and tool store:** re-hash everything and evict mismatches, entries with no manifest, and entries unused for 14 days. Track last use by touching a `.used` file at each start that uses the entry.
-- **#298's package cache** (`<state dir>/package-cache`; follow #298's directory layout):
-  - **npm:** run `npm cache verify --cache <dir>/npm` in a short-lived container of the runner image, with the cache mounted. cacache re-hashes its content, drops corrupt entries and garbage-collects; npm refetches a missing entry on the next `npm ci`, which checks lockfile integrity.
-  - **Cargo:** check each `registry/cache/<index>/<name>-<version>.crate` against the checksum Cargo recorded for that version in its index cache under `registry/index/<index>/.cache/`. On a mismatch delete the `.crate` and its extracted `registry/src/<index>/<name>-<version>/` directory, so Cargo downloads and verifies it again. An extracted source directory whose `.crate` was evicted is deleted too.
-  - Both run only while no runner container of the agent is running, so no job sees files disappear mid-use. A pass that cannot find such a moment within the hour skips and says so.
-- **Disk cap for all caches together** (Git mirrors from #297, package cache from #298, this slice): `GRIDOPS_AGENT_CACHE_MAX_GB`, default 40. Over the cap, the least recently used entries are evicted until the total is under 90% of it.
-- Every eviction is logged at info with the entry, the reason (`hash-mismatch`, `no-manifest`, `unused`, `over-cap`) and the bytes freed. One summary line per pass.
+- Re-hash every action archive and every tool-store entry; evict mismatches and entries with no manifest.
+- **Last use, recorded from real use:**
+  - **Action archives:** at cleanup, the agent touches `<sha>.tar.gz.used` for each action the runner's worker log names (the same lines it reads to queue new archives). Confirm against actions/runner's `ActionManager` that the line is logged when the archive cache serves the action too; if it is not, use the mtime of the queue entry instead and say so in the docs. An archive not used for 14 days is evicted.
+  - **Tools:** there is no reliable signal that a job read a tool, so a tool-store entry **expires 30 days after it was harvested** (its manifest's mtime). A job that still needs that version downloads it, and harvest stores it again, verified. Document this.
+- **Disk cap for this slice only:** `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` (default 10), over `<state dir>/runner-cache/` only. Over the cap: action archives least recently used first, then tool entries oldest harvest first, until under 90% of the cap. #297's Git mirrors and #298's package cache keep their own caps (`GRIDOPS_AGENT_GIT_CACHE_MAX_GB`, `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB`), and this slice never deletes in their folders. The docs give the three caps and their sum as the machine's worst case.
+- Every eviction is logged at info with the entry, the reason (`hash-mismatch`, `no-manifest`, `unused`, `expired`, `over-cap`) and the bytes freed, plus one summary line per pass.
+
+The integrity pass for #298's package cache (npm `cache verify`, Cargo `.crate` checksums) is a follow-up issue in #298's own `package_cache` module after #298 merges, under that module's lock. It is not in this slice.
 
 ### Not in this slice (and why)
 
 - **Docker images:** pulled images already stay on the host, and the agent's prepare reuses them. A pull-through registry mirror adds a service and a second trust path for little gain on a host that keeps its images. Document only.
 - **Pinned binaries a workflow downloads itself:** the seam is in each workflow (for example `NEXTEST_URL` in Holler's install script, which already checks a pinned SHA-256). Holler's Io jobs run on Holler's own native runners, not GridOps containers, so the agent cannot serve them. Document only.
 
+### Engineering rules (from the architecture review)
+
+- **Seam:** `#[must_use] DockerRuntime::with_runner_cache(self, cache) -> Self` in its own `impl` block, with a pure `runner_args(environment, shared)`; `DockerRuntime::new` is unchanged. Read-only mounts use `--mount type=bind,...,readonly`, never `-v`, and `actions/` is created before it is mounted.
+- **Failures never fail a runner:** a cache error in Prepare, Start or Cleanup is logged and the runner proceeds without that cache. With a helper socket (`GRIDOPS_AGENT_HELPER_SOCKET`), the cache is off and a warning is logged.
+- **Cleanup order:** read the worker log with `docker cp` before `docker rm`, and harvest before `remove_shared_folders`. Archive builds run in a bounded background worker, never inside Cleanup.
+- **Untrusted job output:** harvest walks with `symlink_metadata` and never follows a link. It records a link with its target string, refuses a whole entry with an absolute link or one that resolves outside it (reuse `link_out_of`), and refuses anything that is not a regular file, folder or link. Files written by root jobs are copied while hashed into an agent-owned staging folder, then renamed; root-owned folders are removed with `remove_shared_folder`. Owner and repository from the worker log are validated against GitHub's character set with no `..`, and the SHA must be exactly 40 hex characters, before any path or URL is built. The queue is bounded.
+- **Locking:** one owned `tokio` Mutex for the runner cache (like `externals_lock`) covers verify, evict, the archive builder's renames and the tool store.
+- **Docker calls** stay in `docker.rs` (`docker.rs` depends on `runner_cache`, never the reverse). Reuse `remove_tree`. Staging stays under `runner-cache/`.
+
 ## Work
 
-- `crates/gridops-host-agent/src/runner_cache/` (new): settings, action-archive build and verify, tool store copy-with-verify and harvest, the hourly pass, the disk cap, and the Cargo checksum check.
+- `crates/gridops-host-agent/src/runner_cache/mod.rs` (new) and `tests/runner_cache.rs`: settings, action-archive build and verify, tool store copy-with-verify and harvest, the hourly pass and the cap.
 - `crates/gridops-host-agent/src/docker.rs`: the mounts and variables at start, the worker-log read and harvest at cleanup. #297 and #298 change the same start function in parallel. Keep this slice's code in separate functions and touch the shared spots in as few lines as possible.
 - `crates/gridops-host-agent/src/main.rs`: read the setting, start the pass.
-- `docs/fleet-agent.md`: a "Runner cache" section covering what is cached, the setting, the integrity rule and how each kind is verified, the pass, the cap, what is not cached and why, and settings-table rows.
+- `docs/fleet-agent.md`: a "Runner cache" section covering what is cached, the settings, the integrity rule and how each kind is verified, the pass, last use and expiry, the cap and the three caps' sum, what is not cached and why, and settings-table rows. CHANGELOG entry.
 
 ## Acceptance criteria
 
@@ -63,9 +73,9 @@ All of it is opt-in with one agent setting, `GRIDOPS_AGENT_RUNNER_CACHE=on`. Uns
 4. A tool-store entry with one changed file is evicted and not copied into the runner's tool cache. A good entry is copied, and its `.complete` marker is written (test).
 5. Harvest moves only entries with a `.complete` marker, and records a manifest that verifies (test).
 6. The worker-log parser extracts `<owner>/<repo>` and the SHA from real runner log lines, including a local action that has no SHA, which is ignored (test with fixture lines).
-7. The Cargo check deletes a `.crate` whose SHA-256 differs from the index checksum, together with its `src` directory, and keeps a good one (test with a fixture index cache entry).
-8. The pass does not touch the package cache while a runner is running (test with a fake listing).
-9. The disk cap evicts least recently used entries first (test).
+7. Last use: an archive named in a cleaned-up runner's worker log has its `.used` refreshed, and one not named does not (test). A tool entry older than 30 days since harvest is evicted (test).
+8. The cap evicts least recently used archives first, then the oldest-harvested tools, and never touches anything outside `runner-cache/` (test).
+9. Harvest refuses an entry containing an absolute symlink, a link that leads outside it, or a FIFO, and never follows links (test). Worker-log owner, repository and SHA that fail validation are dropped (test).
 10. `cargo clippy --workspace --all-targets -- -D warnings` and the workspace tests pass. The docs are updated.
 
 ## Notes for the implementor

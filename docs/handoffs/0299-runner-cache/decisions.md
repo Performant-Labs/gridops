@@ -31,3 +31,27 @@
   - `docker image inspect` of `pl-runner:1.70.4`: `WorkingDir=/actions-runner`, no `User`, `AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache`.
   - A throwaway `docker run --rm --network none` of `pl-runner:1.70.4`: no `/actions-runner/.env`, `_diag` present, and `/opt/hostedtoolcache` owned by `runner`.
   - `git worktree list`: the primary checkout and the #297, #298 and #299 worktrees, all based on decc23d.
+
+## Phase 3 Architecture (A, up-front plan review, round 2) - 2026-12-09
+- **Decided:** BLOCK, with 1 new block finding and 6 warn findings (docs/handoffs/0299-runner-cache/handoff-A.md). Both round-1 blocks are resolved.
+  - Resolved, round-1 block 1 (the total cap): the cap now covers only `runner-cache/` (`GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB`). The siblings keep their own caps, and the package-cache verify moved to #298's own module.
+  - Resolved, round-1 block 2 (last use): archives are touched from the worker log at cleanup. Tools expire 30 days after harvest.
+  - New block [completeness]: per-runner tool folders are made in Prepare, but the brief gives no way to remove one that no container ever holds (`abandon_unstarted`, a failed or retried start, any Start failure path). It also does not say whether the cap counts them. Read literally, the cap empties the store whenever several runners run; read the other way, the leak is unbounded.
+    - Fix: remove the folder at Cleanup through the container's mounts, on every Start failure path, and in the pass when no container holds it. The cap measures only `actions/` and `tools/store/`. Add an AC.
+  - Warns:
+    - (2) The lock lives inside the cloneable cache handle and is held per entry, so Start never waits for the pass.
+    - (3) `ActionManager` evidence on where the download line goes; the queue-mtime fallback does not work.
+    - (4) Harvest runs after `docker rm`.
+    - (5) 0777 on the `<tool>/` and `<tool>/<version>/` levels; `--mount`, not `-v`; `EXDEV` on the socket rename.
+    - (6) One `git()` helper and one validator with #297; requeue split at the first `_`; archive bookkeeping.
+    - (7) `_MAX_GB` parse and `host_runtime_with` merge order.
+- **Assumed:**
+  - The reconciler sends no Cleanup for a placement that never got a container. Seen in `fleet.rs`: `expire_registering` and `finish` abandon such a placement, and Cleanup needs a `LocalResourceIdentity`.
+  - The siblings as implemented (#297 7d8cdd2, #298 9bc5626) are the pattern baseline; neither is merged.
+- **Hedged:**
+  - The new block follows from round-1 warn 3 (copy in Prepare), which I recommended without its teardown. It is a block because the cap's measured set is self-contradictory and the leak has no owner, not because the Prepare choice is wrong.
+  - Warn 3 rests on reading actions/runner source (`ExecutionContext.Write` goes to the paging logger). Not run against a live pl-runner; F confirms with real `_diag` fixtures.
+- **Evidence:**
+  - Read: the amended brief and its diff against f9e09a8; `docker.rs` (prepare, start, Cleanup, the shared-folder helpers, `shared_socket_args`, `shared_runner`, `link_out_of`, `remove_tree`, `docker()`); `main.rs` (`state_dir`, wiring); `supervisor.rs:480-500`; `gridops-core/src/fleet/work_folder.rs`; `gridops-reconciler/src/fleet.rs` (deadlines, `expire_registering`, `register_and_start`, `finish`, the Cleanup issue); `deploy/systemd/gridops-host-agent.service`.
+  - On the siblings: `git diff decc23d..feat/298-package-cache` and `git diff decc23d..feat/297-git-cache` for `docker.rs` and `main.rs`, plus the function index of #297's `git_cache/store.rs`.
+  - Upstream: `actions/runner` `ActionManager.cs:1183-1300` and `ExecutionContext.cs:1101-1122`.
