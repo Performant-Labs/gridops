@@ -2,7 +2,9 @@
 
 A fleet machine is any Linux or macOS host you enroll in GridOps. It runs
 `gridops-host-agent`, which connects out to GridOps over HTTPS. Nothing
-connects in to the machine. Pools can then run their GitHub Actions runners on
+connects in to the machine, except the opt-in [Git cache](#git-cache), which
+listens only on an address you choose for the machine's own runner
+containers. Pools can then run their GitHub Actions runners on
 it, in Docker containers or natively on the host. Scripts and bots can
 onboard machines without a browser; see
 [the automation guide](fleet-automation.md).
@@ -297,11 +299,13 @@ sudo systemctl enable --now gridops-host-agent
 | Variable | Purpose |
 |---|---|
 | `GRIDOPS_FLEET_URL` | GridOps address, overriding the one saved at enrollment. Must be HTTPS except on loopback. |
-| `GRIDOPS_AGENT_STATE_DIR` | Journal, credential, saved address and native runner files (default `~/.gridops/host-agent`). |
+| `GRIDOPS_AGENT_STATE_DIR` | Journal, credential, saved address, native runner files and the Git cache (`git-cache`) (default `~/.gridops/host-agent`). |
 | `GRIDOPS_AGENT_NAME` | Machine name shown in GridOps (default: hostname). |
 | `GRIDOPS_AGENT_DOCKER_NETWORK` | Docker network for runner containers. |
 | `GRIDOPS_AGENT_DOCKER_SOCKET` | Host Docker socket (usually `/var/run/docker.sock`) to share with profiles that need Docker-in-job, when the machine's grant allows it. Must be set for the agent to advertise the capability at all; see below. |
-| `GRIDOPS_AGENT_HELPER_SOCKET` | Use a separate privileged helper (`gridops-host-agent helper <socket>`) instead of running runtimes in-process. |
+| `GRIDOPS_AGENT_HELPER_SOCKET` | Use a separate privileged helper (`gridops-host-agent helper <socket>`) instead of running runtimes in-process. The Git cache does not run with it. |
+| `GRIDOPS_AGENT_GIT_CACHE_LISTEN` | Turns on the [Git cache](#git-cache): the address and port it listens on, one the runner containers reach, such as the docker0 gateway `172.17.0.1:7878`. Never `0.0.0.0`. Unset: no cache. |
+| `GRIDOPS_AGENT_GIT_CACHE_MAX_GB` | The Git cache's size limit in GB (default 20). Above it, the least recently used mirrors are removed. |
 
 Native profiles use the image `native:actions-runner` and must be ephemeral.
 
@@ -415,6 +419,114 @@ missing, for example when the image tag moved since the prepare. GridOps retries
 
 **Upgrading:** hosts that run such runners need the agent build with this change (#126). An older agent
 starts them, but their `container:` jobs fail as described above.
+
+## Git cache
+
+Every ephemeral runner downloads its checkout from GitHub for every job. On a
+machine with a slow uplink, many runners checking out at once can saturate it
+until `actions/checkout` times out. The Git cache keeps one copy of each
+repository on the machine and serves the checkouts from it. It is off unless
+you turn it on, and needs no workflow change: `actions/checkout` works
+unmodified.
+
+### How runners use it
+
+When `GRIDOPS_AGENT_GIT_CACHE_LISTEN` is set, `gridops-host-agent run` listens
+there, and every GitHub runner container it creates gets git configuration
+through its environment (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n`,
+`GIT_CONFIG_VALUE_n`; the image's git must be 2.31 or newer). The runner passes
+its environment to its job steps:
+
+- `http.https://github.com/.proxy = http://<listen address>`
+- `http.https://github.com/.sslCAInfo = /etc/gridops-git-cache/ca.pem`
+
+Both apply to git's `https://github.com/` URLs only. curl, the GitHub API,
+release downloads and LFS objects do not go through the cache. The agent
+mounts its CA certificate read-only at `/etc/gridops-git-cache/ca.pem`. It
+mounts nothing else: not the CA key and not the mirrors. A runner gets the
+cache only if the listener is up when the runner is created. GitLab runners
+and native runners never use it.
+
+The listener accepts only `CONNECT github.com:443`. It answers TLS with a
+`github.com` certificate signed by a CA the agent creates for the machine in
+`<state dir>/git-cache` (certificate `ca.pem`, key `ca-key.pem`, readable by
+the agent user only).
+
+### What is cached and what passes through
+
+- A fetch of `actions/checkout`'s default `fetch-depth: 1` (a protocol v2
+  `fetch` with `deepen 1` and no filter) is served from the machine's mirror of
+  the repository once the mirror holds every commit asked for. When it lacks
+  one, the job waits while the cache fetches it from GitHub into the mirror
+  (`git fetch --depth=1` of that commit). One fetch runs at a time per
+  repository, and concurrent jobs wait for it rather than fetch again.
+- Ref listings (`info/refs`, `ls-refs`) always go to GitHub, so refs are never
+  stale.
+- Everything else goes to GitHub unchanged: deeper or filtered fetches,
+  pushes, LFS, and any request the cache can't serve, including one where
+  fetching into the mirror failed. A stale or empty cache gives the same result
+  as no cache.
+
+### Security
+
+- **The cache holds no GitHub credential.** `actions/checkout` sends the job's
+  token as an `Authorization` header, and the cache uses that header and
+  nothing else. Before it serves from a mirror, it asks GitHub whether the
+  header can read the repository (`GET info/refs`). A refusal (401, 403 or
+  404) is passed back to the job as GitHub gave it. A positive answer is
+  remembered for 5 minutes, keyed by a SHA-256 digest of the header and the
+  repository. A job therefore never gets a repository from the cache that its
+  token cannot read on GitHub.
+- A header lives only in memory for its request. It reaches a `git fetch` only
+  through that process's environment, never its arguments or a file, and it is
+  never logged.
+- Listen on a bridge address the runners reach, never on `0.0.0.0`. Any
+  address you listen on makes the agent a `github.com` proxy for everything
+  that can reach it.
+- Mirrors are never mounted into containers, so a job can't read another
+  repository's objects. Checkouts are self-contained (no alternates), so
+  Docker actions and `container:` jobs that run git on the workspace keep
+  working.
+
+### Turn it on
+
+On Linux, add the setting with a drop-in, then restart the agent. Use the
+docker0 gateway (`ip -4 addr show docker0`) or the gateway of the network your
+runners use:
+
+```sh
+sudo systemctl edit gridops-host-agent
+# [Service]
+# Environment=GRIDOPS_AGENT_GIT_CACHE_LISTEN=172.17.0.1:7878
+sudo systemctl daemon-reload && sudo systemctl restart gridops-host-agent
+```
+
+The agent logs `Git cache listening on …` when it starts. If the cache can't
+start (an address it cannot bind, say), the agent logs why and runs without
+it.
+
+- The agent's host needs `git` 2.31 or newer on the agent user's `PATH`.
+- A profile with its own Docker network (or `GRIDOPS_AGENT_DOCKER_NETWORK`)
+  must be able to reach the listen address. git does not fall back when its
+  proxy is unreachable, so a runner that can't reach the address can't check
+  out.
+- A runner keeps the configuration it was created with. After you change or
+  remove the setting, recycle persistent runners. Ephemeral runners pick up the
+  change with their next job.
+- With `GRIDOPS_AGENT_HELPER_SOCKET` set, the cache does not start (the agent
+  logs a warning).
+
+### Disk use and upkeep
+
+Each repository has one bare, shallow mirror at
+`<state dir>/git-cache/mirrors/github.com/<owner>/<repo>.git`. The first fetch of a
+commit costs about a depth-1 snapshot of the repository. A later commit adds only
+what changed, because the fetch builds on what the mirror already has. Every
+hour the agent drops the commits no job has fetched for 7 days, runs
+`git gc --prune=now` on each mirror that changed (jobs for that repository wait
+meanwhile), and, while the mirrors are over `GRIDOPS_AGENT_GIT_CACHE_MAX_GB`
+(default 20), removes the least recently used mirror whole. A removed mirror
+fills again on demand.
 
 ## When runners fail to start on a machine
 

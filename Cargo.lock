@@ -1198,6 +1198,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
+ "flate2",
  "gridops-core",
  "http-body-util",
  "hyper",

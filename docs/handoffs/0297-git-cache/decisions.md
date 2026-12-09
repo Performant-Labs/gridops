@@ -38,3 +38,24 @@
   - The AC4 overlap relies on a 2 s upstream delay. The "exactly one refresh" assertion holds even when the jobs don't overlap.
 - **Evidence:**
   - `handoff-T-red.md`: the compile errors, the stub v1 and v3 failure lines, the `-v` mutation, the probe of the stand-in GitHub, and clippy clean on CI's rustc 1.98.1.
+
+## Phase 6 Feature Implementor (F) - 2026-12-09
+- **Decided:**
+  - **Implemented the cache as `git_cache/{mod,tls,protocol,proxy,store,maintenance}.rs`**, following A's seams. It starts only in `serve`'s in-process branch. `DockerRuntime::with_git_cache` adds `runner_args()` in the GitHub branch only, and only while `is_up()`. Upstream calls go through reqwest, inbound through raw hyper. The rustls provider is aws-lc-rs, named explicitly. The header is held as a sensitive `HeaderValue` or a `SecretString` and reaches `git fetch` through env only.
+  - **GitHub's 2xx to git's own passed-through `info/refs?service=git-upload-pack` counts as the authorization check** for that header and repository. An explicit check is made whenever no yes is on record, and it runs before any refresh.
+  - **One refresh per repository at a time**, run in a detached task that holds the refresh mutex and the read guard. Each waiter checks the wants again after it gets the mutex.
+  - **Classification is an allow-list** of v2 fetch capabilities and arguments. gzipped request bodies are decoded with flate2 (already in the lock).
+  - **The CA is reloaded with `Issuer::from_ca_cert_pem`** (rcgen `x509-parser`, already in the lock), so the leaf always chains to the mounted `ca.pem`.
+  - **Hourly gc only on mirrors a refresh or a dropped ref changed.** LRU eviction uses a `gridops-used` marker's mtime.
+  - **T's `[dev-dependencies]` were folded into the workspace dependencies**, since each is now a normal dependency with the same features.
+- **Assumed:**
+  - The hosts' `git` is 2.31 or newer (it needs `GIT_CONFIG_COUNT` for the refresh).
+  - A want commit present in a mirror has its full tree, because every commit is fetched at depth 1.
+  - Last-served times can live in memory: a ref with no record counts as served at agent start.
+- **Hedged:**
+  - The gzip request path, the TTL, maintenance and eviction, and the main.rs wiring have no automated test (T's list). The gzip path fails safe: a decode failure passes the request through.
+  - The 60-minute refresh timeout may be hit by a first fetch of a large repository over a saturated uplink.
+- **Evidence:**
+  - `handoff-F.md` Tier 1: fmt is clean; CI's clippy exits 0; the 10 target tests are GREEN, and `git_cache` passed 3 more repeats; `cargo test --workspace --locked` exits 0.
+  - A scratch probe (in `$TMPDIR`): the CA reloads and verifies under openssl; a non-GitHub CONNECT is refused; a real-GitHub depth-1 fetch is refreshed once and served from the mirror twice, and `fsck` is clean.
+  - `evidence.md`: 3 source facts.

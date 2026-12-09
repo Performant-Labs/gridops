@@ -8,8 +8,13 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+flate2.workspace = true
 gridops-core = { path = "../gridops-core" }
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 rand.workspace = true
+rcgen.workspace = true
 reqwest.workspace = true
 secrecy.workspace = true
 serde.workspace = true
@@ -18,19 +23,11 @@ sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
-
-# The Git cache's end-to-end test (#297) plays GitHub with a local
-# `git http-backend` behind its own TLS endpoint.
-[dev-dependencies]
-http-body-util = "0.1.4"
-hyper = { version = "1.11.0", features = ["http1", "server"] }
-hyper-util = { version = "0.1.20", features = ["tokio"] }
-rcgen = { version = "0.14.9", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
-tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [lints]
 workspace = true
