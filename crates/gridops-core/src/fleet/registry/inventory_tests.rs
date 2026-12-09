@@ -433,7 +433,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_conflicting_session_is_fenced_and_quarantined() -> Result<()> {
+    async fn live_session_from_another_boot_is_held_off_not_quarantined() -> Result<()> {
         let fixture = Fixture::new().await?;
         let (authenticated, _) = fixture.host().await?;
         let first = AuthoritySessionId::try_new(uuid::Uuid::new_v4())?;
@@ -466,17 +466,19 @@ mod tests {
                 ),
             )
             .await;
+        // Until the old session is either silent or heard from again, the
+        // new boot is held off and the host keeps its standing.
         assert!(matches!(
             outcome,
-            Err(crate::fleet::registry::InventoryError::SessionConflict)
+            Err(crate::fleet::registry::InventoryError::SessionContended)
         ));
-        let (integrity, complete): (String, i64) =
-            sqlx::query_as("SELECT integrity_state,inventory_complete FROM fleet_hosts WHERE id=?")
+        let (integrity, agent_session): (String, String) =
+            sqlx::query_as("SELECT integrity_state,agent_session_id FROM fleet_hosts WHERE id=?")
                 .bind(authenticated.host_id().to_string())
                 .fetch_one(&fixture.pool)
                 .await?;
-        assert_eq!(integrity, "quarantined");
-        assert_eq!(complete, 0);
+        assert_ne!(integrity, "quarantined");
+        assert_eq!(agent_session, first.to_string());
         fixture.close().await
     }
 

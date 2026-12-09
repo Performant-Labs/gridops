@@ -278,7 +278,7 @@ async fn wal_independent_pools_have_one_session_and_typed_inventory_losers() -> 
     assert!(matches!(
         fixture
             .service
-            .submit_inventory(&authenticated, inventory)
+            .submit_inventory(&authenticated, inventory.clone())
             .await,
         Err(InventoryError::SequenceConflict)
     ));
@@ -296,6 +296,17 @@ async fn wal_independent_pools_have_one_session_and_typed_inventory_losers() -> 
         text("competing-boot")?,
         authenticated.epoch(),
     )?;
+    assert!(matches!(
+        other.handshake(&authenticated, competing.clone()).await,
+        Err(InventoryError::SessionContended)
+    ));
+    // The old session is still heartbeating after the new boot asked: the
+    // credential is in use on two machines.
+    fixture.clock.0.store(2_000, Ordering::SeqCst);
+    fixture
+        .service
+        .heartbeat(&authenticated, heartbeat_for(&inventory, 1, Vec::new())?)
+        .await?;
     assert!(matches!(
         other.handshake(&authenticated, competing).await,
         Err(InventoryError::SessionConflict)
@@ -1321,40 +1332,172 @@ async fn approval_after_reconnect_uses_global_inventory_revision_and_current_seq
 }
 
 #[tokio::test]
-async fn live_work_authority_conflict_preserves_expired_observation_history() -> Result<()> {
+async fn live_work_authority_from_a_silent_boot_is_superseded_not_quarantined() -> Result<()> {
+    // The 2026-11-25 Io lockout: the machine crashed and came back while its
+    // work authority still ran. A new boot proves the old one is gone.
     let (fixture, authenticated, handshake, _) = started_fixture().await?;
     sqlx::query("UPDATE fleet_hosts SET authority_expires_at=100000 WHERE id=?")
         .bind(authenticated.host_id().to_string())
         .execute(&fixture.pool)
         .await?;
     fixture.clock.0.store(91_001, Ordering::SeqCst);
-    let competing = handshake_for(
-        AuthoritySessionId::try_new(uuid::Uuid::new_v4())?,
-        text("different-live-work-session")?,
-        authenticated.epoch(),
-    )?;
-    assert!(matches!(
-        fixture.service.handshake(&authenticated, competing).await,
-        Err(InventoryError::SessionConflict)
-    ));
+    let replacement = AuthoritySessionId::try_new(uuid::Uuid::new_v4())?;
+    fixture
+        .service
+        .handshake(
+            &authenticated,
+            handshake_for(replacement, text("rebooted")?, authenticated.epoch())?,
+        )
+        .await?;
     let history: (i64, i64, Option<i64>, String) = sqlx::query_as(
         "SELECT last_seen_at,lease_expires_at,ended_at,state FROM fleet_observation_sessions WHERE session_id=?")
         .bind(handshake.agent_session_id.to_string()).fetch_one(&fixture.pool).await?;
-    assert_eq!(history, (1_000, 91_000, Some(91_001), "conflicted".into()));
-    let host: (String, i64, Option<i64>) = sqlx::query_as(
-        "SELECT integrity_state,epoch,authority_expires_at FROM fleet_hosts WHERE id=?",
+    assert_eq!(history, (1_000, 91_000, Some(91_001), "observing".into()));
+    assert_takeover(&fixture, &authenticated, replacement).await?;
+    fixture.close().await
+}
+
+#[tokio::test]
+async fn fast_reboot_inside_the_lease_is_held_off_then_takes_over() -> Result<()> {
+    let (fixture, authenticated, handshake, inventory) = started_fixture().await?;
+    fixture
+        .service
+        .submit_inventory(&authenticated, inventory)
+        .await?;
+    // The machine crashes right after that report and is back 10 s later,
+    // well inside the 90 s lease.
+    fixture.clock.0.store(11_000, Ordering::SeqCst);
+    let replacement = AuthoritySessionId::try_new(uuid::Uuid::new_v4())?;
+    let request = handshake_for(replacement, text("rebooted")?, authenticated.epoch())?;
+    assert!(matches!(
+        fixture
+            .service
+            .handshake(&authenticated, request.clone())
+            .await,
+        Err(InventoryError::SessionContended)
+    ));
+    // The agent retries with backoff; still too soon to call the old boot
+    // silent, and nothing has been quarantined.
+    fixture.clock.0.store(20_000, Ordering::SeqCst);
+    assert!(matches!(
+        fixture
+            .service
+            .handshake(&authenticated, request.clone())
+            .await,
+        Err(InventoryError::SessionContended)
+    ));
+    let (integrity, contended): (String, Option<i64>) = sqlx::query_as(
+        "SELECT h.integrity_state,s.contended_at
+           FROM fleet_hosts h JOIN fleet_observation_sessions s ON s.session_id=?
+          WHERE h.id=?",
+    )
+    .bind(handshake.agent_session_id.to_string())
+    .bind(authenticated.host_id().to_string())
+    .fetch_one(&fixture.pool)
+    .await?;
+    assert_ne!(integrity, "quarantined");
+    assert_eq!(conflict_events(&fixture).await?, 0);
+    assert_eq!(contended, Some(11_000));
+    // The old boot has been silent for 30 s: the new boot replaces it.
+    fixture.clock.0.store(31_000, Ordering::SeqCst);
+    fixture.service.handshake(&authenticated, request).await?;
+    let (ended, state): (Option<i64>, String) = sqlx::query_as(
+        "SELECT ended_at,state FROM fleet_observation_sessions WHERE session_id=?",
+    )
+    .bind(handshake.agent_session_id.to_string())
+    .fetch_one(&fixture.pool)
+    .await?;
+    assert_eq!(ended, Some(31_000));
+    assert_ne!(state, "conflicted");
+    assert_takeover(&fixture, &authenticated, replacement).await?;
+    fixture.close().await
+}
+
+#[tokio::test]
+async fn old_boot_heartbeating_after_a_new_boot_asked_is_quarantined() -> Result<()> {
+    let (fixture, authenticated, handshake, inventory) = started_fixture().await?;
+    fixture
+        .service
+        .submit_inventory(&authenticated, inventory.clone())
+        .await?;
+    let clone = handshake_for(
+        AuthoritySessionId::try_new(uuid::Uuid::new_v4())?,
+        text("clone-boot")?,
+        authenticated.epoch(),
+    )?;
+    fixture.clock.0.store(5_000, Ordering::SeqCst);
+    assert!(matches!(
+        fixture.service.handshake(&authenticated, clone.clone()).await,
+        Err(InventoryError::SessionContended)
+    ));
+    // The original keeps heartbeating, so it is not a reboot.
+    fixture.clock.0.store(16_000, Ordering::SeqCst);
+    fixture
+        .service
+        .heartbeat(&authenticated, heartbeat_for(&inventory, 1, Vec::new())?)
+        .await?;
+    fixture.clock.0.store(18_000, Ordering::SeqCst);
+    assert!(matches!(
+        fixture.service.handshake(&authenticated, clone).await,
+        Err(InventoryError::SessionConflict)
+    ));
+    let (integrity, lifecycle): (String, String) =
+        sqlx::query_as("SELECT integrity_state,lifecycle_state FROM fleet_hosts WHERE id=?")
+            .bind(authenticated.host_id().to_string())
+            .fetch_one(&fixture.pool)
+            .await?;
+    assert_eq!(
+        (integrity.as_str(), lifecycle.as_str()),
+        ("quarantined", "paused")
+    );
+    let (ended, state): (Option<i64>, String) = sqlx::query_as(
+        "SELECT ended_at,state FROM fleet_observation_sessions WHERE session_id=?",
+    )
+    .bind(handshake.agent_session_id.to_string())
+    .fetch_one(&fixture.pool)
+    .await?;
+    assert_eq!((ended, state.as_str()), (Some(18_000), "conflicted"));
+    assert_eq!(conflict_events(&fixture).await?, 1);
+    fixture.close().await
+}
+
+async fn conflict_events(fixture: &Fixture) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fleet_events WHERE kind='fleet.observation.session_conflict'",
+    )
+    .fetch_one(&fixture.pool)
+    .await?)
+}
+
+async fn assert_takeover(
+    fixture: &Fixture,
+    authenticated: &AuthenticatedHost,
+    replacement: AuthoritySessionId,
+) -> Result<()> {
+    let host: (String, Option<String>, Option<i64>) = sqlx::query_as(
+        "SELECT integrity_state,agent_session_id,authority_expires_at FROM fleet_hosts WHERE id=?",
     )
     .bind(authenticated.host_id().to_string())
     .fetch_one(&fixture.pool)
     .await?;
-    assert_eq!(host, ("quarantined".into(), 1, None));
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM fleet_observation_sessions WHERE host_id=?")
-            .bind(authenticated.host_id().to_string())
-            .fetch_one(&fixture.pool)
-            .await?;
-    assert_eq!(count, 1);
-    fixture.close().await
+    assert_ne!(host.0, "quarantined");
+    assert_eq!(conflict_events(fixture).await?, 0);
+    assert_eq!(host.1, Some(replacement.to_string()));
+    assert_eq!(host.2, None);
+    let live: Vec<String> = sqlx::query_scalar(
+        "SELECT session_id FROM fleet_observation_sessions WHERE host_id=? AND ended_at IS NULL",
+    )
+    .bind(authenticated.host_id().to_string())
+    .fetch_all(&fixture.pool)
+    .await?;
+    assert_eq!(live, vec![replacement.to_string()]);
+    let superseded: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fleet_events WHERE kind='fleet.observation.session_superseded'",
+    )
+    .fetch_one(&fixture.pool)
+    .await?;
+    assert_eq!(superseded, 1);
+    Ok(())
 }
 
 /// A new agent session for the same machine: the agent restarted or

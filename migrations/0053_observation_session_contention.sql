@@ -1,0 +1,11 @@
+-- When a different boot of a host asked to take over a session that was
+-- still live.
+--
+-- A crash or reboot that reconnects inside the 90-second observation lease
+-- used to quarantine the host on the spot, as if its credential were in use
+-- on two machines. The handshake now notes the new boot's first attempt here
+-- and holds it off: if the old session sends nothing more, the new boot
+-- replaces it once the old one has been silent for the grace window; if the
+-- old session heartbeats after this time, two machines are using one
+-- credential and the host is quarantined as before.
+ALTER TABLE fleet_observation_sessions ADD COLUMN contended_at INTEGER;
