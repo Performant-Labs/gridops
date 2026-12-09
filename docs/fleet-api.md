@@ -51,7 +51,7 @@ bot-driven automation.
 | POST | `/api/v1/fleet/api-tokens` | browser (admin, cookie only) | Create an API token |
 | GET | `/api/v1/fleet/api-tokens` | browser (cookie only) | List own API tokens |
 | POST | `/api/v1/fleet/api-tokens/{token_id}/revoke` | browser (cookie only) | Revoke an API token |
-| POST | `/api/v1/fleet/hosts/{host_id}/recover` | browser (cookie only) | Approve explicit host recovery |
+| POST | `/api/v1/fleet/hosts/{host_id}/recover` | browser, `fleet:recover` | Issue a recovery code for a known host (see [Recovering a machine](#recovering-a-machine)) |
 | POST | `/api/v1/fleet/hosts/{host_id}/credentials/rotate` | browser (cookie only) | Request credential rotation |
 | GET | `/api/v1/operations/{operation_id}` | browser, `fleet:read` | Durable operation status |
 | POST | `/api/v1/fleet/agent/enroll` | agent | Consume an enrollment code |
@@ -111,7 +111,7 @@ of the OpenAPI document.
   - `401 unauthenticated`: a host-agent route; it takes only a host
     credential, never an API token.
 
-Token management, recovering a machine, rotating its credential, repairing
+Token management, rotating a machine's credential, repairing
 unconfirmed starts, reading agent logs, pool actions (pause, resume, scale,
 retry, reconcile), the audit log, settings and platform connections stay
 cookie-only on purpose. Paths not listed here answer `404`.
@@ -219,7 +219,7 @@ cookie-only on purpose. Paths not listed here answer `404`.
 | POST | `/api/v1/fleet/hosts/{host_id}/lifecycle` | required | `fleet:operate` | exact | accepted |
 | POST | `/api/v1/fleet/hosts/{host_id}/approve` | required | `fleet:approve` | exact | accepted |
 | POST | `/api/v1/fleet/hosts/{host_id}/retire` | required | `fleet:retire` | exact | accepted |
-| POST | `/api/v1/fleet/hosts/{host_id}/recover` | required | — | exact | 403 `token_not_accepted` |
+| POST | `/api/v1/fleet/hosts/{host_id}/recover` | required | `fleet:recover` | exact | accepted |
 | POST | `/api/v1/fleet/hosts/{host_id}/credentials/rotate` | required | — | exact | 403 `token_not_accepted` |
 | GET | `/api/v1/fleet/targets` | required | `fleet:read` | — | accepted |
 | GET | `/api/v1/fleet/workload` | required | `fleet:read` | — | accepted |
@@ -328,6 +328,74 @@ Give a token `fleet:retire` only for the clean-up it is made for, and keep
 its lifetime short (see [the release operator
 token](fleet-automation.md#the-release-operator-token)). Operators should
 review the guard rails and the quiet period for their fleet.
+
+## Host state: enrollment, lifecycle and integrity
+
+A host read (`GET /api/v1/fleet/hosts` and `GET /api/v1/fleet/hosts/{host_id}`)
+reports three independent state fields. Read all three: a host takes new work
+only when it is `approved`, `active` **and** `verified`.
+
+| Field | Values | Meaning |
+|---|---|---|
+| `enrollment` | `pending`, `approved`, `revoked` | Whether an administrator approved the machine's current enrollment. |
+| `lifecycle` | `active`, `paused`, `draining`, `maintenance`, `retired` | What the operator wants the machine to do. Set with `POST .../lifecycle`. |
+| `integrity` | `unverified`, `verified`, `quarantined` | Whether GridOps trusts the machine's identity. `quarantined` means the same credential was seen on two boots at once; GridOps also sets `lifecycle` to `paused`. |
+
+**Quarantine is not a lifecycle.** A quarantined host shows
+`integrity: "quarantined"` with `lifecycle: "paused"` and usually
+`enrollment: "approved"`. Setting `lifecycle` back to `active` does not clear
+it, and its pools report placements as `no_eligible_host`. Only
+[recovery](#recovering-a-machine) clears it: the new enrollment sets
+`integrity` to `unverified`, and approval sets it to `verified`.
+
+## Recovering a machine
+
+`POST /api/v1/fleet/hosts/{host_id}/recover` with an `Idempotency-Key` and
+`{ "expectedRevision": n }` (the host's `policyRevision`) issues a one-time
+recovery code for a known, unretired machine. The code expires after 10
+minutes. Recovery is how a machine leaves quarantine or gets a new credential
+after losing its journal.
+
+**From a browser session** an administrator issues the code from the
+machine's page, as before.
+
+**With an API token** the token needs `fleet:recover`. No other scope implies
+it (`fleet:operate`, `fleet:enroll` and `fleet:approve` included), because
+the code is a credential: whoever holds it can take over the machine's
+identity. The token's owner must still be an administrator. The audit row
+and fleet event `fleet.host.recovery_issued` name the actor and, for a token,
+`"<login> (token: <name>)"`, with the token's id and name in `viaApiToken`.
+
+`201` returns `{ "status": "created", "enrollmentId", "hostId", "code",
+"expiresAt" }`. A replay of the same key returns
+`200 { "status": "replay", "enrollment": {...} }` without the code. A stale
+`expectedRevision` is `409 revision_conflict`. A retired machine is
+`403 forbidden`, as is a caller whose owner is no longer an administrator;
+an unknown, deleted or revoked machine is `404 not_found`.
+
+The whole recovery, with no browser:
+
+1. Read the host (`fleet:read`) and take `item.policyRevision`.
+2. `POST .../recover` (`fleet:recover`) and keep `code` and `enrollmentId`.
+3. On the machine, as the agent service's user and with its
+   `GRIDOPS_AGENT_STATE_DIR`, run
+   `GRIDOPS_ENROLLMENT_CODE=<code> gridops-host-agent enroll --replace`, then
+   restart the service (commands for each kind of install are in
+   [the automation guide](fleet-automation.md#recover-a-machine)). The
+   host becomes `enrollment: "pending"`, `integrity: "unverified"`,
+   `lifecycle: "paused"`, with a new credential.
+4. Wait until the host reads `enrollment: "pending"` and
+   `integrity: "unverified"` (so the agent really used the code) and
+   `item.approvalEvidence.state == "available"`, then
+   `POST .../approve` (`fleet:approve`) with the evidence's revisions and
+   digest and `targetIds` from `item.enrollmentTargetIds`. The host becomes
+   `approved` and `verified`.
+5. `POST .../lifecycle` (`fleet:operate`) with `{"lifecycle": "active"}` and
+   the current `policyRevision`.
+
+`scripts/fleet-enroll-bot.sh recover <host-id>` does steps 1 and 2,
+`approve --host <host-id>` step 4 and `activate <host-id>` step 5; see
+[the automation guide](fleet-automation.md#recover-a-machine).
 
 ## Runner pools with a token
 

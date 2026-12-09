@@ -144,7 +144,7 @@ export type UnconfirmedPlacement = z.infer<typeof unconfirmedPlacementSchema>;
 
 /** The token scopes, in the order the server stores them. No scope implies another. */
 export const apiTokenScopes = [
-  "fleet:read", "fleet:enroll", "fleet:approve", "fleet:operate", "fleet:retire", "pools:read", "pools:manage",
+  "fleet:read", "fleet:enroll", "fleet:approve", "fleet:operate", "fleet:retire", "pools:read", "pools:manage", "fleet:recover",
 ] as const;
 export const apiTokenScopeSchema = z.enum(apiTokenScopes);
 export const API_TOKEN_DEFAULT_DAYS = 90;

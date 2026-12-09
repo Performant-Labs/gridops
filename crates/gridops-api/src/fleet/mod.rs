@@ -122,6 +122,11 @@ pub(crate) const TOKEN_SCOPED_ROUTES: &[(&str, &str, &str)] = &[
     ),
     (
         "POST",
+        "/api/v1/fleet/hosts/{host_id}/recover",
+        "fleet:recover",
+    ),
+    (
+        "POST",
         "/api/v1/fleet/hosts/{host_id}/backends/{backend_id}/enabled",
         "fleet:operate",
     ),

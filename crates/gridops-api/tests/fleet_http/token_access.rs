@@ -1,7 +1,8 @@
 //! Who may call what, through the actual API binary.
 //!
-//! The runner-pool routes and machine retirement accept a scoped API token
-//! (`pools:read`, `pools:manage`, `fleet:retire`) with the same validation and
+//! The runner-pool routes, machine retirement and machine recovery accept a
+//! scoped API token (`pools:read`, `pools:manage`, `fleet:retire`,
+//! `fleet:recover`) with the same validation and
 //! ownership rules the browser applies to the token's owner. Every other
 //! route that needs a signed-in user refuses a bearer token with
 //! `403 token_not_accepted` instead of answering as a signed-out caller. The
@@ -18,7 +19,7 @@ use super::{
 use gridops_core::api_tokens::{ApiTokenScope, ApiTokenService};
 
 const DAY: i64 = 86_400_000;
-const ALL_SCOPES: [ApiTokenScope; 7] = [
+const ALL_SCOPES: [ApiTokenScope; 8] = [
     ApiTokenScope::FleetRead,
     ApiTokenScope::FleetEnroll,
     ApiTokenScope::FleetApprove,
@@ -26,6 +27,7 @@ const ALL_SCOPES: [ApiTokenScope; 7] = [
     ApiTokenScope::FleetRetire,
     ApiTokenScope::PoolsRead,
     ApiTokenScope::PoolsManage,
+    ApiTokenScope::FleetRecover,
 ];
 /// Planted in every secret column a pool response could leak from.
 const SECRET_SENTINEL: &str = "pool-secret-sentinel-must-not-leak";
@@ -35,7 +37,7 @@ fn api(f: &Fixture, path: &str) -> String {
 }
 
 /// Every scope except `missing`: shows that no other scope implies it.
-fn all_but(missing: ApiTokenScope) -> Vec<ApiTokenScope> {
+pub(super) fn all_but(missing: ApiTokenScope) -> Vec<ApiTokenScope> {
     ALL_SCOPES
         .iter()
         .copied()
@@ -859,6 +861,50 @@ async fn retire_route_negative_matrix() -> Result<()> {
     Ok(())
 }
 
+/// Issuing a recovery code takes `fleet:recover` and nothing else: every
+/// other credential shape is refused and mints no code.
+#[tokio::test]
+async fn recover_route_negative_matrix() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_second_owner(&f).await?;
+    sqlx::query("UPDATE users SET role='member' WHERE id='pool-owner'")
+        .execute(&f.database)
+        .await?;
+    let scope = ApiTokenScope::FleetRecover;
+    let credentials = Credentials::new(&f, scope, "recover").await?;
+    for caller in CALLERS {
+        let host = machine(&f, &format!("{caller:?}"), "paused", LONG_QUIET).await?;
+        let (_, revision) = host_state(&f, &host).await?;
+        let response = with_caller(
+            &f,
+            f.client.post(f.url(&format!("/hosts/{host}/recover"))),
+            caller,
+            &credentials,
+        )
+        .header("idempotency-key", format!("recover-{caller:?}"))
+        .json(&json!({"expectedRevision": revision}))
+        .send()
+        .await?;
+        let issued: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM host_enrollments WHERE intended_host_id=? AND mode='recovery'",
+        )
+        .bind(&host)
+        .fetch_one(&f.database)
+        .await?;
+        match caller {
+            Caller::RightScope | Caller::Cookie => {
+                assert_eq!(response.status(), StatusCode::CREATED, "{caller:?}");
+                assert_eq!(issued, 1, "{caller:?}");
+            }
+            _ => {
+                assert_refusal(response, caller, scope, Anonymous::FleetUnauthenticated).await?;
+                assert_eq!(issued, 0, "{caller:?} minted no code");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_retire_token_retires_only_a_machine_that_cannot_hurt_the_fleet() -> Result<()> {
     let f = Fixture::new().await?;
@@ -1108,15 +1154,11 @@ async fn cookie_only_routes_refuse_tokens_instead_of_answering_signed_out() -> R
         .fetch_one(&f.database)
         .await?;
     assert_eq!(before, after);
-    // Token management, recovery and rotation stay cookie-only, and say so.
+    // Token management and rotation stay cookie-only, and say so.
     for (path, body) in [
         (
             "/api-tokens",
             json!({"name": "self-replicate", "scopes": ["fleet:read"]}),
-        ),
-        (
-            "/hosts/00000000-0000-4000-8000-000000000001/recover",
-            json!({"expectedRevision": 1}),
         ),
         (
             "/hosts/00000000-0000-4000-8000-000000000001/credentials/rotate",

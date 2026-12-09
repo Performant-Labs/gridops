@@ -12,7 +12,8 @@
     { "name": "fleet-approve", "description": "Approve pending hosts (token scope `fleet:approve` or cookie)" },
     { "name": "fleet-operate", "description": "Run-time levers: runtimes, lifecycle, grants, pool profiles, deleting retired machines (token scope `fleet:operate` or cookie)" },
     { "name": "fleet-retire", "description": "Retire a machine (token scope `fleet:retire` with guard rails, or cookie)" },
-    { "name": "fleet-admin", "description": "Cookie-only administration (API tokens, recovery, rotation); a bearer token gets `403 token_not_accepted`" },
+    { "name": "fleet-admin", "description": "Cookie-only administration (API tokens, rotation); a bearer token gets `403 token_not_accepted`" },
+    { "name": "fleet-recover", "description": "Issue a recovery code for a known machine (token scope `fleet:recover`, or cookie)" },
     { "name": "pools", "description": "Runner pools (token scope `pools:read` or `pools:manage`, or cookie), with the web form's validation and the token owner's installation access" },
     { "name": "operations", "description": "Durable operation status (token scope `fleet:read` or cookie)" },
     { "name": "agent-protocol", "description": "Host-agent protocol; bearer host credential, not an API token" },
@@ -26,7 +27,7 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Scoped API token: `gat_` followed by 43 base64url characters. Created by an administrator; scopes are fleet:read, fleet:enroll, fleet:approve, fleet:operate, fleet:retire, pools:read and pools:manage. No scope implies another. The owner must still be a system administrator on every request."
+        "description": "Scoped API token: `gat_` followed by 43 base64url characters. Created by an administrator; scopes are fleet:read, fleet:enroll, fleet:approve, fleet:operate, fleet:retire, pools:read, pools:manage and fleet:recover. No scope implies another. The owner must still be a system administrator on every request."
       },
       "cookieAuth": {
         "type": "apiKey",
@@ -142,7 +143,7 @@
           },
           {
             "type": "object",
-            "properties": { "kind": { "const": "scope" }, "requiredScope": { "type": "string", "enum": ["fleet:read", "fleet:enroll", "fleet:approve", "fleet:operate", "fleet:retire", "pools:read", "pools:manage"] } },
+            "properties": { "kind": { "const": "scope" }, "requiredScope": { "type": "string", "enum": ["fleet:read", "fleet:enroll", "fleet:approve", "fleet:operate", "fleet:retire", "pools:read", "pools:manage", "fleet:recover"] } },
             "required": ["kind", "requiredScope"], "additionalProperties": false
           },
           {
@@ -196,7 +197,7 @@
           "architecture": { "type": "string", "enum": ["x64", "arm64"] },
           "enrollment": { "type": "string", "enum": ["pending", "approved", "revoked"] },
           "lifecycle": { "type": "string", "enum": ["active", "paused", "draining", "maintenance", "retired"] },
-          "integrity": { "type": "string" },
+          "integrity": { "type": "string", "enum": ["unverified", "verified", "quarantined"], "description": "Whether GridOps trusts the machine's identity, independent of `enrollment` and `lifecycle`. `quarantined`: the same credential was seen on two boots at once; GridOps also paused the machine. Setting the lifecycle to active does not clear it; only recovery (`POST /api/v1/fleet/hosts/{host_id}/recover`, then `enroll --replace` and approval) does. A host takes new work only when it is approved, active and verified." },
           "freshness": { "type": "string" },
           "pressure": { "type": "string" },
           "revision": { "type": "integer", "minimum": 1 },
@@ -2965,12 +2966,14 @@
     },
     "/api/v1/fleet/hosts/{host_id}/recover": {
       "post": {
-        "tags": ["fleet-admin"],
-        "summary": "Approve explicit host recovery (cookie only)",
-        "security": [{ "cookieAuth": [] }],
-        "parameters": [{ "$ref": "#/components/parameters/HostId" }],
+        "tags": ["fleet-recover"],
+        "summary": "Issue a one-time recovery code for a known machine",
+        "description": "Brings a quarantined machine (`integrity: \"quarantined\"`) or one that lost its credential back: run `gridops-host-agent enroll --replace` with the code on the machine, then approve it and set it active. Requires `Idempotency-Key`. Body: `{\"expectedRevision\": n}` (the host's `policyRevision`). A token needs `fleet:recover`, which no other scope implies, because the code is a credential. The code expires after 10 minutes. The audit row `fleet.host.recovery_issued` names the token.",
+        "security": [{ "bearerAuth": ["fleet:recover"] }, { "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/HostId" }, { "$ref": "#/components/parameters/IdempotencyKey" }],
         "responses": {
-          "200": { "description": "Recovery issued", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "201": { "description": "Recovery code issued: `{status: \"created\", enrollmentId, hostId, code, expiresAt}`. The code is shown only here.", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "200": { "description": "Replay of the same Idempotency-Key: `{status: \"replay\", enrollment}` without the code", "content": { "application/json": { "schema": { "type": "object" } } } },
           "default": { "$ref": "#/components/responses/ErrorResponse" }
         }
       }

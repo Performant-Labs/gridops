@@ -393,6 +393,7 @@ async fn existing_tokens_keep_their_scopes_and_new_scopes_round_trip() -> Result
     );
     for scope in [
         ApiTokenScope::FleetRetire,
+        ApiTokenScope::FleetRecover,
         ApiTokenScope::PoolsRead,
         ApiTokenScope::PoolsManage,
     ] {
