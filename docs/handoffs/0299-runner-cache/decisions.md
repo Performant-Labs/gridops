@@ -1,0 +1,33 @@
+## Phase 3 Architecture (A, up-front plan review) - 2026-12-09T22:46:11+00:00
+- **Decided:** BLOCK, with 2 block findings and 9 warn findings (docs/handoffs/0299-runner-cache/handoff-A.md).
+  - Block 1 [completeness]: the total disk cap `GRIDOPS_AGENT_CACHE_MAX_GB` covers #297's and #298's caches.
+    - Each of those already has its own cap, eviction policy and lock, and the brief does not say how the three caps relate (40 < 20 + 30).
+    - Neither module is on this branch, so the cap can only be built by deleting inside their folders without their locks, or by writing their eviction again.
+    - The brief must decide how the caps relate, the evict-through-the-owner seam, and the order of the work.
+  - Block 2 [correctness]: touching `.used` at every start that "uses" an entry touches every entry, because every start mounts every archive and copies every tool entry. The 14-day unused rule and the LRU order then never discriminate. The brief must name a signal of real use: the worker log at cleanup for archives, and a decision for tools.
+  - Warns:
+    - (3) The tool-store copy goes in Prepare, not Start: Start has a 30 s deadline, and `docker.rs:115-117` is #126's rule.
+    - (4) The seam is `with_runner_cache` with a pure `runner_args`, using `--mount` (read-only for actions), and no second pair of tool-cache variables for a profile that shares the socket.
+    - (5) The cache is wired into `serve` only. Its failures never fail a runner. The worker log is read with `docker cp` before `docker rm`, and the harvest runs before the shared folders are removed. Archive builds run in a background worker.
+    - (6) Root-owned files: harvest copies into an agent-owned staging folder and then renames it. Deletes go through `remove_shared_folder` or a throwaway container.
+    - (7) Job-controlled input: never follow links (reuse `link_out_of`), refuse special files, and validate owner, repository and SHA.
+    - (8) Docker calls stay in `docker.rs` (`docker` depends on `runner_cache`). One `git()` helper. Reuse `remove_tree`.
+    - (9) One cache lock, plus a gate on Start that the pass gives way to.
+    - (10) The package-cache paths sit in one function, and the docs say the package cache is verified only while the runner cache is on.
+    - (11) Layout, settings parse, tests in `tests/runner_cache.rs`, and the docs, state-dir row and CHANGELOG.
+- **Assumed:**
+  - With no `survey.md`, the brief's Work list, the externals and shared-folder code in `docker.rs` (#126), and the A decisions of #297 and #298 serve as the Reuse map.
+  - #297's and #298's caps and eviction stay as their briefs and A reviews describe them. Neither branch has production code yet.
+  - Production Linux agents run as `User=gridops-agent`, in-process, with no helper socket, and pl-runner jobs run as root. So what a job writes under the state dir is owned by root.
+  - actions/runner logs `Download action repository … (SHA:…)` even when the archive cache serves the action. Not checked against the runner source; block 2's suggested fix asks F to confirm it.
+- **Hedged:**
+  - Block 2 could arguably be read as a spec defect rather than architecture. It is a block because the eviction contract it shapes (AC9, the 14-day rule) cannot work as written, and the tools half has no reading that does not need an operator decision.
+  - Warn 3 (Prepare, not Start) is left as a warn because "at start" can be read as the runner's start-up, which Prepare is part of. Notes for O recommends stating it in the amendment.
+  - The non-root image risk (`.github/runner/Dockerfile` ends `USER runner`) is outside the architecture dimensions. It is noted for O and S, not made a finding.
+- **Evidence:**
+  - Read: the brief; `docker.rs` (whole file), `main.rs`, `runtime.rs`, `helper.rs` (boundary), `lib.rs`, `Cargo.toml`, `supervisor.rs` (builders, `in_flight`), `activity.rs` (log levels), `native.rs` (sha2, copy and download) and `tests/docker_runtime.rs` (stand-in pattern) in `crates/gridops-host-agent`; `docker/externals_tests.rs` (the tool-cache `.env` test).
+  - Also read: `gridops-core/src/fleet/work_folder.rs`; `gridops-core/src/provisioning.rs:60-70`; `gridops-reconciler/src/fleet.rs:40-56`; `deploy/systemd/gridops-host-agent.service`; `scripts/install.sh`; `docs/fleet-agent.md` (settings, "Docker actions and container jobs"); `CHANGELOG.md`; `docs/handoffs/126-brief.md` (Start budget citations).
+  - On `feat/297-git-cache` (b1771d8): `brief.md`, `handoff-A.md`, `decisions.md` and the head of `tests/git_cache.rs`. On `feat/298-package-cache` (671c91d): `brief.md`, `handoff-A.md` and `decisions.md`.
+  - `docker image inspect` of `pl-runner:1.70.4`: `WorkingDir=/actions-runner`, no `User`, `AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache`.
+  - A throwaway `docker run --rm --network none` of `pl-runner:1.70.4`: no `/actions-runner/.env`, `_diag` present, and `/opt/hostedtoolcache` owned by `runner`.
+  - `git worktree list`: the primary checkout and the #297, #298 and #299 worktrees, all based on decc23d.
