@@ -26,7 +26,7 @@ use uuid::Uuid;
 use super::{
     boundary::{
         Approve, CookieOnly, Enroll, FleetJson, FleetPath, FleetUser, FleetWriteUser, Operate,
-        Read, Retire, context,
+        Read, Recover, Retire, context,
     },
     error::{FleetApiError, RequestContext},
 };
@@ -306,7 +306,7 @@ pub(super) async fn consume(
 pub(super) async fn recover(
     State(state): State<AppState>,
     context: RequestContext,
-    user: FleetWriteUser<CookieOnly>,
+    user: FleetWriteUser<Recover>,
     key: RequestKey,
     FleetPath(host_id): FleetPath<HostId>,
     FleetJson(body): FleetJson<RecoverBody>,

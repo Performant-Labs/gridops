@@ -249,9 +249,29 @@ nothing for 30 seconds, then the new boot takes over. GridOps quarantines the
 machine only when the previous session is still heartbeating after a new boot
 asked to take over: the same credential running on two machines.
 
-To recover a machine (after a quarantine or a lost credential), issue a
-recovery code from its page in GridOps and run
-`gridops-host-agent enroll --replace`.
+A quarantined machine shows `integrity: "quarantined"` in the API (and
+`lifecycle: "paused"`); setting it active again does not clear that. To
+recover a machine (after a quarantine or a lost credential):
+
+1. Issue a recovery code: from the machine's page in GridOps, or with an API
+   token that holds `fleet:recover`:
+   `POST /api/v1/fleet/hosts/{host_id}/recover` with an `Idempotency-Key`
+   and `{"expectedRevision": <the host's policyRevision>}`.
+2. On the machine, as the agent service's user and with its
+   `GRIDOPS_AGENT_STATE_DIR` (`/var/lib/gridops-agent` for the system unit
+   above), run
+   `GRIDOPS_ENROLLMENT_CODE=<code> gridops-host-agent enroll --replace`, then
+   restart the agent service. With another state directory the new
+   credential lands where the service never reads it.
+3. Approve the machine (`POST .../approve`, `fleet:approve`, with its fresh
+   approval evidence).
+4. Set it active (`POST .../lifecycle` with `{"lifecycle":"active"}`,
+   `fleet:operate`).
+
+The full API sequence, with curl, is in
+[the automation guide](fleet-automation.md#recover-a-machine), and
+`scripts/fleet-enroll-bot.sh recover <host-id>`, `approve --host <host-id>`
+and `activate <host-id>` run steps 1, 3 and 4.
 
 ## Run as a service
 

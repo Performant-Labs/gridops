@@ -7,8 +7,16 @@
 #     fleet-enroll-bot.sh approve <enrollment-id>     # waits, approves, prints host id
 #   GRIDOPS_URL=... GRIDOPS_API_TOKEN=... \
 #     fleet-enroll-bot.sh activate <host-id> [--pool <pool-id>]
+#   GRIDOPS_URL=... GRIDOPS_API_TOKEN=... \
+#     fleet-enroll-bot.sh recover <host-id>           # prints recovery code + enrollment id
+#   GRIDOPS_URL=... GRIDOPS_API_TOKEN=... \
+#     fleet-enroll-bot.sh approve --host <host-id>    # approve a recovered machine
 #
-# The token needs fleet:read, fleet:enroll, fleet:approve and fleet:operate.
+# The token needs fleet:read, fleet:enroll, fleet:approve and fleet:operate;
+# recovering a known machine needs fleet:read, fleet:recover, fleet:approve
+# and fleet:operate: recover <host-id>, run `gridops-host-agent enroll
+# --replace` with the code on the machine, then approve --host <host-id> and
+# activate <host-id>.
 # Reads GRIDOPS_URL and GRIDOPS_API_TOKEN from the environment, never from
 # arguments; refuses non-HTTPS URLs unless GRIDOPS_ALLOW_INSECURE=1. On
 # failure exits 1 and prints the fleet error code on stderr. The token is
@@ -126,6 +134,46 @@ cmd_issue() {
   printf 'code=%s\nenrollment_id=%s\n' "$code" "$enrollment_id"
 }
 
+cmd_recover() {
+  [ "$#" -eq 1 ] && [ -n "$1" ] || die "usage: recover <host-id>"
+  host=$1
+  # The recovery is a compare-and-swap on the host's current revision.
+  revision=$(request GET "/hosts/$host" | jq -r '.item.policyRevision')
+  case "$revision" in
+    ''|null) die "host $host has no revision" ;;
+  esac
+  # A fresh key per call; GRIDOPS_IDEMPOTENCY_KEY lets a retry replay the
+  # same call instead of minting a second code.
+  key="${GRIDOPS_IDEMPOTENCY_KEY:-recover-$(uuid_guess)}"
+  response=$(request POST "/hosts/$host/recover" "$key" "{\"expectedRevision\":$revision}")
+  status=$(printf '%s' "$response" | jq -r '.status')
+  if [ "$status" = "replay" ]; then
+    # The code is shown only once. Fail, so a caller that evals the output
+    # never goes on to enroll with an empty code.
+    enrollment_id=$(printf '%s' "$response" | jq -r '.enrollment.enrollmentId // empty')
+    die "recover: replay of an earlier call (enrollment $enrollment_id, host $host); its code was shown only then. Use a new GRIDOPS_IDEMPOTENCY_KEY to issue a fresh code"
+  fi
+  code=$(printf '%s' "$response" | jq -r '.code')
+  enrollment_id=$(printf '%s' "$response" | jq -r '.enrollmentId')
+  say "recovery code issued for host $host; run gridops-host-agent enroll --replace with it"
+  # The one-time code, stdout only.
+  printf 'code=%s\nenrollment_id=%s\nhost_id=%s\n' "$code" "$enrollment_id" "$host"
+}
+
+# Polls the host until it is pending and unverified: the agent consumed the
+# recovery code with `enroll --replace`. A quarantined host stays
+# `quarantined` until then, so it never passes, even if it was pending.
+wait_for_pending() {
+  host=$1
+  end=$(deadline)
+  while :; do
+    state=$(request GET "/hosts/$host" | jq -r '"\(.item.enrollment)/\(.item.integrity)"')
+    [ "$state" = "pending/unverified" ] && return 0
+    [ "$(date +%s)" -ge "$end" ] && die "timed out waiting for the machine to enroll with the recovery code"
+    sleep "$POLL_SECONDS"
+  done
+}
+
 uuid_guess() {
   if command -v uuidgen >/dev/null 2>&1; then
     uuidgen
@@ -136,9 +184,20 @@ uuid_guess() {
 }
 
 cmd_approve() {
-  [ "$#" -eq 1 ] || die "usage: approve <enrollment-id>"
-  enrollment_id=$1
-  host=$(wait_for_host "$enrollment_id")
+  usage="usage: approve <enrollment-id> | approve --host <host-id>"
+  # Check the flag before the count, so `approve --host` without an id (an
+  # unset variable, say) is a usage error, never an enrollment id.
+  if [ "${1:-}" = "--host" ]; then
+    [ "$#" -eq 2 ] && [ -n "$2" ] || die "$usage"
+    # A recovered machine: its id is known, so no fleet:enroll is needed to
+    # find it. Wait until it has enrolled again with the recovery code.
+    host=$2
+    wait_for_pending "$host"
+  else
+    [ "$#" -eq 1 ] && [ -n "$1" ] || die "$usage"
+    enrollment_id=$1
+    host=$(wait_for_host "$enrollment_id")
+  fi
   say "enrolled host: $host"
   evidence=$(wait_for_evidence "$host")
   body=$(printf '%s' "$evidence" | jq -c '{expectedRevision, expectedInventoryRevision, expectedInventoryDigest, targetIds}')
@@ -171,7 +230,7 @@ cmd_activate() {
   host=''
   while [ "$#" -gt 0 ]; do
     case $1 in
-      --pool) pool=$2; shift 2 ;;
+      --pool) [ "$#" -ge 2 ] && [ -n "$2" ] || die "usage: activate <host-id> [--pool <pool-id>]"; pool=$2; shift 2 ;;
       *) host=$1; shift ;;
     esac
   done
@@ -201,7 +260,8 @@ case "${1:-}" in
   issue) shift; cmd_issue "$@" ;;
   approve) shift; cmd_approve "$@" ;;
   activate) shift; cmd_activate "$@" ;;
+  recover) shift; cmd_recover "$@" ;;
   *)
-    die "usage: $0 issue <target-id>... | approve <enrollment-id> | activate <host-id> [--pool <pool-id>]"
+    die "usage: $0 issue <target-id>... | approve <enrollment-id> | approve --host <host-id> | activate <host-id> [--pool <pool-id>] | recover <host-id>"
     ;;
 esac

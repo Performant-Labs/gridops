@@ -122,6 +122,13 @@ pub enum ApiTokenScope {
     /// the token's owner may. Does not imply `pools:read`.
     #[serde(rename = "pools:manage")]
     PoolsManage,
+    /// Issue a recovery code for a known machine, so an agent can bring a
+    /// quarantined machine (or one that lost its credential) back with
+    /// `gridops-host-agent enroll --replace`. The code is a credential, so
+    /// this is never implied by `fleet:operate` or `fleet:enroll`, and the
+    /// audit row names the token.
+    #[serde(rename = "fleet:recover")]
+    FleetRecover,
 }
 
 impl ApiTokenScope {
@@ -135,6 +142,7 @@ impl ApiTokenScope {
             Self::FleetRetire => "fleet:retire",
             Self::PoolsRead => "pools:read",
             Self::PoolsManage => "pools:manage",
+            Self::FleetRecover => "fleet:recover",
         }
     }
 
@@ -149,6 +157,7 @@ impl ApiTokenScope {
             "fleet:retire" => Some(Self::FleetRetire),
             "pools:read" => Some(Self::PoolsRead),
             "pools:manage" => Some(Self::PoolsManage),
+            "fleet:recover" => Some(Self::FleetRecover),
             _ => None,
         }
     }
@@ -725,6 +734,7 @@ mod tests {
             ApiTokenScope::FleetRetire,
             ApiTokenScope::PoolsRead,
             ApiTokenScope::PoolsManage,
+            ApiTokenScope::FleetRecover,
         ] {
             assert_eq!(
                 serde_json::to_string(&scope)?,
@@ -740,6 +750,7 @@ mod tests {
         assert_eq!(ApiTokenScope::FleetRetire.as_str(), "fleet:retire");
         assert_eq!(ApiTokenScope::PoolsRead.as_str(), "pools:read");
         assert_eq!(ApiTokenScope::PoolsManage.as_str(), "pools:manage");
+        assert_eq!(ApiTokenScope::FleetRecover.as_str(), "fleet:recover");
         assert!(ApiTokenScope::parse("fleet:admin").is_none());
         assert!(ApiTokenScope::parse("pools:write").is_none());
         assert!(ApiTokenScope::parse("pools").is_none());
@@ -753,6 +764,7 @@ mod tests {
     #[test]
     fn new_scopes_sort_after_the_v1_scopes_and_imply_nothing() -> anyhow::Result<()> {
         let normalized = normalize_scopes(&[
+            ApiTokenScope::FleetRecover,
             ApiTokenScope::PoolsManage,
             ApiTokenScope::FleetOperate,
             ApiTokenScope::PoolsRead,
@@ -767,11 +779,13 @@ mod tests {
                 ApiTokenScope::FleetRetire,
                 ApiTokenScope::PoolsRead,
                 ApiTokenScope::PoolsManage,
+                ApiTokenScope::FleetRecover,
             ]
         );
         // No scope widens into another: a v1 token holds only what it lists.
-        let v1 = normalize_scopes(&[ApiTokenScope::FleetOperate])?;
+        let v1 = normalize_scopes(&[ApiTokenScope::FleetOperate, ApiTokenScope::FleetEnroll])?;
         for scope in [
+            ApiTokenScope::FleetRecover,
             ApiTokenScope::FleetRetire,
             ApiTokenScope::PoolsRead,
             ApiTokenScope::PoolsManage,

@@ -167,7 +167,12 @@ describe("API token form validation", () => {
     });
     expect(apiTokenListSchema.safeParse({ items: [{ ...token, scopes: ["fleet:retire", "pools:read", "pools:manage"] }] }).success)
       .toBe(true);
-    for (const scopes of [["pools:write"], ["fleet:admin"], ["pools"]]) {
+    expect(validateTokenForm({
+      name: "recover-bot", scopes: ["fleet:recover", "fleet:approve", "fleet:read"], days: "30",
+    })).toEqual({
+      ok: true, request: { name: "recover-bot", scopes: ["fleet:read", "fleet:approve", "fleet:recover"], expiresInDays: 30 },
+    });
+    for (const scopes of [["pools:write"], ["fleet:admin"], ["pools"], ["fleet:recovery"]]) {
       expect(createApiTokenRequestSchema.safeParse({ ...request, scopes }).success, scopes.join()).toBe(false);
     }
   });

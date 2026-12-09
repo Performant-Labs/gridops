@@ -443,14 +443,28 @@ async fn cookie_only_routes_and_agent_routes_reject_tokens() -> Result<()> {
     )
     .await?;
 
-    // Even every v1 scope cannot reach cookie-only write routes. The Origin
-    // is correct, so the failure is the token itself, not the CSRF check.
+    // Even every v1 scope cannot issue a recovery code: that takes its own
+    // scope. The Origin is correct, so the failure is the token itself.
     let recover = token_post(&f, &format!("/hosts/{host}/recover"), &all_scopes)
         .header(header::ORIGIN, &f.origin)
+        .header("idempotency-key", "v1-scopes-recover")
         .json(&json!({"expectedRevision":1}))
         .send()
         .await?;
-    error(recover, StatusCode::FORBIDDEN, "token_not_accepted").await?;
+    let body = expect_error(recover, StatusCode::FORBIDDEN).await?;
+    assert_eq!(body["details"]["requiredScope"], "fleet:recover");
+    // Rotation stays cookie-only.
+    let rotate = token_post(
+        &f,
+        &format!("/hosts/{host}/credentials/rotate"),
+        &all_scopes,
+    )
+    .header(header::ORIGIN, &f.origin)
+    .header("idempotency-key", "v1-scopes-rotate")
+    .json(&json!({"expectedRevision":1}))
+    .send()
+    .await?;
+    error(rotate, StatusCode::FORBIDDEN, "token_not_accepted").await?;
     // Retiring takes a token only with its own scope, which none of the v1
     // scopes (fleet:operate included) grants.
     let retire = token_post(&f, &format!("/hosts/{host}/retire"), &all_scopes)
@@ -721,6 +735,26 @@ async fn the_script_refuses_unsafe_urls_and_missing_tokens() -> Result<()> {
     assert!(refused.contains("HTTPS"), "{refused}");
     let scheme = attempt("gridops.example.com", "gat_x");
     assert!(scheme.contains("https://"), "{scheme}");
+    // A missing or empty id is a usage error, never sent to the API (the
+    // URL is unreachable, so any request would fail differently).
+    for args in [
+        &["approve", "--host"][..],
+        &["approve", "--host", ""],
+        &["approve", ""],
+        &["recover", ""],
+        &["recover"],
+        &["activate", "host", "--pool"],
+    ] {
+        let output = std::process::Command::new("sh")
+            .arg(script.as_os_str())
+            .args(args)
+            .env("GRIDOPS_URL", "https://gridops.invalid")
+            .env("GRIDOPS_API_TOKEN", "gat_x")
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(stderr.contains("usage:"), "{args:?}: {stderr}");
+    }
     Ok(())
 }
 
@@ -811,5 +845,204 @@ async fn a_token_drives_a_host_from_enrolled_to_active() -> Result<()> {
             .fetch_one(&f.database)
             .await?;
     assert_eq!(state, ("approved".into(), "active".into()));
+    Ok(())
+}
+
+async fn recovery_rows(f: &Fixture, host: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM host_enrollments WHERE intended_host_id=? AND mode='recovery'",
+    )
+    .bind(host)
+    .fetch_one(&f.database)
+    .await?)
+}
+
+/// A recovery code is a credential: only a token with `fleet:recover` may
+/// mint one, and the audit trail names that token. Expired, revoked and
+/// demoted-owner tokens are covered by `token_access::recover_route_negative_matrix`.
+#[tokio::test]
+async fn recovery_takes_only_the_recover_scope_and_audits_the_token() -> Result<()> {
+    let f = Fixture::new().await?;
+    let (host, _secret) = enrolled(&f).await?;
+
+    // Every other scope together is refused, names the missing scope, and
+    // mints nothing.
+    let broad = mint(
+        &f,
+        "broad-bot",
+        &super::token_access::all_but(ApiTokenScope::FleetRecover),
+    )
+    .await?;
+    let refused = token_post(&f, &format!("/hosts/{host}/recover"), &broad)
+        .header("idempotency-key", "broad-recover")
+        .json(&json!({"expectedRevision":1}))
+        .send()
+        .await?;
+    let body = expect_error(refused, StatusCode::FORBIDDEN).await?;
+    assert_eq!(body["code"], "forbidden");
+    assert_eq!(body["details"]["kind"], "scope");
+    assert_eq!(body["details"]["requiredScope"], "fleet:recover");
+    assert_eq!(recovery_rows(&f, &host).await?, 0, "no code was minted");
+    let denied: String =
+        sqlx::query_scalar("SELECT metadata FROM audit_events WHERE action='api_token.denied'")
+            .fetch_one(&f.database)
+            .await?;
+    let denied: Value = serde_json::from_str(&denied)?;
+    assert_eq!(denied["requiredScope"], "fleet:recover");
+
+    // The dedicated scope alone is enough, with no Origin header.
+    let recoverer = mint(&f, "recover-bot", &[ApiTokenScope::FleetRecover]).await?;
+    let issued = token_post(&f, &format!("/hosts/{host}/recover"), &recoverer)
+        .header("idempotency-key", "token-recover")
+        .json(&json!({"expectedRevision":1}))
+        .send()
+        .await?;
+    assert_eq!(issued.status(), StatusCode::CREATED);
+    let issued: Value = issued.json().await?;
+    assert_eq!(issued["status"], "created");
+    assert_eq!(issued["hostId"], host);
+    let code = issued["code"].as_str().context("recovery code")?.to_owned();
+    assert!(code.len() >= 40);
+    assert_eq!(recovery_rows(&f, &host).await?, 1);
+
+    // A replay of the key returns metadata, never the code again.
+    let replay = token_post(&f, &format!("/hosts/{host}/recover"), &recoverer)
+        .header("idempotency-key", "token-recover")
+        .json(&json!({"expectedRevision":1}))
+        .send()
+        .await?;
+    assert_eq!(replay.status(), StatusCode::OK);
+    let replay = replay.text().await?;
+    assert!(!replay.contains(&code));
+    assert_eq!(recovery_rows(&f, &host).await?, 1);
+
+    // The audit row names the token that minted the code.
+    let (label, metadata): (String, String) = sqlx::query_as(
+        "SELECT actor_label,metadata FROM audit_events WHERE action='fleet.host.recovery_issued'",
+    )
+    .fetch_one(&f.database)
+    .await?;
+    assert!(label.contains("(token: recover-bot)"), "label was {label}");
+    let metadata: Value = serde_json::from_str(&metadata)?;
+    assert_eq!(metadata["viaApiToken"]["name"], "recover-bot");
+
+    // The code works: the machine takes a fresh credential.
+    let consumed = f.consume(&code).await?;
+    assert_eq!(consumed.status(), StatusCode::CREATED);
+    Ok(())
+}
+
+/// The recovery a person used to do in the browser, done by the shipped
+/// script with one token: a quarantined machine ends approved, verified and
+/// active.
+#[tokio::test]
+async fn the_documented_script_recovers_a_quarantined_host() -> Result<()> {
+    let f = Fixture::new().await?;
+    let (host, _old_secret) = enrolled(&f).await?;
+    // The state a fast-reboot conflict used to leave behind.
+    sqlx::query(
+        "UPDATE fleet_hosts SET enrollment_state='approved',integrity_state='quarantined',
+         lifecycle_state='paused',revision=revision+1 WHERE id=?",
+    )
+    .bind(&host)
+    .execute(&f.database)
+    .await?;
+    let token = mint(
+        &f,
+        "recovery-bot",
+        &[
+            ApiTokenScope::FleetRead,
+            ApiTokenScope::FleetApprove,
+            ApiTokenScope::FleetOperate,
+            ApiTokenScope::FleetRecover,
+        ],
+    )
+    .await?;
+
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fleet-enroll-bot.sh");
+    let run = |args: &[&str]| -> Result<String> {
+        let output = std::process::Command::new("sh")
+            .arg(script.as_os_str())
+            .args(args)
+            .env("GRIDOPS_URL", &f.origin)
+            .env("GRIDOPS_API_TOKEN", &token)
+            .env("GRIDOPS_ALLOW_INSECURE", "1")
+            .env("GRIDOPS_POLL_SECONDS", "1")
+            .env("GRIDOPS_TIMEOUT_SECONDS", "60")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        anyhow::ensure!(
+            output.status.success(),
+            "script {args:?} failed: {stdout}{stderr}"
+        );
+        assert!(!stdout.contains(&token) && !stderr.contains(&token));
+        Ok(stdout)
+    };
+
+    // 1+2. recover reads the revision and issues the code.
+    let issued = run(&["recover", &host])?;
+    let field = |name: &str| {
+        issued
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(str::to_owned)
+            .context(name.to_owned())
+    };
+    let code = field("code=")?;
+    assert!(code.len() >= 40, "one-time code: {code}");
+    assert_eq!(field("host_id=")?, host);
+    assert!(!field("enrollment_id=")?.is_empty());
+
+    // 3. the agent runs `enroll --replace` (the test plays the agent).
+    let body: Value = f.consume(&code).await?.json().await?;
+    assert_eq!(body["host_id"], host);
+    let secret = body["credential"]
+        .as_str()
+        .context("credential")?
+        .to_owned();
+    let incarnation = control_plane(&f).await?;
+    let mut hello = handshake_body();
+    hello["expected_host_epoch"] = json!(2);
+    let handshake = receipt(
+        agent_post(&f, &host, &secret, "handshake")
+            .json(&hello)
+            .send()
+            .await?,
+    )
+    .await?;
+    // Recovery moved the machine to epoch 2.
+    let mut report = inventory_body(&handshake, &incarnation);
+    report["report"]["host_epoch"] = json!(2);
+    receipt(
+        agent_post(&f, &host, &secret, "inventory")
+            .json(&report)
+            .send()
+            .await?,
+    )
+    .await?;
+
+    // 4. approve the recovered machine by its id, 5. activate it.
+    let approved = run(&["approve", "--host", &host])?;
+    assert!(approved.contains(&format!("host_id={host}")));
+    run(&["activate", &host])?;
+
+    let state: (String, String, String) = sqlx::query_as(
+        "SELECT enrollment_state,lifecycle_state,integrity_state FROM fleet_hosts WHERE id=?",
+    )
+    .bind(&host)
+    .fetch_one(&f.database)
+    .await?;
+    assert_eq!(
+        state,
+        ("approved".into(), "active".into(), "verified".into())
+    );
+    let label: String = sqlx::query_scalar(
+        "SELECT actor_label FROM audit_events WHERE action='fleet.host.recovery_issued'",
+    )
+    .fetch_one(&f.database)
+    .await?;
+    assert!(label.contains("(token: recovery-bot)"), "label was {label}");
     Ok(())
 }

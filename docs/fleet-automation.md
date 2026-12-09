@@ -34,8 +34,8 @@ same path to list, and `POST /api/v1/fleet/api-tokens/{token_id}/revoke`
 (see [the API contract](fleet-api.md#api-tokens)).
 
 Give a token only the scopes its job needs. No scope implies another:
-`fleet:operate` does not include `fleet:retire`, and `pools:manage` does not
-include `pools:read`.
+`fleet:operate` does not include `fleet:retire` or `fleet:recover`, and
+`pools:manage` does not include `pools:read`.
 
 | Scope | Lets the bot |
 |---|---|
@@ -46,10 +46,12 @@ include `pools:read`.
 | `fleet:retire` | Retire a machine that is already out of service (not `active`), has been silent for the quiet period (15 minutes by default) and runs nothing; refused with every reason otherwise (see [Retiring a machine](fleet-api.md#retiring-a-machine)) |
 | `pools:read` | List and read runner pools, their events and capacity history, and the pool form's options (installations, Bitbucket workspaces, defaults) |
 | `pools:manage` | Create, edit and remove runner pools, with exactly the web form's validation (see [Runner pools with a token](fleet-api.md#runner-pools-with-a-token)) |
+| `fleet:recover` | Issue a one-time recovery code for a known machine, to bring it out of quarantine or give it a new credential (see [Recover a machine](#recover-a-machine)). The code is a credential: give this scope only to the bot that recovers machines |
 
 Full host onboarding needs `fleet:read`, `fleet:enroll`, `fleet:approve`
 and `fleet:operate`; adding a pool for the new machine also needs
-`pools:read` and `pools:manage`.
+`pools:read` and `pools:manage`. Recovering a machine end to end needs
+`fleet:read`, `fleet:recover`, `fleet:approve` and `fleet:operate`.
 
 ### What a bot can and cannot do
 
@@ -60,8 +62,9 @@ browser, on purpose:
 
 - **Token management** (create, list, revoke): cookie-only, so a leaked token
   cannot mint, extend or find other tokens.
-- **Recovering a machine, rotating its credential, repairing unconfirmed
-  starts, reading agent logs**: cookie-only.
+- **Rotating a machine's credential, repairing unconfirmed starts, reading
+  agent logs**: cookie-only. Recovering a machine takes the dedicated
+  `fleet:recover` scope (see [Recover a machine](#recover-a-machine)).
 - **Retiring a machine that is still alive or still running work**: only a
   browser session can; a token is held to the guard rails.
 - **Pool actions** (pause, resume, scale, retry, reconcile), runners,
@@ -134,8 +137,8 @@ and retire a machine that is out of service, silent and idle
 (`fleet:retire`).
 
 **What it cannot do:** enroll or approve machines (`fleet:enroll`,
-`fleet:approve`); recover a machine, rotate its credentials, read agent
-logs, pause or scale a pool through the pool actions, change settings, or
+`fleet:approve`) or recover them (`fleet:recover`); rotate a machine's
+credentials, read agent logs, pause or scale a pool through the pool actions, change settings, or
 create, list or revoke tokens (so it cannot extend itself), all of which
 stay cookie-only and answer `403 token_not_accepted`; retire a machine that
 is still active, reporting in or running work, which only a browser can;
@@ -399,6 +402,65 @@ A `409 host_not_retirable` lists every reason in `details.reasons`
 again. On `revision_conflict`, re-read the host. A retired machine can then
 be deleted with `fleet:operate`.
 
+## Recover a machine
+
+A machine that is quarantined (its host read shows `integrity:
+"quarantined"`, with `lifecycle: "paused"`; see [Host
+state](fleet-api.md#host-state-enrollment-lifecycle-and-integrity)) or that
+lost its credential comes back through recovery. Setting the lifecycle to
+`active` alone does not clear a quarantine. With `fleet:read`,
+`fleet:recover`, `fleet:approve` and `fleet:operate`:
+
+```sh
+# 1. The host's current revision.
+rev=$(curl -sS "$GRIDOPS_URL/api/v1/fleet/hosts/$HOST_ID" \
+  -H "Authorization: Bearer $GRIDOPS_API_TOKEN" | jq .item.policyRevision)
+# 2. A one-time recovery code (fleet:recover). Reuse the key to retry.
+key="recover-$(date +%s)"
+curl -sS -X POST "$GRIDOPS_URL/api/v1/fleet/hosts/$HOST_ID/recover" \
+  -H "Authorization: Bearer $GRIDOPS_API_TOKEN" \
+  -H "Idempotency-Key: $key" \
+  -H 'Content-Type: application/json' \
+  -d "{\"expectedRevision\":$rev}"
+# → 201 { "status": "created", "enrollmentId": "…", "hostId": "…", "code": "…", "expiresAt": "…" }
+```
+
+3. On the machine, enroll with the recovery code **as the agent service's
+   user and with its state directory**, then restart the service. A run with
+   another state directory writes the new credential where the service never
+   reads it, and the one-time code is used up.
+
+   ```sh
+   # Linux system service (deploy/systemd/gridops-host-agent.service):
+   sudo -u gridops-agent env GRIDOPS_AGENT_STATE_DIR=/var/lib/gridops-agent \
+     GRIDOPS_ENROLLMENT_CODE=<code> gridops-host-agent enroll --replace
+   sudo systemctl restart gridops-host-agent
+   # Linux user service (installed by scripts/install.sh):
+   GRIDOPS_ENROLLMENT_CODE=<code> gridops-host-agent enroll --replace
+   systemctl --user restart gridops-host-agent
+   # macOS LaunchAgent:
+   GRIDOPS_ENROLLMENT_CODE=<code> gridops-host-agent enroll --replace
+   launchctl kickstart -k gui/$(id -u)/dev.gridops.host-agent
+   ```
+
+   `systemctl show gridops-host-agent -p Environment` (add `--user` for a
+   user service) shows the state directory the service uses.
+
+4. Wait until the host reads `enrollment: "pending"` **and** `integrity:
+   "unverified"` (the agent used the code; a quarantined host never reads
+   `unverified`), then approve and activate exactly as in [Onboard a
+   machine](#onboard-a-machine) steps 4 and 5.
+
+The code expires after 10 minutes. The audit row
+`fleet.host.recovery_issued` names the token. With the script:
+
+```sh
+eval "$(scripts/fleet-enroll-bot.sh recover "$HOST_ID")"   # → code=, enrollment_id=, host_id=
+# enroll --replace on the machine with $code, restart the agent, then:
+scripts/fleet-enroll-bot.sh approve --host "$HOST_ID"
+scripts/fleet-enroll-bot.sh activate "$HOST_ID"
+```
+
 ## The script
 
 [`scripts/fleet-enroll-bot.sh`](../scripts/fleet-enroll-bot.sh) does the
@@ -409,6 +471,8 @@ eval "$(scripts/fleet-enroll-bot.sh issue <target-id>...)"   # → code=, enroll
 # run the agent on the machine with $code, then:
 eval "$(scripts/fleet-enroll-bot.sh approve "$enrollment_id")"  # → host_id=
 scripts/fleet-enroll-bot.sh activate "$host_id" [--pool <pool-id>]
+# or, for a known machine that needs recovery:
+eval "$(scripts/fleet-enroll-bot.sh recover <host-id>)"      # → code=, enrollment_id=, host_id=
 ```
 
 It reads `GRIDOPS_URL` and `GRIDOPS_API_TOKEN` from the environment only,
@@ -429,5 +493,5 @@ token's `lastUsedAt` (rate-limited to one write per minute). A scope denial
 writes an `api_token.denied` row — also rate-limited — naming the route.
 Runner-pool changes are audited the same way (`runner_pool.created`,
 `runner_pool.updated`, `runner_pool.deleted`), as are retirements
-(`fleet.host.retired`). A `token_not_accepted` refusal writes nothing: the
+(`fleet.host.retired`) and recovery codes (`fleet.host.recovery_issued`). A `token_not_accepted` refusal writes nothing: the
 route never looked at the token.

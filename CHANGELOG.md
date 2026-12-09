@@ -33,6 +33,16 @@ Known problems in the current release are in the README's
 
 ### Added
 
+- **Recover a machine with an API token.** A new token scope,
+  `fleet:recover`, lets a bot issue a recovery code
+  (`POST /api/v1/fleet/hosts/{host_id}/recover`), so a quarantined machine
+  comes back with no browser: recover, `gridops-host-agent enroll --replace`,
+  approve, activate. No other scope implies it, because the code is a
+  credential; the audit row `fleet.host.recovery_issued` names the token.
+  `scripts/fleet-enroll-bot.sh` gains `recover <host-id>` and
+  `approve --host <host-id>`. The API contract now documents the host's
+  `integrity` field (`unverified`, `verified`, `quarantined`) and how it
+  differs from `lifecycle` and `enrollment`.
 - **Fleet health, the groundwork.** A **Health** page under Machines
   (`/fleet/health`, administrators only) with a section for each part of the
   page, served from a fixed example fleet until the fleet health issues of

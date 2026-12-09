@@ -119,6 +119,13 @@ impl RouteScope for Retire {
     const REQUIRED: Option<ApiTokenScope> = Some(ApiTokenScope::FleetRetire);
 }
 
+/// Issuing a recovery code for a known machine. The code is a credential, so
+/// only a token with this dedicated scope may ask for one.
+pub(super) struct Recover;
+impl RouteScope for Recover {
+    const REQUIRED: Option<ApiTokenScope> = Some(ApiTokenScope::FleetRecover);
+}
+
 /// Whether any `Authorization` header uses the `Bearer` scheme, whatever
 /// follows it. A route that does not take tokens refuses such a request with
 /// `token_not_accepted` before anything else, without looking the token up,
