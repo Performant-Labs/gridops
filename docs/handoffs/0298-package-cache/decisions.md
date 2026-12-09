@@ -62,3 +62,4 @@
 - **Assumed:** The `main.rs` wiring, the RwLock and log levels need no test here; S and the diff gate review them by reading.
 - **Hedged:** The `Runtime, true` mapping for other IO errors is untested. Windows was not compiled.
 - **Evidence:** A scratch-copy mutation (dropping the "no runner running" half of `should_empty`) failed 2 of 7 tests. Handoff: `docs/handoffs/0298-package-cache/handoff-T-green.md`.
+- A phase 7 (#298): anti-duplication gate PASS; two warns (env_value copy of tart agent's, serve wiring via host_runtime_with).
