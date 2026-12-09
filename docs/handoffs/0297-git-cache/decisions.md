@@ -1,0 +1,20 @@
+## Phase 3 Architecture (A, up-front plan review) - 2026-12-09T22:05:45+00:00
+- **Decided:** PASS, with 0 block and 8 warn findings (docs/handoffs/0297-git-cache/handoff-A.md).
+  - (1) The cache runs only in `serve`, the unprivileged network-facing process. With `GRIDOPS_AGENT_HELPER_SOCKET` set it is not started (one warning is logged) and `HelperRequest` is unchanged. `probe` and `helper` never start it. Its failures never end `serve`.
+  - (2) The seam is `DockerRuntime::with_git_cache(handle)`, with `new(network, socket)` unchanged. The handle carries the listen address, the CA certificate path, a liveness flag and a pure `runner_args()`. It is applied in the GitHub branch of `start` only.
+  - (3) The CA certificate is mounted with `--mount type=bind,…,readonly`, not `-v`. The certificate is 0644 and the key 0600.
+  - (4) reqwest makes every upstream call; hyper and hyper-util serve only the inbound side. Raw hyper, not axum.
+  - (5) TLS uses an explicit `builder_with_provider` (aws-lc-rs) and never installs a process default. rcgen uses the matching provider feature. The new dependencies go in `[workspace.dependencies]`.
+  - (6) The job header is a `SecretString` or redacting newtype. A `git()` helper is shaped like `docker()`, and the header reaches the child only through its environment. Requests log at debug.
+  - (7) The "never accepts inbound connections" statements in `lib.rs:1-8` and `fleet-agent.md:4-5` are amended, along with the settings list in `main.rs`, the state-dir row and a CHANGELOG Unreleased/Added entry. The docs warn against `0.0.0.0` and say that persistent runners must be recycled when the setting changes.
+  - (8) Module layout: `git_cache/mod.rs`, unit tests in `*_tests.rs`, the end-to-end test in `tests/git_cache.rs`, the root at `state_dir()?.join("git-cache")` (no core constant), and per-repository locks owned by the cache.
+- **Assumed:**
+  - With no `survey.md`, the brief's Work list plus the externals cache (#126) and `NativeRuntime`'s release cache serve as the Reuse map.
+  - Production Linux agents run `run` in-process (`deploy/systemd/gridops-host-agent.service` has no helper socket), so running without the cache in helper mode loses nothing in practice.
+  - reqwest 0.13's `rustls` feature uses aws-lc-rs.
+- **Hedged:**
+  - Warn 5: it is inferred from `Cargo.lock` (rustls depends on both `aws-lc-rs` and `ring`) and from rustls 0.23's rule for choosing a default provider that a workspace build enables both providers. `cargo tree` could not run offline (the git dependency `agent-runtime` is not cached), so the feature resolution was not confirmed.
+  - Warn 2's point about the network: whether a profile's custom Docker network can reach a docker0 address depends on host firewall rules. Not tested.
+- **Evidence:**
+  - Read: the brief; `lib.rs`, `main.rs`, `helper.rs`, `runtime.rs`, `docker.rs` (`start`, `create_args`, `start_gitlab`, the externals cache, `docker()`), `native.rs`, `supervisor.rs` (builders), `client.rs`, `activity.rs` and `tests/docker_runtime.rs` in `crates/gridops-host-agent`; `docs/fleet-agent.md`; `deploy/systemd/gridops-host-agent.service`; `Cargo.toml`; `Cargo.lock`; `.github/workflows/release.yml` and `ci.yml`; `CHANGELOG.md` and commit 1ce8a78; `docs/handoffs/126/handoff-A.md`.
+  - `git worktree list`: no other worktree.
