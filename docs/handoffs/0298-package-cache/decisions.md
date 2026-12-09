@@ -1,0 +1,22 @@
+## Phase 3 Architecture (A, up-front plan review) - 2026-12-09T22:36:45+00:00
+- **Decided:** PASS, with 0 block and 8 warn findings (docs/handoffs/0298-package-cache/handoff-A.md).
+  - (1) The cache is emptied by renaming `package-cache` aside under the lock and recreating the folders. The moved-aside tree is then deleted with the existing `remove_shared_folder` (a throwaway container from the last cached runner's image), never with `remove_tree` or `std::fs`. The agent is not root, and the files a job wrote are owned by root.
+  - (2) `package_cache.rs` holds the pure and filesystem parts: the setting parse, the paths, `prepare()`, `runner_args()`, the size walk and the decision over a listing. `docker.rs` holds the Docker side: listing with `docker()` and `LABEL`, and emptying. It is `docker` → `package_cache`, with no second Docker CLI wrapper.
+  - (3) The seam is `DockerRuntime::with_package_cache(cache)`, the sibling of #297's `with_git_cache`, with `new(network, socket)` unchanged. It is applied once in the GitHub branch of `start`, before the image.
+  - (4) The mount is `--mount type=bind,source=<state dir>/package-cache,target=/gridops-cache`, never `-v`.
+  - (5) The AC3 refusal comes from the runner Start: `prepare()` runs on every cached Start. `Refusal::configuration` covers a missing or unwritable state dir and `Refusal::runtime` other IO errors. Each level below the state dir is created with `create_dir`, never `create_dir_all`. A failed prepare at startup is logged and does not end `serve`.
+  - (6) The cache is wired only into `serve`'s in-process runtime. With a helper socket, one warning is logged and the cache stays off; `probe` and `helper` never touch it. One lock spans list and rename in the check and prepare, create and start in Start. F decides and records the listing scope (all labelled containers, or only those with the cache mount).
+  - (7) The switch is parsed by a pure function in `package_cache`. `_MAX_GB` uses one `env_value`-shaped helper shared with #297.
+  - (8) Docs: the `main.rs` doc-comment settings list, the state-dir row, a CHANGELOG Unreleased/Added entry, and a section separate from #297's.
+- **Assumed:**
+  - With no `survey.md`, the brief's Work list plus the externals and shared-folder code in `docker.rs` (#126) and #297's A decisions serve as the Reuse map.
+  - Production Linux agents run in-process (the systemd unit sets no helper socket), so leaving the cache off in helper mode loses nothing in practice.
+  - pl-runner jobs run as root, as the brief says. So the cache's contents below the first level are owned by root, and the agent (`User=gridops-agent`) cannot delete them.
+  - `docker ps --filter volume=<mount point>` matches bind mounts by destination. This is taken from Docker's documentation and was not run here.
+- **Hedged:**
+  - Warn 6's listing scope can be read as a change to the spec, so it is left to F to decide and record, not prescribed.
+  - The non-root image risk (`.github/runner/Dockerfile` ends `USER runner`) and the side effects of moving `CARGO_HOME` (where `cargo install` puts tools, a shared `credentials.toml`) are outside the architecture dimensions. They are noted for O and S, not made findings.
+- **Evidence:**
+  - Read: the brief; `lib.rs`, `main.rs`, `runtime.rs`, `helper.rs` (boundary and request types), `docker.rs` (whole file) and the `supervisor.rs` builders in `crates/gridops-host-agent`; `tests/docker_runtime.rs` (stand-in pattern); `gridops-core/src/fleet/work_folder.rs`; `deploy/systemd/gridops-host-agent.service`; `docs/fleet-agent.md` (settings); `CHANGELOG.md`; `.github/runner/Dockerfile` and `README.md`; `env_value` and `optional_env` in the tart agent and the manager.
+  - On `feat/297-git-cache` (b1771d8): `brief.md`, `handoff-A.md`, `decisions.md`, `handoff-T-red.md`, and its diff to `tests/docker_runtime.rs`.
+  - `git worktree list`: the primary checkout, the #297 worktree and this one.
