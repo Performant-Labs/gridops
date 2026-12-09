@@ -56,3 +56,9 @@
 - **Assumed:** The runner image recorded at Start is still local when the hourly check runs (Prepare pulled it; `--pull=never`). State dir paths contain no comma (the `--mount` value is CSV).
 - **Hedged:** The `main.rs` wiring, the lock and log levels have no test seam and were checked by reading only. Windows was not compiled (mode bits are `cfg(unix)`). The docs add the non-root-image and moved-Cargo-home caveats A noted for O and S.
 - **Evidence:** `docs/handoffs/0298-package-cache/handoff-F.md` (Tier 1 output) and `evidence.md` (7 source excerpts).
+
+## Phase 7 Tester (T, GREEN) - 2026-12-09
+- **Decided:** PASS. The suite is GREEN (package_cache 7/7; the whole host-agent crate passes), fmt and clippy (CI flags) are clean, and F's numbers reproduced. No test was wrong, so none changed.
+- **Assumed:** The `main.rs` wiring, the RwLock and log levels need no test here; S and the diff gate review them by reading.
+- **Hedged:** The `Runtime, true` mapping for other IO errors is untested. Windows was not compiled.
+- **Evidence:** A scratch-copy mutation (dropping the "no runner running" half of `should_empty`) failed 2 of 7 tests. Handoff: `docs/handoffs/0298-package-cache/handoff-T-green.md`.
