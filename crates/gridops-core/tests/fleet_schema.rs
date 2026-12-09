@@ -188,9 +188,9 @@ fn exempt_from_definition_check(name: &str, also: &[&str]) -> bool {
 /// The category column 0050 adds to both job tables, as SQLite stores it.
 const CATEGORY_0050: &str = "category TEXT\n  CHECK (category IS NULL OR category IN ('test','build','check','deploy','other'))";
 
-/// The column clauses `ALTER TABLE ... ADD COLUMN` in 0050 (#197) appends to a
-/// table's stored definition, in order.
-const ADDED_BY_0050: [(&str, &[&str]); 2] = [
+/// The column clauses `ALTER TABLE ... ADD COLUMN` in 0050 (#197) and 0053
+/// append to a table's stored definition, in order.
+const ADDED_BY_0050: [(&str, &[&str]); 3] = [
     ("workflow_jobs", &[CATEGORY_0050]),
     (
         "gitlab_jobs",
@@ -202,6 +202,8 @@ const ADDED_BY_0050: [(&str, &[&str]); 2] = [
             "completed_at INTEGER",
         ],
     ),
+    // 0053: when a different boot contended for a live session.
+    ("fleet_observation_sessions", &["contended_at INTEGER"]),
 ];
 
 /// `definition` (an object's SQL after the upgrade) with 0050's added column
@@ -319,6 +321,11 @@ const FLEET_ADDED_COLUMNS: AddedColumns = &[
     ),
     // #197, 0050: NULL until #190's backfill classifies the job.
     ("workflow_jobs", &[("category", "TEXT", None)]),
+    // 0053: NULL until a different boot contends for a live session.
+    (
+        "fleet_observation_sessions",
+        &[("contended_at", "INTEGER", None)],
+    ),
 ];
 
 /// (name, upper-cased declared type, notnull, default, pk) per column, in order.
@@ -1459,6 +1466,11 @@ async fn the_0048_rebuild_keeps_every_target_and_reference() -> Result<()> {
                     ("started_at", "INTEGER", None),
                     ("completed_at", "INTEGER", None),
                 ],
+            ),
+            // 0053.
+            (
+                "fleet_observation_sessions",
+                &[("contended_at", "INTEGER", None)],
             ),
         ],
     )
