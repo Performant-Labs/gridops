@@ -55,6 +55,7 @@ mod route_timeout_tests;
 mod sandbox;
 #[cfg(test)]
 mod stand_in_docker;
+mod tart_health;
 #[cfg(test)]
 mod tart_outage_tests;
 mod vm_slots;
@@ -72,6 +73,8 @@ struct ManagerState {
     provision_locks: ProvisionLocks,
     /// The Tart host's macOS VM slot limit and the line for its slots.
     vm_slots: Arc<vm_slots::VmSlots>,
+    /// What the manager last learned of the Tart agent's health.
+    tart_health: Arc<tart_health::TartHealthCache>,
 }
 
 /// One start lock per provider. Each serialises the work that puts load on
@@ -894,7 +897,12 @@ const TART_AGENT_UNAVAILABLE_MESSAGE: &str =
 /// The agent could not be reached, or stopped answering. reqwest's error
 /// names the agent's URL, so only the log gets it.
 fn tart_agent_unavailable(error: &reqwest::Error) -> ManagerError {
-    tracing::warn!(error = %error, "the Tart agent could not be reached or stopped answering");
+    tracing::warn!(
+        error = %error,
+        timed_out = error.is_timeout(),
+        cause = ?std::error::Error::source(error),
+        "the Tart agent could not be reached or stopped answering"
+    );
     ManagerError::Upstream {
         status: StatusCode::SERVICE_UNAVAILABLE,
         code: "tart_agent_unavailable".into(),
@@ -1070,6 +1078,7 @@ async fn main() -> Result<()> {
         builtin_host: builtin_host::BuiltinHost::new(docker_available, None),
         provision_locks: ProvisionLocks::default(),
         vm_slots: Arc::default(),
+        tart_health: Arc::default(),
     };
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
@@ -1201,11 +1210,12 @@ async fn explain_timeouts(
 /// checks the manager's health with `curl --max-time 2`, and the API waits
 /// for the manager to be healthy before it starts, so health must answer
 /// inside two seconds whatever the Mac does: a Mac asleep with the
-/// connection open would otherwise hold every deploy. An agent slower than
-/// this is reported unavailable for this answer only. Nothing gates on that
-/// (admission reads the agent's health itself, with `TART_AGENT_READ_TIMEOUT`),
-/// so a busy Mac costs at most a moment of "unavailable" on the Tart host
-/// card.
+/// connection open would otherwise hold every deploy. The agent's health
+/// often takes longer than this (it runs four subprocesses on the Mac and
+/// crosses the tailnet), so a check that is not answered in time reports
+/// the last answer of an earlier one (`tart_health::TartHealthCache`), marked
+/// `stale`. Nothing gates on this report (admission reads the agent's health
+/// itself, with `TART_AGENT_READ_TIMEOUT`).
 const TART_AGENT_HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The Tart provider's part of the manager's health, and whether it makes
@@ -1214,29 +1224,40 @@ async fn tart_health(state: &ManagerState) -> (&'static str, Value) {
     let Some(agent) = &state.tart else {
         return ("ok", json!({ "available": false, "configured": false }));
     };
-    match tart_agent_call(
-        agent,
-        reqwest::Method::GET,
-        "v1/health",
-        None,
-        Some(TART_AGENT_HEALTH_TIMEOUT),
-    )
-    .await
+    let refresh_agent = agent.clone();
+    let fetch = async move {
+        match tart_agent_call(
+            &refresh_agent,
+            reqwest::Method::GET,
+            "v1/health",
+            None,
+            Some(tart_health::REFRESH_TIMEOUT),
+        )
+        .await
+        {
+            Ok(health) => Some(health),
+            Err(error) => {
+                tracing::warn!(error = ?error, "Tart agent health check failed");
+                None
+            }
+        }
+    };
+    match state
+        .tart_health
+        .check(TART_AGENT_HEALTH_TIMEOUT, fetch)
+        .await
     {
-        Ok(health) => {
+        tart_health::Report::Available { health, stale } => {
             let vm_slots = vm_slots_report(state, &health).await;
             (
                 "ok",
-                json!({ "available": true, "health": health, "vmSlots": vm_slots }),
+                json!({ "available": true, "stale": stale, "health": health, "vmSlots": vm_slots }),
             )
         }
-        Err(error) => {
-            tracing::warn!(error = ?error, "Tart agent health check failed");
-            (
-                "degraded",
-                json!({ "available": false, "error": "Tart agent is unavailable." }),
-            )
-        }
+        tart_health::Report::Unavailable => (
+            "degraded",
+            json!({ "available": false, "error": "Tart agent is unavailable." }),
+        ),
     }
 }
 

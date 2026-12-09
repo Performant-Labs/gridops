@@ -127,6 +127,7 @@ async fn manager_in_front_of(agent: Url) -> anyhow::Result<String> {
         builtin_host: builtin_host::BuiltinHost::new(false, None),
         provision_locks: ProvisionLocks::default(),
         vm_slots: Arc::default(),
+        tart_health: Arc::default(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base_url = format!("http://{}", listener.local_addr()?);
@@ -349,6 +350,7 @@ async fn manager_in_front_of_docker(docker: &std::path::Path) -> anyhow::Result<
         builtin_host: builtin_host::BuiltinHost::new(true, Some(true)),
         provision_locks: ProvisionLocks::default(),
         vm_slots: Arc::default(),
+        tart_health: Arc::default(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base_url = format!("http://{}", listener.local_addr()?);

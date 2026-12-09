@@ -179,6 +179,7 @@ async fn manager(docker: Option<&FsPath>, tart: &Url) -> anyhow::Result<String> 
         builtin_host: builtin_host::BuiltinHost::new(docker_available, Some(true)),
         provision_locks: ProvisionLocks::default(),
         vm_slots: Arc::default(),
+        tart_health: Arc::default(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base_url = format!("http://{}", listener.local_addr()?);
@@ -456,6 +457,64 @@ async fn health_answers_within_the_compose_healthcheck_while_the_tart_agent_hang
         tart_health["available"] == false || tart_health["stale"] == true,
         "a hung agent is reported available and current: {body}"
     );
+    Ok(())
+}
+
+/// The fault behind the dashboard's "The Tart agent is unreachable"
+/// (2026-12-09): the agent's health takes longer than the second the
+/// manager's health may wait for it (1–6 s from Mars), so every check
+/// reported a healthy agent as unavailable. Once one answer has come back,
+/// health must report the agent available, from that answer, still within
+/// the compose limit.
+#[tokio::test]
+async fn health_reports_an_agent_slower_than_its_limit_as_available() -> anyhow::Result<()> {
+    const AGENT_TAKES: Duration = Duration::from_millis(1_500);
+    let app = Router::new().route(
+        "/v1/health",
+        get(|| async {
+            tokio::time::sleep(AGENT_TAKES).await;
+            Json(json!({
+                "status": "ok",
+                "capacity": {
+                    "cpuBudget": 8.0,
+                    "memoryBudgetMb": 16_384,
+                    "maxRunners": 2,
+                    "active": { "activeRunners": 0, "cpu": 0.0, "memoryMb": 0 },
+                },
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let tart = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let manager = manager(None, &tart).await?;
+    let health = || async {
+        let started = std::time::Instant::now();
+        let body = reqwest::Client::new()
+            .get(format!("{manager}/v1/health"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await?
+            .json::<Value>()
+            .await?;
+        anyhow::Ok((body, started.elapsed()))
+    };
+    // Nothing has answered yet.
+    let (first, took) = health().await?;
+    assert!(took < HEALTH_LIMIT, "health waited {took:?}: {first}");
+    assert_eq!(first["providers"]["tart"]["available"], false, "{first}");
+    tokio::time::sleep(AGENT_TAKES).await;
+    for _ in 0..2 {
+        let (body, took) = health().await?;
+        assert!(took < HEALTH_LIMIT, "health waited {took:?}: {body}");
+        let tart_health = &body["providers"]["tart"];
+        assert_eq!(tart_health["available"], true, "{body}");
+        // From an earlier refresh, or from one that finished while this
+        // check waited.
+        assert!(tart_health["stale"].is_boolean(), "{body}");
+        assert_eq!(tart_health["health"]["status"], "ok", "{body}");
+        assert_eq!(body["status"], "ok", "{body}");
+    }
     Ok(())
 }
 
