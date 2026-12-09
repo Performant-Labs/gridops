@@ -242,6 +242,13 @@ runner files. Only its user can read the journal.
 For scripted installs, set `GRIDOPS_FLEET_URL` and `GRIDOPS_ENROLLMENT_CODE`
 and run `gridops-host-agent enroll`; nothing is asked.
 
+A reboot or crash doesn't need recovery. When the machine comes back while
+its previous session's lease still runs, GridOps holds the new boot off (the
+agent logs a `RevisionConflict` and retries) until the previous boot has sent
+nothing for 30 seconds, then the new boot takes over. GridOps quarantines the
+machine only when the previous session is still heartbeating after a new boot
+asked to take over: the same credential running on two machines.
+
 To recover a machine (after a quarantine or a lost credential), issue a
 recovery code from its page in GridOps and run
 `gridops-host-agent enroll --replace`.

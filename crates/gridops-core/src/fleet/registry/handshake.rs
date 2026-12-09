@@ -2,8 +2,11 @@
 //!
 //! A handshake binds a private credential proof to durable host identity and a
 //! server-owned observation lease.  It never writes work authority or host
-//! readiness.  Conflicting live sessions are fenced and quarantined in the
-//! same transaction before the conflict is returned.
+//! readiness.  A new boot that finds the previous boot's session still live
+//! is held off until that session goes silent, then replaces it; a previous
+//! session that keeps heartbeating after a new boot asked is a credential in
+//! use on two machines, and is fenced and quarantined in the same transaction
+//! before the conflict is returned.
 
 use serde_json::json;
 use sqlx::{Row as _, Sqlite, Transaction};
@@ -25,6 +28,10 @@ use crate::fleet::{
 
 const OBSERVATION_LEASE_MILLIS: i64 = 90_000;
 const HEARTBEAT_INTERVAL_MILLIS: u64 = 15_000;
+/// How long a live session from another boot must have sent nothing before a
+/// new boot replaces it: two heartbeat intervals, so one late or lost
+/// heartbeat from a machine that is still running does not count as silence.
+const SUPERSEDE_SILENCE_MILLIS: i64 = 30_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CurrentInventorySession {
@@ -107,7 +114,7 @@ impl RegistryService {
         }
         let existing = sqlx::query(
             "SELECT session_id,boot_id,host_epoch,control_plane_incarnation,initial_body_digest,
-                    state,lease_expires_at,current_credential_id,current_credential_generation,
+                    state,last_seen_at,contended_at,lease_expires_at,current_credential_id,current_credential_generation,
                     handshake_received_at,handshake_lease_expires_at,handshake_state
                FROM fleet_observation_sessions
               WHERE host_id=? AND ended_at IS NULL",
@@ -169,12 +176,51 @@ impl RegistryService {
                 && existing_incarnation == incarnation.to_string();
             // A new session from the same boot is this machine's agent
             // reconnecting or restarting; it replaces the old session. A
-            // live session from a different boot means the credential is in
-            // use on two machines at once.
+            // new boot while the old boot's session is still live is either
+            // the machine coming back from a crash or reboot inside the lease
+            // (the old boot is gone and sends nothing more) or the credential
+            // in use on two machines at once (the old session keeps
+            // heartbeating). The first attempt is noted and held off; the new
+            // boot replaces a session that has been silent for
+            // SUPERSEDE_SILENCE_MILLIS, and a session that was heard from
+            // after the new boot asked is quarantined.
+            let live = lease_expires_at > now
+                || work_authority_expires_at.is_some_and(|expires| expires > now);
+            let different_boot = existing_boot != request.boot_id.as_str();
+            let last_seen_at: i64 = row.get("last_seen_at");
+            let contended_at: Option<i64> = row.get("contended_at");
+            let silent = now.saturating_sub(last_seen_at) >= SUPERSEDE_SILENCE_MILLIS;
+            let heard_after_contention = contended_at.is_some_and(|at| last_seen_at > at);
             if same_authority_lineage
-                && existing_boot != request.boot_id.as_str()
-                && (lease_expires_at > now
-                    || work_authority_expires_at.is_some_and(|expires| expires > now))
+                && different_boot
+                && live
+                && !silent
+                && !heard_after_contention
+            {
+                if contended_at.is_none() {
+                    sqlx::query(
+                        "UPDATE fleet_observation_sessions SET contended_at=? WHERE session_id=? AND contended_at IS NULL",
+                    )
+                    .bind(now)
+                    .bind(&existing_session)
+                    .execute(&mut *tx)
+                    .await?;
+                    audit_and_event(
+                        &mut tx,
+                        None,
+                        Some(host_id),
+                        "fleet.observation.session_contended",
+                        "host",
+                        &host_id.to_string(),
+                        json!({"session_id": existing_session, "boot_id": request.boot_id.as_str()}),
+                        now,
+                    )
+                    .await?;
+                }
+                tx.commit().await?;
+                return Err(super::inventory::InventoryError::SessionContended);
+            }
+            if same_authority_lineage && different_boot && live && heard_after_contention && !silent
             {
                 sqlx::query(
                     "UPDATE fleet_observation_sessions SET state='conflicted',ended_at=? WHERE session_id=?",
@@ -211,6 +257,19 @@ impl RegistryService {
                 .execute(&mut *tx)
                 .await?;
             clear_host_observation(&mut tx, host_id, now).await?;
+            if same_authority_lineage && different_boot && live {
+                audit_and_event(
+                    &mut tx,
+                    None,
+                    Some(host_id),
+                    "fleet.observation.session_superseded",
+                    "host",
+                    &host_id.to_string(),
+                    json!({"session_id": existing_session, "silent_ms": now.saturating_sub(last_seen_at)}),
+                    now,
+                )
+                .await?;
+            }
         }
         let session_id = request.agent_session_id.to_string();
         let epoch_i64 = i64::try_from(epoch.get())

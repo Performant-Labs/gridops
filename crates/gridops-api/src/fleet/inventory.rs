@@ -77,6 +77,7 @@ fn inventory_error(context: RequestContext, error: &InventoryError) -> FleetApiE
         InventoryError::IdentityConflict
         | InventoryError::CredentialConflict
         | InventoryError::SessionConflict
+        | InventoryError::SessionContended
         | InventoryError::MappingConflict => ErrorCode::RevisionConflict,
     })
 }
@@ -130,6 +131,10 @@ mod tests {
                 ErrorCode::RevisionConflict,
             ),
             (InventoryError::SessionConflict, ErrorCode::RevisionConflict),
+            (
+                InventoryError::SessionContended,
+                ErrorCode::RevisionConflict,
+            ),
             (InventoryError::MappingConflict, ErrorCode::RevisionConflict),
             (
                 InventoryError::Registry(RegistryError::InvalidCredential),

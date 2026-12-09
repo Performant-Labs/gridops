@@ -58,6 +58,8 @@ pub enum InventoryError {
     CredentialConflict,
     #[error("an observation session is already live for this host")]
     SessionConflict,
+    #[error("another boot of this host still holds a live observation session; retry shortly")]
+    SessionContended,
     #[error("inventory sequence is stale or was reused with a different body")]
     SequenceConflict,
     #[error("inventory mapping is owned by another host or has changed meaning")]
