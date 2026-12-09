@@ -179,6 +179,7 @@ mod tests {
                 builtin_host: BuiltinHost::new(docker, setting),
                 provision_locks: crate::ProvisionLocks::default(),
                 vm_slots: std::sync::Arc::default(),
+                tart_health: std::sync::Arc::default(),
             };
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let base_url = format!("http://{}", listener.local_addr()?);

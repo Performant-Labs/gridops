@@ -301,7 +301,11 @@ mod tests {
             Some((ceil_hour(NOW) - CATCH_UP_MILLIS).to_string()),
             "no budget: one hour"
         );
-        run_pass(&db, NOW).await?;
+        // A budget that cannot run out: how many hours fit in the real one
+        // second depends on the machine's load, and on a busy CI runner the
+        // three-days-old hour was not reached (the test failed in the merge
+        // queue twice on 2026-12-09).
+        run_pass_within(&db, NOW, std::time::Duration::MAX).await?;
         assert_eq!(online(old).await?, 1);
         assert_eq!(online(recent).await?, 1);
         assert_eq!(

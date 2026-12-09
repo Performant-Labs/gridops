@@ -59,6 +59,7 @@ async fn manager(docker: &FsPath, socket: Option<SharedDockerSocket>) -> anyhow:
         builtin_host: builtin_host::BuiltinHost::new(true, Some(true)),
         provision_locks: ProvisionLocks::default(),
         vm_slots: Arc::default(),
+        tart_health: Arc::default(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base_url = format!("http://{}", listener.local_addr()?);

@@ -553,7 +553,10 @@ mod tests {
         let (old, recent) = (NOW - 3 * 24 * HOUR, NOW - 2 * HOUR);
         harness.job(1, 1, 1, old + 10 * MINUTE).await?;
         harness.job(2, 2, 1, recent + 10 * MINUTE).await?;
-        run_pass(&harness.db, NOW).await?;
+        // A budget that cannot run out: how many hours fit in the real one
+        // second depends on the machine's load, so `run_pass` would make
+        // this test fail on a busy runner.
+        run_pass_within(&harness.db, NOW, std::time::Duration::MAX).await?;
         assert_eq!(harness.counted(old).await?, 1, "three days ago, rolled");
         assert_eq!(harness.counted(recent).await?, 1, "two hours ago, rolled");
         assert_eq!(
