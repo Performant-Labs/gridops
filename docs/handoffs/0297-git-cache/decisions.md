@@ -18,3 +18,23 @@
 - **Evidence:**
   - Read: the brief; `lib.rs`, `main.rs`, `helper.rs`, `runtime.rs`, `docker.rs` (`start`, `create_args`, `start_gitlab`, the externals cache, `docker()`), `native.rs`, `supervisor.rs` (builders), `client.rs`, `activity.rs` and `tests/docker_runtime.rs` in `crates/gridops-host-agent`; `docs/fleet-agent.md`; `deploy/systemd/gridops-host-agent.service`; `Cargo.toml`; `Cargo.lock`; `.github/workflows/release.yml` and `ci.yml`; `CHANGELOG.md` and commit 1ce8a78; `docs/handoffs/126/handoff-A.md`.
   - `git worktree list`: no other worktree.
+
+## Phase 4 Tester (T, RED) - 2026-12-09
+- **Decided:**
+  - **RED is valid.** It is a compile RED on the contract items (`git_cache::{Config, start, Handle, mirror_path}`, `DockerRuntime::with_git_cache`). Behind it, each test fails on its own assertion against stub v1 (today's behaviour) and against stub v3 (a pass-through-only proxy).
+  - **10 tests in total.** 7 are new in `tests/git_cache.rs`: 6 end to end with real `git` plus the AC5 unit test. 1 is new in `tests/docker_runtime.rs` (AC1 + AC2). 1 is a new GitLab guard. 1 is an extended AC1 guard.
+  - **AC2 is pinned as a difference.** The cached `docker create` arguments, minus the `GIT_CONFIG_*` pairs and the mount pairs, must equal the plain ones. Then the exact `--mount …,readonly` string and the two key/value pairs (in either index order) are checked.
+  - **The AC3 refusal is tested with a direct v2 upload-pack POST through the proxy**, not with `git`, because git always calls `info/refs` first. A valid-token request is the positive control. `READER` is accepted for widgets first, so that an auth cache keyed only by the header fails.
+  - **AC4 and AC6 count refreshes from a recording `git` on PATH**, and AC6 checks every argv it logs for the token.
+  - **rcgen is a dev-dependency at 0.14.9.** 0.14.10 and later would raise the locked aws-lc-rs 1.17.3 to 1.19.
+- **Assumed:**
+  - The cache runs `git` from PATH, as `docker()` does.
+  - The CA certificate is at `root/ca.pem`.
+  - `with_upstream`'s `ca_file` replaces the roots for both reqwest and the refresh child.
+  - `listen_addr()` reports the bound port when the listen address has port 0.
+  - "No upload-pack call upstream" means no `command=fetch` call. ls-refs is passed through by design. The probe showed that an OID-only fetch makes no ls-refs call.
+- **Hedged:**
+  - No reference implementation of the whole cache was built. The serve, refresh and auth-check assertions have been shown to fail, but not yet to pass. If a test turns out to be wrong, it is fixed in Phase 6.
+  - The AC4 overlap relies on a 2 s upstream delay. The "exactly one refresh" assertion holds even when the jobs don't overlap.
+- **Evidence:**
+  - `handoff-T-red.md`: the compile errors, the stub v1 and v3 failure lines, the `-v` mutation, the probe of the stand-in GitHub, and clippy clean on CI's rustc 1.98.1.
