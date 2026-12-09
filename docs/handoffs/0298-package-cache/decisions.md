@@ -20,3 +20,28 @@
   - Read: the brief; `lib.rs`, `main.rs`, `runtime.rs`, `helper.rs` (boundary and request types), `docker.rs` (whole file) and the `supervisor.rs` builders in `crates/gridops-host-agent`; `tests/docker_runtime.rs` (stand-in pattern); `gridops-core/src/fleet/work_folder.rs`; `deploy/systemd/gridops-host-agent.service`; `docs/fleet-agent.md` (settings); `CHANGELOG.md`; `.github/runner/Dockerfile` and `README.md`; `env_value` and `optional_env` in the tart agent and the manager.
   - On `feat/297-git-cache` (b1771d8): `brief.md`, `handoff-A.md`, `decisions.md`, `handoff-T-red.md`, and its diff to `tests/docker_runtime.rs`.
   - `git worktree list`: the primary checkout, the #297 worktree and this one.
+
+## Phase 4 Tester (T, RED) - 2026-12-09T22:49:49+00:00
+- **Decided:** RED is valid. Seven tests are in a new `crates/gridops-host-agent/tests/package_cache.rs` with its own stand-in `docker`, so the file merges cleanly with #297 (`tests/docker_runtime.rs` and `tests/docker_gitlab.rs` are untouched, and `Cargo.toml` is unchanged). The tests fix this contract:
+  - `package_cache::{enabled, should_empty, PackageCache::{new, prepare, runner_args}}`;
+  - `DockerRuntime::with_package_cache`;
+  - `docker::check_package_cache(&PackageCache) -> Result<bool, _>`.
+  - AC1/AC2 are pinned as "cached args minus the cache's pairs (all before the image) == plain args", with exactly three variables and one read-write `--mount type=bind`.
+  - AC3 is pinned through the runner Start (`Failed{Configuration,false}`, with no create and no state dir created).
+  - AC4 is pinned as a pure decision over a `docker ps -q` listing plus an end-to-end check that empties through one throwaway `docker run --rm … find /w -mindepth 1 -delete` with the runner's image.
+  - AC5 runs two real concurrent `cargo fetch` against an offline local registry, with the Cargo home from `runner_args()`.
+- **Assumed:**
+  - A "fake listing" means `docker ps -q` output (ids, one per line). F may filter by label or by mount; the test accepts either.
+  - `check_package_cache` deletes the moved-aside tree before it returns.
+  - Without a cached Start since the cache value was made, the check does nothing (A decision 1).
+  - `tar` is present on CI runners.
+- **Hedged:**
+  - The `main.rs` wiring, the shared lock, the Runtime/retryable split for other IO errors and the docs (AC7) are left to S and the diff gate. They have no test seam (a binary with no tests, or a race that needs time control).
+  - The unwritable-state-dir case skips itself under root. It ran here (uid 1001).
+- **Evidence:**
+  - Worktree compile RED: 13 errors, all on the contract names.
+  - The untouched host-agent suites stay green.
+  - Stub v1 (today's behaviour) fails 6 tests on their feature assertions, and the GitLab guard is green.
+  - Stub v2 (a minimal implementation, in a scratch copy under `/tmp`) passes all 7 and is clippy-clean with CI's command.
+  - Eight mutations of stub v2 (`-v` mount, emptying while busy, `std::fs` delete, `create_dir_all`, top-level-only size, args after the image, GitLab gets the cache, wrong Cargo home) are each caught.
+  - `cargo fmt --check` is clean.
