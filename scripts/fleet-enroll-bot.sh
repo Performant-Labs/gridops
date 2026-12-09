@@ -135,7 +135,7 @@ cmd_issue() {
 }
 
 cmd_recover() {
-  [ "$#" -eq 1 ] || die "usage: recover <host-id>"
+  [ "$#" -eq 1 ] && [ -n "$1" ] || die "usage: recover <host-id>"
   host=$1
   # The recovery is a compare-and-swap on the host's current revision.
   revision=$(request GET "/hosts/$host" | jq -r '.item.policyRevision')
@@ -184,13 +184,17 @@ uuid_guess() {
 }
 
 cmd_approve() {
-  if [ "$#" -eq 2 ] && [ "$1" = "--host" ]; then
+  usage="usage: approve <enrollment-id> | approve --host <host-id>"
+  # Check the flag before the count, so `approve --host` without an id (an
+  # unset variable, say) is a usage error, never an enrollment id.
+  if [ "${1:-}" = "--host" ]; then
+    [ "$#" -eq 2 ] && [ -n "$2" ] || die "$usage"
     # A recovered machine: its id is known, so no fleet:enroll is needed to
     # find it. Wait until it has enrolled again with the recovery code.
     host=$2
     wait_for_pending "$host"
   else
-    [ "$#" -eq 1 ] || die "usage: approve <enrollment-id> | approve --host <host-id>"
+    [ "$#" -eq 1 ] && [ -n "$1" ] || die "$usage"
     enrollment_id=$1
     host=$(wait_for_host "$enrollment_id")
   fi
@@ -226,7 +230,7 @@ cmd_activate() {
   host=''
   while [ "$#" -gt 0 ]; do
     case $1 in
-      --pool) pool=$2; shift 2 ;;
+      --pool) [ "$#" -ge 2 ] && [ -n "$2" ] || die "usage: activate <host-id> [--pool <pool-id>]"; pool=$2; shift 2 ;;
       *) host=$1; shift ;;
     esac
   done

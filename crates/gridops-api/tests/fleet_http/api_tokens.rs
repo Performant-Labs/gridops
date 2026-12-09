@@ -735,6 +735,26 @@ async fn the_script_refuses_unsafe_urls_and_missing_tokens() -> Result<()> {
     assert!(refused.contains("HTTPS"), "{refused}");
     let scheme = attempt("gridops.example.com", "gat_x");
     assert!(scheme.contains("https://"), "{scheme}");
+    // A missing or empty id is a usage error, never sent to the API (the
+    // URL is unreachable, so any request would fail differently).
+    for args in [
+        &["approve", "--host"][..],
+        &["approve", "--host", ""],
+        &["approve", ""],
+        &["recover", ""],
+        &["recover"],
+        &["activate", "host", "--pool"],
+    ] {
+        let output = std::process::Command::new("sh")
+            .arg(script.as_os_str())
+            .args(args)
+            .env("GRIDOPS_URL", "https://gridops.invalid")
+            .env("GRIDOPS_API_TOKEN", "gat_x")
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(stderr.contains("usage:"), "{args:?}: {stderr}");
+    }
     Ok(())
 }
 
