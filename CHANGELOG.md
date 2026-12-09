@@ -33,6 +33,16 @@ Known problems in the current release are in the README's
 
 ### Added
 
+- **Shared package cache on a machine.** With `GRIDOPS_AGENT_PACKAGE_CACHE=on`,
+  the agent gives every GitHub runner container it creates the host folder
+  `<state dir>/package-cache` at `/gridops-cache`, with `npm_config_cache`
+  and `CARGO_HOME` pointing into it, so the machine downloads each npm package
+  and crate once rather than once per job. `GRIDOPS_HOST_CACHE=on` tells a
+  workflow it can skip its own dependency cache. The agent empties the cache
+  when it is over `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB` (default 30) and no
+  runner runs. Off by default; turn it on only where all jobs are trusted to
+  the same degree ([Package cache](docs/fleet-agent.md#package-cache)).
+  (#298)
 - **Recover a machine with an API token.** A new token scope,
   `fleet:recover`, lets a bot issue a recovery code
   (`POST /api/v1/fleet/hosts/{host_id}/recover`), so a quarantined machine

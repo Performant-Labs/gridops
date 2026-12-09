@@ -45,3 +45,14 @@
   - Stub v2 (a minimal implementation, in a scratch copy under `/tmp`) passes all 7 and is clippy-clean with CI's command.
   - Eight mutations of stub v2 (`-v` mount, emptying while busy, `std::fs` delete, `create_dir_all`, top-level-only size, args after the image, GitLab gets the cache, wrong Cargo home) are each caught.
   - `cargo fmt --check` is clean.
+
+## Phase 6 Feature Implementor (F) - 2026-12-09T22:59:53+00:00
+- **Decided:** Implemented the contract T fixed; all 7 tests in `tests/package_cache.rs` pass, the rest of the host-agent suites stay green, and workspace clippy (CI flags) and fmt are clean.
+  - The lock between Start and the check is a `tokio::sync::RwLock`: Start holds it shared from `prepare` until the runner runs, the check holds it exclusively across `docker ps` and the rename aside. So concurrent Starts don't serialise.
+  - Listing scope (A warn 6): `docker ps -q --no-trunc --filter label=io.gridops.fleet.environment`, every running runner of the agent including GitLab ones, the brief's wording. A `volume=` filter was rejected because, if it failed to match, the cache would be emptied under running jobs. Documented: a machine that always runs a runner is never emptied.
+  - Emptying: rename to `package-cache.emptying-<uuid>` under the lock, `prepare()` fresh folders, then `remove_shared_folder(aside, image)` after the lock; leftovers are retried at the next check. The image is the tag of the last cached GitHub Start.
+  - Under the limit, the check makes no Docker call. `NotFound`/`PermissionDenied` from `prepare` answer `Configuration, false`, other IO errors `Runtime, true`.
+  - Wired only in `serve`'s in-process runtime; with a helper socket it warns and stays off. GB = GiB; one `env_value` helper in `main.rs`.
+- **Assumed:** The runner image recorded at Start is still local when the hourly check runs (Prepare pulled it; `--pull=never`). State dir paths contain no comma (the `--mount` value is CSV).
+- **Hedged:** The `main.rs` wiring, the lock and log levels have no test seam and were checked by reading only. Windows was not compiled (mode bits are `cfg(unix)`). The docs add the non-root-image and moved-Cargo-home caveats A noted for O and S.
+- **Evidence:** `docs/handoffs/0298-package-cache/handoff-F.md` (Tier 1 output) and `evidence.md` (7 source excerpts).
