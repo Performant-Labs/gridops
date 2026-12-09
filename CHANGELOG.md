@@ -33,6 +33,18 @@ Known problems in the current release are in the README's
 
 ### Added
 
+- **A Git cache for ephemeral runners, per machine.** Set
+  `GRIDOPS_AGENT_GIT_CACHE_LISTEN` (for example the docker0 gateway,
+  `172.17.0.1:7878`) and the agent's GitHub runner containers send git's
+  `https://github.com/` traffic through a git-only proxy on that address.
+  The proxy serves `actions/checkout`'s depth-1 fetches from a mirror of the
+  repository on the machine, so concurrent jobs no longer each download the
+  whole checkout over the machine's uplink. It authenticates with the job's own
+  token, checks with GitHub that the token reads the repository before it
+  serves anything, stores no credential, and passes everything else to GitHub
+  unchanged. `GRIDOPS_AGENT_GIT_CACHE_MAX_GB` (default 20) limits its disk
+  use. Off unless set; no workflow change. See
+  [Git cache](docs/fleet-agent.md#git-cache). (#297)
 - **Shared package cache on a machine.** With `GRIDOPS_AGENT_PACKAGE_CACHE=on`,
   the agent gives every GitHub runner container it creates the host folder
   `<state dir>/package-cache` at `/gridops-cache`, with `npm_config_cache`

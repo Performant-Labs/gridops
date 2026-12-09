@@ -555,6 +555,40 @@ async fn a_verified_gitlab_runner_starts_with_its_token_only_on_stdin() -> Resul
     Ok(())
 }
 
+/// #297: the Git cache is for GitHub runners only. A runtime with it on
+/// starts a GitLab runner with no git configuration and no cache mount.
+#[tokio::test]
+async fn a_gitlab_runner_never_gets_the_git_cache() -> Result<()> {
+    let Some(directory) = stand_in("a_gitlab_runner_never_gets_the_git_cache")? else {
+        return Ok(());
+    };
+    scenario(&directory, "ready", 0, 0)?;
+    let root = directory.join("git-cache");
+    let cache = gridops_host_agent::git_cache::start(gridops_host_agent::git_cache::Config::new(
+        root.clone(),
+        "127.0.0.1:0".parse()?,
+    ))
+    .await?;
+    let request = start(
+        prepared(gitlab_target()?, RunnerMode::Ephemeral, true)?,
+        &material(URL)?,
+    )?;
+    let response = runtime().with_git_cache(cache).call(request).await;
+    ensure!(
+        matches!(response, HelperResponse::Succeeded { .. }),
+        "{response:?}"
+    );
+    let args = created_args(&directory);
+    ensure!(!args.is_empty(), "no docker create was recorded");
+    ensure!(
+        !args.iter().any(|arg| arg.contains("GIT_CONFIG")
+            || arg.contains("gridops-git-cache")
+            || arg.contains(&*root.to_string_lossy())),
+        "a GitLab runner got the Git cache: {args:?}"
+    );
+    Ok(())
+}
+
 /// One Start that the container ends before it is ready: what the runtime
 /// reports, and that it removed the container, since nothing else can (only
 /// a successful Start binds the container to its environment).

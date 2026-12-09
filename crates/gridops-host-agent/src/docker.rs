@@ -60,6 +60,8 @@ pub struct DockerRuntime {
     externals_lock: tokio::sync::Mutex<()>,
     /// The host package cache GitHub runners get (#298), when the agent has one.
     package_cache: Option<PackageCache>,
+    /// The machine's Git cache (#297), which GitHub runners use when it is up.
+    git_cache: Option<crate::git_cache::Handle>,
 }
 
 /// Registration material produced by the reconciler.
@@ -88,7 +90,16 @@ impl DockerRuntime {
             last_problem: std::sync::Mutex::new(None),
             externals_lock: tokio::sync::Mutex::new(()),
             package_cache: None,
+            git_cache: None,
         }
+    }
+
+    /// Sends the git of every GitHub runner this creates through `cache`
+    /// while it is up. GitLab runners never use it.
+    #[must_use]
+    pub fn with_git_cache(mut self, cache: crate::git_cache::Handle) -> Self {
+        self.git_cache = Some(cache);
+        self
     }
 
     async fn prepare(
@@ -214,6 +225,10 @@ impl DockerRuntime {
                 }
                 Err(refusal) => return refusal.answer(),
             }
+        }
+        // Only while the listener is up: git does not fall back when its proxy is unreachable.
+        if let Some(cache) = self.git_cache.as_ref().filter(|cache| cache.is_up()) {
+            args.extend(cache.runner_args());
         }
         for variable in env {
             args.extend(["-e".into(), variable]);

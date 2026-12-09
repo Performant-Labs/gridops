@@ -25,12 +25,18 @@ axum-extra = { version = "0.12.6", features = ["cookie", "typed-header"] }
 base64 = "0.22.1"
 bollard = "0.21.0"
 chrono = { version = "0.4.44", features = ["serde"] }
+flate2 = "1.1.9"
 futures-util = "0.3.32"
 hex = "0.4.3"
 hmac = "0.12.1"
+http-body-util = "0.1.4"
+hyper = { version = "1.11.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.20", features = ["tokio"] }
 jsonwebtoken = { version = "10.4.0", features = ["rust_crypto"] }
 log = "0.4.33"
 rand = "0.10.0"
+# 0.14.10 and later need aws-lc-rs >= 1.18, above the one reqwest ships with here (#297).
+rcgen = { version = "0.14.9", default-features = false, features = ["aws_lc_rs", "crypto", "pem", "x509-parser"] }
 regex = "1.13.1"
 reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls", "stream"] }
 secrecy = "0.10.3"
@@ -41,6 +47,7 @@ sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio
 subtle = "2.6.1"
 thiserror = "2.0.18"
 tokio = { version = "1.53.1", features = ["full"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tower = "0.5.3"
 tower-http = { version = "0.7.0", features = ["catch-panic", "compression-gzip", "cors", "fs", "request-id", "sensitive-headers", "set-header", "timeout", "trace"] }
 tracing = "0.1.44"

@@ -1,0 +1,488 @@
+//! The requests inside a runner's tunnel to `github.com`.
+//!
+//! A protocol v2 upload-pack `fetch` at `deepen 1` is answered from the
+//! repository's mirror, once GitHub has confirmed that the job's own
+//! `Authorization` reads the repository. Everything else, and anything the
+//! mirror cannot answer, is passed to GitHub unchanged.
+
+use std::{
+    collections::HashMap,
+    io::Read as _,
+    path::Path,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, Result};
+use http_body_util::{BodyExt as _, Full, Limited, combinators::UnsyncBoxBody};
+use hyper::{
+    HeaderMap, Method, Request, Response, StatusCode,
+    body::{Bytes, Frame, Incoming},
+    header::{self, HeaderName, HeaderValue},
+    http::request::Parts,
+};
+use secrecy::SecretString;
+use sha2::{Digest as _, Sha256};
+use tokio::{io::AsyncReadExt as _, io::AsyncWriteExt as _, sync::mpsc};
+
+use super::{
+    protocol,
+    store::{self, Mirror, Store, lock},
+};
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+/// A response body: a short text, GitHub's, or a mirror's pack.
+pub(super) type Body = UnsyncBoxBody<Bytes, BoxError>;
+
+/// How long GitHub's yes to a header and a repository is trusted.
+const AUTHORIZED_FOR: Duration = Duration::from_mins(5);
+/// The largest upload-pack request read to decide whether a mirror answers.
+const MAX_REQUEST: usize = 64 << 20;
+/// The most of a refusal's body relayed.
+const MAX_REFUSAL: usize = 64 << 10;
+/// The longest the authorization check may take.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+const UPLOAD_PACK_REQUEST: &str = "application/x-git-upload-pack-request";
+const UPLOAD_PACK_RESULT: &str = "application/x-git-upload-pack-result";
+/// Headers that belong to one connection, never passed on.
+const HOP_BY_HOP: [&str; 10] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "expect",
+];
+
+/// GitHub's answer to whether a header reads a repository.
+enum Authorization {
+    Allowed,
+    /// A 401, 403 or 404, relayed as GitHub gave it.
+    Refused(Response<Body>),
+    /// No clear answer: GitHub decides on the request itself.
+    Unknown,
+}
+
+pub(super) struct Proxy {
+    client: reqwest::Client,
+    upstream: String,
+    store: Arc<Store>,
+    /// When GitHub last said yes, by a digest of the header and the
+    /// repository, never the header itself.
+    authorized: Mutex<HashMap<[u8; 32], Instant>>,
+}
+
+impl Proxy {
+    pub(super) fn new(upstream: &str, ca_file: Option<&Path>, store: Arc<Store>) -> Result<Self> {
+        // The job's own requests: never follow a redirect for it, never
+        // decompress what it gets.
+        let mut client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(30));
+        if let Some(ca_file) = ca_file {
+            let pem = std::fs::read(ca_file)
+                .with_context(|| format!("cannot read {}", ca_file.display()))?;
+            client = client.tls_certs_only(reqwest::Certificate::from_pem_bundle(&pem)?);
+        }
+        Ok(Self {
+            client: client.build()?,
+            upstream: upstream.to_owned(),
+            store,
+            authorized: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Answers one request from a runner.
+    pub(super) async fn route(self: Arc<Self>, request: Request<Incoming>) -> Response<Body> {
+        let (parts, body) = request.into_parts();
+        let Some(mirror) = self.upload_pack(&parts) else {
+            return self.pass_through(parts, reqwest::Body::wrap(body)).await;
+        };
+        let Ok(body) = Limited::new(body, MAX_REQUEST).collect().await else {
+            return text(StatusCode::PAYLOAD_TOO_LARGE, "The request is too large.\n");
+        };
+        let body = body.to_bytes();
+        if let Some(response) = self.from_mirror(&parts, &mirror, &body).await {
+            return response;
+        }
+        self.pass_through(parts, reqwest::Body::from(body)).await
+    }
+
+    /// The repository of a protocol v2 upload-pack call, the only kind a
+    /// mirror may answer.
+    fn upload_pack(&self, parts: &Parts) -> Option<Mirror> {
+        let version_2 = parts
+            .headers
+            .get_all("git-protocol")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(':'))
+            .any(|field| field.trim() == "version=2");
+        let request = parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|kind| kind == UPLOAD_PACK_REQUEST);
+        if parts.method != Method::POST || !version_2 || !request {
+            return None;
+        }
+        self.repository(parts.uri.path(), "git-upload-pack")
+    }
+
+    /// The repository of `/<owner>/<repo>[.git]/<service>`.
+    fn repository(&self, path: &str, service: &str) -> Option<Mirror> {
+        let mut segments = path.strip_prefix('/')?.splitn(3, '/');
+        let (owner, repo) = (segments.next()?, segments.next()?);
+        (segments.next()? == service).then(|| Mirror::of(&self.store.root, owner, repo))?
+    }
+
+    /// The mirror's answer to an upload-pack call, or `None` for GitHub's.
+    async fn from_mirror(
+        self: &Arc<Self>,
+        parts: &Parts,
+        mirror: &Mirror,
+        body: &Bytes,
+    ) -> Option<Response<Body>> {
+        let request = decoded(&parts.headers, body)?;
+        let fetch = protocol::servable(&request)?;
+        let credential = parts.headers.get(header::AUTHORIZATION);
+        match self.authorize(parts, mirror, credential).await {
+            Authorization::Allowed => {}
+            Authorization::Refused(response) => {
+                tracing::debug!("Git cache: GitHub refused a job {}; relayed", mirror.name());
+                return Some(response);
+            }
+            Authorization::Unknown => return None,
+        }
+        let credential = match credential {
+            Some(value) => Some(SecretString::from(value.to_str().ok()?.to_owned())),
+            None => None,
+        };
+        let held = self
+            .store
+            .ready(mirror, &fetch.wants, credential.as_ref())
+            .await?;
+        let response = serve(&mirror.path, request, held).await?;
+        self.store.used(&mirror.path, &fetch.wants);
+        tracing::debug!(
+            "Git cache: served a fetch of {} from its mirror",
+            mirror.name()
+        );
+        Some(response)
+    }
+
+    /// Whether GitHub lets `credential` read `mirror`: the same
+    /// `info/refs` call git starts a fetch with, remembered for a while.
+    async fn authorize(
+        &self,
+        parts: &Parts,
+        mirror: &Mirror,
+        credential: Option<&HeaderValue>,
+    ) -> Authorization {
+        let key = key(credential, mirror);
+        if self.recently_authorized(&key) {
+            return Authorization::Allowed;
+        }
+        let url = format!(
+            "{}/{}/{}.git/info/refs?service=git-upload-pack",
+            self.upstream, mirror.owner, mirror.repo
+        );
+        let mut request = self.client.get(url).header("git-protocol", "version=2");
+        if let Some(agent) = parts.headers.get(header::USER_AGENT) {
+            request = request.header(header::USER_AGENT, agent.clone());
+        }
+        if let Some(credential) = credential {
+            let mut credential = credential.clone();
+            credential.set_sensitive(true);
+            request = request.header(header::AUTHORIZATION, credential);
+        }
+        let response = match tokio::time::timeout(CHECK_TIMEOUT, request.send()).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    "Git cache: cannot ask GitHub about {}: {}",
+                    mirror.name(),
+                    error.without_url()
+                );
+                return Authorization::Unknown;
+            }
+            Err(_) => return Authorization::Unknown,
+        };
+        let status = response.status();
+        if status.is_success() {
+            // A few hundred bytes; read so the connection is reused.
+            let _ = response.bytes().await;
+            self.remember(key);
+            return Authorization::Allowed;
+        }
+        if matches!(
+            status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ) {
+            return Authorization::Refused(relay_refusal(response).await);
+        }
+        Authorization::Unknown
+    }
+
+    fn recently_authorized(&self, key: &[u8; 32]) -> bool {
+        lock(&self.authorized)
+            .get(key)
+            .is_some_and(|at| at.elapsed() < AUTHORIZED_FOR)
+    }
+
+    fn remember(&self, key: [u8; 32]) {
+        let mut authorized = lock(&self.authorized);
+        if authorized.len() >= 4096 {
+            authorized.retain(|_, at| at.elapsed() < AUTHORIZED_FOR);
+        }
+        authorized.insert(key, Instant::now());
+    }
+
+    /// Sends the request to GitHub as it came and its answer back as it
+    /// came.
+    async fn pass_through(&self, parts: Parts, body: reqwest::Body) -> Response<Body> {
+        let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
+        let url = format!("{}{path}", self.upstream);
+        // GitHub's answer to git's own `info/refs` call is the authorization
+        // check for this header and repository.
+        let advertised = (parts.method == Method::GET
+            && parts.uri.query().is_some_and(|query| {
+                query
+                    .split('&')
+                    .any(|field| field == "service=git-upload-pack")
+            }))
+        .then(|| self.repository(parts.uri.path(), "info/refs"))
+        .flatten()
+        .map(|mirror| key(parts.headers.get(header::AUTHORIZATION), &mirror));
+        let mut headers = parts.headers;
+        strip(&mut headers);
+        headers.remove(header::HOST);
+        if let Some(credential) = headers.get_mut(header::AUTHORIZATION) {
+            credential.set_sensitive(true);
+        }
+        let request = self
+            .client
+            .request(parts.method.clone(), url)
+            .headers(headers)
+            .body(body);
+        match request.send().await {
+            Ok(response) => {
+                if let Some(key) = advertised.filter(|_| response.status().is_success()) {
+                    self.remember(key);
+                }
+                tracing::debug!(
+                    "Git cache: passed {} {} to GitHub: {}",
+                    parts.method,
+                    parts.uri.path(),
+                    response.status()
+                );
+                let mut response: Response<reqwest::Body> = response.into();
+                strip(response.headers_mut());
+                response.map(|body| body.map_err(BoxError::from).boxed_unsync())
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "Git cache: cannot reach GitHub for {} {}: {}",
+                    parts.method,
+                    parts.uri.path(),
+                    error.without_url()
+                );
+                text(
+                    StatusCode::BAD_GATEWAY,
+                    "The GridOps Git cache cannot reach GitHub.\n",
+                )
+            }
+        }
+    }
+}
+
+/// What identifies GitHub's yes: the header (or its absence, for a public
+/// repository) and the repository, digested so no header is kept.
+fn key(credential: Option<&HeaderValue>, mirror: &Mirror) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(credential.map_or(&[][..], HeaderValue::as_bytes));
+    digest.update([0]);
+    digest.update(mirror.name().as_bytes());
+    digest.finalize().into()
+}
+
+/// The request body as upload-pack reads it: as sent, or gunzipped (git
+/// compresses a request over 1 KiB). `None` for anything else.
+fn decoded(headers: &HeaderMap, body: &Bytes) -> Option<Vec<u8>> {
+    let Some(encoding) = headers.get(header::CONTENT_ENCODING) else {
+        return Some(body.to_vec());
+    };
+    let encoding = encoding.to_str().ok()?.trim();
+    if !encoding.eq_ignore_ascii_case("gzip") && !encoding.eq_ignore_ascii_case("x-gzip") {
+        return None;
+    }
+    let mut plain = Vec::new();
+    flate2::read::GzDecoder::new(&body[..])
+        .take(MAX_REQUEST as u64 + 1)
+        .read_to_end(&mut plain)
+        .ok()?;
+    (plain.len() <= MAX_REQUEST).then_some(plain)
+}
+
+/// The mirror's `upload-pack` answer to `request`, streamed, holding the
+/// mirror (`held`) until it is sent. `None` when upload-pack fails before
+/// it says anything, so GitHub can answer instead.
+async fn serve(
+    path: &Path,
+    request: Vec<u8>,
+    held: tokio::sync::OwnedRwLockReadGuard<()>,
+) -> Option<Response<Body>> {
+    let mut child = match store::upload_pack(path).spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            tracing::warn!("Git cache: cannot run `git upload-pack`: {error}");
+            return None;
+        }
+    };
+    let (mut stdin, mut stdout, mut stderr) = (
+        child.stdin.take()?,
+        child.stdout.take()?,
+        child.stderr.take()?,
+    );
+    tokio::spawn(async move {
+        // A pack the client no longer wants ends this early; that's fine.
+        let _ = stdin.write_all(&request).await;
+    });
+    let complaint = tokio::spawn(async move {
+        let mut complaint = Vec::new();
+        let _ = (&mut stderr).take(4096).read_to_end(&mut complaint).await;
+        // Keep draining, so a chatty upload-pack never blocks on it.
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        String::from_utf8_lossy(&complaint).trim().to_owned()
+    });
+    let mut chunk = vec![0; 64 << 10];
+    let first = match stdout.read(&mut chunk).await {
+        Ok(0) | Err(_) => {
+            let status = child.wait().await;
+            tracing::debug!(
+                "Git cache: upload-pack in {} gave nothing ({status:?}): {}",
+                path.display(),
+                complaint.await.unwrap_or_default()
+            );
+            return None;
+        }
+        Ok(read) => Bytes::copy_from_slice(&chunk[..read]),
+    };
+    let (sender, receiver) = mpsc::channel::<std::io::Result<Bytes>>(16);
+    let path = path.to_path_buf();
+    tokio::spawn(async move {
+        let _held = held;
+        let mut next = Some(Ok(first));
+        while let Some(item) = next.take() {
+            let failed = item.is_err();
+            if sender.send(item).await.is_err() || failed {
+                // The runner went away: stop making its pack.
+                let _ = child.start_kill();
+                break;
+            }
+            next = match stdout.read(&mut chunk).await {
+                Ok(0) => None,
+                Ok(read) => Some(Ok(Bytes::copy_from_slice(&chunk[..read]))),
+                Err(error) => Some(Err(error)),
+            };
+        }
+        match child.wait().await {
+            Ok(status) if status.success() => {}
+            status => tracing::debug!(
+                "Git cache: upload-pack in {} ended {status:?}: {}",
+                path.display(),
+                complaint.await.unwrap_or_default()
+            ),
+        }
+    });
+    let mut response = Response::new(Channel(receiver).boxed_unsync());
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(UPLOAD_PACK_RESULT),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, max-age=0, must-revalidate"),
+    );
+    Some(response)
+}
+
+/// GitHub's refusal, as it gave it: its status, what says how to
+/// authenticate, and (some of) its body.
+async fn relay_refusal(response: reqwest::Response) -> Response<Body> {
+    let status = response.status();
+    let kept: Vec<(HeaderName, HeaderValue)> = [header::WWW_AUTHENTICATE, header::CONTENT_TYPE]
+        .into_iter()
+        .flat_map(|name| {
+            response
+                .headers()
+                .get_all(&name)
+                .iter()
+                .map(|value| (name.clone(), value.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let body = response.bytes().await.unwrap_or_default();
+    let body = body.slice(..body.len().min(MAX_REFUSAL));
+    let mut relayed = Response::new(full(body));
+    *relayed.status_mut() = status;
+    for (name, value) in kept {
+        relayed.headers_mut().append(name, value);
+    }
+    relayed
+}
+
+/// Removes the headers that belong to one connection, and those the
+/// `Connection` header names.
+fn strip(headers: &mut HeaderMap) {
+    let named: Vec<String> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+    for name in HOP_BY_HOP
+        .iter()
+        .copied()
+        .chain(named.iter().map(String::as_str))
+    {
+        headers.remove(name);
+    }
+}
+
+fn full(bytes: Bytes) -> Body {
+    Full::new(bytes)
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
+fn text(status: StatusCode, message: &'static str) -> Response<Body> {
+    let mut response = Response::new(full(Bytes::from_static(message.as_bytes())));
+    *response.status_mut() = status;
+    response
+}
+
+/// A body fed by a channel, so a pack is sent as upload-pack makes it.
+struct Channel(mpsc::Receiver<std::io::Result<Bytes>>);
+
+impl hyper::body::Body for Channel {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        self.0
+            .poll_recv(context)
+            .map(|item| item.map(|chunk| chunk.map(Frame::data).map_err(BoxError::from)))
+    }
+}

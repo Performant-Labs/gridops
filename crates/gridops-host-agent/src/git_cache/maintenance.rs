@@ -1,0 +1,215 @@
+//! The mirrors' hourly upkeep.
+//!
+//! Each mirror drops the want refs not served for a week and, when that or a
+//! refresh changed it, runs `git gc --prune=now` under its exclusive lock.
+//! Then, while the mirrors together are over the size limit, the least
+//! recently used is removed whole; it fills again on demand. There is no
+//! periodic fetch: the agent holds no credential to fetch with.
+
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use super::store::{Store, USED_MARKER, WANT_REFS, git};
+
+const EVERY: Duration = Duration::from_hours(1);
+/// A want ref not served for this long is dropped.
+const UNSERVED_FOR: Duration = Duration::from_hours(7 * 24);
+const GC_TIMEOUT: Duration = Duration::from_mins(30);
+const GIT_TIMEOUT: Duration = Duration::from_mins(2);
+
+pub(super) async fn run(store: Arc<Store>, max_bytes: u64) {
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + EVERY, EVERY);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let mirrors = mirrors(&store.root);
+        for mirror in &mirrors {
+            if let Err(error) = tidy(&store, mirror).await {
+                tracing::warn!("Git cache: tidying {} failed: {error:#}", mirror.display());
+            }
+        }
+        evict(&store, mirrors, max_bytes).await;
+    }
+}
+
+/// Every mirror under `root`: `mirrors/github.com/<owner>/<repo>.git`.
+fn mirrors(root: &Path) -> Vec<PathBuf> {
+    let directories = |path: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(path)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                    .map(|entry| entry.path())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    directories(&root.join("mirrors").join("github.com"))
+        .iter()
+        .flat_map(|owner| directories(owner))
+        .filter(|repo| {
+            repo.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| {
+                    Path::new(name)
+                        .extension()
+                        .is_some_and(|extension| extension == "git")
+                        && !name.starts_with(".creating-")
+                })
+        })
+        .collect()
+}
+
+/// Drops the mirror's stale want refs, then collects its garbage if anything
+/// changed, while nothing else uses it.
+async fn tidy(store: &Store, mirror: &Path) -> anyhow::Result<()> {
+    let locks = store.locks(mirror);
+    let _exclusive = locks.access.write().await;
+    let git_dir = ["--git-dir".as_ref(), mirror.as_os_str()];
+    let refs = git(
+        &[
+            git_dir[0],
+            git_dir[1],
+            "for-each-ref".as_ref(),
+            "--format=%(refname)".as_ref(),
+            WANT_REFS.as_ref(),
+        ],
+        &[],
+        None,
+        GIT_TIMEOUT,
+    )
+    .await?;
+    let stale: Vec<String> = refs
+        .lines()
+        .filter_map(|name| name.strip_prefix(WANT_REFS))
+        .filter(|sha| store.last_served(mirror, sha).elapsed() >= UNSERVED_FOR)
+        .map(str::to_owned)
+        .collect();
+    if !stale.is_empty() {
+        let deletions = stale.iter().fold(String::new(), |mut lines, sha| {
+            lines.push_str("delete ");
+            lines.push_str(WANT_REFS);
+            lines.push_str(sha);
+            lines.push('\n');
+            lines
+        });
+        git(
+            &[
+                git_dir[0],
+                git_dir[1],
+                "update-ref".as_ref(),
+                "--stdin".as_ref(),
+            ],
+            &[],
+            Some(deletions.into_bytes()),
+            GIT_TIMEOUT,
+        )
+        .await?;
+        store.forget(mirror, Some(&stale));
+    }
+    if store.take_refreshed(mirror) || !stale.is_empty() {
+        git(
+            &[
+                git_dir[0],
+                git_dir[1],
+                "gc".as_ref(),
+                "--quiet".as_ref(),
+                "--prune=now".as_ref(),
+            ],
+            &[],
+            None,
+            GC_TIMEOUT,
+        )
+        .await?;
+        tracing::info!(
+            "Git cache: collected the garbage of {} ({} unserved commit(s) dropped)",
+            mirror.display(),
+            stale.len()
+        );
+    }
+    Ok(())
+}
+
+/// While the mirrors are over `max_bytes`, removes the least recently used.
+async fn evict(store: &Store, mirrors: Vec<PathBuf>, max_bytes: u64) {
+    let Ok(mut measured) = tokio::task::spawn_blocking(move || {
+        mirrors
+            .into_iter()
+            .map(|mirror| {
+                let size = size(&mirror);
+                let used = last_used(&mirror);
+                (mirror, size, used)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    else {
+        return;
+    };
+    let mut total: u64 = measured.iter().map(|(_, size, _)| size).sum();
+    if total <= max_bytes {
+        return;
+    }
+    measured.sort_by_key(|(_, _, used)| *used);
+    for (mirror, size, _) in measured {
+        if total <= max_bytes {
+            break;
+        }
+        let locks = store.locks(&mirror);
+        let _exclusive = locks.access.write().await;
+        let removing = mirror.clone();
+        match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(removing)).await {
+            Ok(Ok(())) => {
+                store.forget(&mirror, None);
+                total = total.saturating_sub(size);
+                tracing::info!(
+                    "Git cache: removed {} ({} MiB, least recently used) to stay under {} MiB",
+                    mirror.display(),
+                    size >> 20,
+                    max_bytes >> 20
+                );
+            }
+            Ok(Err(error)) => {
+                tracing::warn!("Git cache: cannot remove {}: {error}", mirror.display());
+            }
+            Err(error) => {
+                tracing::warn!("Git cache: removing {} failed: {error}", mirror.display());
+            }
+        }
+    }
+}
+
+/// When the mirror last served or was refreshed.
+fn last_used(mirror: &Path) -> SystemTime {
+    std::fs::metadata(mirror.join(USED_MARKER))
+        .or_else(|_| std::fs::metadata(mirror))
+        .and_then(|metadata| metadata.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+/// The bytes of every file under `path`.
+fn size(path: &Path) -> u64 {
+    let mut total = 0;
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else {
+                total += metadata.len();
+            }
+        }
+    }
+    total
+}
