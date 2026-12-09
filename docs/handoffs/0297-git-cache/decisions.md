@@ -66,3 +66,8 @@
 - **Assumed:** the one `gridops-api` failure in the first full workspace run is load-related flakiness: that crate is untouched by the diff, the test passed 3 of 3 alone, and a second full run had no failure.
 - **Hedged:** gzip path, TTL, maintenance/eviction and `main.rs` wiring remain untested (listed in the RED handoff).
 - **Evidence:** `handoff-T-green.md`; evidence.md excerpts verified against source.
+
+## A (Phase 7, anti-duplication gate)
+- **Decided:** PASS. F extended `DockerRuntime` (`with_git_cache` builder, one addition in the GitHub branch of `start`) and put the new inbound proxy, CA, mirror store and maintenance in the module the brief names; the crate had nothing analogous to extend.
+- **Decided:** `git()` beside `docker()`, a local `lock()` and `size()` are warn only: each is module-private and differs in purpose from its neighbour.
+- **Evidence:** `handoff-A-dup.md`; diff `decc23d..28301e9` read for docker.rs, lib.rs, main.rs, Cargo files and `git_cache/store.rs`, `maintenance.rs`.
