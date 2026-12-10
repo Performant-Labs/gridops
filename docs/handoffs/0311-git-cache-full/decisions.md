@@ -15,3 +15,9 @@
 - **Assumed:** A mirror with no `shallow` file and at least one ref holds the whole history of every commit in it (git's invariant for a non-shallow repository). `git fetch --unshallow` against a non-shallow upstream unshallows every boundary the mirror sends, whatever the refspecs (seen in AC3/AC5 GREEN). The checkout fetch lines are T's sweep, not re-swept here.
 - **Hedged:** `filter`, `deepen-since` and `deepen-relative` are served on the strength of a raw `upload-pack` probe, not an e2e test. A boundary GitHub has lost, and a first depth-1 fetch of a root commit, are edge cases recorded under Known issues in handoff-F.md. Shape "PR ref" is not logged (a want by ID can't be told apart).
 - **Evidence:** `cargo test -p gridops-host-agent --test git_cache` → 15 passed. Probe of the AC4 test's git calls: depth 1 with tags → `fetch --depth=1 … +<head> +<v1 tag>`, depth 3 → `fetch --unshallow …`. Raw upload-pack probe: `filter blob:none` → 8 objects (no blobs); `sideband-all` without `allowSidebandAll` → `fatal: unexpected line`, with it → pack. evidence.md has the unchanged source relied on.
+
+## T (Phase 7, GREEN) — 2026-12-10
+- **Decided:** PASS. `git_cache` 15/15, workspace tests, fmt and clippy all green; no test needed repair. F's two reported timing failures (api, core) did not reproduce in a full workspace run: load flakes in untouched code.
+- **Assumed:** The same-result and fetch-call-count assertions are sufficient proof of "served from the mirror" (no log scraping).
+- **Hedged:** `filter`/`deepen-since`/`deepen-relative` and the two edge-case known issues have no e2e test; left advisory for S. The "PR ref" log shape is unnamed (F's recorded deviation).
+- **Evidence:** Mutation (`--unshallow` replaced by `--depth=1` in `store.rs:305`) made 2 tests fail (13 passed, 2 failed); reverted, `git status` clean. Workspace `cargo test --locked --no-fail-fast`: no failures.
