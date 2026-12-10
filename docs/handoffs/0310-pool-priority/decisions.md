@@ -1,0 +1,35 @@
+## Phase 3 Architecture (A, up-front plan review) - 2026-12-10T15:31:38+00:00
+- **Decided:** PASS, with 0 block and 8 warn findings (docs/handoffs/0310-pool-priority/handoff-A.md). T and F treat the warns as rulings on the brief.
+  - The plan extends existing objects: two `runner_pools` columns; create, PUT, GET and audit as for `run_untagged`; a first sort key in the queries that already choose pools; a rule inside `maybe_scale_down`. It adds no parallel path.
+  - (1) The tier is one `#[macro_export]` SQL macro in `gridops-core/src/autoscaling.rs` that takes the pool alias (precedent: `fleet_machine_now!`). It goes first in the `ORDER BY` of `webhooks.rs:881`, `autoscaling.rs:729` and `:801`, and the reconciler's `load_pools` (`<tier>,p.created_at,p.id`). There is no Rust re-sort.
+  - (2) The webhook changes its `ORDER BY` only and keeps "first compatible candidate, then return". It gets no fall-through at max, because that would be a second ownership rule (desired == max instead of room). AC2's overflow clauses at the webhook are necessary conditions; the positive overflow is tested via AC3 and AC4.
+  - (3) Scale-down, taken under the brief's invitation:
+    - There is no reversed pass: per-pool decisions are independent.
+    - For a last-marked pool only, the desired count drops to `scale_up_target(min_count, busy, owned_queued, factor, max_count)` after its idle timeout, ignoring the busy and queued guards.
+    - There is no overlap check: tiered ownership already gives such a pool only its real overflow.
+    - Unmarked and first-marked pools are unchanged.
+    - Trade-off: a last-marked pool also sheds idle surplus when no first-marked pool overlaps it, or when every first-marked pool is full and nothing is queued.
+  - (4) Keep `idle_period_elapsed`. Its pool-wide clock is reset by the pool's own job churn, so the drain comes at the first quiet period of the idle delay. Document this.
+  - (5) Create uses `#[serde(default)] bool`. PUT uses `Option<bool>`, where a field left out keeps the stored value. The check that both are not on runs on the merged values in `update_runner_pool`, with one message helper in `models.rs`. The flags stay out of `runtime_changed`. Audit metadata, `PoolAccess` and the GET detail carry both.
+  - (6) UI: two `Switch`es in the Autoscaling section of both forms, and one shared zod refinement in `schemas.ts`. T queries role `switch`.
+  - (7) Fleet admission's `turn` is not pool choice; leave it. The other grep hits are display or lookup sorts.
+  - (8) Docs: a section next to "Exclusive pools" in `docs/fleet-api.md`, with no new file.
+- **Assumed:**
+  - The brief text in `refs/aftersight/interrupted/310-A_ARCH-1` is this run's brief. Its spec part is word for word issue #310 (checked with `diff`).
+  - "Two checkboxes" in the issue describes on/off controls, not a native checkbox element.
+  - With no `survey.md`, the brief's "Known sites" and "Notes for the implementor" are the Reuse map.
+- **Hedged:**
+  - Finding 3 departs from the Design's "Unchanged pools" bullet for last-marked pools with no overlapping first-marked pool. The brief delegates the mechanism to A, and no AC changes. If the operator wants the narrower rule, the brief needs a pool-to-pool overlap definition.
+  - Finding 2's reading of AC2 could be read the other way by S. The consistent alternative is to raise the job's owner from `queued_job_ownership`, not a fall-through.
+  - Finding 4's limit under continuous load comes from reading the code, not from a run.
+- **Evidence:**
+  - Read: `autoscaling.rs` (ownership, candidates, assignment, `scale_up_target`, the SQL macros); `webhooks.rs` `scale_for_queued_job` and its test.
+  - Read in the reconciler `main.rs`: `pool_query!`, `load_pools`, the pass loop, `reconcile_pool`, `maybe_scale_up`, `maybe_scale_down`, `idle_period_elapsed` and the test `pool()` helper.
+  - Read: `models.rs` (`CreateRunnerPool`, `UpdateRunnerPool`, validation); `resources.rs` (`update_runner_pool`, `PoolAccess`, the detail JSON, `create_runner_pool` audit); `db.rs` (runner busy updates, the table-count test).
+  - Read: `fleet_health/machines.rs` (exported SQL macros), `fleet/admission.rs`, `fleet/placement.rs`, `fleet/health_live.rs:511`, `webhooks/gitlab.rs:224`.
+  - Read in the UI: `schemas.ts`, `runner-pools.new.tsx`, `runner-pools.$poolId.settings.tsx`, `settings-ui.tsx` `Switch`, `platform-connections/gitlab.tsx` (`runUntagged`).
+  - Read: `docs/fleet-api.md`; migrations 0001, 0016, 0020, 0046, 0047.
+  - Ran the grep for `ORDER BY … created_at` and `sort_by` sites.
+  - Probed a cross-column CHECK added with ADD COLUMN in in-memory SQLite 3.46.1 (python3 `sqlite3`): the column was added and an UPDATE turning both on was refused.
+  - `git show 8e92836` (the set-aside brief), and `gh issue view 310` compared with `diff`.
+  - The brief file is missing from the worktree: the run-state helper's interrupted-attempt reset removed it. It is flagged in handoff-A "Notes for O".
