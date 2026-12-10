@@ -338,7 +338,9 @@ fn host_runtime_with(docker: DockerRuntime) -> Result<HostRuntime> {
 /// The Git cache when `GRIDOPS_AGENT_GIT_CACHE_LISTEN` is set (#297). It runs
 /// only in `run`'s own process, beside the runtime it serves: with a separate
 /// helper (`GRIDOPS_AGENT_HELPER_SOCKET`) the runtime can't see it. A cache
-/// that can't start is logged and the agent runs without it.
+/// that can't start (a malformed or unspecified address, its root or CA) is
+/// logged and the agent runs without it; one that can't bind yet keeps
+/// trying in the background.
 async fn start_git_cache() -> Option<git_cache::Handle> {
     let listen = env::var("GRIDOPS_AGENT_GIT_CACHE_LISTEN").ok()?;
     let Ok(listen) = listen.trim().parse::<std::net::SocketAddr>() else {

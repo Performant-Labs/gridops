@@ -1,7 +1,14 @@
 //! Drives the Docker runtime against a stand-in `docker` CLI, to pin down
 //! what it reports about a runner when Docker itself can't answer.
 
-use std::{fs, os::unix::fs::PermissionsExt as _, path::Path, process::Command};
+use std::{
+    fs, io,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context as _, Result, ensure};
 use gridops_core::fleet::{
@@ -353,6 +360,36 @@ fn github_start() -> Result<HelperRequest> {
     })
 }
 
+/// In the rerun, the stand-in's directory (named by `variable`). Otherwise
+/// reruns this binary's test `test` with [`CREATES_RECORDING_STAND_IN`]
+/// first on PATH and answers `None`.
+fn with_creates_recording_stand_in(test: &str, variable: &str) -> Result<Option<PathBuf>> {
+    if let Some(directory) = std::env::var_os(variable) {
+        return Ok(Some(PathBuf::from(directory)));
+    }
+    let directory = std::env::temp_dir().join(format!("gridops-docker-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&directory)?;
+    let script = directory.join("docker");
+    fs::write(&script, CREATES_RECORDING_STAND_IN)?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    let output = Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture"])
+        .env(
+            "PATH",
+            format!("{}:{}", directory.display(), std::env::var("PATH")?),
+        )
+        .env(variable, &directory)
+        .output()?;
+    fs::remove_dir_all(&directory)?;
+    ensure!(
+        output.status.success(),
+        "the run with the stand-in Docker failed\n--- stdout\n{}\n--- stderr\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Ok(None)
+}
+
 /// The arguments of the stand-in's `n`-th `docker create`.
 fn created(directory: &Path, n: usize) -> Result<Vec<String>> {
     Ok(fs::read(directory.join(format!("create-{n}")))?
@@ -375,31 +412,11 @@ async fn a_github_runner_gets_the_git_cache_through_its_environment_and_only_the
 -> Result<()> {
     const TEST: &str =
         "a_github_runner_gets_the_git_cache_through_its_environment_and_only_the_ca_certificate";
-    let Some(directory) = std::env::var_os("STAND_IN_DOCKER_GIT_CACHE") else {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-docker-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&directory)?;
-        let script = directory.join("docker");
-        fs::write(&script, CREATES_RECORDING_STAND_IN)?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
-        let output = Command::new(std::env::current_exe()?)
-            .args(["--exact", TEST, "--nocapture"])
-            .env(
-                "PATH",
-                format!("{}:{}", directory.display(), std::env::var("PATH")?),
-            )
-            .env("STAND_IN_DOCKER_GIT_CACHE", &directory)
-            .output()?;
-        fs::remove_dir_all(&directory)?;
-        ensure!(
-            output.status.success(),
-            "the run with the stand-in Docker failed\n--- stdout\n{}\n--- stderr\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
+    let Some(directory) = with_creates_recording_stand_in(TEST, "STAND_IN_DOCKER_GIT_CACHE")?
+    else {
         return Ok(());
     };
-    let directory = Path::new(&directory);
+    let directory = directory.as_path();
     let state = directory.join("state");
     fs::create_dir(&state)?;
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
@@ -546,6 +563,168 @@ async fn a_github_runner_gets_the_git_cache_through_its_environment_and_only_the
     ensure!(
         !cached.iter().any(|arg| arg.contains("mirrors")),
         "the runner got a mirror: {cached:?}"
+    );
+    Ok(())
+}
+
+/// Captures every log line of the process.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// #303 AC1: the agent starts while another listener holds the cache's
+/// address (`docker0` not up yet after a reboot, say). The cache still
+/// starts, and keeps trying on its backoff (here 10 ms doubling to 40 ms,
+/// injected, not seconds). Until it listens, `is_up()` is false and a runner
+/// gets no git settings: git does not fall back from a proxy it cannot
+/// reach. Once the holder lets go, the cache listens there, `is_up()` turns
+/// true and the next runner gets the `GIT_CONFIG_*` that send its git there.
+/// The agent log shows it: a warning naming the address for each of the
+/// first five failed attempts and at most one a minute after them, then an
+/// info line that it listens.
+#[tokio::test]
+async fn a_cache_that_cannot_listen_at_start_keeps_trying_and_runners_get_it_once_it_listens()
+-> Result<()> {
+    const TEST: &str =
+        "a_cache_that_cannot_listen_at_start_keeps_trying_and_runners_get_it_once_it_listens";
+    const STEP: Duration = Duration::from_secs(10);
+    let Some(directory) = with_creates_recording_stand_in(TEST, "STAND_IN_DOCKER_GIT_CACHE_RETRY")?
+    else {
+        return Ok(());
+    };
+    let directory = directory.as_path();
+    let captured = Captured::default();
+    let writer = captured.clone();
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .try_init()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+    let holder = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = holder.local_addr()?;
+    let state = directory.join("state");
+    fs::create_dir(&state)?;
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+    let config = git_cache::Config::new(state.join("git-cache"), address)
+        .with_backoff(Duration::from_millis(10), Duration::from_millis(40));
+    let cache = tokio::time::timeout(STEP, git_cache::start(config))
+        .await
+        .context("start waited for the address instead of retrying in the background")?
+        .context("the cache gave up on an address another listener holds")?;
+    ensure!(
+        cache.listen_addr() == address,
+        "the cache is to listen on {address}, not {}",
+        cache.listen_addr()
+    );
+    ensure!(
+        !cache.is_up(),
+        "the cache says it is up while another listener holds {address}"
+    );
+    let runner = || async {
+        let response = DockerRuntime::new(None, None)
+            .with_git_cache(cache.clone())
+            .call(github_start()?)
+            .await;
+        ensure!(
+            matches!(response, HelperResponse::Succeeded { .. }),
+            "{response:?}"
+        );
+        Ok(())
+    };
+    runner().await?;
+    // Dozens of attempts at 40 ms: well past the first five.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    ensure!(
+        !cache.is_up(),
+        "the cache says it is up while another listener still holds {address}"
+    );
+
+    drop(holder);
+    let freed = Instant::now();
+    while !cache.is_up() {
+        ensure!(
+            freed.elapsed() < STEP,
+            "the cache did not listen on {address} within {STEP:?} of it being freed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    runner().await?;
+
+    let meanwhile = created(directory, 0)?;
+    ensure!(
+        !meanwhile.iter().any(|arg| arg.starts_with("GIT_CONFIG_")),
+        "a runner created while the cache could not listen got its git settings: {meanwhile:?}"
+    );
+    let after = created(directory, 1)?;
+    ensure!(
+        after.iter().any(|arg| arg == "GIT_CONFIG_COUNT=2")
+            && after.iter().any(|arg| {
+                arg.starts_with("GIT_CONFIG_VALUE_") && arg.ends_with(&format!("=http://{address}"))
+            }),
+        "a runner created after the cache began listening on {address} did not get the git settings for it: {after:?}"
+    );
+    // What listens there now is the cache: it refuses any tunnel but GitHub's.
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .context(format!(
+            "the cache says it is up, but nothing accepts on {address}"
+        ))?;
+    tokio::io::AsyncWriteExt::write_all(
+        &mut stream,
+        b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+    )
+    .await?;
+    let mut answer = vec![0_u8; 64];
+    let read = tokio::time::timeout(
+        STEP,
+        tokio::io::AsyncReadExt::read(&mut stream, &mut answer),
+    )
+    .await??;
+    ensure!(
+        answer[..read].starts_with(b"HTTP/1.1 403"),
+        "{address} does not answer as the cache: {:?}",
+        String::from_utf8_lossy(&answer[..read])
+    );
+
+    let log = String::from_utf8_lossy(&captured.0.lock().unwrap_or_else(PoisonError::into_inner))
+        .into_owned();
+    let lines: Vec<&str> = log.lines().collect();
+    let failed = format!("cannot listen on {address}");
+    let failures: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|line| line.contains(&failed))
+        .collect();
+    ensure!(
+        (5..=6).contains(&failures.len())
+            && failures
+                .iter()
+                .all(|line| line.contains("WARN") && line.contains("retrying")),
+        "expected a warning that it is retrying for each of the first five failed attempts, then at most one a minute; got {}:\n{log}",
+        failures.len()
+    );
+    let last_failure = lines.iter().rposition(|line| line.contains(&failed));
+    let listening = format!("listening on {address}");
+    ensure!(
+        lines.iter().enumerate().any(|(at, line)| {
+            Some(at) > last_failure && line.contains("INFO") && line.contains(&listening)
+        }),
+        "no info line that the cache listens on {address} after its failed attempts:\n{log}"
     );
     Ok(())
 }
