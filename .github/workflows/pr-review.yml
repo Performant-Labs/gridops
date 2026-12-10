@@ -70,3 +70,32 @@ jobs:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       # No CLAUDE_CODE_OAUTH_TOKEN on purpose: with it the workflow runs the Claude Code CLI and
       # ignores the GLM model in .agents/pr-review.yml. Add it back to return to the Claude reviewer.
+
+  # Mergify's merge queue tests a queued pull request that is behind master on a draft pull request
+  # that Mergify opens from a `mergify/merge-queue/` branch (#314 was tested on #319). The job above
+  # skips it (its sender is a bot), so `pr-agent/review`, a status branch protection requires, never
+  # appeared on the draft and the queue waited for it forever. The draft only combines master with
+  # pull requests that each passed their own review before they could be queued, so it is not
+  # reviewed again: this job reports `pr-agent/review` as success on the draft's head instead.
+  # Only a pull request opened by Mergify's app qualifies: a person can't open one as
+  # `mergify[bot]`, so naming a branch `mergify/merge-queue/...` does not skip a review.
+  merge-queue-draft:
+    if: |
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.user.login == 'mergify[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'mergify/merge-queue/')
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Report pr-agent/review for Mergify's merge-queue draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh api --method POST "repos/$REPOSITORY/statuses/$HEAD_SHA" \
+            -f state=success \
+            -f context=pr-agent/review \
+            -f description="Merge-queue draft: each pull request in it was reviewed before it was queued"
