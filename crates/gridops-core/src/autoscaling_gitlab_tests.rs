@@ -486,6 +486,55 @@ async fn a_saturated_gitlab_pool_hands_pending_jobs_to_the_next_compatible_gitla
 }
 
 #[tokio::test]
+async fn choose_first_gitlab_pools_own_pending_jobs_first_and_choose_last_pools_only_the_overflow()
+-> anyhow::Result<()> {
+    // #310: three GitLab pools serving the same tag on conn-a, created in the
+    // reverse of the order they should be chosen in. 'first' and 'plain' have
+    // room for two jobs each; 'last' has room for the rest.
+    let jobs = |range: std::ops::Range<i64>| {
+        range
+            .map(|job_id| gitlab_job("conn-a", job_id, "pending", &["docker"], job_id))
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    let (directory, database) = gitlab_fixture(&format!(
+        "{}{}{}{}{}",
+        gitlab_pool("last", 1, 10, &["docker"], &["conn-a"]),
+        gitlab_pool("plain", 2, 2, &["docker"], &["conn-a"]),
+        gitlab_pool("first", 3, 2, &["docker"], &["conn-a"]),
+        "UPDATE runner_pools SET choose_last=1 WHERE id='last';
+         UPDATE runner_pools SET choose_first=1 WHERE id='first';",
+        jobs(501..504),
+    ))
+    .await?;
+
+    // Three jobs fit in 'first' and 'plain' together, so the order shows: the
+    // younger 'first' fills before the older 'plain', and 'last' gets none.
+    assert_eq!(demand(&database, "first").await?, 2);
+    assert_eq!(demand(&database, "plain").await?, 1);
+    assert_eq!(demand(&database, "last").await?, 0);
+
+    // Two more jobs overflow both: 'last' takes only the rest.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(jobs(504..506)))
+        .execute(&database)
+        .await?;
+    assert_eq!(demand(&database, "first").await?, 2);
+    assert_eq!(demand(&database, "plain").await?, 2);
+    assert_eq!(demand(&database, "last").await?, 1);
+
+    // 'first' at its max (two busy runners): its jobs overflow to 'plain',
+    // then to 'last'.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(busy_gitlab_runners("first", 2)))
+        .execute(&database)
+        .await?;
+    assert_eq!(demand(&database, "first").await?, 0);
+    assert_eq!(demand(&database, "plain").await?, 2);
+    assert_eq!(demand(&database, "last").await?, 3);
+
+    finish(directory, database).await
+}
+
+#[tokio::test]
 async fn one_gitlab_job_recorded_under_a_project_and_its_group_connection_is_one_job()
 -> anyhow::Result<()> {
     // D18: `conn-a` (project 11) and `conn-a-group` (its group, on the same

@@ -19,7 +19,7 @@ import { HostCapacityWarning } from "~/features/runner-pools/host-capacity-warni
 import { hostResourceWarning } from "~/features/runner-pools/resource-risk";
 import { poolImages, startingImage } from "~/features/runner-pools/pool-images";
 import { PlatformOptionsSection } from "~/features/runner-pools/platform-options-section";
-import type { UpdateRunnerPoolInput } from "~/features/runner-pools/schemas";
+import { poolChoicePayload, type UpdateRunnerPoolInput } from "~/features/runner-pools/schemas";
 import { TartBaseVmRow } from "~/features/runner-pools/tart-base-vm-row";
 import { type RunnerPoolDetail, updateRunnerPoolAction } from "~/features/runner-pools/runner-pools.functions";
 import {
@@ -108,6 +108,7 @@ function RunnerPoolEditor({ pool }: { pool: RunnerPoolDetail }) {
           minCount: Number(form.get("minCount")),
           maxCount: Number(form.get("maxCount")),
           autoscalingEnabled: form.get("autoscalingEnabled") === "on",
+          ...poolChoicePayload(form, pool),
           queueScaleFactor: Number(form.get("queueScaleFactor")),
           idleTimeoutMinutes: Number(form.get("idleTimeoutMinutes")),
           cpuLimit: Number(form.get("cpuLimit")),
@@ -263,6 +264,12 @@ function RunnerPoolEditor({ pool }: { pool: RunnerPoolDetail }) {
           </SettingsRow>
           <SettingsRow description="Once every runner is idle and nothing is queued for this long, the target returns to the minimum." htmlFor="idle-timeout" label="Idle scale-down delay">
             <UnitField unit="minutes"><Input className="pr-16" defaultValue={pool.idleTimeoutMinutes} id="idle-timeout" max="1440" min="1" name="idleTimeoutMinutes" required type="number" /></UnitField>
+          </SettingsRow>
+          <SettingsRow description="Among the pools that can run a job, this one takes it before the others." inline label="Choose first">
+            <Switch aria-label="Choose first" defaultChecked={pool.chooseFirst ?? false} name="chooseFirst" />
+          </SettingsRow>
+          <SettingsRow description="Takes only the jobs no other compatible pool has room for. After its idle delay it drops idle runners beyond its own queue, even while one is busy." inline label="Choose last">
+            <Switch aria-label="Choose last" defaultChecked={pool.chooseLast ?? false} name="chooseLast" />
           </SettingsRow>
         </SettingsSection>
 
