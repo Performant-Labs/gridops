@@ -101,3 +101,9 @@
 - **Assumed:** The 7 `unused_async_trait_impl` clippy errors are pre-existing toolchain-lint debt (none of the seven files is in the diff; T-red saw two on clean code), so they are not a reason to send F back.
 - **Hedged:** AC6's literal clippy command still fails on those errors; I flagged it for O/S/the operator instead of blocking.
 - **Evidence:** `cargo test -p gridops-host-agent` and `cargo test --workspace` all ok; `cargo clippy --workspace --all-targets --keep-going -- -D warnings -A clippy::unused_async_trait_impl` clean; a scratch mutation (any name accepted, marker ignored) failed 2 of 10 tests.
+
+## Phase 8 Architecture Reviewer (A, anti-duplication) - 2026-12-10
+- **Decided:** PASS. F folded the verified-tree code into one shared `verified_tree.rs` and `tree.rs`, and `playwright_cache.rs` has only Playwright-specific logic (docs/handoffs/0304-playwright-cache/handoff-A-dup.md).
+- **Assumed:** Reusing `runner_cache::BYTES_PER_GB` meets the brief's "no second BYTES_PER_GB".
+- **Hedged:** The constant lives in `runner_cache` rather than a neutral module. I recorded it as a warn, not a block.
+- **Evidence:** A grep for the moved function names in `src/` shows each defined once; the `docker.rs`/`main.rs` diffs show the shared helpers `owned_environments`, `remove_runner_folder` and `max_gb`.
