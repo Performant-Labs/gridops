@@ -1,9 +1,16 @@
 //! The requests inside a runner's tunnel to `github.com`.
 //!
-//! A protocol v2 upload-pack `fetch` at `deepen 1` is answered from the
-//! repository's mirror, once GitHub has confirmed that the job's own
-//! `Authorization` reads the repository. Everything else, and anything the
-//! mirror cannot answer, is passed to GitHub unchanged.
+//! A protocol v2 upload-pack `fetch` of a shape the cache knows
+//! ([`protocol`]) is answered from the repository's mirror, once GitHub has
+//! confirmed that the job's own `Authorization` reads the repository.
+//! Everything else, and anything the mirror cannot answer, is passed to
+//! GitHub unchanged.
+//!
+//! Each fetch the mirror answers is logged once, at info, with its shape and
+//! the bytes sent; each fetch passed through is logged once, at info, with
+//! why. An upload-pack that fails on a mirror after it started sending is a
+//! warning naming the repository. Ref listings and other traffic are logged
+//! at debug.
 
 use std::{
     collections::HashMap,
@@ -60,6 +67,29 @@ const HOP_BY_HOP: [&str; 10] = [
     "expect",
 ];
 
+/// Why a mirror did not answer an upload-pack call.
+enum Declined {
+    /// Not a fetch (a ref listing, say): GitHub's, nothing to count.
+    NotAFetch,
+    /// A fetch the mirror did not answer, and why.
+    Fetch(String),
+}
+
+impl From<protocol::Unservable> for Declined {
+    fn from(unservable: protocol::Unservable) -> Self {
+        match unservable {
+            protocol::Unservable::NotAFetch => Self::NotAFetch,
+            protocol::Unservable::Fetch(why) => Self::Fetch(why),
+        }
+    }
+}
+
+impl From<store::NotReady> for Declined {
+    fn from(not_ready: store::NotReady) -> Self {
+        Self::Fetch(not_ready.to_string())
+    }
+}
+
 /// GitHub's answer to whether a header reads a repository.
 enum Authorization {
     Allowed,
@@ -102,16 +132,21 @@ impl Proxy {
     pub(super) async fn route(self: Arc<Self>, request: Request<Incoming>) -> Response<Body> {
         let (parts, body) = request.into_parts();
         let Some(mirror) = self.upload_pack(&parts) else {
-            return self.pass_through(parts, reqwest::Body::wrap(body)).await;
+            return self
+                .pass_through(parts, reqwest::Body::wrap(body), None)
+                .await;
         };
         let Ok(body) = Limited::new(body, MAX_REQUEST).collect().await else {
             return text(StatusCode::PAYLOAD_TOO_LARGE, "The request is too large.\n");
         };
         let body = body.to_bytes();
-        if let Some(response) = self.from_mirror(&parts, &mirror, &body).await {
-            return response;
-        }
-        self.pass_through(parts, reqwest::Body::from(body)).await
+        let why = match self.from_mirror(&parts, &mirror, &body).await {
+            Ok(response) => return response,
+            Err(Declined::NotAFetch) => None,
+            Err(Declined::Fetch(why)) => Some(why),
+        };
+        self.pass_through(parts, reqwest::Body::from(body), why.as_deref())
+            .await
     }
 
     /// The repository of a protocol v2 upload-pack call, the only kind a
@@ -141,39 +176,55 @@ impl Proxy {
         (segments.next()? == service).then(|| Mirror::of(&self.store.root, owner, repo))?
     }
 
-    /// The mirror's answer to an upload-pack call, or `None` for GitHub's.
+    /// The mirror's answer to an upload-pack call, or why it is GitHub's.
     async fn from_mirror(
         self: &Arc<Self>,
         parts: &Parts,
         mirror: &Mirror,
         body: &Bytes,
-    ) -> Option<Response<Body>> {
-        let request = decoded(&parts.headers, body)?;
+    ) -> Result<Response<Body>, Declined> {
+        let request = decoded(&parts.headers, body)
+            .ok_or_else(|| Declined::Fetch("a body the cache cannot decode".to_owned()))?;
         let fetch = protocol::servable(&request)?;
         let credential = parts.headers.get(header::AUTHORIZATION);
         match self.authorize(parts, mirror, credential).await {
             Authorization::Allowed => {}
             Authorization::Refused(response) => {
                 tracing::debug!("Git cache: GitHub refused a job {}; relayed", mirror.name());
-                return Some(response);
+                return Ok(response);
             }
-            Authorization::Unknown => return None,
+            Authorization::Unknown => {
+                return Err(Declined::Fetch(
+                    "GitHub gave no clear answer whether the job may read the repository"
+                        .to_owned(),
+                ));
+            }
         }
         let credential = match credential {
-            Some(value) => Some(SecretString::from(value.to_str().ok()?.to_owned())),
+            Some(value) => Some(SecretString::from(
+                value
+                    .to_str()
+                    .map_err(|_| {
+                        Declined::Fetch("an Authorization header that is not text".to_owned())
+                    })?
+                    .to_owned(),
+            )),
             None => None,
         };
         let held = self
             .store
-            .ready(mirror, &fetch.wants, credential.as_ref())
+            .ready(mirror, &fetch.wants, fetch.history, credential.as_ref())
             .await?;
-        let response = serve(&mirror.path, request, held).await?;
+        let served = Served {
+            mirror: mirror.name(),
+            shape: fetch.shape.to_string(),
+            store: Arc::clone(&self.store),
+        };
+        let response = serve(&mirror.path, request, held, served)
+            .await
+            .ok_or_else(|| Declined::Fetch("the mirror's upload-pack gave nothing".to_owned()))?;
         self.store.used(&mirror.path, &fetch.wants);
-        tracing::debug!(
-            "Git cache: served a fetch of {} from its mirror",
-            mirror.name()
-        );
-        Some(response)
+        Ok(response)
     }
 
     /// Whether GitHub lets `credential` read `mirror`: the same
@@ -244,8 +295,14 @@ impl Proxy {
     }
 
     /// Sends the request to GitHub as it came and its answer back as it
-    /// came.
-    async fn pass_through(&self, parts: Parts, body: reqwest::Body) -> Response<Body> {
+    /// came. `why`, for a fetch the mirror did not answer, is logged at info;
+    /// every other request at debug.
+    async fn pass_through(
+        &self,
+        parts: Parts,
+        body: reqwest::Body,
+        why: Option<&str>,
+    ) -> Response<Body> {
         let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
         let url = format!("{}{path}", self.upstream);
         // GitHub's answer to git's own `info/refs` call is the authorization
@@ -275,12 +332,20 @@ impl Proxy {
                 if let Some(key) = advertised.filter(|_| response.status().is_success()) {
                     self.remember(key);
                 }
-                tracing::debug!(
-                    "Git cache: passed {} {} to GitHub: {}",
-                    parts.method,
-                    parts.uri.path(),
-                    response.status()
-                );
+                if let Some(why) = why {
+                    tracing::info!(
+                        "Git cache: passed a fetch of {} to GitHub ({why}): {}",
+                        parts.uri.path(),
+                        response.status()
+                    );
+                } else {
+                    tracing::debug!(
+                        "Git cache: passed {} {} to GitHub: {}",
+                        parts.method,
+                        parts.uri.path(),
+                        response.status()
+                    );
+                }
                 let mut response: Response<reqwest::Body> = response.into();
                 strip(response.headers_mut());
                 response.map(|body| body.map_err(BoxError::from).boxed_unsync())
@@ -329,13 +394,26 @@ fn decoded(headers: &HeaderMap, body: &Bytes) -> Option<Vec<u8>> {
     (plain.len() <= MAX_REQUEST).then_some(plain)
 }
 
+/// What a mirror answered, for the line logged once it is sent.
+struct Served {
+    /// `owner/repo`.
+    mirror: String,
+    /// The fetch's shape ([`protocol::Shape`]).
+    shape: String,
+    /// Told when upload-pack fails on the mirror after it started sending.
+    store: Arc<Store>,
+}
+
 /// The mirror's `upload-pack` answer to `request`, streamed, holding the
-/// mirror (`held`) until it is sent. `None` when upload-pack fails before
-/// it says anything, so GitHub can answer instead.
+/// mirror (`held`) until it is sent, then logged as `served`. `None` when
+/// upload-pack fails before it says anything, so GitHub can answer instead.
+/// When it fails after that, the job's fetch fails: that is a warning, and
+/// the mirror's history is served again only once a check of it passes.
 async fn serve(
     path: &Path,
     request: Vec<u8>,
     held: tokio::sync::OwnedRwLockReadGuard<()>,
+    served: Served,
 ) -> Option<Response<Body>> {
     let mut child = match store::upload_pack(path).spawn() {
         Ok(child) => child,
@@ -377,28 +455,55 @@ async fn serve(
     let path = path.to_path_buf();
     tokio::spawn(async move {
         let _held = held;
+        let mut sent: usize = 0;
+        let mut whole = true;
+        // The cache stopped upload-pack itself: not upload-pack's failure.
+        let mut stopped = false;
         let mut next = Some(Ok(first));
         while let Some(item) = next.take() {
+            let length = item.as_ref().map_or(0, Bytes::len);
             let failed = item.is_err();
             if sender.send(item).await.is_err() || failed {
                 // The runner went away: stop making its pack.
                 let _ = child.start_kill();
+                whole = false;
+                stopped = true;
                 break;
             }
+            sent = sent.saturating_add(length);
             next = match stdout.read(&mut chunk).await {
                 Ok(0) => None,
                 Ok(read) => Some(Ok(Bytes::copy_from_slice(&chunk[..read]))),
                 Err(error) => Some(Err(error)),
             };
         }
+        let Served {
+            mirror,
+            shape,
+            store,
+        } = served;
         match child.wait().await {
             Ok(status) if status.success() => {}
-            status => tracing::debug!(
-                "Git cache: upload-pack in {} ended {status:?}: {}",
-                path.display(),
-                complaint.await.unwrap_or_default()
-            ),
+            status if stopped => {
+                tracing::debug!(
+                    "Git cache: upload-pack in {} ended {status:?}: {}",
+                    path.display(),
+                    complaint.await.unwrap_or_default()
+                );
+            }
+            status => {
+                whole = false;
+                store.unverify(&path);
+                tracing::warn!(
+                    "Git cache: upload-pack on the mirror of {mirror} failed after it started sending ({status:?}): {}; its history is checked again before it is served",
+                    complaint.await.unwrap_or_default()
+                );
+            }
         }
+        let ended = if whole { "" } else { ", cut short" };
+        tracing::info!(
+            "Git cache: served a {shape} fetch of {mirror} from its mirror: {sent} bytes{ended}"
+        );
     });
     let mut response = Response::new(Channel(receiver).boxed_unsync());
     let headers = response.headers_mut();
