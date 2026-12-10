@@ -66,8 +66,13 @@ const FETCH_TIMEOUT: Duration = Duration::from_mins(30);
 const GIT_TIMEOUT: Duration = Duration::from_mins(2);
 /// At most this many archives wait to be built; more are dropped and come back with a later log.
 const MAX_QUEUED: usize = 32;
-/// The most of one worker log that is read.
+/// The most of a runner's worker logs, all together, that Cleanup reads.
 const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
+/// The most `Worker_*.log` files Cleanup reads from one runner (an ephemeral runner writes one).
+const MAX_WORKER_LOGS: usize = 16;
+/// The most distinct actions Cleanup takes from one runner's worker logs; the rest are ignored. A
+/// real job names tens; the logs are job-controlled, so the list is bounded.
+pub const MAX_WORKER_LOG_ACTIONS: usize = 256;
 /// What precedes `<owner>/<repo>@<sha>` in the worker's trace of an archive-cache lookup
 /// (actions/runner `ActionManager.cs`, `DownloadRepositoryActionAsync`).
 const LOOKUP_START: &str = "] Check if action archive '";
@@ -132,6 +137,26 @@ fn parse_lookup(line: &str) -> Option<ActionRef> {
     let (name, sha) = action.rsplit_once('@')?;
     let (owner, repo) = name.split_once('/')?;
     ActionRef::checked(owner, repo, sha)
+}
+
+/// One part of what the cache gives a runner container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mount {
+    /// The action archives, read-only, with `ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE`.
+    Archives,
+    /// The runner's own tool folder, with `RUNNER_TOOL_CACHE` and `AGENT_TOOLSDIRECTORY`.
+    Tools,
+}
+
+/// The parts a runner gets: a runner sharing the Docker socket (`shared`) already keeps its tool
+/// cache in `<work folder>/_tool`, so it gets the archives only. The one place this is decided,
+/// for both [`RunnerCache::runner_args`] and Start.
+fn mounts(shared: bool) -> &'static [Mount] {
+    if shared {
+        &[Mount::Archives]
+    } else {
+        &[Mount::Archives, Mount::Tools]
+    }
 }
 
 /// Where Cleanup finds a runner's worker log.
@@ -403,12 +428,19 @@ impl RunnerCache {
     /// read-write at `/gridops-runner-cache/tools` with `RUNNER_TOOL_CACHE` and
     /// `AGENT_TOOLSDIRECTORY`. Every mount uses `--mount`, so the daemon never creates a missing
     /// source as root.
+    /// Start builds its arguments from the same decision, dropping a part it could not set up.
     pub fn runner_args(&self, environment: PreparedEnvironmentId, shared: bool) -> Vec<String> {
-        let mut args = self.archive_args();
-        if !shared {
-            args.extend(self.tool_args(environment));
+        mounts(shared)
+            .iter()
+            .flat_map(|&mount| self.mount_args(mount, environment))
+            .collect()
+    }
+
+    fn mount_args(&self, mount: Mount, environment: PreparedEnvironmentId) -> Vec<String> {
+        match mount {
+            Mount::Archives => self.archive_args(),
+            Mount::Tools => self.tool_args(environment),
         }
-        args
     }
 
     fn archive_args(&self) -> Vec<String> {
@@ -574,7 +606,8 @@ impl RunnerCache {
     /// Reads every `Worker_*.log` in a runner's `_diag` folder (links are not followed): each
     /// action a `Check if action archive` line names has the `.used` of its archive refreshed when
     /// it is cached, and is queued for the background builder when it is not. Answers how many
-    /// actions the logs named.
+    /// distinct actions the logs named, at most [`MAX_WORKER_LOG_ACTIONS`]: the logs are written by
+    /// the job, so the read is bounded (see `read_worker_logs`).
     pub async fn record_worker_logs(&self, diag: &Path) -> Result<usize> {
         let folder = diag.to_path_buf();
         let actions = tokio::task::spawn_blocking(move || read_worker_logs(&folder)).await??;
@@ -848,26 +881,44 @@ impl RunnerCache {
         environment: PreparedEnvironmentId,
         work: Option<&Path>,
     ) -> Vec<String> {
-        let mut args = Vec::new();
-        match fs::create_dir_all(self.actions()) {
-            Ok(()) => args.extend(self.archive_args()),
-            Err(error) => tracing::warn!(
-                "Runner cache: could not create {}: {error}; the runner starts without cached actions",
-                self.actions().display()
-            ),
-        }
-        let folder = self.runner_tools(environment);
-        match work {
-            None => match shared_folder(&self.runner_tools_root(), &folder) {
-                Ok(()) => args.extend(self.tool_args(environment)),
-                Err(error) => tracing::warn!(
-                    "Runner cache: could not create the runner tool folder {}: {error}; the runner starts without cached tools",
-                    folder.display()
-                ),
-            },
-            Some(work) => move_into_work_folder(&folder, &work.join("_tool")),
+        let args = mounts(work.is_some())
+            .iter()
+            .filter(|&&mount| self.set_up(mount, environment))
+            .flat_map(|&mount| self.mount_args(mount, environment))
+            .collect();
+        if let Some(work) = work {
+            move_into_work_folder(&self.runner_tools(environment), &work.join("_tool"));
         }
         args
+    }
+
+    /// Creates the source of `mount` for Start, answering whether it is there.
+    fn set_up(&self, mount: Mount, environment: PreparedEnvironmentId) -> bool {
+        match mount {
+            Mount::Archives => match fs::create_dir_all(self.actions()) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(
+                        "Runner cache: could not create {}: {error}; the runner starts without cached actions",
+                        self.actions().display()
+                    );
+                    false
+                }
+            },
+            Mount::Tools => {
+                let folder = self.runner_tools(environment);
+                match shared_folder(&self.runner_tools_root(), &folder) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(
+                            "Runner cache: could not create the runner tool folder {}: {error}; the runner starts without cached tools",
+                            folder.display()
+                        );
+                        false
+                    }
+                }
+            }
+        }
     }
 
     /// The runner's own tool folder, when it exists: to remove after a failed Start.
@@ -1153,7 +1204,7 @@ async fn check_archive(archive: &Archive) -> Option<Reason> {
     let path = archive.path.clone();
     let actual = tokio::task::spawn_blocking(move || hash_file(&path))
         .await
-        .ok()?;
+        .unwrap_or_else(|error| Err(io::Error::other(error)));
     match (recorded, actual) {
         (Some(recorded), Ok(actual)) if recorded == actual => None,
         _ => Some(Reason::HashMismatch),
@@ -1417,27 +1468,47 @@ fn plain_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
 }
 
-/// Every action named by the `Worker_*.log` files in `diag` (regular files only, at most
-/// [`MAX_LOG_BYTES`] of each), each once.
+/// Every action named by the `Worker_*.log` files in `diag` (regular files only), each once, in
+/// the order first named. The logs are job-controlled, so the read is bounded: at most
+/// [`MAX_WORKER_LOGS`] files and [`MAX_LOG_BYTES`] in all, and it stops at
+/// [`MAX_WORKER_LOG_ACTIONS`] distinct actions.
 fn read_worker_logs(diag: &Path) -> io::Result<Vec<ActionRef>> {
     let mut actions = Vec::new();
     if !is_real_dir(diag) {
         return Ok(actions);
     }
-    for file in children(diag) {
-        let is_log = file_name(&file).is_some_and(|name| name.starts_with("Worker_"))
-            && file.extension().is_some_and(|extension| extension == "log")
-            && fs::symlink_metadata(&file).is_ok_and(|metadata| metadata.is_file());
-        if !is_log {
-            continue;
+    let mut seen = HashSet::new();
+    let mut budget = MAX_LOG_BYTES;
+    let Ok(entries) = fs::read_dir(diag) else {
+        return Ok(actions);
+    };
+    let logs = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|file| {
+            file_name(file).is_some_and(|name| name.starts_with("Worker_"))
+                && file.extension().is_some_and(|extension| extension == "log")
+                && fs::symlink_metadata(file).is_ok_and(|metadata| metadata.is_file())
+        })
+        .take(MAX_WORKER_LOGS);
+    for file in logs {
+        if budget == 0 || actions.len() >= MAX_WORKER_LOG_ACTIONS {
+            break;
         }
         let mut bytes = Vec::new();
         fs::File::open(&file)?
-            .take(MAX_LOG_BYTES)
+            .take(budget)
             .read_to_end(&mut bytes)?;
-        for action in parse_worker_log(&String::from_utf8_lossy(&bytes)) {
-            if !actions.contains(&action) {
+        budget = budget.saturating_sub(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        for action in String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter_map(parse_lookup)
+        {
+            if seen.insert(action.clone()) {
                 actions.push(action);
+                if actions.len() >= MAX_WORKER_LOG_ACTIONS {
+                    break;
+                }
             }
         }
     }

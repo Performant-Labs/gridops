@@ -149,3 +149,12 @@ Rigor/arch gate: BLOCKED, overridden by aangel: round-4 architecture review run 
 - **Assumed:** the two workspace failures (a `gridops-core` and a `gridops-api` timing test) are load-related and not caused by this branch, because those crates are unchanged against `origin/master` and each passes when run alone.
 - **Hedged:** advisory only that `check_archive` fails open on a join error; not a blocker because `hash_file` does not panic.
 - **Evidence:** handoff-T-green.md; `cargo test -p gridops-host-agent` exit 0, runner_cache 16 passed.
+
+## F (Phase 6 rework, S round 1)
+- **Decided:**
+  - Finding 1: `read_worker_logs` now dedupes with a `HashSet` and keeps first-seen order in a `Vec`. It reads at most `MAX_WORKER_LOGS` (16) `Worker_*.log` files, and `MAX_LOG_BYTES` (64 MiB) is now a budget for all of them together rather than per file. It parses lazily and stops at `MAX_WORKER_LOG_ACTIONS` (256, `pub` so T's count-based test can name it). The cost is now linear in the bytes read and bounded overall.
+  - Finding 2, option (a): a private `Mount` enum and `mounts(shared)` are the one place the socket decision is made. `runner_args` flattens `mounts(shared)`. `start_args` sets up each part of `mounts(work.is_some())` and keeps the ones that worked, then does the socket rename. T's socket test now guards the production decision.
+  - Advisory 1: `check_archive` treats a join error as a hash mismatch, so it fails closed.
+- **Assumed:** 16 files and 256 actions are generous. An ephemeral runner writes one worker log, and a real job names tens of actions.
+- **Hedged:** an action past the 256th is not recorded, so its `.used` is not refreshed and no build is queued for it. It ages out like an unused archive, and the next runner that names it within the bound queues it again.
+- **Evidence:** handoff-F.md (this round): fmt clean, CI's clippy command exit 0, `cargo test -p gridops-host-agent` all pass (runner_cache 16/16).

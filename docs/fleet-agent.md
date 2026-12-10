@@ -667,7 +667,8 @@ so jobs cannot write to it.
   already exists in cache directory '...'` for every action it looks up, cached or not, including
   the actions inside composite actions. Each action named there that is not cached yet is queued.
   The log is copied out of the container before it is removed; a runner sharing the Docker socket
-  writes it in its runner root on the host, where the agent reads it.
+  writes it in its runner root on the host, where the agent reads it. The job can write to the log,
+  so the read is bounded: at most 16 log files and 64 MiB in all, and the first 256 distinct actions.
 - *How an archive is built.* A background worker, one action at a time, fetches exactly that commit
   with git (`git fetch --depth=1 https://github.com/<owner>/<repo>.git <sha>`, anonymously), which
   checks every object against its hash and the commit against the SHA. It then writes

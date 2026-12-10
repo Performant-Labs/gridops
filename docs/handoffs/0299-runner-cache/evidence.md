@@ -82,3 +82,24 @@ Facts in code this change does not modify that the change (or T's tests) relies 
   > Environment=GRIDOPS_AGENT_STATE_DIR=/var/lib/gridops-agent
   > ...
   > StateDirectory=gridops-agent
+
+- **Fact:** (F, S-rework round) Start passes `start_args` a work folder exactly when the runner shares the Docker socket. So `work.is_some()` in `start_args`, which now picks the mounts through the same `mounts(shared)` decision as `runner_args`, is the `shared` flag.
+  **Source:** `crates/gridops-host-agent/src/docker.rs:583-585`
+  **Verbatim excerpt:**
+  >         let work =
+  >             shared.then(|| PathBuf::from(gridops_core::fleet::shared_work_folder(environment)));
+  >         args.extend(cache.start_args(environment, work.as_deref()));
+
+- **Fact:** (F, S-rework round) Cleanup awaits `record_worker_logs` before it harvests and then removes the runner's folders. The bound on the worker-log read therefore also bounds how long a hostile log can delay that removal.
+  **Source:** `crates/gridops-host-agent/src/docker.rs:657-666`
+  **Verbatim excerpt:**
+  >     async fn finish(self) {
+  >         if let Some(diag) = &self.diag {
+  >             if let Err(error) = self.cache.record_worker_logs(diag).await {
+  >                 tracing::warn!(
+  >                     "Runner cache: could not read the worker log in {}: {error:#}",
+  >                     diag.display()
+  >                 );
+  >             }
+  >         }
+  >         if let Some(tool_cache) = &self.tool_cache {
