@@ -2125,3 +2125,31 @@ async fn a_start_that_waits_before_npm_verify_begins_still_gets_the_lock_within_
     }
     Ok(())
 }
+
+/// The PR-Agent review of #307: a job may replace the Cargo home with a link. The walk then
+/// answers nothing (and the deletion container, which mounts the home, never runs), even when the
+/// link leads to crates that would fail their check.
+#[test]
+fn a_cargo_home_replaced_by_a_link_is_never_walked() -> Result<()> {
+    let scratch_dir = scratch("gridops-crate-link")?;
+    let result = (|| -> Result<()> {
+        let target = scratch_dir.join("elsewhere");
+        write_crate(&target, "serde", "1.0.200", b"not the registry bytes")?;
+        let home = scratch_dir.join("cargo");
+        std::os::unix::fs::symlink(&target, &home)?;
+        ensure!(
+            !sorted(&evictions_within(&target, Duration::from_secs(10))?).is_empty(),
+            "the target itself holds a crate that fails its check"
+        );
+        let found = evictions_within(&home, Duration::from_secs(10))?;
+        ensure!(
+            found.is_empty(),
+            "a linked Cargo home was walked: {:?}",
+            sorted(&found)
+        );
+        Ok(())
+    })();
+    make_writable(&scratch_dir);
+    fs::remove_dir_all(&scratch_dir)?;
+    result
+}

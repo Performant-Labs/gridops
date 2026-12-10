@@ -20,6 +20,8 @@ use std::{
 };
 
 use serde::Deserialize;
+
+use crate::tree::is_real_dir;
 use sha2::{Digest as _, Sha256};
 
 /// `registry/cache`: the downloaded `.crate` files, one folder per index.
@@ -72,8 +74,12 @@ pub struct Eviction {
 
 /// The eviction decision over the Cargo home at `cargo_home`: every `.crate` that fails its
 /// check, with its extracted source when there is one (both with the crate's reason), and every
-/// extracted source whose `.crate` is gone. Synchronous, and it deletes nothing.
+/// extracted source whose `.crate` is gone. Synchronous, and it deletes nothing. A Cargo home that
+/// is not a real folder (a job may have replaced it with a link) answers nothing.
 pub fn evictions(cargo_home: &Path) -> Vec<Eviction> {
+    if !is_real_dir(cargo_home) {
+        return Vec::new();
+    }
     let mut entries = BTreeSet::new();
     for (folder, suffix) in [(CACHE, ".crate"), (SRC, "")] {
         for index in names_in(cargo_home, Path::new(folder), true) {
@@ -95,6 +101,9 @@ pub fn evictions(cargo_home: &Path) -> Vec<Eviction> {
 /// checked again (Cargo may have downloaded it again since), and only paths among the candidates
 /// are answered.
 pub(crate) fn recheck(cargo_home: &Path, candidates: &[Eviction]) -> Vec<Eviction> {
+    if !is_real_dir(cargo_home) {
+        return Vec::new();
+    }
     let wanted: HashSet<&Path> = candidates
         .iter()
         .map(|eviction| eviction.path.as_path())
@@ -411,9 +420,4 @@ fn entry_of(path: &Path) -> Option<(String, String)> {
 /// Whether `name` is one plain path component: not empty, `.` or `..`, and without a `/`.
 fn valid(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
-}
-
-/// Whether `path` is a folder and not a link to one.
-fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
