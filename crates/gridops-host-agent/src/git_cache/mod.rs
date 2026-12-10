@@ -14,7 +14,9 @@
 //!   machine's mirror of the repository ([`store`]), after GitHub has
 //!   confirmed that the job's own `Authorization` reads it. A commit the
 //!   mirror lacks is fetched into it once, with that same header, however
-//!   many jobs ask at a time. A mirror is shallow until a fetch needs more
+//!   many jobs ask at a time; a job waits for that at most the request limit
+//!   ([`Config::with_request_refresh_limit`]), then goes to GitHub while the
+//!   fetch carries on in the background (#323). A mirror is shallow until a fetch needs more
 //!   than depth 1, then whole, and refreshed incrementally from then on. A
 //!   fetch that needs more than depth 1 is served only from a mirror whose
 //!   history a background check has verified since it last changed; one
@@ -27,13 +29,16 @@
 //!   environment, and is never logged.
 //!
 //! Mirrors are configured at start, tidied hourly and evicted, least
-//! recently used first, above the size limit ([`maintenance`]).
+//! recently used first, above the size limit ([`maintenance`]). The mirrors
+//! jobs used recently are warmed every few minutes, with no credential, so
+//! a job's wait finds little to fetch ([`warm`]).
 
 mod maintenance;
 mod protocol;
 mod proxy;
 mod store;
 mod tls;
+mod warm;
 
 use std::{
     convert::Infallible,
@@ -73,6 +78,15 @@ const GITHUB_HOST: &str = "github.com";
 pub const GIB: u64 = 1 << 30;
 /// The size limit without `GRIDOPS_AGENT_GIT_CACHE_MAX_GB`.
 pub const DEFAULT_MAX_BYTES: u64 = 20 * GIB;
+/// The longest a job's fetch waits on its mirror's refresh without
+/// `GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS` (#323).
+pub const DEFAULT_REQUEST_REFRESH_LIMIT: Duration = Duration::from_secs(60);
+/// How often a mirror a job used recently is warmed without
+/// `GRIDOPS_AGENT_GIT_CACHE_WARM_INTERVAL_SECS` (#323).
+pub const DEFAULT_WARM_INTERVAL: Duration = Duration::from_mins(3);
+/// How long after a job's last use a mirror is warmed without
+/// `GRIDOPS_AGENT_GIT_CACHE_WARM_WINDOW_SECS` (#323).
+pub const DEFAULT_WARM_WINDOW: Duration = Duration::from_hours(1);
 /// How long a runner has to complete the TLS handshake inside its tunnel.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The wait after the first failed bind; it doubles after each one.
@@ -102,6 +116,9 @@ pub struct Config {
     /// How long a refresh's transfer from the upstream may make no progress
     /// before `git` gives it up.
     stall_limit: Duration,
+    request_refresh_limit: Duration,
+    warm_interval: Duration,
+    warm_window: Duration,
 }
 
 impl Config {
@@ -119,6 +136,9 @@ impl Config {
             upstream_ca: None,
             bind_backoff: (BIND_FIRST_WAIT, BIND_MAX_WAIT),
             stall_limit: DEFAULT_STALL_LIMIT,
+            request_refresh_limit: DEFAULT_REQUEST_REFRESH_LIMIT,
+            warm_interval: DEFAULT_WARM_INTERVAL,
+            warm_window: DEFAULT_WARM_WINDOW,
         }
     }
 
@@ -160,6 +180,54 @@ impl Config {
         self.bind_backoff = (first, cap);
         self
     }
+
+    /// The longest a job's fetch waits on its mirror, for a refresh above
+    /// all, before it goes to GitHub (default
+    /// [`DEFAULT_REQUEST_REFRESH_LIMIT`]); the refresh carries on in the
+    /// background. At most an hour, the longest a refresh may take. Zero: a
+    /// fetch the mirror cannot answer at once goes to GitHub at once.
+    #[must_use]
+    pub fn with_request_refresh_limit(mut self, limit: Duration) -> Self {
+        self.request_refresh_limit = limit;
+        self
+    }
+
+    /// How often a mirror a job used recently is warmed (default
+    /// [`DEFAULT_WARM_INTERVAL`]). Zero turns the warm-up off.
+    #[must_use]
+    pub fn with_warm_interval(mut self, interval: Duration) -> Self {
+        self.warm_interval = interval;
+        self
+    }
+
+    /// How long after a job last used a mirror it is warmed (default
+    /// [`DEFAULT_WARM_WINDOW`]). Zero turns the warm-up off.
+    #[must_use]
+    pub fn with_warm_window(mut self, window: Duration) -> Self {
+        self.warm_window = window;
+        self
+    }
+}
+
+/// A setting of the Git cache in whole seconds (#323), `name` its name and
+/// `value` its value, if it is set: `default` when it is unset or blank, and
+/// when it is not a whole number of seconds, which is logged naming the
+/// setting. It never stops the agent.
+pub fn seconds_setting(name: &str, value: Option<&str>, default: Duration) -> Duration {
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return default;
+    };
+    value
+        .trim()
+        .parse::<u64>()
+        .map(Duration::from_secs)
+        .unwrap_or_else(|_| {
+            tracing::warn!(
+                "{name}={value:?} is not a whole number of seconds; using {}",
+                default.as_secs()
+            );
+            default
+        })
 }
 
 /// A running cache, as the Docker runtime needs it.
@@ -230,17 +298,31 @@ pub async fn start(config: Config) -> Result<Handle> {
     }
     private_dir(&config.root)?;
     let acceptor = tls::acceptor(&config.root)?;
-    let store = Arc::new(store::Store::new(
+    let warming = !config.warm_interval.is_zero() && !config.warm_window.is_zero();
+    let mut store = store::Store::new(
         config.root.clone(),
         config.upstream.clone(),
         config.upstream_ca.clone(),
         config.stall_limit,
-    ));
+    )
+    .with_request_limit(config.request_refresh_limit);
+    if warming {
+        store = store.with_warm_window(config.warm_window);
+    }
+    let store = Arc::new(store);
     let proxy = Arc::new(proxy::Proxy::new(
         &config.upstream,
         config.upstream_ca.as_deref(),
         Arc::clone(&store),
     )?);
+    if warming {
+        tokio::spawn(warm::run(
+            Arc::clone(&store),
+            Arc::clone(&proxy),
+            config.warm_interval,
+            config.warm_window,
+        ));
+    }
     let handle = Handle {
         listen: config.listen,
         bound: Arc::new(OnceLock::new()),

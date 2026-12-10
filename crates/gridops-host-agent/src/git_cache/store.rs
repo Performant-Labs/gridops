@@ -26,13 +26,24 @@
 //! own. Serving, refreshing and checking hold its `access` lock shared;
 //! maintenance (`git gc`, eviction) and a rebuild's swap hold it
 //! exclusively.
+//!
+//! No job's fetch waits on its mirror past the request limit (#323): not for
+//! the shared lock, not for a refresh another job or a warm-up runs, not for
+//! the refresh it started itself. Past the limit the fetch goes to GitHub,
+//! and the refresh carries on in the background under its own
+//! [`REFRESH_TIMEOUT`], so the next fetch finds the mirror current. A fetch
+//! waiting on a refresh that fails goes to GitHub at once and starts no
+//! refresh of its own.
 
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -49,7 +60,13 @@ use tokio::{
 /// still runs to the end, a stalled one doesn't hold its job.
 pub(super) const STALL_BYTES_PER_SECOND: u32 = 1_000;
 /// The longest a refresh may take: a first fetch over a slow uplink is long.
-const REFRESH_TIMEOUT: Duration = Duration::from_mins(60);
+/// A job's fetch waits for one at most the request limit
+/// ([`Store::with_request_limit`]), which is never longer; past it the
+/// refresh carries on in the background.
+pub(super) const REFRESH_TIMEOUT: Duration = Duration::from_mins(60);
+/// How long a warm-up waits for a mirror's shared lock, which maintenance
+/// may hold for a while, before it gives up until its next run.
+const WARM_ACCESS_WAIT: Duration = Duration::from_secs(5);
 /// The longest any other short git command may take.
 const GIT_TIMEOUT: Duration = Duration::from_mins(2);
 /// The longest each step of a mirror's check may take: making the pack of
@@ -155,11 +172,28 @@ pub(super) enum NotReady {
     /// It failed its check and so did its last rebuild; the next is due
     /// later.
     RebuildFailed,
+    /// Its refresh did not end within the request limit; it carries on in
+    /// the background (#323).
+    OverLimit(Duration),
+    /// Its upkeep held it past the request limit (#323).
+    Busy(Duration),
 }
 
 impl std::fmt::Display for NotReady {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+        let fixed = match self {
+            Self::OverLimit(limit) => {
+                return write!(
+                    f,
+                    "the mirror's refresh took over the {limit:?} request limit; it carries on in the background"
+                );
+            }
+            Self::Busy(limit) => {
+                return write!(
+                    f,
+                    "the mirror's upkeep held it past the {limit:?} request limit"
+                );
+            }
             Self::Unreadable => "the mirror could not be read",
             Self::RefreshFailed => "refreshing the mirror failed",
             Self::StillMissing => "the mirror lacks an object asked for after a refresh",
@@ -169,7 +203,8 @@ impl std::fmt::Display for NotReady {
             Self::RebuildFailed => {
                 "the mirror failed its check and rebuilding it failed; it is rebuilt again later"
             }
-        })
+        };
+        f.write_str(fixed)
     }
 }
 
@@ -291,6 +326,63 @@ pub(super) struct Locks {
     pub(super) access: Arc<RwLock<()>>,
     /// Set once [`Store::open`] has readied the mirror in this process.
     opened: OnceCell<()>,
+    /// Counts the refreshes of the mirror that failed, each counted before
+    /// it lets go of the `refresh` mutex: a fetch that sees it change while
+    /// it waits goes to GitHub at once (#323).
+    failed: AtomicU64,
+}
+
+/// Who a refresh is for, which decides the clocks it sets (#323).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum By {
+    /// A job's fetch: the mirror counts as used now, for eviction.
+    Job,
+    /// A warm-up: what it fetched counts as served now, so tidy keeps it,
+    /// but the mirror does not count as used, by eviction or by the
+    /// warm-up's own window.
+    Warm,
+}
+
+/// What a fetch waits on the mirror for, as the log line names it.
+#[derive(Clone, Copy)]
+enum Wait {
+    /// Its shared lock, which maintenance holds while it tidies or evicts.
+    Upkeep,
+    /// A refresh, its own or another's.
+    Refresh,
+}
+
+/// When a job last asked for a fetch of a mirror, and what it asked for
+/// then and before, within the warm-up's window (#323). Only a job's fetch
+/// writes it: never a warm-up or maintenance.
+struct JobUse {
+    mirror: Mirror,
+    at: Instant,
+    wants: HashMap<String, Instant>,
+}
+
+/// What the request path and the warm-up did with a mirror since the agent
+/// started, for the log (#323 item 6).
+#[derive(Default)]
+struct Tally {
+    /// Fetches that waited the request limit and went to GitHub.
+    over_limit: u64,
+    /// Warm-ups that ran to the end.
+    warmed: u64,
+    /// Warm-ups that failed.
+    warm_failures: u64,
+}
+
+/// What a warm-up did with a mirror ([`Store::warm`]).
+pub(super) enum Warmed {
+    /// It fetched this many commits into it.
+    Fetched(usize),
+    /// It already held every tip.
+    Current,
+    /// A refresh ran, or its upkeep held it: nothing was done.
+    Busy,
+    /// It is gone (evicted): nothing was done.
+    Gone,
 }
 
 pub(super) struct Store {
@@ -299,6 +391,15 @@ pub(super) struct Store {
     upstream_ca: Option<PathBuf>,
     /// See [`STALL_BYTES_PER_SECOND`].
     stall_limit: Duration,
+    /// The longest a job's fetch waits on a mirror (#323).
+    request_limit: Duration,
+    /// The warm-up's window when it runs: how long a job's use of a mirror
+    /// is remembered for it (#323).
+    warm_window: Option<Duration>,
+    /// Each mirror's last use by a job, within the warm-up's window.
+    jobs: Mutex<HashMap<PathBuf, JobUse>>,
+    /// What happened to each mirror, for the log.
+    tallies: Mutex<HashMap<PathBuf, Tally>>,
     locks: Mutex<HashMap<PathBuf, Arc<Locks>>>,
     /// When each want ref of each mirror was last served or fetched.
     served: Mutex<HashMap<PathBuf, HashMap<String, Instant>>>,
@@ -326,12 +427,34 @@ impl Store {
             upstream,
             upstream_ca,
             stall_limit,
+            request_limit: super::DEFAULT_REQUEST_REFRESH_LIMIT,
+            warm_window: None,
+            jobs: Mutex::new(HashMap::new()),
+            tallies: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             served: Mutex::new(HashMap::new()),
             refreshed: Mutex::new(HashSet::new()),
             verifications: Mutex::new(HashMap::new()),
             started: Instant::now(),
         }
+    }
+
+    /// The longest a job's fetch waits on a mirror, a refresh included,
+    /// before it goes to GitHub (#323): `limit`, or [`REFRESH_TIMEOUT`] if
+    /// that is shorter, since no refresh outlasts it. Zero: a fetch never
+    /// waits for a refresh, which carries on in the background.
+    #[must_use]
+    pub(super) fn with_request_limit(mut self, limit: Duration) -> Self {
+        self.request_limit = limit.min(REFRESH_TIMEOUT);
+        self
+    }
+
+    /// Remembers each job's use of a mirror for `window`, for the warm-up
+    /// (#323); without it nothing is remembered.
+    #[must_use]
+    pub(super) fn with_warm_window(mut self, window: Duration) -> Self {
+        self.warm_window = Some(window);
+        self
     }
 
     /// The locks of the mirror at `path`; one set per mirror for the life of
@@ -345,6 +468,7 @@ impl Store {
                         refresh: Arc::new(tokio::sync::Mutex::new(())),
                         access: Arc::new(RwLock::new(())),
                         opened: OnceCell::new(),
+                        failed: AtomicU64::new(0),
                     })
                 }),
         )
@@ -389,8 +513,13 @@ impl Store {
     /// when the fetch needs `history` beyond depth 1, is not shallow and is
     /// verified: refreshed once with `credential` when it falls short, the
     /// refresh shared with every job that asks meanwhile. Otherwise why not
-    /// (a failed refresh, a real miss, a check or a rebuild under way):
-    /// GitHub's to answer then.
+    /// (a failed refresh, a real miss, a check or a rebuild under way, the
+    /// request limit reached): GitHub's to answer then.
+    ///
+    /// It waits on the mirror at most the request limit from its start, for
+    /// the shared lock and for a refresh alike (#323). Past it, it answers
+    /// at once, and a refresh it started carries on in the background. A
+    /// refresh that fails while it waits answers it at once.
     pub(super) async fn ready(
         self: &Arc<Self>,
         mirror: &Mirror,
@@ -398,8 +527,23 @@ impl Store {
         history: bool,
         credential: Option<&SecretString>,
     ) -> Result<OwnedRwLockReadGuard<()>, NotReady> {
+        let began = Instant::now();
+        // The limit is at most REFRESH_TIMEOUT, so this cannot overflow.
+        let deadline = tokio::time::Instant::from_std(began + self.request_limit);
+        self.job_used(mirror, wants);
         let locks = self.locks(&mirror.path);
-        let held = Arc::clone(&locks.access).read_owned().await;
+        // A refresh counted as failed from here on is one this fetch may
+        // have waited on: it goes to GitHub then, without a refresh of its
+        // own.
+        let failed = locks.failed.load(Ordering::Acquire);
+        let held = self
+            .within(
+                deadline,
+                Arc::clone(&locks.access).read_owned(),
+                mirror,
+                Wait::Upkeep,
+            )
+            .await?;
         self.open(&mirror.path).await;
         let missing = self.missing(&mirror.path, wants).await?;
         if missing.is_empty() && !(history && shallow(&mirror.path)) {
@@ -407,9 +551,26 @@ impl Store {
         }
         drop(held);
         // One refresh at a time per repository: a job that comes while one
-        // runs waits for it, then finds the objects.
-        let refreshing = Arc::clone(&locks.refresh).lock_owned().await;
-        let held = Arc::clone(&locks.access).read_owned().await;
+        // runs waits for it, up to the limit, then finds the objects.
+        let refreshing = self
+            .within(
+                deadline,
+                Arc::clone(&locks.refresh).lock_owned(),
+                mirror,
+                Wait::Refresh,
+            )
+            .await?;
+        if locks.failed.load(Ordering::Acquire) != failed {
+            return Err(NotReady::RefreshFailed);
+        }
+        let held = self
+            .within(
+                deadline,
+                Arc::clone(&locks.access).read_owned(),
+                mirror,
+                Wait::Upkeep,
+            )
+            .await?;
         let missing = self.missing(&mirror.path, wants).await?;
         let deepen = history && shallow(&mirror.path);
         if missing.is_empty() && !deepen {
@@ -424,24 +585,35 @@ impl Store {
             missing
         };
         // Its own task, so the jobs waiting on it still get it when the one
-        // that started it gives up.
+        // that started it gives up, and so it carries on in the background
+        // when this fetch stops waiting at the limit: dropping the handle
+        // detaches the task, it does not cancel it.
         let task = tokio::spawn({
             let (store, mirror, credential) =
                 (Arc::clone(self), mirror.clone(), credential.cloned());
             async move {
+                let began = Instant::now();
                 let result = store
-                    .refresh(&mirror, &fetch, history, credential.as_ref())
+                    .refresh(&mirror, &fetch, history, credential.as_ref(), By::Job)
                     .await;
+                drop(credential);
+                // Logged here, whether or not a fetch still waits on it.
+                if let Err(error) = &result {
+                    tracing::warn!(
+                        "Git cache: refreshing {} failed after {:.1}s: {error:#}",
+                        mirror.name(),
+                        began.elapsed().as_secs_f64()
+                    );
+                }
                 drop(refreshing);
-                (result, held)
+                (result.is_ok(), held)
             }
         });
-        let (result, held) = task.await.map_err(|_| NotReady::RefreshFailed)?;
-        if let Err(error) = result {
-            tracing::warn!(
-                "Git cache: refreshing {} failed, passing the fetch to GitHub: {error:#}",
-                mirror.name()
-            );
+        let (refreshed, held) = self
+            .within(deadline, task, mirror, Wait::Refresh)
+            .await?
+            .map_err(|_| NotReady::RefreshFailed)?;
+        if !refreshed {
             return Err(NotReady::RefreshFailed);
         }
         if !self.missing(&mirror.path, wants).await?.is_empty() {
@@ -451,6 +623,133 @@ impl Store {
             return Err(NotReady::StillShallow);
         }
         self.servable(mirror, wants, history, credential, held)
+    }
+
+    /// What `waiting` gives, if it gives it by `deadline`, a fetch of
+    /// `mirror`'s waiting on it for `what`; otherwise the fetch has reached
+    /// the request limit, which is logged and counted (#323), and `waiting`
+    /// is dropped.
+    async fn within<T>(
+        &self,
+        deadline: tokio::time::Instant,
+        waiting: impl Future<Output = T>,
+        mirror: &Mirror,
+        what: Wait,
+    ) -> Result<T, NotReady> {
+        if let Ok(done) = tokio::time::timeout_at(deadline, waiting).await {
+            return Ok(done);
+        }
+        let limit = self.request_limit;
+        let times = self.tally(&mirror.path, |tally| {
+            tally.over_limit += 1;
+            tally.over_limit
+        });
+        match what {
+            Wait::Refresh => {
+                tracing::warn!(
+                    "Git cache: a fetch of {} waited the {limit:?} request limit for its mirror's refresh; passing it to GitHub while the refresh carries on in the background ({times} time(s) since the agent started)",
+                    mirror.name()
+                );
+                Err(NotReady::OverLimit(limit))
+            }
+            Wait::Upkeep => {
+                tracing::warn!(
+                    "Git cache: a fetch of {} waited the {limit:?} request limit for its mirror's upkeep; passing it to GitHub ({times} time(s) since the agent started)",
+                    mirror.name()
+                );
+                Err(NotReady::Busy(limit))
+            }
+        }
+    }
+
+    /// Changes `mirror`'s tally with `change`, which answers what is logged.
+    fn tally<T>(&self, path: &Path, change: impl FnOnce(&mut Tally) -> T) -> T {
+        change(lock(&self.tallies).entry(path.to_path_buf()).or_default())
+    }
+
+    /// Records that a job asked `mirror` for `wants` now, for the warm-up's
+    /// window, when the warm-up runs. Wants older than the window are
+    /// forgotten here.
+    fn job_used(&self, mirror: &Mirror, wants: &[String]) {
+        let Some(window) = self.warm_window else {
+            return;
+        };
+        let now = Instant::now();
+        let mut jobs = lock(&self.jobs);
+        let used = jobs.entry(mirror.path.clone()).or_insert_with(|| JobUse {
+            mirror: mirror.clone(),
+            at: now,
+            wants: HashMap::new(),
+        });
+        used.at = now;
+        used.wants.retain(|_, at| at.elapsed() <= window);
+        used.wants
+            .extend(wants.iter().map(|sha| (sha.clone(), now)));
+    }
+
+    /// The mirrors a job used within the warm-up's window, each with the
+    /// commits jobs asked it for within it; the rest are forgotten.
+    pub(super) fn job_uses(&self) -> Vec<(Mirror, HashSet<String>)> {
+        let Some(window) = self.warm_window else {
+            return Vec::new();
+        };
+        let mut jobs = lock(&self.jobs);
+        jobs.retain(|_, used| used.at.elapsed() <= window);
+        jobs.values_mut()
+            .map(|used| {
+                used.wants.retain(|_, at| at.elapsed() <= window);
+                (used.mirror.clone(), used.wants.keys().cloned().collect())
+            })
+            .collect()
+    }
+
+    /// Fetches into `mirror` those of `tips` it lacks, for a warm-up
+    /// (#323): with no credential, under its locks as a job's refresh is,
+    /// at depth 1 while it is shallow and incrementally once it is whole.
+    /// Only when no refresh runs: a warm-up never queues behind one. A job
+    /// that needs a refresh meanwhile waits on the warm-up as on any
+    /// refresh, at most the request limit. A mirror that is gone is not
+    /// made again.
+    pub(super) async fn warm(&self, mirror: &Mirror, tips: &[String]) -> Result<Warmed> {
+        let locks = self.locks(&mirror.path);
+        let Ok(refreshing) = Arc::clone(&locks.refresh).try_lock_owned() else {
+            return Ok(Warmed::Busy);
+        };
+        let Ok(held) =
+            tokio::time::timeout(WARM_ACCESS_WAIT, Arc::clone(&locks.access).read_owned()).await
+        else {
+            return Ok(Warmed::Busy);
+        };
+        if !mirror.path.join("HEAD").is_file() {
+            return Ok(Warmed::Gone);
+        }
+        self.open(&mirror.path).await;
+        let missing = self
+            .missing(&mirror.path, tips)
+            .await
+            .map_err(|why| anyhow::anyhow!("{why}"))?;
+        if missing.is_empty() {
+            return Ok(Warmed::Current);
+        }
+        self.refresh(mirror, &missing, false, None, By::Warm)
+            .await?;
+        drop(held);
+        drop(refreshing);
+        Ok(Warmed::Fetched(missing.len()))
+    }
+
+    /// Counts a warm-up of the mirror at `path` that ended, or failed:
+    /// answers how many of those there were since the agent started.
+    pub(super) fn warm_ended(&self, path: &Path, failed: bool) -> u64 {
+        self.tally(path, |tally| {
+            if failed {
+                tally.warm_failures += 1;
+                tally.warm_failures
+            } else {
+                tally.warmed += 1;
+                tally.warmed
+            }
+        })
     }
 
     /// `held`, for serving a fetch from a mirror that has every object it
@@ -715,13 +1014,35 @@ impl Store {
     /// and no `history` is needed; `--unshallow`, once, when `history` is
     /// needed of a shallow mirror, with its shallow commits; incrementally,
     /// with no depth, once it is whole. The mirror's history is unverified
-    /// after it.
+    /// after it. One that fails is counted ([`Locks::failed`]) before the
+    /// caller lets go of the `refresh` mutex.
     async fn refresh(
         &self,
         mirror: &Mirror,
         objects: &[String],
         history: bool,
         credential: Option<&SecretString>,
+        by: By,
+    ) -> Result<()> {
+        let result = self
+            .refreshing(mirror, objects, history, credential, by)
+            .await;
+        if result.is_err() {
+            self.locks(&mirror.path)
+                .failed
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        result
+    }
+
+    /// [`Store::refresh`]'s work.
+    async fn refreshing(
+        &self,
+        mirror: &Mirror,
+        objects: &[String],
+        history: bool,
+        credential: Option<&SecretString>,
+        by: By,
     ) -> Result<()> {
         let began = Instant::now();
         if !mirror.path.join("HEAD").is_file() {
@@ -764,8 +1085,10 @@ impl Store {
                 .await;
         }
         result?;
-        // What a job asked for counts as served now; the shallow commits
-        // fetched again with it keep their own clocks.
+        // What a job asked for, or a warm-up fetched, counts as served now,
+        // so tidy keeps it; the shallow commits fetched again with it keep
+        // their own clocks. Only a job's refresh counts as a use of the
+        // mirror (#323).
         let now = Instant::now();
         lock(&self.served)
             .entry(mirror.path.clone())
@@ -773,9 +1096,15 @@ impl Store {
             .extend(objects.iter().map(|sha| (sha.clone(), now)));
         lock(&self.refreshed).insert(mirror.path.clone());
         self.unverify(&mirror.path);
-        touch(&mirror.path);
+        if by == By::Job {
+            touch(&mirror.path);
+        }
+        let whose = match by {
+            By::Job => "",
+            By::Warm => " for a warm-up",
+        };
         tracing::info!(
-            "Git cache: fetched {} wanted object(s) of {} into its mirror {how} in {:.1}s",
+            "Git cache: fetched {} wanted object(s) of {} into its mirror {how}{whose} in {:.1}s",
             fetched.len(),
             mirror.name(),
             began.elapsed().as_secs_f64()
@@ -864,13 +1193,16 @@ impl Store {
         Ok(())
     }
 
-    /// Records that the mirror at `path` served `wants`.
+    /// Records that the mirror at `path` served `wants` to a job.
     pub(super) fn used(&self, path: &Path, wants: &[String]) {
         let now = Instant::now();
         lock(&self.served)
             .entry(path.to_path_buf())
             .or_default()
             .extend(wants.iter().map(|sha| (sha.clone(), now)));
+        if let Some(used) = lock(&self.jobs).get_mut(path) {
+            used.at = now;
+        }
         touch(path);
     }
 
@@ -895,6 +1227,8 @@ impl Store {
         } else {
             served.remove(path);
             lock(&self.verifications).remove(path);
+            lock(&self.jobs).remove(path);
+            lock(&self.tallies).remove(path);
         }
     }
 

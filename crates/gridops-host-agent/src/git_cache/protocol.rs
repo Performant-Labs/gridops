@@ -9,6 +9,10 @@
 //!
 //! Pure parsing: no I/O. Which mirror state a fetch needs is data
 //! ([`Fetch::history`]); the store decides how to get there.
+//!
+//! The cache's own `ls-refs`, for a warm-up (#323), is built and read here
+//! too ([`ls_refs`], [`listed`]): it names the prefixes it lists, which
+//! `git ls-remote` does not, so GitHub sends no pull request refs.
 
 use std::fmt;
 
@@ -303,4 +307,48 @@ pub(super) fn servable(body: &[u8]) -> Result<Fetch, Unservable> {
         return Err(malformed());
     }
     arguments.fetch()
+}
+
+/// A protocol v2 `ls-refs` request for the refs whose names start with one
+/// of `prefixes`, symbolic ones with their targets.
+pub(super) fn ls_refs(prefixes: &[&str]) -> Vec<u8> {
+    let mut body = Vec::new();
+    data(&mut body, "command=ls-refs\n");
+    body.extend_from_slice(b"0001");
+    data(&mut body, "symrefs\n");
+    for prefix in prefixes {
+        data(&mut body, &format!("ref-prefix {prefix}\n"));
+    }
+    body.extend_from_slice(b"0000");
+    body
+}
+
+/// Appends `line` to `body` as one pkt-line.
+fn data(body: &mut Vec<u8>, line: &str) {
+    body.extend_from_slice(format!("{:04x}", line.len() + 4).as_bytes());
+    body.extend_from_slice(line.as_bytes());
+}
+
+/// The refs an `ls-refs` answer lists, `(name, object id)`, leaving out an
+/// unborn `HEAD`; `None` when `body` is not such an answer.
+pub(super) fn listed(body: &[u8]) -> Option<Vec<(String, String)>> {
+    let mut packets = Packets(body);
+    let mut refs = Vec::new();
+    loop {
+        match packets.next()? {
+            Packet::Flush => return packets.0.is_empty().then_some(refs),
+            Packet::Delimiter => return None,
+            Packet::Data(line) => {
+                // `<oid> <name>[ symref-target:<name>][ peeled:<oid>]`, or
+                // `unborn HEAD …`.
+                let mut words = text(line)?.split(' ');
+                let (id, name) = (words.next()?, words.next()?);
+                if let Some(id) = object_id(id) {
+                    refs.push((name.to_owned(), id));
+                } else if id != "unborn" {
+                    return None;
+                }
+            }
+        }
+    }
 }
