@@ -105,3 +105,10 @@
   - `validate:openapi` passes with 71 warnings, the same as the base commit.
   - `tsc` reports 0 errors in a /tmp copy with a generated route tree.
   - Source facts are in evidence.md.
+
+## T-green (Phase 7)
+
+- **Decided:** GREEN. Repaired the GitLab ownership test (mine): with 5 jobs and equal room the first-vs-plain order was not observable, so a tier mutation passed it; it now starts with 3 jobs, then adds 2.
+- **Assumed:** the classifier write-lock timing test failure in a full parallel run is the known load flake (passes alone, unrelated to pools).
+- **Hedged:** Playwright e2e not run (needs a seeded server); U walks the two forms live.
+- **Evidence:** workspace cargo test (one flake only), 11 authored Rust tests and `fleet_schema` 17 pass, `npm test` 764/764, fmt, clippy, lint, validate:openapi clean; mutation of the tier macro fails 4 tests including the repaired GitLab one.
