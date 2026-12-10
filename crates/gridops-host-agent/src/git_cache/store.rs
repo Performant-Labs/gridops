@@ -1,5 +1,14 @@
-//! The mirrors: one bare, shallow repository per GitHub repository, under
+//! The mirrors: one bare repository per GitHub repository, under
 //! `<root>/mirrors/github.com/<owner>/<repo>.git`.
+//!
+//! A mirror starts shallow: while only depth-1 fetches reach it, each commit
+//! a job asks for is fetched `--depth=1`. The first fetch that needs more
+//! history (a full fetch, `deepen <n>`, an unshallow) makes it whole, once
+//! (`git fetch --unshallow`); from then on every refresh is incremental, no
+//! `--depth`, so it fetches only what is new and never makes the mirror
+//! shallow again. Its state is git's own: a mirror is shallow while it has a
+//! `shallow` file. Every refresh keeps what it fetched under a want ref
+//! (`refs/gridops/want/<oid>`), and nothing else.
 //!
 //! Each mirror has two locks. A refresh holds its `refresh` mutex, so one
 //! runs at a time and concurrent jobs wait for it rather than start their
@@ -52,6 +61,50 @@ pub fn mirror_path(root: &Path, owner: &str, repo: &str) -> Option<PathBuf> {
 
 fn valid(name: &str, allowed: impl Fn(char) -> bool) -> bool {
     !name.is_empty() && name.len() <= 100 && !name.starts_with('-') && name.chars().all(allowed)
+}
+
+/// Settings every `git upload-pack` on a mirror runs with, old mirrors and
+/// new, so it takes every argument [`super::protocol`] lets through: any
+/// object may be asked for by id, as GitHub allows; a fetch may be filtered;
+/// `sideband-all` is accepted (without the setting upload-pack dies on it).
+const UPLOAD_PACK_CONFIG: [(&str, &str); 3] = [
+    ("uploadpack.allowAnySHA1InWant", "true"),
+    ("uploadpack.allowFilter", "true"),
+    ("uploadpack.allowSidebandAll", "true"),
+];
+
+/// Why a mirror is not ready to answer a fetch: GitHub's to answer then.
+pub(super) enum NotReady {
+    /// Whether it holds the objects could not be read.
+    Unreadable,
+    /// The refresh failed (logged where it failed).
+    RefreshFailed,
+    /// After a refresh it still lacks an object asked for: a real miss.
+    StillMissing,
+    /// After a refresh it still lacks the history asked for.
+    StillShallow,
+}
+
+impl std::fmt::Display for NotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unreadable => "the mirror could not be read",
+            Self::RefreshFailed => "refreshing the mirror failed",
+            Self::StillMissing => "the mirror lacks an object asked for after a refresh",
+            Self::StillShallow => "the mirror is still shallow after a refresh",
+        })
+    }
+}
+
+/// What a mirror holds, which decides how it is refreshed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// No commit yet: just created, or everything in it expired.
+    Empty,
+    /// Some commits at depth 1.
+    Shallow,
+    /// The whole history of every commit in it.
+    Whole,
 }
 
 /// A repository the cache mirrors.
@@ -130,58 +183,73 @@ impl Store {
         )
     }
 
-    /// Holds `mirror` for serving, once it has every one of `wants`:
-    /// refreshed once with `credential` when it lacks some, the refresh
-    /// shared with every job that asks meanwhile. `None` when they are still
-    /// missing (a failed refresh, say): GitHub's to answer then.
+    /// Holds `mirror` for serving, once it has every one of `wants` and,
+    /// when the fetch needs `history` beyond depth 1, is not shallow:
+    /// refreshed once with `credential` when it falls short, the refresh
+    /// shared with every job that asks meanwhile. Otherwise why not (a failed
+    /// refresh, a real miss): GitHub's to answer then.
     pub(super) async fn ready(
         self: &Arc<Self>,
         mirror: &Mirror,
         wants: &[String],
+        history: bool,
         credential: Option<&SecretString>,
-    ) -> Option<OwnedRwLockReadGuard<()>> {
+    ) -> Result<OwnedRwLockReadGuard<()>, NotReady> {
         let locks = self.locks(&mirror.path);
         let held = Arc::clone(&locks.access).read_owned().await;
-        if self.missing(&mirror.path, wants).await.ok()?.is_empty() {
-            return Some(held);
+        let missing = self.missing(&mirror.path, wants).await?;
+        if missing.is_empty() && !(history && shallow(&mirror.path)) {
+            return Ok(held);
         }
         drop(held);
         // One refresh at a time per repository: a job that comes while one
         // runs waits for it, then finds the objects.
         let refreshing = Arc::clone(&locks.refresh).lock_owned().await;
         let held = Arc::clone(&locks.access).read_owned().await;
-        let missing = self.missing(&mirror.path, wants).await.ok()?;
-        if missing.is_empty() {
-            return Some(held);
+        let missing = self.missing(&mirror.path, wants).await?;
+        let deepen = history && shallow(&mirror.path);
+        if missing.is_empty() && !deepen {
+            return Ok(held);
         }
+        // Making a shallow mirror whole fetches the history of what it has;
+        // the wants, though present, anchor that history under want refs.
+        let fetch = if missing.is_empty() {
+            wants.to_vec()
+        } else {
+            missing
+        };
         // Its own task, so the jobs waiting on it still get it when the one
         // that started it gives up.
         let task = tokio::spawn({
             let (store, mirror, credential) =
                 (Arc::clone(self), mirror.clone(), credential.cloned());
             async move {
-                let result = store.refresh(&mirror, &missing, credential.as_ref()).await;
+                let result = store
+                    .refresh(&mirror, &fetch, history, credential.as_ref())
+                    .await;
                 drop(refreshing);
                 (result, held)
             }
         });
-        let (result, held) = task.await.ok()?;
+        let (result, held) = task.await.map_err(|_| NotReady::RefreshFailed)?;
         if let Err(error) = result {
             tracing::warn!(
                 "Git cache: refreshing {} failed, passing the fetch to GitHub: {error:#}",
                 mirror.name()
             );
-            return None;
+            return Err(NotReady::RefreshFailed);
         }
-        self.missing(&mirror.path, wants)
-            .await
-            .ok()?
-            .is_empty()
-            .then_some(held)
+        if !self.missing(&mirror.path, wants).await?.is_empty() {
+            return Err(NotReady::StillMissing);
+        }
+        if history && shallow(&mirror.path) {
+            return Err(NotReady::StillShallow);
+        }
+        Ok(held)
     }
 
     /// Which of `wants` the mirror at `path` lacks.
-    async fn missing(&self, path: &Path, wants: &[String]) -> Result<Vec<String>> {
+    async fn missing(&self, path: &Path, wants: &[String]) -> Result<Vec<String>, NotReady> {
         if !path.join("HEAD").is_file() {
             return Ok(wants.to_vec());
         }
@@ -201,7 +269,14 @@ impl Store {
             Some(input.into_bytes()),
             GIT_TIMEOUT,
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            tracing::debug!(
+                "Git cache: cannot read the objects of {}: {error:#}",
+                path.display()
+            );
+            NotReady::Unreadable
+        })?;
         Ok(output
             .lines()
             .filter_map(|line| line.strip_suffix(" missing"))
@@ -209,21 +284,31 @@ impl Store {
             .collect())
     }
 
-    /// Fetches `missing` into the mirror at depth 1, each to its own want
-    /// ref, creating the mirror first if need be. The job's header reaches
-    /// `git` only through its environment.
+    /// Fetches `objects` into the mirror, each to its own want ref, creating
+    /// the mirror first if need be: at depth 1 while it is shallow (or empty)
+    /// and no `history` is needed; `--unshallow`, once, when `history` is
+    /// needed of a shallow mirror; incrementally, with no depth, once it is
+    /// whole. The job's header reaches `git` only through its environment.
     async fn refresh(
         &self,
         mirror: &Mirror,
-        missing: &[String],
+        objects: &[String],
+        history: bool,
         credential: Option<&SecretString>,
     ) -> Result<()> {
         let began = Instant::now();
         if !mirror.path.join("HEAD").is_file() {
             self.create(&mirror.path).await?;
         }
+        let state = self.state(&mirror.path).await?;
+        let (depth, how) = match (state, history) {
+            (State::Shallow, true) => (Some("--unshallow"), "with its whole history (unshallow)"),
+            (State::Empty | State::Shallow, false) => (Some("--depth=1"), "at depth 1"),
+            (State::Empty, true) => (None, "with its whole history"),
+            (State::Whole, _) => (None, "incrementally"),
+        };
         let url = format!("{}/{}/{}.git", self.upstream, mirror.owner, mirror.repo);
-        let refspecs: Vec<String> = missing
+        let refspecs: Vec<String> = objects
             .iter()
             .map(|sha| format!("+{sha}:{WANT_REFS}{sha}"))
             .collect();
@@ -232,10 +317,9 @@ impl Store {
             mirror.path.as_os_str(),
             "fetch".as_ref(),
             "--quiet".as_ref(),
-            "--depth=1".as_ref(),
-            "--no-tags".as_ref(),
-            url.as_ref(),
         ];
+        args.extend(depth.map(OsStr::new));
+        args.extend([OsStr::new("--no-tags"), OsStr::new(&url)]);
         args.extend(refspecs.iter().map(OsStr::new));
         let mut config: Vec<(&str, String)> = Vec::new();
         if let Some(credential) = credential {
@@ -252,16 +336,42 @@ impl Store {
         lock(&self.served)
             .entry(mirror.path.clone())
             .or_default()
-            .extend(missing.iter().map(|sha| (sha.clone(), now)));
+            .extend(objects.iter().map(|sha| (sha.clone(), now)));
         lock(&self.refreshed).insert(mirror.path.clone());
         touch(&mirror.path);
         tracing::info!(
-            "Git cache: fetched {} commit(s) of {} into its mirror in {:.1}s",
-            missing.len(),
+            "Git cache: fetched {} wanted object(s) of {} into its mirror {how} in {:.1}s",
+            objects.len(),
             mirror.name(),
             began.elapsed().as_secs_f64()
         );
         Ok(())
+    }
+
+    /// What the mirror at `path` holds: shallow while git keeps a `shallow`
+    /// file in it, otherwise empty or whole by whether it has a ref.
+    async fn state(&self, path: &Path) -> Result<State> {
+        if shallow(path) {
+            return Ok(State::Shallow);
+        }
+        let refs = git(
+            &[
+                "--git-dir".as_ref(),
+                path.as_os_str(),
+                "for-each-ref".as_ref(),
+                "--count=1".as_ref(),
+                "--format=%(refname)".as_ref(),
+            ],
+            &[],
+            None,
+            GIT_TIMEOUT,
+        )
+        .await?;
+        Ok(if refs.trim().is_empty() {
+            State::Empty
+        } else {
+            State::Whole
+        })
     }
 
     /// A new, empty mirror at `path`, put in place whole.
@@ -343,6 +453,13 @@ impl Store {
     }
 }
 
+/// Whether the mirror at `path` is shallow: git keeps the commits whose
+/// parents it lacks in its `shallow` file, and removes the file when there
+/// are none.
+fn shallow(path: &Path) -> bool {
+    path.join("shallow").is_file()
+}
+
 /// Marks the mirror at `path` as used now.
 fn touch(path: &Path) {
     let marker = path.join(USED_MARKER);
@@ -358,9 +475,11 @@ fn touch(path: &Path) {
 }
 
 /// `git upload-pack --stateless-rpc` on the mirror at `path`, speaking
-/// protocol v2, its request to be written to its stdin.
+/// protocol v2, its request to be written to its stdin, with
+/// [`UPLOAD_PACK_CONFIG`].
 pub(super) fn upload_pack(path: &Path) -> Command {
-    let mut command = command(&[]);
+    let config = UPLOAD_PACK_CONFIG.map(|(key, value)| (key, value.to_owned()));
+    let mut command = command(&config);
     command
         .args([
             "upload-pack".as_ref(),

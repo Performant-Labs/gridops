@@ -8,11 +8,14 @@
 //!
 //! - The listener accepts only `CONNECT github.com:443`, and terminates TLS
 //!   with a `github.com` certificate signed by that CA ([`tls`]).
-//! - Inside the tunnel ([`proxy`]), a protocol v2 `fetch` at `deepen 1`
-//!   ([`protocol`]) is answered by the machine's mirror of the repository
-//!   ([`store`]), after GitHub has confirmed that the job's own
-//!   `Authorization` reads it. A commit the mirror lacks is fetched into it
-//!   once, with that same header, however many jobs ask at a time.
+//! - Inside the tunnel ([`proxy`]), a protocol v2 `fetch` of any shape
+//!   `actions/checkout` sends (depth 1, full, `deepen <n>`, unshallow, tags,
+//!   pull request commits, filters; [`protocol`]) is answered by the
+//!   machine's mirror of the repository ([`store`]), after GitHub has
+//!   confirmed that the job's own `Authorization` reads it. A commit the
+//!   mirror lacks is fetched into it once, with that same header, however
+//!   many jobs ask at a time. A mirror is shallow until a fetch needs more
+//!   than depth 1, then whole, and refreshed incrementally from then on.
 //! - Everything else, and anything the cache can't answer, goes to GitHub
 //!   unchanged, so a stale or empty cache gives the same result as none.
 //! - The agent stores no GitHub credential: a job's header lives in memory
