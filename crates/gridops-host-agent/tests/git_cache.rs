@@ -1769,6 +1769,17 @@ async fn a_refresh_that_stalls_is_given_up_and_the_fetch_passed_through() -> Res
             line.contains("refreshing") && line.contains("failed")
         })
         .await?;
+    // The stall limit is set on the refresh's `git fetch` only (its
+    // environment), never in the mirror's config, where serving would read it.
+    let mirror = git_cache::mirror_path(&fixture.root, OWNER, WIDGETS)
+        .context("acme/widgets has no mirror path")?;
+    let mut config_list = git(&fixture.run, &mirror);
+    config_list.args(["config", "--local", "--list"]);
+    let config = succeed(config_list).await?.to_lowercase();
+    ensure!(
+        !config.contains("lowspeed"),
+        "the stall limit was written into the mirror's config:\n{config}"
+    );
     Ok(())
 }
 
