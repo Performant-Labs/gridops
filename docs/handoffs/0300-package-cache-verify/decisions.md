@@ -110,3 +110,9 @@
   - T's 16 tests GREEN; host-agent crate tests all green; workspace clippy (CI's command) and `cargo fmt --all --check` clean.
   - `docs/handoffs/0300-package-cache-verify/evidence.md`, with four source facts.
   - Read: the brief, handoff-A.md, handoff-T-red.md, `package_cache.rs` (all), `docker.rs` (`:1-80`, `:400-560`, `:940-1010`, `:1340-1400`, `:1495-1560`), `main.rs:400-450`, `tests/package_cache.rs` (all new parts and the stand-in), and `docs/fleet-agent.md:528-630`.
+
+## T (Phase 7, GREEN + Tier 2)
+- **Decided:** PASS. The suite is GREEN (package_cache 16/16; host-agent all binaries), fmt and clippy are clean, and a two-mutation spot-check turns 4 tests red.
+- **Assumed:** the single `gridops-core` lib failure under the full workspace run is a load flake: it passes 3/3 alone, and `crates/gridops-core` has no diff against 66e044a.
+- **Hedged:** real Docker and the real pl-runner image were not exercised (only the stand-in); recorded as advisory for U/S or a manual host check.
+- **Evidence:** `docs/handoffs/0300-package-cache-verify/handoff-T-green.md`.
