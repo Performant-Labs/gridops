@@ -1,10 +1,16 @@
-//! The mirrors' hourly upkeep.
+//! The mirrors' upkeep: once as the cache starts, then hourly.
 //!
-//! Each mirror drops the want refs not served for a week and, when that or a
-//! refresh changed it, runs `git gc --prune=now` under its exclusive lock.
-//! Then, while the mirrors together are over the size limit, the least
-//! recently used is removed whole; it fills again on demand. There is no
-//! periodic fetch: the agent holds no credential to fetch with.
+//! As the cache starts, every mirror an earlier run left is configured
+//! ([`configure_all`]): its config is the cache's own and it holds no
+//! reachability bitmap (#315). A job's first use of it does the same.
+//! Every hour, each mirror drops the want refs not served for a week and,
+//! when that or a refresh changed it, runs `git gc --prune=now` (writing no
+//! bitmap) under its exclusive lock. Then, while the mirrors together are
+//! over the size limit, the least recently used is removed whole; it fills
+//! again on demand. What a crash left beside the mirrors (a new mirror half
+//! made, a check's scratch repository, a replaced mirror) is removed once it
+//! is [`LEFTOVER_AFTER`] old. There is no periodic fetch: the agent holds no
+//! credential to fetch with.
 //!
 //! A mirror whose shared lock a runner keeps (one that stopped reading a
 //! pack, say) is skipped for the pass after `LOCK_TIMEOUT`, so it can't stall
@@ -19,7 +25,7 @@ use std::{
 
 use tokio::sync::OwnedRwLockWriteGuard;
 
-use super::store::{Store, USED_MARKER, WANT_REFS, git};
+use super::store::{Store, USED_MARKER, WANT_REFS, WORK_PREFIXES, configure, git};
 
 const EVERY: Duration = Duration::from_hours(1);
 /// A want ref not served for this long is dropped.
@@ -28,6 +34,10 @@ const GC_TIMEOUT: Duration = Duration::from_mins(30);
 const GIT_TIMEOUT: Duration = Duration::from_mins(2);
 /// How long a pass waits for a mirror's exclusive lock before it skips it.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+/// What the store keeps beside the mirrors while it works is this old only
+/// when a crash left it: a rebuild, the longest such work, is bounded by its
+/// fetch's hour, its check's two half hours and its swap's wait.
+const LEFTOVER_AFTER: Duration = Duration::from_hours(6);
 
 pub(super) async fn run(store: Arc<Store>, max_bytes: u64) {
     let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + EVERY, EVERY);
@@ -41,6 +51,7 @@ pub(super) async fn run(store: Arc<Store>, max_bytes: u64) {
 /// One pass: tidies every mirror, then evicts down to `max_bytes`, waiting at
 /// most `lock_timeout` for each mirror's exclusive lock.
 async fn pass(store: &Store, max_bytes: u64, lock_timeout: Duration) {
+    remove_leftovers(&store.root, SystemTime::now()).await;
     let mirrors = mirrors(&store.root);
     for mirror in &mirrors {
         if let Err(error) = tidy(store, mirror, lock_timeout).await {
@@ -57,44 +68,92 @@ async fn exclusive(
     mirror: &Path,
     bound: Duration,
 ) -> Option<OwnedRwLockWriteGuard<()>> {
-    let access = Arc::clone(&store.locks(mirror).access);
-    if let Ok(exclusive) = tokio::time::timeout(bound, access.write_owned()).await {
-        Some(exclusive)
-    } else {
+    let exclusive = store.exclusive(mirror, bound).await;
+    if exclusive.is_none() {
         tracing::debug!(
             "Git cache: {} is still in use after {bound:?}; skipping it until the next pass",
             mirror.display()
         );
-        None
+    }
+    exclusive
+}
+
+/// Configures every mirror an earlier run left ([`configure`]), each under
+/// its shared lock, so none keeps a bitmap or the config of an earlier build
+/// until a job first uses it. A mirror it cannot configure is logged and
+/// passed over.
+pub(super) async fn configure_all(store: &Store) {
+    for mirror in mirrors(&store.root) {
+        let _held = Arc::clone(&store.locks(&mirror).access).read_owned().await;
+        if !mirror.join("HEAD").is_file() {
+            continue;
+        }
+        if let Err(error) = configure(&mirror).await {
+            tracing::warn!(
+                "Git cache: configuring the mirror {} failed: {error:#}",
+                mirror.display()
+            );
+        }
+    }
+}
+
+/// The directories in `path`.
+fn directories(path: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(path)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| entry.path())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether `path` is one of the directories the store keeps beside the
+/// mirrors while it works ([`WORK_PREFIXES`]).
+fn work(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| WORK_PREFIXES.iter().any(|prefix| name.starts_with(prefix)))
+}
+
+/// Removes the directories beside the mirrors that a crash left: the
+/// store's work directories ([`work`]) older than [`LEFTOVER_AFTER`] at
+/// `now`.
+async fn remove_leftovers(root: &Path, now: SystemTime) {
+    let leftovers: Vec<PathBuf> = directories(&root.join("mirrors").join("github.com"))
+        .iter()
+        .flat_map(|owner| directories(owner))
+        .filter(|path| work(path))
+        .filter(|path| {
+            std::fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|made| {
+                    now.duration_since(made)
+                        .is_ok_and(|age| age >= LEFTOVER_AFTER)
+                })
+        })
+        .collect();
+    for leftover in leftovers {
+        match tokio::fs::remove_dir_all(&leftover).await {
+            Ok(()) => tracing::info!(
+                "Git cache: removed {}, which a crash left",
+                leftover.display()
+            ),
+            Err(error) => {
+                tracing::warn!("Git cache: cannot remove {}: {error}", leftover.display());
+            }
+        }
     }
 }
 
 /// Every mirror under `root`: `mirrors/github.com/<owner>/<repo>.git`.
 fn mirrors(root: &Path) -> Vec<PathBuf> {
-    let directories = |path: &Path| -> Vec<PathBuf> {
-        std::fs::read_dir(path)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                    .map(|entry| entry.path())
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
     directories(&root.join("mirrors").join("github.com"))
         .iter()
         .flat_map(|owner| directories(owner))
-        .filter(|repo| {
-            repo.file_name()
-                .and_then(OsStr::to_str)
-                .is_some_and(|name| {
-                    Path::new(name)
-                        .extension()
-                        .is_some_and(|extension| extension == "git")
-                        && !name.starts_with(".creating-")
-                })
-        })
+        .filter(|repo| !work(repo) && repo.extension().is_some_and(|extension| extension == "git"))
         .collect()
 }
 
@@ -156,7 +215,8 @@ async fn tidy(store: &Store, mirror: &Path, lock_timeout: Duration) -> anyhow::R
                 "--quiet".as_ref(),
                 "--prune=now".as_ref(),
             ],
-            &[],
+            // Whatever the mirror's own config says (#315).
+            &[("repack.writeBitmaps", "false".to_owned())],
             None,
             GC_TIMEOUT,
         )

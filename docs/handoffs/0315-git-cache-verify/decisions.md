@@ -38,3 +38,30 @@
   - RED run: `cargo test -p gridops-host-agent --locked --test git_cache` gave 16 passed, 8 failed; exact lines are in handoff-T-red.md. fmt and clippy are clean.
   - Scratch probes (git 2.53): a stale pack bitmap and a stale midx bitmap both reproduce "did not send all necessary objects", and `pack.useBitmaps=false` serves both whole. A missing object makes upload-pack write `packfile` then die with 128. Nested git children bypass the PATH wrapper. A shallow repository writes no commit-graph.
   - The first RED run showed that AC1(b) needs the PR merge refspec: without it, `v0` (an unbitmapped want) makes the served pack whole.
+
+## F (Phase 6, implement) — 2026-12-10
+- **Decided:** the 24 git_cache tests are GREEN; production changes are confined to `git_cache/{store,proxy,maintenance,mod}.rs` and the doc section.
+  - Item 0:
+    - `pack.useBitmaps=false` in `UPLOAD_PACK_CONFIG` (env seam);
+    - one `MIRROR_CONFIG` written by an idempotent `configure()`, which also deletes `*.bitmap`;
+    - `configure()` runs from `create()`/rebuild staging, on a job's first use (`OnceCell`), and in a start-up sweep inside `start()`;
+    - gc runs with `repack.writeBitmaps=false` per call.
+  - Items 2 and 3: an in-memory `Verification` per mirror (generation bumped by every refresh and by a failed serve). A history fetch is served only when the mirror is verified at its generation; otherwise it is passed through while a single-flight check or rebuild runs in the background.
+  - The check: it fails on any bitmap; otherwise `pack-objects` (with `UPLOAD_PACK_CONFIG`) → `index-pack` into `.verifying-*`, then `fsck --connectivity-only` there, naming the first missing object.
+  - The rebuild: a non-shallow fetch of the request's wants into `.creating-*` with the request's header, then the check, then a swap under one exclusive hold. The next rebuild waits 10 min after a failed one.
+  - Item 1: the unshallow also fetches the `shallow` file's commits; if that fails, it retries with only the asked-for objects.
+  - Item 4: a WARN plus `unverify` when upload-pack fails after it started sending; a runner that went away stays at debug.
+- **Assumed:**
+  - Brief = d606cb7.
+  - T's readings 1–5 (opened = first use; the check fails on any `*.bitmap`; a bitmap that appears after verification does not unverify; the check uses `pack-objects`; the WARN wording).
+  - "The wants" in item 3 are the triggering request's wants.
+  - gc does not change reachability, so it does not unverify.
+- **Hedged:**
+  - The start-up sweep moved from the maintenance task (A finding 7) into `start()`, because the background sweep raced the tests' planting (1 failure in 7 runs). `start()` still never fails on it.
+  - The rebuild does not hold the `refresh` mutex while it fetches (A finding 2 suggested it), so depth-1 misses are not held for minutes. The swap's exclusive lock excludes an in-flight refresh.
+  - `gridops-core`'s lock-timing test failed in its crate's full parallel run on a loaded host (load average 13–16 on 16 cores). It passes alone, and that crate is untouched.
+- **Evidence:**
+  - Runs after the last edit: `cargo fmt --all --check` clean, workspace clippy clean, host-agent lib 32/32, git_cache 24/24 ×5. Before it: 12/12 runs, plus the workspace runs.
+  - Probes (git 2.53): pack-objects names `Could not read <missing>`; fsck names `missing <type> <oid>`; a stale-bitmap pack indexed into scratch fails fsck, and with `useBitmaps=false` it passes; blobs work as wants; no commit-graph is written while shallow.
+  - Check time on a 248 MiB aftersight bare clone: about 4.0 s.
+  - evidence.md lists the unchanged-source facts the change relies on.

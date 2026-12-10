@@ -483,9 +483,42 @@ reads it (see [Security](#security)):
   `git fetch --depth=1`. The first fetch that needs more history (every shape
   but `depth-1`, with or without tags or a filter) makes it whole, once, with
   `git fetch --unshallow` (or a fetch without `--depth` into a new mirror); that
-  fetch downloads the repository's history. From then on every fetch into the
-  mirror is incremental (no `--depth`), so it downloads only what is new, and the
-  mirror stays whole.
+  fetch downloads the repository's history. It fetches every commit the
+  mirror held at depth 1 again with it, so each of them gets its whole history.
+  From then on every fetch into the mirror is incremental (no `--depth`), so it
+  downloads only what is new, and the mirror stays whole.
+- **History is served only from a verified mirror.** A mirror can look whole
+  on disk and still give a client a pack that lacks history (this happened
+  when a reachability bitmap written while the mirror was shallow was trusted
+  after it went whole). So after every fetch into a whole mirror, and for
+  every mirror after the agent restarts, the cache checks the mirror once in
+  the background before it serves history from it. The check makes the pack
+  a client would get of every commit in the mirror, the way `upload-pack`
+  makes it, reads it into a scratch repository and runs
+  `git fsck --connectivity-only` there. A mirror that holds a reachability
+  bitmap fails the check whatever its pack. While the check runs, a fetch that
+  needs history goes to GitHub at once; it never waits for the check.
+  `depth-1` fetches need no check and are served throughout.
+- **A mirror that fails its check is rebuilt.** The fetch that found it
+  broken, and every history fetch until the rebuild is done, goes to GitHub.
+  The next history fetch starts the rebuild: a new mirror is made beside the
+  old one with a fetch of that job's commits and their whole history (with
+  that job's token), checked the same way, and swapped in while nothing else
+  uses the mirror. The old one keeps serving `depth-1` fetches until then,
+  and is then deleted. A rebuild that fails is tried again by a history fetch
+  10 minutes later at the earliest. Commits the old mirror held and the new
+  one doesn't are fetched again on their next miss.
+- **No reachability bitmaps.** Every mirror's config says to write none and
+  use none (`repack.writeBitmaps=false`, `pack.useBitmaps=false`), and the
+  cache's `upload-pack` and `git gc` are told the same whatever the config
+  says. A bitmap a mirror holds (one written by an earlier build, a pack's or
+  a multi-pack-index's) is deleted when the agent starts and when a job first
+  uses the mirror. The other indexes git can keep beside a pack cannot go
+  stale when a mirror goes from shallow to whole, and are left alone: git
+  writes no commit-graph in a shallow repository and reads none there, and a
+  mirror never goes back to shallow; a multi-pack-index without a bitmap, a
+  `.rev` file and a `.keep` file record where objects are, or that a pack is
+  kept, not which objects a commit reaches.
 - **A miss is fetched once.** When the mirror lacks a commit (or tag) a job
   wants, the job waits while the cache fetches it from GitHub into the mirror,
   with the job's own token, then is served. One fetch runs at a time per
@@ -504,16 +537,35 @@ reads it (see [Security](#security)):
   keep, so it would resolve them stale), filters other
   than those above (`sparse:`, `combine:`), arguments or capabilities the
   cache does not know, and any fetch the mirror can't answer: GitHub's
-  authorization answer was unclear, the fetch into the mirror failed, or the
-  object is still missing after it (a real miss). A stale or empty cache gives
-  the same result as no cache.
+  authorization answer was unclear, the fetch into the mirror failed, the
+  object is still missing after it (a real miss), or the fetch needs history
+  and the mirror is not verified yet, failed its check or is being rebuilt. A
+  stale, empty or broken cache gives the same result as no cache.
 
 The agent logs one info line per fetch it serves, naming its shape and the
 bytes sent (`Git cache: served a full, tags fetch of acme/widgets from its
 mirror: 81234 bytes`), and one per fetch it passes through, with the reason
 (`Git cache: passed a fetch of /acme/widgets/git-upload-pack to GitHub (the
-mirror lacks an object asked for after a refresh): 200 OK`). Ref listings and
-other requests are logged at debug.
+mirror lacks an object asked for after a refresh): 200 OK`, or `(the mirror's
+history is not verified yet)`, `(the mirror failed its check and is being
+rebuilt)`). Ref listings and other requests are logged at debug. Checks and
+rebuilds are logged too:
+
+- `Git cache: verified the history in the mirror of acme/widgets in 2.4s`
+  (info), once a check passes;
+- `Git cache: verifying acme/widgets failed (first missing object <oid>);
+  passing its history fetches to GitHub and rebuilding its mirror` (warning),
+  or with `(it holds a reachability bitmap, <file>)`;
+- `Git cache: rebuilding the mirror of acme/widgets with the whole history of
+  <n> wanted object(s)`, then `Git cache: rebuilt and verified the mirror of
+  acme/widgets in <s>s` (info), or `Git cache: rebuilding the mirror of
+  acme/widgets failed, …` (warning);
+- `Git cache: upload-pack on the mirror of acme/widgets failed after it
+  started sending (…): <what git said>; its history is checked again before
+  it is served` (warning). The job's fetch has failed by then; the mirror is
+  checked again before it serves history, and rebuilt if it fails.
+- `Git cache: deleted <n> reachability bitmap(s) from the mirror <path>`
+  (info).
 
 ### Security
 
@@ -525,9 +577,11 @@ other requests are logged at debug.
   remembered for 5 minutes, keyed by a SHA-256 digest of the header and the
   repository. A job therefore never gets a repository from the cache that its
   token cannot read on GitHub.
-- A header lives only in memory for its request. It reaches a `git fetch` only
+- A header lives only in memory for its request, or until the fetch into the
+  mirror that request started ends (a rebuild included, which can outlast the
+  request: the request itself goes to GitHub). It reaches a `git fetch` only
   through that process's environment, never its arguments or a file, and it is
-  never logged.
+  never logged. A mirror's check uses no header: it reads only the mirror.
 - Listen on a bridge address the runners reach, never on `0.0.0.0`. Any
   address you listen on makes the agent a `github.com` proxy for everything
   that can reach it.
@@ -585,12 +639,20 @@ changed.
 
 Every hour the agent drops the commits and tags no job has fetched for 7 days
 (history they share with newer ones stays), runs `git gc --prune=now` on each
-mirror that changed, and, while the mirrors are over
-`GRIDOPS_AGENT_GIT_CACHE_MAX_GB` (default 20), removes the least recently used
-mirror whole. A removed mirror fills again on demand. `git gc` runs while
-nothing else uses that mirror, so that repository's jobs wait for it; on a
-whole mirror it repacks the whole history, which takes longer than on a
-shallow one.
+mirror that changed (writing no reachability bitmap), and, while the mirrors
+are over `GRIDOPS_AGENT_GIT_CACHE_MAX_GB` (default 20), removes the least
+recently used mirror whole. A removed mirror fills again on demand. `git gc`
+runs while nothing else uses that mirror, so that repository's jobs wait for
+it; on a whole mirror it repacks the whole history, which takes longer than on
+a shallow one.
+
+A check of a whole mirror writes a copy of its pack beside it, in
+`<owner>/.verifying-<id>`, and deletes it when it ends; a rebuild makes the new
+mirror in `<owner>/.creating-<id>` and moves the old one to
+`<owner>/.replaced-<id>` before deleting it. While a rebuild runs, the
+repository takes about twice its mirror's size on disk. None of these counts
+toward `GRIDOPS_AGENT_GIT_CACHE_MAX_GB`. The hourly upkeep deletes any of them
+a crash left, once it is 6 hours old.
 
 ## Package cache
 
