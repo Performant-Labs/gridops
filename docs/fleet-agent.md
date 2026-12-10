@@ -561,7 +561,9 @@ reads it (see [Security](#security)):
   mirror, for the window or for eviction. **It uses no credential** (see
   [Security](#security)), so it warms only repositories GitHub serves without
   one: a private repository is listed once, refused, logged once and not
-  warmed again until the agent restarts. Its jobs still get the limit.
+  warmed again until the agent restarts (a 401 or 404; a 403, which GitHub
+  also gives a request over its rate limit, backs off like any failure). Its
+  jobs still get the limit.
 - **Pull request refs.** Checkout fetches `refs/pull/<n>/merge` by its commit,
   so the cache fetches that commit into the mirror on the first miss, like any
   other. GitHub recomputes the merge commit when the base moves; the new one is

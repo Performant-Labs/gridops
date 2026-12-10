@@ -12,8 +12,9 @@
 //!
 //! - **No credential.** The cache holds none, and a job's token is never kept
 //!   for a warm-up, so a warm-up reads only what GitHub serves without one
-//!   (public repositories). A repository GitHub refuses (401, 403, 404) is
-//!   logged once and not warmed again until the agent restarts.
+//!   (public repositories). A repository GitHub refuses (401, 404) is
+//!   logged once and not warmed again until the agent restarts; a 403, which
+//!   GitHub also gives a request over its rate limit, backs off as a failure.
 //! - **Failures back off**: after the n-th in a row, the next warm-up of that
 //!   mirror waits the interval doubled n - 1 times, up to [`BACKOFF_CAP`];
 //!   one that succeeds resets the wait to the interval.

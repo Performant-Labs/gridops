@@ -103,8 +103,10 @@ impl From<store::NotReady> for Declined {
 
 /// Why GitHub gave a warm-up no listing of a repository ([`Proxy::list`]).
 pub(super) enum Unlisted {
-    /// GitHub refused a request with no credential (401, 403 or 404): the
-    /// repository is private, or gone.
+    /// GitHub refused a request with no credential (401 or 404): the
+    /// repository is private, or gone. A 403 is not one: GitHub also answers
+    /// 403 to a request over its rate limit, so it is [`Unlisted::Failed`]
+    /// and backs off.
     Refused(StatusCode),
     /// Anything else: GitHub unreachable or slow, an answer cut short or
     /// one the cache cannot read.
@@ -450,12 +452,10 @@ impl Proxy {
 }
 
 /// Whether GitHub's answer to a warm-up's listing request, `status`, is one
-/// to read: a refusal (401, 403, 404) and any other failure are not.
+/// to read: a refusal (401, 404) and any other failure, a 403 included, are
+/// not.
 fn listable(status: StatusCode) -> Result<(), Unlisted> {
-    if matches!(
-        status,
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
-    ) {
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND) {
         return Err(Unlisted::Refused(status));
     }
     if !status.is_success() {
@@ -701,5 +701,35 @@ impl hyper::body::Body for Channel {
         self.0
             .poll_recv(context)
             .map(|item| item.map(|chunk| chunk.map(Frame::data).map_err(BoxError::from)))
+    }
+}
+
+#[cfg(test)]
+mod listable_tests {
+    use hyper::StatusCode;
+
+    use super::{Unlisted, listable};
+
+    /// A 401 or 404 to a warm-up's listing is a refusal: the repository is
+    /// not warmed again until the agent restarts.
+    #[test]
+    fn a_401_or_404_is_a_refusal() {
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::NOT_FOUND] {
+            assert!(matches!(listable(status), Err(Unlisted::Refused(s)) if s == status));
+        }
+    }
+
+    /// GitHub answers 403 (and 429) to a request over its rate limit, so one
+    /// throttled listing backs off and is tried again, not refused for good.
+    #[test]
+    fn a_403_or_429_is_a_failure_that_backs_off() {
+        for status in [StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS] {
+            assert!(matches!(listable(status), Err(Unlisted::Failed(_))));
+        }
+    }
+
+    #[test]
+    fn a_success_is_listable() {
+        assert!(listable(StatusCode::OK).is_ok());
     }
 }
