@@ -308,3 +308,34 @@ async fn tunnel(
         tracing::debug!("Git cache: a tunnel ended: {error}");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::backoff;
+
+    /// #303 AC2: the wait after each failed bind, `attempt` counting from 0
+    /// for the first: from 1 s, doubling, then 60 s for as long as the agent
+    /// runs. The same doubling from the values a test injects.
+    #[test]
+    fn a_failed_bind_is_retried_after_1_2_4_8_16_32_then_60_seconds_for_ever() {
+        let (first, cap) = (Duration::from_secs(1), Duration::from_secs(60));
+        let waits: Vec<u64> = (0..10)
+            .map(|attempt| backoff(attempt, first, cap).as_secs())
+            .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60, 60]);
+        for attempt in [31, 32, 64, 1_000, u32::MAX] {
+            assert_eq!(backoff(attempt, first, cap), cap, "attempt {attempt}");
+        }
+
+        let millis = Duration::from_millis;
+        let waits: Vec<Duration> = (0..5)
+            .map(|attempt| backoff(attempt, millis(10), millis(50)))
+            .collect();
+        assert_eq!(
+            waits,
+            [millis(10), millis(20), millis(40), millis(50), millis(50)]
+        );
+    }
+}

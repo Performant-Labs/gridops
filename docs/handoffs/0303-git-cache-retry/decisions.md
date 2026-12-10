@@ -1,0 +1,21 @@
+## Phase 4 Tester (T, RED) - 2026-12-09
+- **Decided:**
+  - **RED is valid.** In the worktree it is a compile RED on three contract items: `git_cache::backoff(attempt, first, cap)`, `Config::with_backoff(first, cap)` and `maintenance::pass(store, max_bytes, lock_timeout)`. AC3's test compiles today and fails on its assertion (`the cache started on 0.0.0.0:7878`). Behind the compile RED, each new test fails on its own assertion against stub v1 (today's behaviour under the new names).
+  - **5 new tests:**
+    - AC2: unit, in `git_cache/mod.rs`.
+    - AC4: unit, in `git_cache/maintenance.rs`. It uses two real bare mirrors and a held shared lock: the held one is skipped within the bound and the next least recently used is evicted.
+    - AC1: integration, in `tests/docker_runtime.rs`. It holds the address with a real listener, injects a 10 ms/40 ms backoff, and checks `is_up`, the runner's `GIT_CONFIG_*` before and after, a 403 from the recovered listener, and the WARN/INFO log lines with the five-then-once-a-minute limit.
+    - AC3: in `tests/git_cache.rs`: `Err`, and no root created.
+    - AC5: end to end, in `tests/git_cache.rs`: gzip served from the mirror, corrupt gzip passed to GitHub byte for byte.
+  - **AC1 lives in `docker_runtime.rs`, not `git_cache.rs`.** It reuses the stand-in `docker`, `github_start()` and `created()`; copying them would duplicate them. The existing #297 test's rerun block moved into a shared helper, with no behaviour change.
+  - **AC5's test is a guard, green before the fix.** The brief's gap 4 is missing coverage, not a defect. Two mutations show it bites.
+- **Assumed:**
+  - `start` returns `Ok(Handle)` with `is_up() == false` when the first bind fails (A warn 1), and `Err` for an unspecified address before `private_dir` (A warn 5).
+  - The first, inline failed bind counts as one of the "first five" WARN lines. 5 or 6 lines are accepted inside the first minute.
+  - The log level shows as `WARN`/`INFO` in tracing-subscriber's fmt output.
+- **Hedged:**
+  - The once-a-minute cadence after the first minute is not exercised: it would need a minute of real time, or a paused clock that the real bind does not follow.
+  - AC1's timing (1.5 s of failures, 10 s to recover) passed 5 of 5 runs against the reference. It has not been run on a loaded CI runner.
+- **Evidence:**
+  - `handoff-T-red.md`: the compile errors, the stub v1 failure lines, the reference implementation GREEN on 5 consecutive runs, CI's clippy clean on the test files, and 11 mutations, each caught with its own message.
+  - The run's shared Cargo target directory let the scratch copy's artifacts be run as the worktree's. They were cleaned (`cargo clean -p gridops-host-agent -p gridops-core`) and the RED was recaptured from the worktree's sources.

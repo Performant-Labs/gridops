@@ -23,7 +23,8 @@
 use std::{
     collections::HashMap,
     convert::Infallible,
-    fs, io,
+    fs,
+    io::{self, Write as _},
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::Output,
@@ -53,6 +54,9 @@ const ADMIN: &str = "ghs_0297AdminTokenReadsBothRepositories";
 const READER: &str = "ghs_0297ReaderTokenReadsWidgetsOnly";
 /// GitHub knows no such token.
 const REVOKED: &str = "ghs_0297RevokedTokenReadsNothing";
+/// A gzip header, then a block of the reserved deflate type: no gzip
+/// decoder takes it.
+const CORRUPT_GZIP: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03not a deflate stream";
 
 /// Set in the rerun: the test's directory, the real `git`, and PATH without
 /// the recording `git`.
@@ -721,9 +725,15 @@ impl Fixture {
     }
 
     /// One upload-pack call for `sha` at depth 1, sent through the cache as
-    /// a job holding `token` would send it, without `git`; answers GitHub's
-    /// or the cache's status and body.
-    async fn upload_pack(&self, token: &str, repo: &str, sha: &str) -> Result<(u16, Vec<u8>)> {
+    /// a job holding `token` would send it, without `git`, its body as
+    /// `encoding` says; answers GitHub's or the cache's status and body.
+    async fn upload_pack(
+        &self,
+        token: &str,
+        repo: &str,
+        sha: &str,
+        encoding: Encoding,
+    ) -> Result<(u16, Vec<u8>)> {
         let pkt = |line: &str| format!("{:04x}{line}", line.len() + 4);
         let body = [
             pkt("command=fetch"),
@@ -739,6 +749,16 @@ impl Fixture {
             "0000".to_owned(),
         ]
         .concat();
+        let (body, content_encoding) = match encoding {
+            Encoding::Identity => (body.into_bytes(), None),
+            Encoding::Gzip => {
+                let mut gzip =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                gzip.write_all(body.as_bytes())?;
+                (gzip.finish()?, Some("gzip"))
+            }
+            Encoding::CorruptGzip => (CORRUPT_GZIP.to_vec(), Some("gzip")),
+        };
         let ca = fs::read(self.root.join("ca.pem"))?;
         let client = reqwest::Client::builder()
             .proxy(reqwest::Proxy::https(format!(
@@ -748,19 +768,32 @@ impl Fixture {
             .tls_certs_only([reqwest::Certificate::from_pem(&ca)?])
             .timeout(STEP)
             .build()?;
-        let response = client
+        let mut request = client
             .post(format!("https://github.com/{OWNER}/{repo}/git-upload-pack"))
             .header("content-type", "application/x-git-upload-pack-request")
             .header("accept", "application/x-git-upload-pack-result")
             .header("git-protocol", "version=2")
             .header("user-agent", "git/2.53.0")
-            .header("authorization", format!("basic {}", credential(token)))
-            .body(body)
-            .send()
-            .await?;
+            .header("authorization", format!("basic {}", credential(token)));
+        if let Some(content_encoding) = content_encoding {
+            request = request.header("content-encoding", content_encoding);
+        }
+        let response = request.body(body).send().await?;
         let status = response.status().as_u16();
         Ok((status, response.bytes().await?.to_vec()))
     }
+}
+
+/// How [`Fixture::upload_pack`] sends its request body.
+#[derive(Clone, Copy, Debug)]
+enum Encoding {
+    /// As it is.
+    Identity,
+    /// Gzipped, with `Content-Encoding: gzip`, as git sends a request over
+    /// 1 KiB.
+    Gzip,
+    /// [`CORRUPT_GZIP`], with `Content-Encoding: gzip`.
+    CorruptGzip,
 }
 
 /// Every regular file under `root`.
@@ -923,7 +956,9 @@ async fn a_token_github_refuses_is_refused_as_github_answers_and_nothing_comes_f
     // The request is one the cache serves: with a token that may read it, a
     // pack, and GitHub is not asked for the objects.
     let reached = fixture.github.fetches(&sha);
-    let (status, body) = fixture.upload_pack(ADMIN, WIDGETS, &sha).await?;
+    let (status, body) = fixture
+        .upload_pack(ADMIN, WIDGETS, &sha, Encoding::Identity)
+        .await?;
     ensure!(
         status == 200 && contains(&body, b"packfile"),
         "the cache did not serve the depth-1 fetch: {status} {}",
@@ -938,7 +973,9 @@ async fn a_token_github_refuses_is_refused_as_github_answers_and_nothing_comes_f
         (REVOKED, WIDGETS, sha.as_str(), 401),
         (READER, SECRET, fixture.secret.as_str(), 404),
     ] {
-        let (status, body) = fixture.upload_pack(token, repo, sha).await?;
+        let (status, body) = fixture
+            .upload_pack(token, repo, sha, Encoding::Identity)
+            .await?;
         ensure!(
             status == expected,
             "GitHub answers {expected} for {repo} with this token; the cache answered {status}: {}",
@@ -1072,7 +1109,9 @@ async fn no_token_reaches_a_log_line_a_childs_arguments_or_a_file() -> Result<()
     fixture.fetched(&refreshed, &sha, false).await?;
     let served = fixture.client(READER, WIDGETS).await?;
     fixture.fetched(&served, &sha, false).await?;
-    let (status, _) = fixture.upload_pack(REVOKED, WIDGETS, &sha).await?;
+    let (status, _) = fixture
+        .upload_pack(REVOKED, WIDGETS, &sha, Encoding::Identity)
+        .await?;
     ensure!(status == 401, "a revoked token got {status}");
     let passed = fixture.client(READER, WIDGETS).await?;
     fixture.fetched(&passed, &sha, true).await?;
@@ -1156,6 +1195,81 @@ fn owner_and_repository_names_outside_githubs_character_set_are_refused() -> Res
         ensure!(
             git_cache::mirror_path(root, owner, repo).is_none(),
             "{owner:?}/{repo:?} was not refused"
+        );
+    }
+    Ok(())
+}
+
+/// #303 AC5: git gzips an upload-pack request over 1 KiB, which is every
+/// runner with a long history (many `have` lines). Such a request is served
+/// from the mirror just as an uncompressed one is: GitHub is not asked for
+/// the objects. A body that claims gzip and isn't goes to GitHub exactly as
+/// it came, for GitHub to answer.
+#[tokio::test]
+async fn a_gzipped_fetch_is_served_from_the_mirror_and_a_corrupt_one_goes_to_github_as_sent()
+-> Result<()> {
+    let Some(run) = rerun(
+        "a_gzipped_fetch_is_served_from_the_mirror_and_a_corrupt_one_goes_to_github_as_sent",
+    )?
+    else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    let sha = fixture.commits[1].clone();
+    let client = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&client, &sha, false).await?;
+
+    // The uncompressed request is the control: if it isn't served either,
+    // the fault is not in the gzip path.
+    for encoding in [Encoding::Identity, Encoding::Gzip] {
+        // Every gzipped upload-pack call GitHub gets counts as a fetch.
+        let reached = fixture.github.fetches(&sha);
+        let (status, body) = fixture.upload_pack(ADMIN, WIDGETS, &sha, encoding).await?;
+        ensure!(
+            status == 200 && contains(&body, b"packfile"),
+            "the cache did not answer the {encoding:?} depth-1 fetch with a pack: {status} {}",
+            String::from_utf8_lossy(&body)
+        );
+        ensure!(
+            fixture.github.fetches(&sha) == reached,
+            "the {encoding:?} depth-1 fetch the mirror holds reached GitHub"
+        );
+    }
+
+    let seen = lock(&fixture.github.seen).len();
+    let (status, body) = fixture
+        .upload_pack(ADMIN, WIDGETS, &sha, Encoding::CorruptGzip)
+        .await?;
+    let passed = lock(&fixture.github.seen)[seen..].iter().any(|seen| {
+        seen.path.ends_with("/git-upload-pack") && seen.gzip && seen.body == CORRUPT_GZIP
+    });
+    ensure!(
+        passed,
+        "the corrupt gzip request never reached GitHub as it was sent; the cache answered {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    Ok(())
+}
+
+/// #303 AC3: an unspecified address (`0.0.0.0`, `::`) would give every
+/// runner a proxy it cannot reach, and git does not fall back from it. The
+/// cache refuses it before it creates anything: no handle, no root, no CA.
+#[tokio::test]
+async fn an_unspecified_listen_address_is_refused_before_anything_is_created() -> Result<()> {
+    for listen in ["0.0.0.0:7878", "[::]:7878"] {
+        let dir = std::env::temp_dir().join(format!("gridops-git-cache-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("git-cache");
+        let started = git_cache::start(git_cache::Config::new(root.clone(), listen.parse()?)).await;
+        let created = root.exists();
+        let _ = fs::remove_dir_all(&dir);
+        ensure!(
+            started.is_err(),
+            "the cache started on {listen}, an address no runner can reach"
+        );
+        ensure!(
+            !created,
+            "refusing {listen}, the cache still created {}",
+            root.display()
         );
     }
     Ok(())

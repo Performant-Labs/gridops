@@ -213,3 +213,98 @@ fn size(path: &Path) -> u64 {
     }
     total
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::{Duration, SystemTime},
+    };
+
+    use anyhow::{Context as _, Result, ensure};
+
+    use super::{GIT_TIMEOUT, pass, size};
+    use crate::git_cache::store::{Store, USED_MARKER, git};
+
+    /// A bare mirror of `acme/<repo>` under `root`, 64 KiB, last used at
+    /// `used`.
+    async fn mirror(root: &Path, repo: &str, used: SystemTime) -> Result<PathBuf> {
+        let path = root
+            .join("mirrors")
+            .join("github.com")
+            .join("acme")
+            .join(format!("{repo}.git"));
+        std::fs::create_dir_all(&path)?;
+        git(
+            &[
+                "init".as_ref(),
+                "-q".as_ref(),
+                "--bare".as_ref(),
+                path.as_os_str(),
+            ],
+            &[],
+            None,
+            GIT_TIMEOUT,
+        )
+        .await?;
+        std::fs::write(path.join("padding"), vec![0_u8; 64 << 10])?;
+        std::fs::File::create(path.join(USED_MARKER))?.set_modified(used)?;
+        Ok(path)
+    }
+
+    /// #303 AC4: a runner that stops reading a pack keeps its mirror's shared
+    /// lock. A pass gives up on that mirror after the bound, in its tidy and
+    /// in its eviction alike, and goes on: the next least recently used
+    /// mirror is evicted in its place, the held one is left alone, and the
+    /// next pass, the reader gone, takes it.
+    #[tokio::test]
+    async fn a_pass_skips_a_mirror_a_reader_holds_and_evicts_the_next_least_recently_used()
+    -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "gridops-git-cache-maintenance-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let result = skips_a_held_mirror(&root).await;
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    async fn skips_a_held_mirror(root: &Path) -> Result<()> {
+        const BOUND: Duration = Duration::from_millis(200);
+        // Far less than the production bound, far more than two skips and a
+        // few local git commands.
+        const LIMIT: Duration = Duration::from_secs(20);
+        let now = SystemTime::now();
+        let hour = Duration::from_hours(1);
+        let held = mirror(root, "held", now.checked_sub(hour * 2).context("clock")?).await?;
+        let next = mirror(root, "next", now.checked_sub(hour).context("clock")?).await?;
+        let store = Arc::new(Store::new(
+            root.to_path_buf(),
+            "https://github.invalid".to_owned(),
+            None,
+        ));
+        // Over the limit by one byte: removing either mirror is enough.
+        let max_bytes = size(&held) + size(&next) - 1;
+
+        let reader = Arc::clone(&store.locks(&held).access).read_owned().await;
+        tokio::time::timeout(LIMIT, pass(&store, max_bytes, BOUND))
+            .await
+            .context("the pass waited for the mirror a reader holds instead of skipping it")?;
+        ensure!(held.is_dir(), "the pass removed the mirror a reader holds");
+        ensure!(
+            !next.exists(),
+            "the pass skipped the held mirror but did not evict the next least recently used"
+        );
+
+        drop(reader);
+        tokio::time::timeout(LIMIT, pass(&store, 0, BOUND))
+            .await
+            .context("the pass waited for a mirror nobody holds")?;
+        ensure!(
+            !held.exists(),
+            "once the reader was gone, the next pass did not evict the mirror it had skipped"
+        );
+        Ok(())
+    }
+}
