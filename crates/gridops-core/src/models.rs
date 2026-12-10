@@ -668,6 +668,8 @@ mod tests {
             bitbucket_connection_ids: Vec::new(),
             gitlab_connection_ids: Vec::new(),
             run_untagged: false,
+            choose_first: false,
+            choose_last: false,
             name: "linux-general".into(),
             scope: "repository".into(),
             mode: "ephemeral".into(),
@@ -774,6 +776,8 @@ mod tests {
             bitbucket_connection_ids: None,
             gitlab_connection_ids: None,
             run_untagged: None,
+            choose_first: None,
+            choose_last: None,
             name: original.name,
             mode: original.mode,
             provider: original.provider,
@@ -817,6 +821,8 @@ mod tests {
             bitbucket_connection_ids: None,
             gitlab_connection_ids: None,
             run_untagged: None,
+            choose_first: None,
+            choose_last: None,
             name: original.name,
             mode: original.mode,
             provider: original.provider,
@@ -959,6 +965,26 @@ mod tests {
         assert_eq!(
             docker.validate(false),
             Err("image and dockerImage name different images for the primary provider; send the same value in both, or leave dockerImage out.".into())
+        );
+    }
+
+    /// #310: "Choose first" and "Choose last" are exclusive on one pool; each
+    /// alone is valid, and the refusal of both is the brief's message.
+    #[test]
+    fn a_pool_cannot_be_both_choose_first_and_choose_last() {
+        let mut first = pool();
+        first.choose_first = true;
+        assert!(first.validate().is_ok());
+        let mut last = pool();
+        last.choose_last = true;
+        assert!(last.validate().is_ok());
+
+        let mut both = pool();
+        both.choose_first = true;
+        both.choose_last = true;
+        assert_eq!(
+            both.validate(),
+            Err("A pool can't be both Choose first and Choose last.".into())
         );
     }
 }

@@ -708,6 +708,84 @@ async fn a_pools_token_creates_lists_edits_and_removes_a_pool_like_the_form() ->
     Ok(())
 }
 
+/// #310: a `pools:manage` token sets Choose first and Choose last with the
+/// pool's `PUT`, and a `pools:read` token reads them back from the detail
+/// and the list.
+#[tokio::test]
+async fn a_pools_token_sets_choose_last_and_a_read_token_reads_it_back() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed(&f).await?;
+    let (_, writer) = mint_for(
+        &f,
+        "fleet-user",
+        "choice-writer",
+        &[ApiTokenScope::PoolsManage],
+    )
+    .await?;
+    let (_, reader) = mint_for(
+        &f,
+        "fleet-user",
+        "choice-reader",
+        &[ApiTokenScope::PoolsRead],
+    )
+    .await?;
+    let created = f
+        .client
+        .post(api(&f, "/api/v1/runner-pools"))
+        .bearer_auth(&writer)
+        .json(&create_body("choice-pool"))
+        .send()
+        .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: Value = created.json().await?;
+    let pool = created["id"].as_str().context("pool id")?.to_owned();
+
+    let mut body = update_body("choice-pool", 0);
+    body["chooseLast"] = json!(true);
+    let edited = f
+        .client
+        .put(api(&f, &format!("/api/v1/runner-pools/{pool}")))
+        .bearer_auth(&writer)
+        .json(&body)
+        .send()
+        .await?;
+    assert_eq!(edited.status(), StatusCode::OK);
+
+    let read: Value = f
+        .client
+        .get(api(&f, &format!("/api/v1/runner-pools/{pool}")))
+        .bearer_auth(&reader)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        (&read["chooseFirst"], &read["chooseLast"]),
+        (&json!(false), &json!(true)),
+        "{read}"
+    );
+    let listed: Value = f
+        .client
+        .get(api(&f, "/api/v1/runner-pools"))
+        .bearer_auth(&reader)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let item = listed["items"]
+        .as_array()
+        .context("items")?
+        .iter()
+        .find(|item| item["id"] == pool.as_str())
+        .with_context(|| format!("{pool} is not listed: {listed}"))?;
+    assert_eq!(
+        (&item["chooseFirst"], &item["chooseLast"]),
+        (&json!(false), &json!(true)),
+        "{item}"
+    );
+    Ok(())
+}
+
 /// A pool on an installation the owner cannot reach is exactly as invisible
 /// to the owner's token as to the owner's browser.
 #[tokio::test]

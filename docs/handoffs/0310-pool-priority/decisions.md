@@ -33,3 +33,41 @@
   - Probed a cross-column CHECK added with ADD COLUMN in in-memory SQLite 3.46.1 (python3 `sqlite3`): the column was added and an UPDATE turning both on was refused.
   - `git show 8e92836` (the set-aside brief), and `gh issue view 310` compared with `diff`.
   - The brief file is missing from the worktree: the run-state helper's interrupted-attempt reset removed it. It is flagged in handoff-A "Notes for O".
+
+## Phase 4 Test authoring, RED (T) - 2026-12-10
+- **Decided:** valid RED. One test or more per acceptance criterion or ruling (docs/handoffs/0310-pool-priority/handoff-T-red.md): eleven new Rust tests, the existing `fleet_schema` upgrade tests extended, and one web file of five cases. They were written against the amended brief that appeared mid-phase.
+  - AC1:
+    - `models` unit test for the message;
+    - `fleet_http` `pool_choice` tests for create, PUT (merged check, resolved audit), detail and list GET, audit and the CHECK;
+    - a `token_access` test (`pools:manage` PUT, `pools:read` detail and list GET).
+  - AC2: webhook test, written to A finding 2 (order only; no fall-through).
+  - AC3: GitHub ownership tests (tiers with overflow, and tier vs scope); a GitLab ownership test.
+  - AC4: reconciler `load_pools` order plus `maybe_scale_up` passes.
+  - AC5: `maybe_scale_down`, written to A finding 3 (last-marked pool to `scale_up_target(min, busy, owned, factor, max)` after the idle delay; unmarked and first-marked pools unchanged).
+  - AC7: vitest on both forms, with role `switch` named "Choose first" / "Choose last" in the Autoscaling section. Requests are read after the zod parse.
+  - AC8 (OpenAPI part): a spec test that list GET, POST, detail GET and PUT each mention both fields, `$ref`s included.
+  - Storage: `fleet_schema.rs` declares the two `INTEGER NOT NULL DEFAULT 0` columns (existing rows 0) and their exact `ADD COLUMN` clauses.
+  - `tests/a11y/api-fixtures.json`: the recorded pool payloads gain `chooseFirst`/`chooseLast` false.
+- **Assumed:**
+  - A's findings 1-8 are rulings on the brief; the amended brief restates finding 5.
+  - The amended `brief.md` (untracked, 16:19) is this run's spec. I left it for O to commit.
+  - The scale-down test expects 3 (factor applied), not the brief's literal `busy + owned`.
+  - The rest of AC8 (fleet-api.md, fleet-automation.md, tier prose) and AC9's `validate:openapi` are for GREEN and S, with no test.
+- **Hedged:**
+  - The Rust RED in the worktree is a compile error (missing struct fields) or a missing column. Its validity rests on the scratch probe: with only the interface present, every behaviour assertion fails.
+  - The tests added after the amendment (spec test, token test, list GET and resolved audit) were not probed against a throwaway implementation. This avoided a second target-dir contamination. They use only shapes the existing tests already rely on.
+  - The UI section check reads the nearest `section` `h2`, which ties it to `SettingsSection`'s markup.
+  - `ADDED_BY_0050` pins the migration's clause text verbatim, as the test already does for 0050 and 0053. If F words the clause differently for a reason, T adjusts it at GREEN.
+- **Evidence:**
+  - Worktree runs after a clean rebuild:
+    - vitest: 5/5 new cases fail with "No switch named"; the other 759 tests pass.
+    - `cargo test --no-run` errors E0560/E0609 in core, api `control_plane_contracts` and reconciler.
+    - The webhook test fails with "no such column: choose_last".
+    - fleet_http `pool_choice` and `token_access` fail with (Null, Null), and the spec test with "does not describe chooseFirst".
+    - `fleet_schema` fails on "runner_pools: added columns".
+  - Scratch copy with the interface only: every pre-amendment test fails on its assertion (outputs in handoff-T-red).
+  - Same scratch copy with a throwaway implementation following A: the pre-amendment suite and the 17 `fleet_schema` tests pass. Full workspace: 1483 passed; 2 write-lock timing tests failed under load and pass alone.
+  - Mutations in the scratch copy (no CHECK, body-only PUT check, no zod refine) are each caught.
+  - The scratch build shared the run's target dir. Its artifacts counted as fresh for the worktree (cargo hashes members relative to the workspace root). I cleaned all seven workspace members and reran the RED from worktree sources.
+  - Checks on the test code: `cargo fmt --check`, clippy pedantic `-D warnings` on the compilable test targets (and on all of them in the scratch build) and eslint are clean.
+  - The scratch copy (`/tmp/tmp.qdXz3b7EXe`) was removed.
