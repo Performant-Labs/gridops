@@ -866,7 +866,9 @@ async fn scale_for_queued_job(
         .filter_map(Value::as_str)
         .map(ToOwned::to_owned)
         .collect::<Vec<_>>();
-    let candidates = sqlx::query(
+    // Choose-first pools, then unmarked, then choose-last (#310); within a
+    // tier, repository pools before organization pools, then age.
+    let candidates = sqlx::query(concat!(
         r#"SELECT p.id,p.providers,p.labels,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.desired_count,p.max_count,p.queue_scale_factor,
           COUNT(CASE WHEN r.deleted_at IS NULL AND r.busy=1
             AND r.status IN ('online','idle','busy') THEN 1 END) AS busy_count
@@ -878,8 +880,10 @@ async fn scale_for_queued_job(
           p.repository_id=event_repo.id OR
           (p.scope='organization' AND p.installation_id=event_repo.installation_id)
         ) GROUP BY p.id
-        ORDER BY CASE WHEN p.scope='repository' THEN 0 ELSE 1 END,p.created_at,p.id"#,
-    )
+        ORDER BY "#,
+        gridops_core::pool_choice_tier!("p"),
+        r#",CASE WHEN p.scope='repository' THEN 0 ELSE 1 END,p.created_at,p.id"#,
+    ))
     .bind(repository_id)
     .fetch_all(database)
     .await?;
@@ -1202,6 +1206,97 @@ mod tests {
         assert_eq!(
             placeholder.get::<String, _>("html_url"),
             "https://github.com/iamngoni/gridops/actions/runs/21"
+        );
+
+        database.close().await;
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    /// #310, AC2: the webhook raises the first compatible pool in tier order,
+    /// first-marked, then unmarked, then last-marked, whatever order the pools
+    /// were created in. (Overflow past a full pool is ownership's and the
+    /// reconciler's, as before.)
+    #[tokio::test]
+    async fn a_queued_job_raises_a_choose_first_pool_before_unmarked_and_choose_last_pools()
+    -> anyhow::Result<()> {
+        let directory =
+            std::env::temp_dir().join(format!("gridops-webhook-test-{}", uuid::Uuid::new_v4()));
+        let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
+        sqlx::raw_sql(
+            r#"
+            INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
+              VALUES (1,1,'octo-org','Organization','Organization','all',1,1);
+            INSERT INTO repositories (id,installation_id,owner,name,full_name,private,default_branch,html_url,last_synced_at,created_at,updated_at)
+              VALUES (10,1,'octo-org','app','octo-org/app',0,'main','https://github.com/octo-org/app',1,1,1);
+            INSERT INTO workflow_runs (id,repository_id,workflow_name,run_number,event,status,head_sha,html_url,github_created_at,github_updated_at,created_at,updated_at)
+              VALUES (20,10,'CI',1,'push','queued','abc','https://github.com/octo-org/app/actions/runs/20',1,1,1,1);
+            INSERT INTO runner_pools (id,installation_id,repository_id,name,scope,labels,image,desired_count,max_count,queue_scale_factor,autoscaling_enabled,created_at,updated_at)
+              VALUES
+              ('last',1,NULL,'last','organization','["shared"]','runner:latest',0,4,1,1,1,1),
+              ('plain',1,NULL,'plain','organization','["shared"]','runner:latest',0,4,1,1,2,2),
+              ('first',1,NULL,'first','organization','["shared"]','runner:latest',0,4,1,1,3,3);
+            UPDATE runner_pools SET choose_last=1 WHERE id='last';
+            UPDATE runner_pools SET choose_first=1 WHERE id='first';
+            "#,
+        )
+        .execute(&database)
+        .await?;
+        let queue = |id: i64| {
+            let database = database.clone();
+            async move {
+                let payload = json!({
+                    "repository": { "id": 10 },
+                    "workflow_job": {
+                        "id": id, "run_id": 20, "name": format!("build-{id}"), "status": "queued",
+                        "labels": ["self-hosted", "shared"],
+                        "html_url": format!("https://github.com/octo-org/app/actions/runs/20/job/{id}"),
+                    }
+                });
+                let payload = payload
+                    .as_object()
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("test payload is not an object"))?;
+                process_workflow_job(&database, Some("queued"), &payload).await?;
+                anyhow::Ok(())
+            }
+        };
+        let desired = || {
+            sqlx::query_as::<_, (String, i64)>(
+                "SELECT id,desired_count FROM runner_pools ORDER BY id",
+            )
+            .fetch_all(&database)
+        };
+
+        // The first-marked pool, created last, is the one raised.
+        queue(30).await?;
+        assert_eq!(
+            desired().await?,
+            [
+                ("first".to_owned(), 1),
+                ("last".to_owned(), 0),
+                ("plain".to_owned(), 0)
+            ]
+        );
+
+        // With no first-marked pool to raise, the unmarked pool is raised
+        // and the last-marked pool, though older, is not.
+        sqlx::query("UPDATE runner_pools SET paused=1,desired_count=0 WHERE id='first'")
+            .execute(&database)
+            .await?;
+        queue(31).await?;
+        let after = desired().await?;
+        assert_eq!(
+            after
+                .iter()
+                .find(|(id, _)| id == "last")
+                .map(|(_, count)| *count),
+            Some(0),
+            "{after:?}"
+        );
+        assert!(
+            after.iter().any(|(id, count)| id == "plain" && *count > 0),
+            "{after:?}"
         );
 
         database.close().await;

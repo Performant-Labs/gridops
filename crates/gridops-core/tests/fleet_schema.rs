@@ -188,9 +188,9 @@ fn exempt_from_definition_check(name: &str, also: &[&str]) -> bool {
 /// The category column 0050 adds to both job tables, as SQLite stores it.
 const CATEGORY_0050: &str = "category TEXT\n  CHECK (category IS NULL OR category IN ('test','build','check','deploy','other'))";
 
-/// The column clauses `ALTER TABLE ... ADD COLUMN` in 0050 (#197) and 0053
-/// append to a table's stored definition, in order.
-const ADDED_BY_0050: [(&str, &[&str]); 3] = [
+/// The column clauses `ALTER TABLE ... ADD COLUMN` in 0050 (#197), 0053 and
+/// #310's migration append to a table's stored definition, in order.
+const ADDED_BY_0050: [(&str, &[&str]); 4] = [
     ("workflow_jobs", &[CATEGORY_0050]),
     (
         "gitlab_jobs",
@@ -204,6 +204,14 @@ const ADDED_BY_0050: [(&str, &[&str]); 3] = [
     ),
     // 0053: when a different boot contended for a live session.
     ("fleet_observation_sessions", &["contended_at INTEGER"]),
+    // #310: Choose first and Choose last, never both.
+    (
+        "runner_pools",
+        &[
+            "choose_first INTEGER NOT NULL DEFAULT 0",
+            "choose_last INTEGER NOT NULL DEFAULT 0 CHECK (NOT (choose_first AND choose_last))",
+        ],
+    ),
 ];
 
 /// `definition` (an object's SQL after the upgrade) with 0050's added column
@@ -296,7 +304,15 @@ const LEGACY_ADDED_COLUMNS: AddedColumns = &[
             ("gitlab_runner_id", "INTEGER", None),
         ],
     ),
-    ("runner_pools", &[("run_untagged", "INTEGER", Some(0))]),
+    // #310: 0 for every existing pool, which keeps today's order.
+    (
+        "runner_pools",
+        &[
+            ("run_untagged", "INTEGER", Some(0)),
+            ("choose_first", "INTEGER", Some(0)),
+            ("choose_last", "INTEGER", Some(0)),
+        ],
+    ),
     // #197, 0050: NULL until #190's backfill classifies the job.
     ("workflow_jobs", &[("category", "TEXT", None)]),
 ];
@@ -309,7 +325,15 @@ const FLEET_ADDED_COLUMNS: AddedColumns = &[
             ("gitlab_runner_id", "INTEGER", None),
         ],
     ),
-    ("runner_pools", &[("run_untagged", "INTEGER", Some(0))]),
+    // #310: 0 for every existing pool, which keeps today's order.
+    (
+        "runner_pools",
+        &[
+            ("run_untagged", "INTEGER", Some(0)),
+            ("choose_first", "INTEGER", Some(0)),
+            ("choose_last", "INTEGER", Some(0)),
+        ],
+    ),
     (
         "fleet_ci_targets",
         &[
@@ -1455,6 +1479,14 @@ async fn the_0048_rebuild_keeps_every_target_and_reference() -> Result<()> {
         &old_columns,
         &[
             ("fleet_ci_targets", &[("retired_at", "INTEGER", None)]),
+            // #310: 0 for every existing pool, which keeps today's order.
+            (
+                "runner_pools",
+                &[
+                    ("choose_first", "INTEGER", Some(0)),
+                    ("choose_last", "INTEGER", Some(0)),
+                ],
+            ),
             // #197, 0050.
             ("workflow_jobs", &[("category", "TEXT", None)]),
             (

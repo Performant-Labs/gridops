@@ -43,5 +43,7 @@ pub use github::{
     GitHubUser, GitHubWorkflowJob, GitHubWorkflowRun, GitHubWorkflowStep, InstallationPage,
     JitRequest, JitResponse, RepositoryPage, RunnerTarget, WorkflowJobPage, WorkflowRunPage,
 };
-pub use models::{Alerts, ConfigurationState, CreateRunnerPool, UpdateRunnerPool, Viewer};
+pub use models::{
+    Alerts, ConfigurationState, CreateRunnerPool, UpdateRunnerPool, Viewer, validate_pool_choice,
+};
 pub use provisioning::{FailureCleanup, ProvisioningPlan, failure_cleanup};

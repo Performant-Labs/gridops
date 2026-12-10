@@ -132,6 +132,16 @@ struct Pool {
     /// no VM slot) and nothing has happened to it since: a wait reason is
     /// recorded in `runner_pool_waits`.
     wait_recorded: bool,
+    /// "Choose first" (#310): taken before unmarked and last-marked pools.
+    /// [`load_pools`] orders by it in SQL, so no Rust path reads it.
+    #[allow(
+        dead_code,
+        reason = "load_pools orders by the column in SQL; the pool row carries it whole"
+    )]
+    choose_first: bool,
+    /// "Choose last" (#310): takes only the overflow, and sheds idle runners
+    /// beyond its own demand (see [`maybe_scale_down`]).
+    choose_last: bool,
 }
 
 impl Pool {
@@ -898,18 +908,25 @@ macro_rules! pool_query {
           p.runner_group_id,p.ephemeral,p.paused,
           p.autoscaling_enabled,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.queue_scale_factor,p.idle_timeout_minutes,p.configuration_version,
           p.provision_failure_count,p.provision_retry_at,p.provision_circuit_open,
-          EXISTS(SELECT 1 FROM runner_pool_waits w WHERE w.pool_id=p.id) AS wait_recorded FROM runner_pools p
+          EXISTS(SELECT 1 FROM runner_pool_waits w WHERE w.pool_id=p.id) AS wait_recorded,
+          p.choose_first,p.choose_last FROM runner_pools p
           JOIN installations i ON i.id=p.installation_id
           WHERE p.state != 'deleting'"#
     };
 }
 
+/// Every pool, in the order a pass reconciles them: "Choose first" pools,
+/// then unmarked, then "Choose last" (#310), each oldest first, so a pass
+/// raises the pools that should take work before their overflow.
 async fn load_pools(database: &SqlitePool) -> Result<Vec<Pool>> {
-    Ok(
-        sqlx::query_as::<_, Pool>(concat!(pool_query!(), " ORDER BY p.created_at"))
-            .fetch_all(database)
-            .await?,
-    )
+    Ok(sqlx::query_as::<_, Pool>(concat!(
+        pool_query!(),
+        " ORDER BY ",
+        gridops_core::pool_choice_tier!("p"),
+        ",p.created_at,p.id"
+    ))
+    .fetch_all(database)
+    .await?)
 }
 
 /// The pool as it is now, for a failure count or reset made mid-pass (#139);
@@ -1578,12 +1595,17 @@ async fn maybe_scale_down(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> 
     {
         return Ok(());
     }
-    if runners.iter().any(|runner| runner.busy) {
-        return Ok(());
-    }
-    let queued = assigned_queued_jobs(&app.database, &pool.id).await?;
-    if queued > 0 {
-        return Ok(());
+    // Any other pool scales down only when it is wholly idle and owns nothing
+    // queued. A "Choose last" pool (#310) skips those two guards: GitHub hands
+    // a job to any idle runner with matching labels, so idle runners kept
+    // online here would take work a "Choose first" pool should get.
+    if !pool.choose_last {
+        if runners.iter().any(|runner| runner.busy) {
+            return Ok(());
+        }
+        if assigned_queued_jobs(&app.database, &pool.id).await? > 0 {
+            return Ok(());
+        }
     }
     let last_activity = runners
         .iter()
@@ -1593,8 +1615,34 @@ async fn maybe_scale_down(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> 
     if !idle_period_elapsed(now_millis(), pool.idle_timeout_minutes, last_activity) {
         return Ok(());
     }
+    let target = if pool.choose_last {
+        // Its own demand, sized as scale-up sizes it: the busy runners plus
+        // the queued jobs it owns. Tiered ownership gives it a job only when
+        // every higher-tier pool that could run it has no room, so this is
+        // the overflow it really has.
+        let busy = i64::try_from(
+            runners
+                .iter()
+                .filter(|runner| runner.busy && active_status(&runner.status))
+                .count(),
+        )
+        .unwrap_or(i64::MAX);
+        let queued = assigned_queued_jobs(&app.database, &pool.id).await?;
+        scale_up_target(
+            pool.min_count,
+            busy,
+            queued,
+            pool.queue_scale_factor,
+            pool.max_count,
+        )
+    } else {
+        pool.min_count
+    };
+    if target >= pool.desired_count {
+        return Ok(());
+    }
     sqlx::query("UPDATE runner_pools SET desired_count=?,state='scaling',updated_at=? WHERE id=?")
-        .bind(pool.min_count)
+        .bind(target)
         .bind(now_millis())
         .bind(&pool.id)
         .execute(&app.database)
@@ -1604,7 +1652,7 @@ async fn maybe_scale_down(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> 
         "runner_pool.autoscaled_down",
         "runner_pool",
         &pool.id,
-        json!({ "desiredCount": pool.min_count }),
+        json!({ "desiredCount": target }),
     )
     .await?;
     Ok(())
@@ -4177,6 +4225,8 @@ mod tests {
             paused: false,
             autoscaling_enabled: true,
             exclusive_labels: false,
+            choose_first: false,
+            choose_last: false,
             queue_scale_factor: 1,
             idle_timeout_minutes: 5,
             configuration_version,
@@ -5138,6 +5188,189 @@ mod tests {
                 .map(|capacity| provider_capacity_deficit(capacity, 1))
                 .sum::<i64>(),
             1
+        );
+
+        database.close().await;
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    /// Organization `octo-org` (installation 1), its repository 10 and the
+    /// queued run 20, for the #310 tests.
+    const CHOOSE_BASE: &str = r#"
+        INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
+          VALUES (1,1,'octo-org','Organization','Organization','all',1,1);
+        INSERT INTO repositories (id,installation_id,owner,name,full_name,private,default_branch,html_url,last_synced_at,created_at,updated_at)
+          VALUES (10,1,'octo-org','app','octo-org/app',0,'main','https://github.com/octo-org/app',1,1,1);
+        INSERT INTO workflow_runs (id,repository_id,workflow_name,run_number,event,status,head_sha,html_url,github_created_at,github_updated_at,created_at,updated_at)
+          VALUES (20,10,'CI',1,'push','queued','abc','https://github.com/octo-org/app/actions/runs/20',1,1,1,1);
+    "#;
+
+    /// Every pool's desired count, by pool id.
+    async fn desired_counts(database: &SqlitePool) -> Result<Vec<(String, i64)>> {
+        Ok(
+            sqlx::query_as("SELECT id,desired_count FROM runner_pools ORDER BY id")
+                .fetch_all(database)
+                .await?,
+        )
+    }
+
+    fn counts(expected: &[(&str, i64)]) -> Vec<(String, i64)> {
+        expected
+            .iter()
+            .map(|(id, count)| ((*id).to_owned(), *count))
+            .collect()
+    }
+
+    /// #310, AC4: the reconciler takes pools in tier order (first-marked,
+    /// unmarked, last-marked; then oldest), and its scale-up raises the
+    /// first-marked pool, and the unmarked one only once the first-marked
+    /// pool is at its max.
+    #[tokio::test]
+    async fn the_reconciler_takes_pools_in_choose_order_and_scales_up_the_first_with_room()
+    -> Result<()> {
+        let directory =
+            std::env::temp_dir().join(format!("gridops-choose-order-{}", uuid::Uuid::new_v4()));
+        let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "{CHOOSE_BASE}{}",
+            r#"
+            INSERT INTO runner_pools (id,installation_id,name,scope,labels,image,desired_count,max_count,queue_scale_factor,autoscaling_enabled,created_at,updated_at)
+              VALUES
+              ('last',1,'last','organization','["shared"]','runner:latest',0,2,1,1,1,1),
+              ('plain',1,'plain','organization','["shared"]','runner:latest',0,2,1,1,2,2),
+              ('first',1,'first','organization','["shared"]','runner:latest',0,2,1,1,3,3),
+              ('plain-2',1,'plain-2','organization','["shared"]','runner:latest',0,2,1,1,4,4);
+            UPDATE runner_pools SET choose_last=1 WHERE id='last';
+            UPDATE runner_pools SET choose_first=1 WHERE id='first';
+            INSERT INTO workflow_jobs (id,run_id,name,status,labels,html_url,created_at,updated_at)
+              VALUES (30,20,'build','queued','["self-hosted","shared"]','https://github.com/octo-org/app/actions/runs/20/job/30',1,1);
+            "#
+        )))
+        .execute(&database)
+        .await?;
+
+        let order = load_pools(&database)
+            .await?
+            .into_iter()
+            .map(|pool| pool.id)
+            .collect::<Vec<_>>();
+        assert_eq!(order, ["first", "plain", "plain-2", "last"]);
+
+        let app = reconciler_with_github(database.clone(), "http://127.0.0.1:9")?;
+        let scale_up_pass = || async {
+            for pool in load_pools(&database).await? {
+                let current = runners(&app, &pool.id).await?;
+                maybe_scale_up(&app, &pool, &current).await?;
+            }
+            Result::<()>::Ok(())
+        };
+        scale_up_pass().await?;
+        assert_eq!(
+            desired_counts(&database).await?,
+            counts(&[("first", 1), ("last", 0), ("plain", 0), ("plain-2", 0)])
+        );
+
+        // 'first' at its max: both its runners are busy. The next pass raises
+        // the older unmarked pool, not the last-marked one.
+        sqlx::raw_sql(
+            "INSERT INTO runners (id,pool_id,name,status,busy,created_at,updated_at)
+               VALUES ('first-1','first','first-1','busy',1,1,1),('first-2','first','first-2','busy',1,1,1);",
+        )
+        .execute(&database)
+        .await?;
+        scale_up_pass().await?;
+        assert_eq!(
+            desired_counts(&database).await?,
+            counts(&[("first", 1), ("last", 0), ("plain", 1), ("plain-2", 0)])
+        );
+
+        database.close().await;
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    /// #310, AC5 as the architecture review ruled it (handoff-A finding 3): a
+    /// last-marked pool, once its idle delay has passed, lowers its desired
+    /// count to its own demand (busy runners plus the queued jobs it owns,
+    /// scaled as scale-up scales them) even while one of its runners is busy.
+    /// Unmarked and first-marked pools keep today's rule: no scale-down while
+    /// a runner is busy.
+    #[tokio::test]
+    async fn only_a_choose_last_pool_sheds_idle_runners_to_its_own_demand_while_one_is_busy()
+    -> Result<()> {
+        let directory =
+            std::env::temp_dir().join(format!("gridops-choose-drain-{}", uuid::Uuid::new_v4()));
+        let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
+        let now = now_millis();
+        let runners_of = |pool: &str| {
+            (0..4)
+                .map(|index| {
+                    let busy = i64::from(index == 0);
+                    let status = if index == 0 { "busy" } else { "online" };
+                    format!(
+                        "INSERT INTO runners (id,pool_id,name,status,busy,created_at,updated_at)
+                           VALUES ('{pool}-{index}','{pool}','{pool}-{index}','{status}',{busy},1,{now});"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .concat()
+        };
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "{CHOOSE_BASE}{}{}{}{}",
+            r#"
+            INSERT INTO runner_pools (id,installation_id,name,scope,labels,image,desired_count,min_count,max_count,queue_scale_factor,idle_timeout_minutes,autoscaling_enabled,created_at,updated_at)
+              VALUES
+              ('last',1,'last','organization','["overflow"]','runner:latest',4,0,10,2,5,1,1,1),
+              ('plain',1,'plain','organization','["shared"]','runner:latest',4,0,10,1,5,1,2,2),
+              ('first',1,'first','organization','["shared"]','runner:latest',4,0,10,1,5,1,3,3);
+            UPDATE runner_pools SET choose_last=1 WHERE id='last';
+            UPDATE runner_pools SET choose_first=1 WHERE id='first';
+            INSERT INTO workflow_jobs (id,run_id,name,status,labels,html_url,created_at,updated_at)
+              VALUES (30,20,'overflow','queued','["self-hosted","overflow"]','https://github.com/octo-org/app/actions/runs/20/job/30',1,1);
+            "#,
+            runners_of("last"),
+            runners_of("plain"),
+            runners_of("first"),
+        )))
+        .execute(&database)
+        .await?;
+        let app = reconciler_with_github(database.clone(), "http://127.0.0.1:9")?;
+        let scale_down_pass = || async {
+            for pool in load_pools(&database).await? {
+                let current = runners(&app, &pool.id).await?;
+                maybe_scale_down(&app, &pool, &current).await?;
+            }
+            Result::<()>::Ok(())
+        };
+
+        // Within the idle delay nothing is shed.
+        scale_down_pass().await?;
+        assert_eq!(
+            desired_counts(&database).await?,
+            counts(&[("first", 4), ("last", 4), ("plain", 4)])
+        );
+
+        // Once it has passed, 'last' drops to 1 busy + 1 owned job × factor 2;
+        // the other two keep their runners, as one of each is busy.
+        sqlx::query("UPDATE runners SET updated_at=1")
+            .execute(&database)
+            .await?;
+        scale_down_pass().await?;
+        assert_eq!(
+            desired_counts(&database).await?,
+            counts(&[("first", 4), ("last", 3), ("plain", 4)])
+        );
+        let audits: Vec<(String, String)> = sqlx::query_as(
+            "SELECT target_id,metadata FROM audit_events WHERE action='runner_pool.autoscaled_down'",
+        )
+        .fetch_all(&database)
+        .await?;
+        assert_eq!(audits.len(), 1, "{audits:?}");
+        assert_eq!(audits[0].0, "last");
+        assert_eq!(
+            serde_json::from_str::<Value>(&audits[0].1)?["desiredCount"],
+            3
         );
 
         database.close().await;

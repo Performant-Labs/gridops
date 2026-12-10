@@ -371,6 +371,28 @@ provider they do not use read back `""` too: the upgrade clears the built-in
 defaults, and the API clears the deployment's configured ones
 (`GRIDOPS_RUNNER_IMAGE`, `GRIDOPS_TART_RUNNER_IMAGE`) when it starts.
 
+To change which of two overlapping pools takes work first, set the booleans
+`chooseFirst` or `chooseLast` (see "Choose-first and choose-last pools" in
+`docs/fleet-api.md`). Both are `false` unless set. A `PUT` that leaves them
+out keeps the stored values, so the read-and-send-back edit above keeps them,
+and so does a body built before these fields existed. To mark the pool that
+should take the work first, and the one that should only take its overflow:
+
+```sh
+curl -sS "$GRIDOPS_URL/api/v1/runner-pools/$POOL_ID" \
+  -H "Authorization: Bearer $GRIDOPS_API_TOKEN" > pool.json
+jq '.chooseFirst = true | .chooseLast = false' pool.json > pool-first.json
+curl -sS -X PUT "$GRIDOPS_URL/api/v1/runner-pools/$POOL_ID" \
+  -H "Authorization: Bearer $GRIDOPS_API_TOKEN" \
+  -H 'Content-Type: application/json' -d @pool-first.json
+# → 200 { "ok": true, "configurationVersion": <unchanged>, "rollingReplacement": false }
+```
+
+and `.chooseFirst = false | .chooseLast = true` on the other pool. Both `true`
+on one pool, after merging with what is stored, is `400 {"error": "A pool
+can't be both Choose first and Choose last."}` and changes nothing. GET
+returns both on the pool and on each item of the pool list.
+
 A validation error is `400 {"error": "..."}` with the form's message, a
 duplicate name `409`, and removing a pool that still has runners on fleet
 machines `409` until they stop. Creating a pool starts its `desiredCount`
