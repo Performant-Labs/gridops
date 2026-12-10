@@ -86,6 +86,25 @@ macro_rules! pool_room {
     };
 }
 
+/// SQL: the "Choose first" / "Choose last" tier (#310) of `runner_pools` row
+/// `$alias`: 0 for a first-marked pool, 1 for an unmarked one, 2 for a
+/// last-marked one. Every query that picks among compatible pools sorts by it
+/// first, ascending, before its own tie-break (scope, `created_at`, `id`), so
+/// the order is written once. With every pool unmarked it is a constant and
+/// each site keeps today's order. Binds nothing.
+#[macro_export]
+macro_rules! pool_choice_tier {
+    ($alias:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $alias,
+            ".choose_first THEN 0 WHEN ",
+            $alias,
+            ".choose_last THEN 2 ELSE 1 END"
+        )
+    };
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProviderCapacity {
     pub provider: String,
@@ -726,7 +745,9 @@ async fn github_job_candidates(
             )
           WHERE (wj.status='queued' OR (? AND wj.status IN ('waiting','pending','requested')))
             AND wr.status!='completed'
-          ORDER BY wj.created_at,wj.id,
+          ORDER BY wj.created_at,wj.id,"#,
+        pool_choice_tier!("candidate"),
+        r#",
             CASE WHEN candidate.scope='repository' THEN 0 ELSE 1 END,
             candidate.created_at,candidate.id"#
     ))
@@ -798,7 +819,9 @@ async fn gitlab_job_candidates(
                 )
               ) END
           WHERE job.tier=1 OR (? AND job.tier=0)
-          ORDER BY job.queued_at,job.base_url,job.job_id,
+          ORDER BY job.queued_at,job.base_url,job.job_id,"#,
+        pool_choice_tier!("candidate"),
+        r#",
             CASE WHEN candidate.scope='repository' THEN 0 ELSE 1 END,
             candidate.created_at,candidate.id"#
     ))

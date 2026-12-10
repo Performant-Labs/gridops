@@ -71,3 +71,37 @@
   - The scratch build shared the run's target dir. Its artifacts counted as fresh for the worktree (cargo hashes members relative to the workspace root). I cleaned all seven workspace members and reran the RED from worktree sources.
   - Checks on the test code: `cargo fmt --check`, clippy pedantic `-D warnings` on the compilable test targets (and on all of them in the scratch build) and eslint are clean.
   - The scratch copy (`/tmp/tmp.qdXz3b7EXe`) was removed.
+
+## Phase 6 Implementation (F) - 2026-12-10
+- **Decided:** implemented against T's RED; every authored test is GREEN (docs/handoffs/0310-pool-priority/handoff-F.md).
+  - Migration 0054 adds the two columns with the CHECK, using the clauses `fleet_schema.rs` pins.
+  - Core:
+    - `CreateRunnerPool` takes `#[serde(default)] bool` and `UpdateRunnerPool` takes `Option<bool>`.
+    - One `validate_pool_choice` holds the message.
+    - The exported `pool_choice_tier!` macro is the first pool key in both ownership candidate queries.
+  - API:
+    - The webhook `ORDER BY` puts the tier first; control flow is unchanged (A 2).
+    - Create, detail, list, audit and PUT carry both fields. The PUT merges with the stored values, checks the merged pair (400), and leaves the flags out of `runtime_changed`.
+  - Reconciler:
+    - `load_pools` orders by tier, then `created_at`, then `id`.
+    - A Choose-last pool, after its idle delay, lowers its target to `scale_up_target(min, busy, owned, factor, max)`. It skips the busy and queued guards (A 3). Every other pool is unchanged.
+  - Web:
+    - Two `Switch`es in Autoscaling on both forms, and the zod fields with a shared refinement.
+    - The forms send the pair only once the operator set or changed it (`poolChoicePayload`).
+  - Docs: the OpenAPI descriptions, fleet-api.md (token paragraph and a new section) and fleet-automation.md (how to set the fields).
+- **Assumed:**
+  - A's findings are rulings.
+  - The #145 payload constants in `tests/pool-target-payloads.test.ts` must stay frozen ("not edited to match it"). So the forms leave an untouched pair out rather than always sending it (deviation from A 6, which says "always sends both").
+  - The list TS type does not need the fields: no UI reads them from the list.
+- **Hedged:**
+  - The merged check runs after `assert_pool_admin`, next to the `run_untagged` merge as the brief places it. A non-admin with a both-true body gets 403, not 400.
+  - The reconciler's `Pool.choose_first` is unread in Rust. It carries `#[allow(dead_code, reason)]` because T's `pool()` literal pins it.
+  - The one failure in the full workspace run was the classifier write-lock timing test (57 ms against 50 ms). It passes alone; T reported it as a flake under load.
+- **Evidence:**
+  - `cargo fmt --check` and clippy (`-D warnings -A clippy::unused_async_trait_impl`, 1.98.1) are clean.
+  - The 11 new Rust tests and the 17 `fleet_schema` tests pass.
+  - Workspace: all targets pass except that one flake.
+  - `npm test`: 764 of 764 pass. `npm run lint` is clean.
+  - `validate:openapi` passes with 71 warnings, the same as the base commit.
+  - `tsc` reports 0 errors in a /tmp copy with a generated route tree.
+  - Source facts are in evidence.md.

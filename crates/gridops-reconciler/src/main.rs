@@ -132,6 +132,16 @@ struct Pool {
     /// no VM slot) and nothing has happened to it since: a wait reason is
     /// recorded in `runner_pool_waits`.
     wait_recorded: bool,
+    /// "Choose first" (#310): taken before unmarked and last-marked pools.
+    /// [`load_pools`] orders by it in SQL, so no Rust path reads it.
+    #[allow(
+        dead_code,
+        reason = "load_pools orders by the column in SQL; the pool row carries it whole"
+    )]
+    choose_first: bool,
+    /// "Choose last" (#310): takes only the overflow, and sheds idle runners
+    /// beyond its own demand (see [`maybe_scale_down`]).
+    choose_last: bool,
 }
 
 impl Pool {
@@ -898,18 +908,25 @@ macro_rules! pool_query {
           p.runner_group_id,p.ephemeral,p.paused,
           p.autoscaling_enabled,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.queue_scale_factor,p.idle_timeout_minutes,p.configuration_version,
           p.provision_failure_count,p.provision_retry_at,p.provision_circuit_open,
-          EXISTS(SELECT 1 FROM runner_pool_waits w WHERE w.pool_id=p.id) AS wait_recorded FROM runner_pools p
+          EXISTS(SELECT 1 FROM runner_pool_waits w WHERE w.pool_id=p.id) AS wait_recorded,
+          p.choose_first,p.choose_last FROM runner_pools p
           JOIN installations i ON i.id=p.installation_id
           WHERE p.state != 'deleting'"#
     };
 }
 
+/// Every pool, in the order a pass reconciles them: "Choose first" pools,
+/// then unmarked, then "Choose last" (#310), each oldest first, so a pass
+/// raises the pools that should take work before their overflow.
 async fn load_pools(database: &SqlitePool) -> Result<Vec<Pool>> {
-    Ok(
-        sqlx::query_as::<_, Pool>(concat!(pool_query!(), " ORDER BY p.created_at"))
-            .fetch_all(database)
-            .await?,
-    )
+    Ok(sqlx::query_as::<_, Pool>(concat!(
+        pool_query!(),
+        " ORDER BY ",
+        gridops_core::pool_choice_tier!("p"),
+        ",p.created_at,p.id"
+    ))
+    .fetch_all(database)
+    .await?)
 }
 
 /// The pool as it is now, for a failure count or reset made mid-pass (#139);
@@ -1578,12 +1595,17 @@ async fn maybe_scale_down(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> 
     {
         return Ok(());
     }
-    if runners.iter().any(|runner| runner.busy) {
-        return Ok(());
-    }
-    let queued = assigned_queued_jobs(&app.database, &pool.id).await?;
-    if queued > 0 {
-        return Ok(());
+    // Any other pool scales down only when it is wholly idle and owns nothing
+    // queued. A "Choose last" pool (#310) skips those two guards: GitHub hands
+    // a job to any idle runner with matching labels, so idle runners kept
+    // online here would take work a "Choose first" pool should get.
+    if !pool.choose_last {
+        if runners.iter().any(|runner| runner.busy) {
+            return Ok(());
+        }
+        if assigned_queued_jobs(&app.database, &pool.id).await? > 0 {
+            return Ok(());
+        }
     }
     let last_activity = runners
         .iter()
@@ -1593,8 +1615,34 @@ async fn maybe_scale_down(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> 
     if !idle_period_elapsed(now_millis(), pool.idle_timeout_minutes, last_activity) {
         return Ok(());
     }
+    let target = if pool.choose_last {
+        // Its own demand, sized as scale-up sizes it: the busy runners plus
+        // the queued jobs it owns. Tiered ownership gives it a job only when
+        // every higher-tier pool that could run it has no room, so this is
+        // the overflow it really has.
+        let busy = i64::try_from(
+            runners
+                .iter()
+                .filter(|runner| runner.busy && active_status(&runner.status))
+                .count(),
+        )
+        .unwrap_or(i64::MAX);
+        let queued = assigned_queued_jobs(&app.database, &pool.id).await?;
+        scale_up_target(
+            pool.min_count,
+            busy,
+            queued,
+            pool.queue_scale_factor,
+            pool.max_count,
+        )
+    } else {
+        pool.min_count
+    };
+    if target >= pool.desired_count {
+        return Ok(());
+    }
     sqlx::query("UPDATE runner_pools SET desired_count=?,state='scaling',updated_at=? WHERE id=?")
-        .bind(pool.min_count)
+        .bind(target)
         .bind(now_millis())
         .bind(&pool.id)
         .execute(&app.database)
@@ -1604,7 +1652,7 @@ async fn maybe_scale_down(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> 
         "runner_pool.autoscaled_down",
         "runner_pool",
         &pool.id,
-        json!({ "desiredCount": pool.min_count }),
+        json!({ "desiredCount": target }),
     )
     .await?;
     Ok(())

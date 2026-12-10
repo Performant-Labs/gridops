@@ -20,7 +20,7 @@ use gridops_core::{
     compatible_runner_provider, effective_runner_labels,
     fleet::registry::snapshot_retention,
     job_log::{LogAnnotation, StructuredLogStep, structure_job_log},
-    next_runner_provider, next_runner_repository, now_millis,
+    next_runner_provider, next_runner_repository, now_millis, validate_pool_choice,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -147,6 +147,8 @@ struct PoolAccess {
     memory_limit_mb: i64,
     runner_group_id: i64,
     run_untagged: bool,
+    choose_first: bool,
+    choose_last: bool,
     ephemeral: bool,
     paused: bool,
     state: String,
@@ -1342,6 +1344,7 @@ pub async fn runner_pools(
         r#"SELECT p.id,p.name,p.scope,p.mode,p.provider,p.providers,p.labels,p.image,
           p.docker_image,p.tart_image,p.macos_runtime,p.desired_count,p.min_count,
           p.max_count,CAST(p.cpu_limit AS REAL) AS cpu_limit,p.memory_limit_mb,p.paused,p.state,
+          p.choose_first,p.choose_last,
           p.provision_failure_count,p.provision_retry_at,p.provision_circuit_open,i.account_login,
           (SELECT w.reason FROM runner_pool_waits w WHERE w.pool_id=p.id AND p.state IN ('waiting','provider-unavailable')) AS provision_wait_reason,
           CASE WHEN NOT EXISTS (
@@ -1397,6 +1400,7 @@ pub async fn runner_pools(
         "desiredCount": row.get::<i64,_>("desired_count"), "minCount": row.get::<i64,_>("min_count"), "maxCount": row.get::<i64,_>("max_count"),
         "cpuLimit": row.get::<f64,_>("cpu_limit"), "memoryLimitMb": row.get::<i64,_>("memory_limit_mb"),
         "paused": row.get::<bool,_>("paused"), "state": row.get::<String,_>("state"), "accountLogin": row.get::<String,_>("account_login"),
+        "chooseFirst": row.get::<bool,_>("choose_first"), "chooseLast": row.get::<bool,_>("choose_last"),
         "provisionFailureCount": row.get::<i64,_>("provision_failure_count"),
         "provisionRetryAt": iso_optional(row.try_get::<Option<i64>,_>("provision_retry_at").ok().flatten()),
         "provisionCircuitOpen": row.get::<bool,_>("provision_circuit_open"),
@@ -1557,6 +1561,8 @@ pub async fn runner_pool(
     detail["gitlabConnectionIds"] = json!(gitlab_connection_ids);
     detail["gitlabConnections"] = json!(gitlab_connections);
     detail["runUntagged"] = json!(pool.run_untagged);
+    detail["chooseFirst"] = json!(pool.choose_first);
+    detail["chooseLast"] = json!(pool.choose_last);
     detail["builtinRunnerHostEnabled"] = json!(builtin_enabled);
     detail["cannotRun"] = cannot_run(blocked);
     Ok(Json(detail))
@@ -1698,6 +1704,13 @@ pub async fn update_runner_pool(
     } else {
         pool.run_untagged
     };
+    // "Choose first" and "Choose last" (#310): a field left out keeps the
+    // stored value, and the pair is checked as it will be stored, so a stored
+    // Choose first plus a body of `chooseLast: true` is refused here, never by
+    // the table's CHECK.
+    let choose_first = input.choose_first.unwrap_or(pool.choose_first);
+    let choose_last = input.choose_last.unwrap_or(pool.choose_last);
+    validate_pool_choice(choose_first, choose_last).map_err(ApiError::BadRequest)?;
     let repository_ids = if pool.scope == "repository" {
         input.repository_ids.clone().unwrap_or_else(|| {
             if existing_repository_ids.is_empty() {
@@ -1813,6 +1826,7 @@ pub async fn update_runner_pool(
     let result = sqlx::query(
         r#"UPDATE runner_pools SET installation_id=?,name=?,mode=?,provider=?,providers=?,labels=?,image=?,docker_image=?,tart_image=?,macos_runtime=?,desired_count=?,min_count=?,
           max_count=?,cpu_limit=?,memory_limit_mb=?,ephemeral=?,runner_group_id=?,run_untagged=?,
+          choose_first=?,choose_last=?,
           autoscaling_enabled=?,queue_scale_factor=?,idle_timeout_minutes=?,
           repository_id=?,
           configuration_version=configuration_version+?,
@@ -1837,6 +1851,8 @@ pub async fn update_runner_pool(
     .bind(input.mode == "ephemeral")
     .bind(runner_group_id)
     .bind(run_untagged)
+    .bind(choose_first)
+    .bind(choose_last)
     .bind(input.autoscaling_enabled)
     .bind(input.queue_scale_factor)
     .bind(input.idle_timeout_minutes)
@@ -1942,6 +1958,8 @@ pub async fn update_runner_pool(
             "bitbucketConnectionIds": bitbucket_connections,
             "gitlabConnectionIds": gitlab_connections,
             "runUntagged": run_untagged,
+            "chooseFirst": choose_first,
+            "chooseLast": choose_last,
             "configurationVersion": pool.configuration_version + version_increment,
         }),
     )
@@ -2711,8 +2729,9 @@ pub async fn create_runner_pool(
         r#"INSERT INTO runner_pools (
           id,installation_id,repository_id,name,scope,mode,provider,providers,labels,image,docker_image,tart_image,macos_runtime,desired_count,min_count,
           max_count,cpu_limit,memory_limit_mb,ephemeral,paused,state,created_by,created_at,updated_at,
-          runner_group_id,autoscaling_enabled,queue_scale_factor,idle_timeout_minutes,run_untagged
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,'active',?,?,?,?,?,?,?,?)"#,
+          runner_group_id,autoscaling_enabled,queue_scale_factor,idle_timeout_minutes,run_untagged,
+          choose_first,choose_last
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,'active',?,?,?,?,?,?,?,?,?,?)"#,
     )
     .bind(&pool_id).bind(primary_installation_id).bind(repository_ids.first().copied()).bind(&input.name)
     .bind(&input.scope).bind(&input.mode).bind(&primary_provider).bind(&encoded_providers)
@@ -2721,7 +2740,7 @@ pub async fn create_runner_pool(
     .bind(input.desired_count).bind(input.min_count).bind(input.max_count).bind(input.cpu_limit)
     .bind(input.memory_limit_mb).bind(input.mode == "ephemeral").bind(&user.id).bind(now).bind(now)
     .bind(runner_group_id).bind(input.autoscaling_enabled).bind(input.queue_scale_factor).bind(input.idle_timeout_minutes)
-    .bind(run_untagged)
+    .bind(run_untagged).bind(input.choose_first).bind(input.choose_last)
     .execute(&mut *transaction).await;
     if let Err(sqlx::Error::Database(error)) = &result
         && error.is_unique_violation()
@@ -2768,7 +2787,7 @@ pub async fn create_runner_pool(
         "runner_pool.created",
         "runner_pool",
         Some(&pool_id),
-        json!({ "name": input.name, "scope": input.scope, "providers": providers, "repositoryIds": repository_ids, "bitbucketConnectionIds": bitbucket_connections, "gitlabConnectionIds": gitlab_connections, "runUntagged": run_untagged, "desiredCount": input.desired_count }),
+        json!({ "name": input.name, "scope": input.scope, "providers": providers, "repositoryIds": repository_ids, "bitbucketConnectionIds": bitbucket_connections, "gitlabConnectionIds": gitlab_connections, "runUntagged": run_untagged, "chooseFirst": input.choose_first, "chooseLast": input.choose_last, "desiredCount": input.desired_count }),
     )
     .await?;
     // A new pool has no fleet execution yet. With the built-in host off it
@@ -5051,7 +5070,7 @@ async fn pool_access(state: &AppState, user: &AuthUser, pool_id: &str) -> ApiRes
       p.mode,p.provider,p.providers,p.labels,p.image,p.docker_image,p.tart_image,p.macos_runtime,
       p.desired_count,p.min_count,p.max_count,
       CAST(p.cpu_limit AS REAL) AS cpu_limit,p.memory_limit_mb,
-      p.runner_group_id,p.run_untagged,p.ephemeral,p.paused,p.state,p.autoscaling_enabled,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.queue_scale_factor,
+      p.runner_group_id,p.run_untagged,p.choose_first,p.choose_last,p.ephemeral,p.paused,p.state,p.autoscaling_enabled,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.queue_scale_factor,
       p.idle_timeout_minutes,p.configuration_version,p.provision_failure_count,
       p.provision_retry_at,p.provision_circuit_open,
       (SELECT w.reason FROM runner_pool_waits w WHERE w.pool_id=p.id AND p.state IN ('waiting','provider-unavailable')) AS provision_wait_reason

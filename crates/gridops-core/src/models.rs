@@ -52,6 +52,14 @@ pub struct CreateRunnerPool {
     /// Whether the pool's GitLab runners also pick up untagged jobs.
     #[serde(default)]
     pub run_untagged: bool,
+    /// "Choose first" (#310): among compatible pools, this one takes work
+    /// before every unmarked and every "Choose last" pool.
+    #[serde(default)]
+    pub choose_first: bool,
+    /// "Choose last" (#310): this pool only takes the overflow of every
+    /// compatible pool above it, and sheds idle runners beyond its own demand.
+    #[serde(default)]
+    pub choose_last: bool,
     pub name: String,
     pub scope: String,
     pub mode: String,
@@ -94,6 +102,16 @@ fn selected_macos_runtime(macos_runtime: &str) -> String {
     } else {
         macos_runtime.trim().to_owned()
     }
+}
+
+/// "Choose first" and "Choose last" (#310) are exclusive on one pool. A PUT
+/// checks the values it resolves against the stored pool, so the message is
+/// written once here for both paths.
+pub fn validate_pool_choice(choose_first: bool, choose_last: bool) -> Result<(), String> {
+    if choose_first && choose_last {
+        return Err("A pool can't be both Choose first and Choose last.".into());
+    }
+    Ok(())
 }
 
 /// Native execution is a property of the macOS agent, so a pool asking for it
@@ -155,6 +173,7 @@ impl CreateRunnerPool {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        validate_pool_choice(self.choose_first, self.choose_last)?;
         let repositories = self.selected_repository_ids();
         if self.scope == "repository" && repositories.is_empty() {
             return Err("Repository scope requires at least one repository.".into());
@@ -239,6 +258,12 @@ pub struct UpdateRunnerPool {
     /// Left out, the pool keeps its setting.
     #[serde(default)]
     pub run_untagged: Option<bool>,
+    /// "Choose first" (#310). Left out, the pool keeps its setting.
+    #[serde(default)]
+    pub choose_first: Option<bool>,
+    /// "Choose last" (#310). Left out, the pool keeps its setting.
+    #[serde(default)]
+    pub choose_last: Option<bool>,
     pub name: String,
     pub mode: String,
     pub provider: String,

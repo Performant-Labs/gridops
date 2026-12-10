@@ -866,7 +866,9 @@ async fn scale_for_queued_job(
         .filter_map(Value::as_str)
         .map(ToOwned::to_owned)
         .collect::<Vec<_>>();
-    let candidates = sqlx::query(
+    // Choose-first pools, then unmarked, then choose-last (#310); within a
+    // tier, repository pools before organization pools, then age.
+    let candidates = sqlx::query(concat!(
         r#"SELECT p.id,p.providers,p.labels,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.desired_count,p.max_count,p.queue_scale_factor,
           COUNT(CASE WHEN r.deleted_at IS NULL AND r.busy=1
             AND r.status IN ('online','idle','busy') THEN 1 END) AS busy_count
@@ -878,8 +880,10 @@ async fn scale_for_queued_job(
           p.repository_id=event_repo.id OR
           (p.scope='organization' AND p.installation_id=event_repo.installation_id)
         ) GROUP BY p.id
-        ORDER BY CASE WHEN p.scope='repository' THEN 0 ELSE 1 END,p.created_at,p.id"#,
-    )
+        ORDER BY "#,
+        gridops_core::pool_choice_tier!("p"),
+        r#",CASE WHEN p.scope='repository' THEN 0 ELSE 1 END,p.created_at,p.id"#,
+    ))
     .bind(repository_id)
     .fetch_all(database)
     .await?;
