@@ -1336,22 +1336,83 @@ enum Encoding {
     CorruptGzip,
 }
 
-/// Every regular file under `root`.
-fn files_under(root: &Path) -> Result<Vec<PathBuf>> {
+/// Every regular file under `root`, once the cache's background work there
+/// has finished. A mirror being created (`.creating-*`) or verified
+/// (`.verifying-*`) is a directory the cache removes when it is done, so a
+/// walk during that work races it (#320). Waits up to [`SOON`] for none to be
+/// left, then walks; an entry that still vanishes mid-walk is skipped, since
+/// it no longer holds anything.
+async fn settled_files_under(root: &Path) -> Result<Vec<PathBuf>> {
+    let deadline = Instant::now() + SOON;
+    loop {
+        let (files, directories) = walk(root)?;
+        let busy = directories
+            .iter()
+            .any(|directory| in_background_work(root, directory));
+        if !busy {
+            return Ok(files);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "the cache's background work under {} did not finish within {SOON:?}",
+            root.display()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Whether `path` is, or is inside, a mirror the cache is still creating or
+/// verifying.
+fn in_background_work(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|relative| {
+        relative.components().any(|component| {
+            let name = component.as_os_str().to_string_lossy();
+            name.starts_with(".creating-") || name.starts_with(".verifying-")
+        })
+    })
+}
+
+/// The contents of `file`, or `None` if it was removed before it was read.
+fn read_unless_gone(file: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(file) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The regular files and the directories under `root`; an entry removed while
+/// it is walked is skipped.
+fn walk(root: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut files = Vec::new();
+    let mut directories = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
-        for entry in fs::read_dir(&directory)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
             if kind.is_dir() {
+                directories.push(entry.path());
                 pending.push(entry.path());
             } else if kind.is_file() {
                 files.push(entry.path());
             }
         }
     }
-    Ok(files)
+    Ok((files, directories))
 }
 
 /// More of `acme/widgets`, for the fetches beyond depth 1.
@@ -1832,9 +1893,12 @@ async fn no_token_reaches_a_log_line_a_childs_arguments_or_a_file() -> Result<()
                 "a token is in the arguments of the cache's `git {call}`"
             );
         }
-        for file in files_under(&fixture.root)? {
+        for file in settled_files_under(&fixture.root).await? {
+            let Some(bytes) = read_unless_gone(&file)? else {
+                continue;
+            };
             ensure!(
-                !contains(&fs::read(&file)?, secret.as_bytes()),
+                !contains(&bytes, secret.as_bytes()),
                 "a token is in {}",
                 file.display()
             );
@@ -1845,6 +1909,85 @@ async fn no_token_reaches_a_log_line_a_childs_arguments_or_a_file() -> Result<()
             "a token is in the log:\n{lines}"
         );
     }
+    Ok(())
+}
+
+/// #320: the token scan above runs once the cache's background work has
+/// finished, so this covers the mirror that work builds while it exists.
+/// While the check of a mirror made whole is held, the `.verifying-*` mirror
+/// it builds holds no token: not in any of its files, its config, its
+/// remotes, or a credential helper or extra header.
+#[tokio::test]
+async fn a_mirror_being_verified_holds_no_token() -> Result<()> {
+    let Some(run) = rerun("a_mirror_being_verified_holds_no_token")? else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    let history = history(&fixture).await?;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &history.head, false).await?;
+
+    fixture.hold_pack_making()?;
+    let job = fixture.client(READER, WIDGETS).await?;
+    tokio::time::timeout(SOON, fixture.checkout_fetch(&job, &FULL))
+        .await
+        .context(format!(
+            "the history fetch that makes the mirror whole got no answer within {SOON:?} while the check was held"
+        ))??;
+    let deadline = Instant::now() + SOON;
+    let verifying = loop {
+        let found = walk(&fixture.root)?.1.into_iter().find(|directory| {
+            directory
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(".verifying-"))
+        });
+        if let Some(directory) = found {
+            break directory;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "no mirror was being verified within {SOON:?} of the history fetch that made it whole, so there is nothing to check"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+
+    let secrets: Vec<String> = [ADMIN, READER, REVOKED]
+        .into_iter()
+        .flat_map(|token| [token.to_owned(), credential(token)])
+        .collect();
+    let mut config_list = git(&fixture.run, &verifying);
+    config_list.args(["config", "--local", "--list"]);
+    let config = succeed(config_list).await?;
+    let mut remote_list = git(&fixture.run, &verifying);
+    remote_list.args(["remote", "-v"]);
+    let remotes = succeed(remote_list).await?;
+    for key in ["credential.", "http.extraheader", ".extraheader="] {
+        ensure!(
+            !config.to_lowercase().contains(key),
+            "the mirror being verified at {} configures `{key}`:\n{config}",
+            verifying.display()
+        );
+    }
+    for secret in &secrets {
+        for file in walk(&verifying)?.0 {
+            let Some(bytes) = read_unless_gone(&file)? else {
+                continue;
+            };
+            ensure!(
+                !contains(&bytes, secret.as_bytes()),
+                "a token is in {} while the mirror is being verified",
+                file.display()
+            );
+        }
+        ensure!(
+            !config.contains(secret.as_str()) && !remotes.contains(secret.as_str()),
+            "a token is in the config or remotes of the mirror being verified at {}",
+            verifying.display()
+        );
+    }
+
+    fixture.release_pack_making()?;
+    settled_files_under(&fixture.root).await?;
     Ok(())
 }
 
