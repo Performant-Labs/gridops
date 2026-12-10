@@ -25,7 +25,9 @@
 //! 20), `GRIDOPS_AGENT_PACKAGE_CACHE` (`on` shares an npm and Cargo
 //! cache between this machine's GitHub runner containers) and
 //! `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB` (the size above which it is emptied;
-//! default 30).
+//! default 30), `GRIDOPS_AGENT_RUNNER_CACHE` (`on` caches action archives and
+//! tool versions for this machine's GitHub runner containers, verified by
+//! hash) and `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` (its size limit; default 10).
 
 use std::{
     env,
@@ -48,6 +50,7 @@ use gridops_host_agent::{
     logs::LogBuffer,
     native::NativeRuntime,
     package_cache::{self, PackageCache},
+    runner_cache::{self, RunnerCache},
     runtime::HostRuntime,
     supervisor::{Stop, Supervisor},
 };
@@ -206,6 +209,7 @@ async fn serve(journal: Journal) -> Result<ExitCode> {
         let _ = tokio::signal::ctrl_c().await;
     };
     let package_cache = package_cache()?;
+    let runner_cache = runner_cache();
     let stop = match env::var("GRIDOPS_AGENT_HELPER_SOCKET") {
         #[cfg(unix)]
         Ok(socket) => {
@@ -226,6 +230,9 @@ async fn serve(journal: Journal) -> Result<ExitCode> {
             }
             if let Some(cache) = start_git_cache().await {
                 docker = docker.with_git_cache(cache);
+            }
+            if let Some(cache) = runner_cache {
+                docker = docker.with_runner_cache(cache);
             }
             supervisor
                 .with_runtime(host_runtime_with(docker)?, trust)
@@ -338,7 +345,9 @@ fn host_runtime_with(docker: DockerRuntime) -> Result<HostRuntime> {
 /// The Git cache when `GRIDOPS_AGENT_GIT_CACHE_LISTEN` is set (#297). It runs
 /// only in `run`'s own process, beside the runtime it serves: with a separate
 /// helper (`GRIDOPS_AGENT_HELPER_SOCKET`) the runtime can't see it. A cache
-/// that can't start is logged and the agent runs without it.
+/// that can't start (a malformed or unspecified address, its root or CA) is
+/// logged and the agent runs without it; one that can't bind yet keeps
+/// trying in the background.
 async fn start_git_cache() -> Option<git_cache::Handle> {
     let listen = env::var("GRIDOPS_AGENT_GIT_CACHE_LISTEN").ok()?;
     let Ok(listen) = listen.trim().parse::<std::net::SocketAddr>() else {
@@ -449,6 +458,74 @@ async fn check_package_cache_hourly(cache: PackageCache) {
                     cache.root().display()
                 );
             }
+        }
+    }
+}
+
+/// The verified runner cache (#299) for `serve`'s in-process runtime, when
+/// `GRIDOPS_AGENT_RUNNER_CACHE=on`, with its hourly pass started. With a
+/// separate helper (`GRIDOPS_AGENT_HELPER_SOCKET`) it stays off: the runtime
+/// is in another process. A `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` that is not a
+/// number of GB is logged and the default used, as for the Git cache; a state
+/// directory that cannot be found leaves the cache off. Nothing here stops the
+/// agent.
+fn runner_cache() -> Option<RunnerCache> {
+    if !runner_cache::enabled(env::var("GRIDOPS_AGENT_RUNNER_CACHE").ok().as_deref()) {
+        return None;
+    }
+    if cfg!(unix) && env::var("GRIDOPS_AGENT_HELPER_SOCKET").is_ok() {
+        tracing::warn!(
+            "GRIDOPS_AGENT_RUNNER_CACHE is on, but the runner cache works only without GRIDOPS_AGENT_HELPER_SOCKET, so it stays off"
+        );
+        return None;
+    }
+    let max_gb = env::var("GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB").map_or(
+        runner_cache::DEFAULT_MAX_GB,
+        |value| {
+            value
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|gb| gb.checked_mul(runner_cache::BYTES_PER_GB).is_some())
+                .unwrap_or_else(|| {
+                    tracing::warn!(
+                        "GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB={value:?} is not a number of GB; using {} GB",
+                        runner_cache::DEFAULT_MAX_GB
+                    );
+                    runner_cache::DEFAULT_MAX_GB
+                })
+        },
+    );
+    let state = match state_dir() {
+        Ok(state) => state,
+        Err(error) => {
+            tracing::error!("running without the runner cache: {error:#}");
+            return None;
+        }
+    };
+    let cache = RunnerCache::new(state, max_gb.saturating_mul(runner_cache::BYTES_PER_GB));
+    tracing::info!(
+        "Runner cache on at {}, verified hourly and pruned above {max_gb} GB",
+        cache.root().display()
+    );
+    tokio::spawn(check_runner_cache_hourly(cache.clone()));
+    Some(cache)
+}
+
+/// Runs the runner cache's pass every hour, for as long as the agent runs. A
+/// failed pass is logged and tried again the next hour.
+async fn check_runner_cache_hourly(cache: RunnerCache) {
+    let mut hourly = tokio::time::interval(Duration::from_hours(1));
+    hourly.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick is immediate; the first pass is an hour after the start.
+    hourly.tick().await;
+    loop {
+        hourly.tick().await;
+        if let Err(error) = gridops_host_agent::docker::check_runner_cache(&cache).await {
+            tracing::warn!(
+                "Could not finish the runner cache pass over {}: {error:#}",
+                cache.root().display()
+            );
         }
     }
 }

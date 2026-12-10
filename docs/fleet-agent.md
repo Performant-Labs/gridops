@@ -299,15 +299,17 @@ sudo systemctl enable --now gridops-host-agent
 | Variable | Purpose |
 |---|---|
 | `GRIDOPS_FLEET_URL` | GridOps address, overriding the one saved at enrollment. Must be HTTPS except on loopback. |
-| `GRIDOPS_AGENT_STATE_DIR` | Journal, credential, saved address, native runner files, the Git cache (`git-cache`) and the package cache (`package-cache`) (default `~/.gridops/host-agent`). |
+| `GRIDOPS_AGENT_STATE_DIR` | Journal, credential, saved address, native runner files, the Git cache (`git-cache`), the package cache (`package-cache`) and the runner cache (`runner-cache`) (default `~/.gridops/host-agent`). |
 | `GRIDOPS_AGENT_NAME` | Machine name shown in GridOps (default: hostname). |
 | `GRIDOPS_AGENT_DOCKER_NETWORK` | Docker network for runner containers. |
 | `GRIDOPS_AGENT_DOCKER_SOCKET` | Host Docker socket (usually `/var/run/docker.sock`) to share with profiles that need Docker-in-job, when the machine's grant allows it. Must be set for the agent to advertise the capability at all; see below. |
-| `GRIDOPS_AGENT_HELPER_SOCKET` | Use a separate privileged helper (`gridops-host-agent helper <socket>`) instead of running runtimes in-process. The Git cache does not run with it. |
+| `GRIDOPS_AGENT_HELPER_SOCKET` | Use a separate privileged helper (`gridops-host-agent helper <socket>`) instead of running runtimes in-process. The Git cache, the package cache and the runner cache do not run with it. |
 | `GRIDOPS_AGENT_GIT_CACHE_LISTEN` | Turns on the [Git cache](#git-cache): the address and port it listens on, one the runner containers reach, such as the docker0 gateway `172.17.0.1:7878`. Never `0.0.0.0`. Unset: no cache. |
 | `GRIDOPS_AGENT_GIT_CACHE_MAX_GB` | The Git cache's size limit in GB (default 20). Above it, the least recently used mirrors are removed. |
 | `GRIDOPS_AGENT_PACKAGE_CACHE` | `on` shares an npm and Cargo cache between the machine's GitHub runner containers; unset or any other value leaves it off. See [Package cache](#package-cache). |
 | `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB` | Size of the package cache above which the agent empties it when no runner runs (default `30`). |
+| `GRIDOPS_AGENT_RUNNER_CACHE` | `on` caches action archives and tool versions for the machine's GitHub runner containers, each verified by hash; unset or any other value leaves it off. See [Runner cache](#runner-cache). |
+| `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` | Size of the runner cache's action archives and stored tools above which the hourly pass evicts (default `10`). A value that is not a number of GB logs a warning and uses 10; it does not stop the agent. |
 
 Native profiles use the image `native:actions-runner` and must be ephemeral.
 
@@ -502,9 +504,15 @@ sudo systemctl edit gridops-host-agent
 sudo systemctl daemon-reload && sudo systemctl restart gridops-host-agent
 ```
 
-The agent logs `Git cache listening on …` when it starts. If the cache can't
-start (an address it cannot bind, say), the agent logs why and runs without
-it.
+The agent logs `Git cache: listening on …` when it starts. If it cannot bind
+the address yet (`docker0` not up after a reboot, say), it logs
+`Git cache: cannot listen on <address> (<error>); retrying in <n> s` (for each
+of the first five attempts, then at most once a minute) and keeps trying, from
+1 s doubling to every 60 s, for as long as it runs, logging
+`Git cache: listening on …` once it can; runners created meanwhile get no
+cache. An unspecified address (`0.0.0.0` or `::`) is refused, since no runner
+can reach it: the agent logs an error naming the setting and runs without the
+cache, as it does when the cache can't start at all.
 
 - The agent's host needs `git` 2.31 or newer on the agent user's `PATH`.
 - A profile with its own Docker network (or `GRIDOPS_AGENT_DOCKER_NETWORK`)
@@ -677,6 +685,147 @@ A step can read `GRIDOPS_HOST_CACHE` and copy it into `$GITHUB_ENV`, so later st
     node-version: 22
     cache: ${{ env.GRIDOPS_HOST_CACHE != 'on' && 'npm' || '' }}
 ```
+
+## Runner cache
+
+On a machine with a slow uplink, every GitHub runner container still downloads, in every job, each
+action it uses (`actions/checkout`, `actions/setup-node`, ...) and each tool version a setup action
+installs (a Node release is about 30 MB), because each runner is a fresh container. The runner cache
+keeps both on the machine. It is off unless you turn it on for a machine.
+
+The rule for everything in it: **every cached item is checked against a SHA-256 recorded when it was
+made, and one that does not match is removed rather than used.** A job never runs on unverified
+content, and never fails over a damaged cache: the runner then downloads what it needs from GitHub
+itself, as it would without the cache.
+
+### What is cached
+
+With `GRIDOPS_AGENT_RUNNER_CACHE=on`, every **GitHub** runner container the agent creates gets the two
+parts below. GitLab runners and native runners never do. Everything lives under
+`<state dir>/runner-cache/` (`/var/lib/gridops-agent/runner-cache` with the systemd unit).
+
+**Action archives.** The runner reads `<owner>_<repo>/<sha>.tar.gz` from the folder named by
+`ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE` instead of downloading that action at that commit. The agent
+mounts `runner-cache/actions` **read-only** at `/gridops-runner-cache/actions` and sets the variable,
+so jobs cannot write to it.
+
+- *What gets cached.* When the agent cleans up a runner, it reads the runner's worker log
+  (`_diag/Worker_*.log`). The runner writes a line `Check if action archive '<owner>/<repo>@<sha>'
+  already exists in cache directory '...'` for every action it looks up, cached or not, including
+  the actions inside composite actions. Each action named there that is not cached yet is queued.
+  The log is copied out of the container before it is removed; a runner sharing the Docker socket
+  writes it in its runner root on the host, where the agent reads it. The job can write to the log,
+  so the read is bounded: at most 16 log files and 64 MiB in all, and the first 256 distinct actions.
+- *How an archive is built.* A background worker, one action at a time, fetches exactly that commit
+  with git (`git fetch --depth=1 https://github.com/<owner>/<repo>.git <sha>`, anonymously), which
+  checks every object against its hash and the commit against the SHA. It then writes
+  `git archive --format=tar.gz --prefix=<owner>-<repo>-<sha>/ <sha>`, the layout of GitHub's own
+  tarball, records its SHA-256 in `<sha>.tar.gz.sha256`, and puts both in place. A private action
+  cannot be fetched anonymously: it is skipped and logged, and its jobs download it as before. A
+  build that fails leaves nothing behind.
+- *Verify on use.* Before it creates each runner container, the agent hashes every archive and
+  compares it with its `.sha256`. An archive that does not match, cannot be read or has no `.sha256`
+  is deleted (logged at info), so that runner downloads the action itself; its worker log names the
+  action again, which queues a fresh build.
+
+**Tools.** The agent keeps a store of the tool folders setup actions leave behind
+(`tools/store/<tool>/<version>/<arch>/`, the layout of `@actions/tool-cache`), each with a manifest
+`<arch>.sha256` that lists every folder, every file with its mode and SHA-256, and every link with
+the SHA-256 of its target, followed by the hash of that list.
+
+- *Per runner.* Each runner gets its own folder, `tools/runners/<environment id>` (mode 0777, as are
+  its `<tool>/` and `<tool>/<version>/` folders, since a job may run as a non-root user), mounted at
+  `/gridops-runner-cache/tools` and named by `RUNNER_TOOL_CACHE` and `AGENT_TOOLSDIRECTORY`. While
+  the runner is being prepared, the agent copies each store entry into it while hashing every file,
+  keeps only the copies that match their manifest, and writes the `<arch>.complete` marker that
+  `@actions/tool-cache` checks. An entry that does not match is evicted from the store and not copied.
+  A runner whose profile shares the Docker socket already keeps its tool cache in its work folder's
+  `_tool`: the agent moves the prepared folder there when the runner starts, and adds no second pair
+  of variables.
+- *Harvest.* When the agent cleans up a runner, after the container is removed (so no process of the
+  job can still write), each `<tool>/<version>/<arch>` in the runner's tool cache that has its
+  `.complete` marker and is not in the store yet is copied, while hashed, into an agent-owned staging
+  folder, its manifest written, and both moved into the store. Harvest never follows a link: it
+  refuses a whole entry that holds an absolute link, a link that leads outside the entry, or
+  anything that is not a file, folder or link. Then the runner's folder is removed.
+- No folder is writable by two running jobs, so jobs never write over each other.
+
+A runner's own folder belongs to that runner: Cleanup removes it, a failed start removes it, and the
+hourly pass removes one that is older than an hour and whose runner has no container left (a
+stopped container that still waits for its cleanup keeps it).
+
+### Turning it on
+
+On Linux, add the settings with a drop-in, then restart the agent:
+```sh
+sudo systemctl edit gridops-host-agent
+# [Service]
+# Environment=GRIDOPS_AGENT_RUNNER_CACHE=on
+# Environment=GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB=10
+sudo systemctl daemon-reload && sudo systemctl restart gridops-host-agent
+```
+
+Runners started after the restart get the cache. It needs the agent to run its runtimes in-process:
+with `GRIDOPS_AGENT_HELPER_SOCKET` set, the agent logs a warning and leaves the cache off. A failure
+of the cache (a folder it cannot create, a copy that fails) is logged, and the runner starts without
+that part of the cache; it never stops a runner from starting or being cleaned up.
+
+### Integrity and trust
+
+- **Action archives** are verified by construction: git checks the content against the commit SHA
+  the runner asked for, so the archive is exactly that commit. Its SHA-256 then guards it on disk.
+- **Tools** come from a job: what a setup action wrote into the runner's tool cache. The manifest
+  protects a stored tool against damage *after* it was harvested (a disk error, a truncated file, a
+  change by hand): such an entry is never copied to a runner again. It does not protect against a job
+  that planted content in its own tool cache before the harvest; the next runners on the machine get
+  that content. This is the same machine-level trust the [package cache](#trust) already accepts:
+  turn the cache on only on machines whose jobs are all trusted to the same degree.
+
+### The hourly pass, last use and expiry
+
+Every hour the agent:
+
+- re-hashes every action archive and every stored tool, and evicts those that do not match
+  (`hash-mismatch`) or have no `.sha256` or manifest (`no-manifest`);
+- evicts an action archive no runner has looked up for 14 days (`unused`). Each cleanup refreshes
+  `<sha>.tar.gz.used` for every action named by a `Check if action archive` line in the runner's
+  worker log, cached or not; `.used` is also written when the archive is built. If a runner version
+  ever stops writing that line, an archive with no `.used` expires 14 days after it was built
+  (`expired`);
+- evicts a stored tool **30 days after it was harvested** (`expired`, from its manifest's time).
+  Nothing tells the agent that a job read a tool, so tools are not kept by use: a job that still
+  needs that version downloads it again, and the next harvest stores it again, verified;
+- removes runners' tool folders that no container holds any more, as above;
+- applies the size limit (below).
+
+Every eviction is logged at info with the entry, the reason and the bytes freed, followed by one
+summary line for the pass.
+
+### Disk use
+
+`GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` (default 10) limits what the pass can evict: `runner-cache/actions/`
+and `runner-cache/tools/store/`. Runners' own tool folders and the agent's staging are not counted and
+never cause an eviction. Over the limit, the pass evicts action archives least recently used first,
+then stored tools oldest harvest first, until the cache is under 90% of the limit (`over-cap`). It
+never deletes anything outside `runner-cache/`: the Git cache and the package cache keep their own
+limits (`GRIDOPS_AGENT_GIT_CACHE_MAX_GB`, `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB`).
+
+The machine's worst case for all three caches is the sum of the three limits (20 + 30 + 10 GB with the
+defaults) plus one copy of the tool store for each runner running at that moment.
+
+Turning the setting off stops new runners from getting the cache, and stops the pass. The folder stays:
+remove `<state dir>/runner-cache` by hand (`sudo rm -rf`, since a root job may have written into a
+runner's tool folder).
+
+### What is not cached, and why
+
+- **Docker images.** Pulled images already stay on the machine, and the agent's prepare reuses the
+  copy it has when the registry cannot be reached. A pull-through registry mirror would add a service
+  and a second trust path for little gain on a machine that keeps its images.
+- **Binaries a workflow downloads itself**, such as a pinned test runner fetched by an install script.
+  The place to cache those is the workflow, which already knows the file and usually checks its own
+  pinned SHA-256 (as Holler's install script does for `NEXTEST_URL`). Holler's jobs on Io also run on
+  Holler's own native runners, not in GridOps containers, so the agent could not serve them anyway.
 
 ## When runners fail to start on a machine
 

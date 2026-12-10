@@ -50,6 +50,8 @@ use crate::package_cache::{
     self, PackageCache,
     cargo::{self, Eviction},
 };
+use crate::runner_cache::{self, RunnerCache};
+use crate::tree::{is_real_dir, link_out_of, remove_tree};
 
 const LABEL: &str = "io.gridops.fleet.environment";
 /// Where the container that deletes the integrity pass's evictions sees the cache's `cargo/`.
@@ -69,6 +71,8 @@ pub struct DockerRuntime {
     package_cache: Option<PackageCache>,
     /// The machine's Git cache (#297), which GitHub runners use when it is up.
     git_cache: Option<crate::git_cache::Handle>,
+    /// The verified runner cache GitHub runners get (#299), when the agent has one.
+    runner_cache: Option<RunnerCache>,
 }
 
 /// Registration material produced by the reconciler.
@@ -98,6 +102,7 @@ impl DockerRuntime {
             externals_lock: tokio::sync::Mutex::new(()),
             package_cache: None,
             git_cache: None,
+            runner_cache: None,
         }
     }
 
@@ -145,12 +150,27 @@ impl DockerRuntime {
                 return refusal.answer();
             }
         }
+        if let Some(cache) = self
+            .runner_cache
+            .as_ref()
+            .filter(|_| !prepare.target.is_gitlab())
+        {
+            cache.fill_runner_tools(prepared_environment_id).await;
+        }
         succeeded(SuccessEvidence::PreparedEnvironment {
             prepared_environment_id,
         })
     }
 
     async fn start(&self, request: &HelperRequest) -> HelperResponse {
+        let response = self.start_runner(request).await;
+        if !matches!(response, HelperResponse::Succeeded { .. }) {
+            self.remove_runner_tools_after_failed_start(request).await;
+        }
+        response
+    }
+
+    async fn start_runner(&self, request: &HelperRequest) -> HelperResponse {
         let (
             Some(environment),
             Some(prepared),
@@ -237,12 +257,17 @@ impl DockerRuntime {
         if let Some(cache) = self.git_cache.as_ref().filter(|cache| cache.is_up()) {
             args.extend(cache.runner_args());
         }
+        let runner_cache = self
+            .add_runner_cache(&mut args, environment, shared, &image)
+            .await;
         for variable in env {
             args.extend(["-e".into(), variable]);
         }
         args.extend([image.clone(), "/bin/bash".into(), "-lc".into(), script]);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let Ok(id) = docker(&args).await else {
+        let created = docker(&args).await;
+        drop(runner_cache);
+        let Ok(id) = created else {
             // No container holds the folders, so no Cleanup could ever find them.
             remove_shared_folders(&folders, &image).await;
             return failed(FailureCode::Runtime, true);
@@ -773,6 +798,235 @@ async fn remove_container(name: &str) -> anyhow::Result<()> {
     }
 }
 
+/// The verified runner cache (#299).
+impl DockerRuntime {
+    /// GitHub runner containers get `cache` (see [`RunnerCache::runner_args`]): Prepare fills each
+    /// runner's own tool folder, Start mounts it and the action archives, and Cleanup reads the
+    /// worker log and harvests the tools. GitLab runners never get it. A cache error never fails a
+    /// runner: it is logged, and the runner goes on without that part of the cache.
+    #[must_use]
+    pub fn with_runner_cache(mut self, cache: RunnerCache) -> Self {
+        self.runner_cache = Some(cache);
+        self
+    }
+
+    /// A GitHub Start's part of the runner cache, when the agent has one: deletes the archives
+    /// that no longer match their SHA-256, then, under the cache's lock (answered, to hold until
+    /// `docker create`), creates the runner's folders and adds their arguments to `args`. A runner
+    /// sharing the socket gets its prepared tool folder as `<work folder>/_tool` instead.
+    async fn add_runner_cache(
+        &self,
+        args: &mut Vec<String>,
+        environment: PreparedEnvironmentId,
+        shared: bool,
+        image: &str,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let cache = self.runner_cache.as_ref()?;
+        cache.verify_archives().await;
+        let held = cache.lock().await;
+        let work =
+            shared.then(|| PathBuf::from(gridops_core::fleet::shared_work_folder(environment)));
+        args.extend(cache.start_args(environment, work.as_deref()));
+        cache.remember_image(image);
+        Some(held)
+    }
+
+    /// After a failed Start: no container holds the runner's tool folder, so no Cleanup could ever
+    /// find it. It holds only the agent's copies unless a job ran, so it is removed directly, and
+    /// through a throwaway container of the runner's image otherwise.
+    async fn remove_runner_tools_after_failed_start(&self, request: &HelperRequest) {
+        let (Some(cache), Some(environment)) = (&self.runner_cache, request.environment_id) else {
+            return;
+        };
+        let Some(folder) = cache.runner_tools_present(environment) else {
+            return;
+        };
+        let image = request
+            .prepared
+            .as_ref()
+            .map(|prepared| String::from(prepared.image.clone()))
+            .or_else(|| cache.image());
+        remove_runner_folder(&folder, image.as_deref()).await;
+    }
+
+    /// Cleanup's part before `docker rm`: where the runner's tool cache and worker log are, and,
+    /// when the log is in the container, a copy of its `_diag` (`docker cp`, which a removed
+    /// container no longer answers).
+    async fn runner_cache_before_rm(
+        &self,
+        id: &str,
+        mounts: Option<&str>,
+    ) -> Option<RunnerCleanup> {
+        let cache = self.runner_cache.clone()?;
+        let mounts: Vec<&str> = mounts?
+            .lines()
+            .skip(1)
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let sources = runner_cache::cleanup_sources(
+            &mounts,
+            Path::new(gridops_core::fleet::SHARED_WORK_ROOT),
+            Path::new(gridops_core::fleet::SHARED_RUNNERS_ROOT),
+            cache.root(),
+        );
+        let (diag, copy) = match &sources.worker_log {
+            runner_cache::WorkerLog::Host(diag) => (Some(diag.clone()), None),
+            runner_cache::WorkerLog::Container => match copy_worker_logs(&cache, id).await {
+                Some(copy) => (Some(copy.join("_diag")), Some(copy)),
+                None => (None, None),
+            },
+        };
+        Some(RunnerCleanup {
+            cache,
+            tool_cache: sources.tool_cache,
+            diag,
+            copy,
+        })
+    }
+}
+
+/// What Cleanup still does for the runner cache once the container is gone.
+struct RunnerCleanup {
+    cache: RunnerCache,
+    tool_cache: Option<PathBuf>,
+    diag: Option<PathBuf>,
+    /// The staging folder holding the copy of a container's `_diag`.
+    copy: Option<PathBuf>,
+}
+
+impl RunnerCleanup {
+    /// Records the archives the worker log names and harvests the tool cache. Failures are
+    /// logged: they never fail the Cleanup.
+    async fn finish(self) {
+        if let Some(diag) = &self.diag {
+            if let Err(error) = self.cache.record_worker_logs(diag).await {
+                tracing::warn!(
+                    "Runner cache: could not read the worker log in {}: {error:#}",
+                    diag.display()
+                );
+            }
+        }
+        if let Some(tool_cache) = &self.tool_cache {
+            if let Err(error) = self.cache.harvest(tool_cache).await {
+                tracing::warn!(
+                    "Runner cache: could not harvest the tool cache {}: {error:#}",
+                    tool_cache.display()
+                );
+            }
+        }
+        self.discard().await;
+    }
+
+    /// Removes the copy of the worker log.
+    async fn discard(self) {
+        if let Some(copy) = &self.copy {
+            let _ = remove_tree(copy).await;
+        }
+    }
+}
+
+/// Copies a stopped runner container's `<working directory>/_diag` (where pl-runner's runner
+/// writes it) into a staging folder of the cache, answering that folder.
+async fn copy_worker_logs(cache: &RunnerCache, id: &str) -> Option<PathBuf> {
+    let working_dir = docker(&["inspect", "-f", "{{.Config.WorkingDir}}", id])
+        .await
+        .ok()
+        .filter(|dir| dir.starts_with('/'))?;
+    let copy = match cache.new_staging("diag") {
+        Ok(copy) => copy,
+        Err(error) => {
+            tracing::warn!("Runner cache: could not stage the worker log of {id}: {error}");
+            return None;
+        }
+    };
+    let source = format!("{id}:{}/_diag", working_dir.trim_end_matches('/'));
+    let target = copy.join("_diag").display().to_string();
+    match docker(&["cp", &source, &target]).await {
+        Ok(_) => Some(copy),
+        Err(error) => {
+            tracing::debug!("Runner cache: no worker log in {source}: {error:#}");
+            let _ = remove_tree(&copy).await;
+            None
+        }
+    }
+}
+
+/// Removes a runner's tool folder: directly when it holds only what the agent can delete, else
+/// with [`remove_shared_folder`] from `image` (a root job's files are not the agent's to delete).
+async fn remove_runner_folder(folder: &Path, image: Option<&str>) {
+    if remove_tree(folder).await.is_ok() {
+        return;
+    }
+    if let Some(image) = image {
+        remove_shared_folder(&folder.display().to_string(), image).await;
+    } else {
+        tracing::warn!(
+            "Runner cache: could not remove {}; no runner has used the cache since the agent started, so there is no image to remove it with yet",
+            folder.display()
+        );
+    }
+}
+
+/// The hourly pass of the runner cache (#299):
+/// - re-hashes every action archive and tool-store entry and evicts what does not match, what has
+///   no record, archives not used for 14 days and tools harvested over 30 days ago;
+/// - removes runners' tool folders older than an hour that no container of the agent holds (in
+///   any state: a stopped one still waits for its Cleanup), listed and moved aside under the
+///   cache's lock so no Start can mount one in between, then deleted outside it;
+/// - evicts over `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB`.
+///
+/// It logs every eviction and one summary line. A Docker listing that fails skips only the
+/// runner folders, and is answered as the error.
+pub async fn check_runner_cache(cache: &RunnerCache) -> anyhow::Result<()> {
+    let mut summary = runner_cache::PassSummary::default();
+    cache.verify_and_expire(&mut summary).await;
+    let removed = remove_stale_runner_tools(cache).await;
+    if let Ok(count) = &removed {
+        summary.runner_folders_removed = *count;
+    }
+    cache.enforce_cap(&mut summary).await;
+    tracing::info!(
+        "Runner cache {}: {} entries evicted ({} bytes freed), {} runner tool folders removed; {} of {} bytes used",
+        cache.root().display(),
+        summary.evicted,
+        summary.freed_bytes,
+        summary.runner_folders_removed,
+        summary.used_bytes,
+        cache.max_bytes()
+    );
+    removed.map(|_| ())
+}
+
+/// See [`check_runner_cache`]: answers how many folders were moved aside this pass.
+async fn remove_stale_runner_tools(cache: &RunnerCache) -> anyhow::Result<usize> {
+    let moved = {
+        let _held = cache.lock().await;
+        let listing = docker(&[
+            "ps",
+            "-a",
+            "--no-trunc",
+            "--filter",
+            &format!("label={LABEL}"),
+            "--format",
+            &format!("{{{{.Label \"{LABEL}\"}}}}"),
+        ])
+        .await?;
+        let owned: std::collections::HashSet<String> = listing
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        cache.move_stale_runner_tools_aside(&owned)?
+    };
+    let image = cache.image();
+    for leftover in cache.removal_leftovers() {
+        remove_runner_folder(&leftover, image.as_deref()).await;
+    }
+    Ok(moved)
+}
+
 impl RuntimeHelper for DockerRuntime {
     async fn call(&self, request: HelperRequest) -> HelperResponse {
         match &request.operation {
@@ -842,9 +1096,34 @@ impl RuntimeHelper for DockerRuntime {
             AgentOperation::Cleanup { expected_resource } => {
                 if let Some(id) = self.owned(expected_resource).await {
                     // Read the shared folders and image before the container goes.
-                    let leftover = shared_folders_leftover(&id).await;
+                    let mounts = container_mounts(&id).await;
+                    let tools_root = self
+                        .runner_cache
+                        .as_ref()
+                        .map(RunnerCache::runner_tools_root);
+                    let leftover = mounts.as_deref().and_then(|mounts| {
+                        parse_shared_folders_leftover_in(mounts, tools_root.as_deref())
+                    });
+                    // The runner cache's worker log too, for a GitHub runner.
+                    let github = !request
+                        .prepared
+                        .as_ref()
+                        .is_some_and(|prepared| prepared.target.is_gitlab());
+                    let runner_cache = if github {
+                        self.runner_cache_before_rm(&id, mounts.as_deref()).await
+                    } else {
+                        None
+                    };
                     if docker(&["rm", "-f", &id]).await.is_err() {
+                        if let Some(cleanup) = runner_cache {
+                            cleanup.discard().await;
+                        }
                         return failed(FailureCode::Runtime, true);
+                    }
+                    // After `docker rm`, so no process of the job can still write, and before the
+                    // folders go.
+                    if let Some(cleanup) = runner_cache {
+                        cleanup.finish().await;
                     }
                     if let Some((image, folders)) = leftover {
                         remove_shared_folders(&folders, &image).await;
@@ -1153,24 +1432,32 @@ fn create_shared_folder(root: &std::path::Path, folder: &std::path::Path) -> std
     }
 }
 
-/// The image and the shared folders (work folder, runner root) of a runner container, when it has
-/// any.
-async fn shared_folders_leftover(id: &str) -> Option<(String, Vec<String>)> {
-    let output = docker(&[
+/// A runner container's image, then the source of each of its mounts, one per line.
+async fn container_mounts(id: &str) -> Option<String> {
+    docker(&[
         "inspect",
         "-f",
         "{{.Config.Image}}{{\"\\n\"}}{{range .Mounts}}{{.Source}}{{\"\\n\"}}{{end}}",
         id,
     ])
     .await
-    .ok()?;
-    parse_shared_folders_leftover(&output)
+    .ok()
 }
 
-/// First line is the image; every later line that is a direct child of the shared work root or of
-/// the runners root is a folder to remove. The externals cache is never one: other runners of the
-/// image share it.
+/// [`parse_shared_folders_leftover_in`] with no runner cache.
+#[cfg(test)]
 fn parse_shared_folders_leftover(inspect: &str) -> Option<(String, Vec<String>)> {
+    parse_shared_folders_leftover_in(inspect, None)
+}
+
+/// The image and the shared folders of a runner container, from [`container_mounts`]. First line
+/// is the image; every later line that is a direct child of the shared work root or of the runners
+/// root, or of `runner_tools_root` (the runner cache's `tools/runners`, #299) when given, is a
+/// folder to remove. The externals cache is never one: other runners of the image share it.
+fn parse_shared_folders_leftover_in(
+    inspect: &str,
+    runner_tools_root: Option<&Path>,
+) -> Option<(String, Vec<String>)> {
     let mut lines = inspect.lines();
     let image = lines.next()?.trim();
     let roots = [
@@ -1186,7 +1473,8 @@ fn parse_shared_folders_leftover(inspect: &str) -> Option<(String, Vec<String>)>
                     .is_some_and(|rest| {
                         !rest.is_empty() && !rest.contains('/') && rest != ".." && rest != "."
                     })
-            })
+            }) || runner_tools_root
+                .is_some_and(|root| runner_cache::is_direct_child(Path::new(line), root))
         })
         .map(str::to_owned)
         .collect();
@@ -1313,10 +1601,6 @@ fn externals_cache(cache_root: &Path, image_id: &str) -> Result<PathBuf, Refusal
             cache.display()
         )))
     }
-}
-
-fn is_real_dir(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// What the socket branch of a GitHub Start adds to `docker create`: the socket; the work folder
@@ -1663,31 +1947,6 @@ async fn fill_staging(
     }
 }
 
-/// The first symlink under `tree` that is absolute or does not resolve to a path inside `tree`.
-/// Links to folders are checked like any other link, not traversed: what one leads to is either
-/// outside `tree` (refused) or a folder under `tree` that the walk reaches by its real path.
-fn link_out_of(tree: &Path) -> std::io::Result<Option<PathBuf>> {
-    let top = std::fs::canonicalize(tree)?;
-    let mut pending = vec![tree.to_path_buf()];
-    while let Some(next) = pending.pop() {
-        for entry in std::fs::read_dir(&next)? {
-            let path = entry?.path();
-            let kind = std::fs::symlink_metadata(&path)?.file_type();
-            if kind.is_symlink() {
-                let inside = !std::fs::read_link(&path)?.is_absolute()
-                    && std::fs::canonicalize(&path)
-                        .is_ok_and(|resolved| resolved.starts_with(&top));
-                if !inside {
-                    return Ok(Some(path));
-                }
-            } else if kind.is_dir() {
-                pending.push(path);
-            }
-        }
-    }
-    Ok(None)
-}
-
 /// After a fill of `kept`: remove every staging folder, and every cache whose image Docker says is
 /// no longer in the local store. A cache whose image Docker could not be asked about stays, as
 /// does anything that is not a cache name.
@@ -1724,39 +1983,6 @@ async fn sweep_externals_caches(cache_root: &Path, kept: &str) {
             }
         }
     }
-}
-
-/// [`remove_tree_blocking`] on a blocking thread: a cache is hundreds of megabytes in thousands of
-/// files, too long a delete for an async worker (as `NativeRuntime` copies its tree).
-async fn remove_tree(path: &Path) -> std::io::Result<()> {
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || remove_tree_blocking(&path)).await?
-}
-
-/// Removes `path` and everything in it, if it exists. Folders the image shipped read-only are
-/// made writable first when that is what stops it.
-fn remove_tree_blocking(path: &Path) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(path).is_err() {
-        return Ok(());
-    }
-    if std::fs::remove_dir_all(path).is_ok() {
-        return Ok(());
-    }
-    let mut pending = vec![path.to_path_buf()];
-    while let Some(next) = pending.pop() {
-        if !is_real_dir(&next) {
-            continue;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o700));
-        }
-        if let Ok(entries) = std::fs::read_dir(&next) {
-            pending.extend(entries.flatten().map(|entry| entry.path()));
-        }
-    }
-    std::fs::remove_dir_all(path)
 }
 
 async fn docker(args: &[&str]) -> anyhow::Result<String> {
