@@ -57,3 +57,36 @@
 - **Evidence:**
   - Read: `git diff` of the brief (round 1 to round 2); `package_cache.rs` (all); `docker.rs:40-60`, `:195-250`, `:410-660`, `:740-845`, `:945-1000`, `:1340-1400`, `:1505-1545`; `main.rs:380-450`; `tests/package_cache.rs:1-140`; `docs/fleet-agent.md:576-626`; `activity.rs:1-4`; the crate's `Cargo.toml` (no `libc`).
   - #299's brief on `feat/299-runner-cache` (no `docker run` helper, no change to `remove_shared_folder`).
+
+## Phase 4 Tester (T, RED) - 2026-12-10T00:58:35+00:00
+- **Decided:**
+  - **Where the tests go:** 9 new tests in `crates/gridops-host-agent/tests/package_cache.rs`, extending #298's stand-in `docker` (A warn 2) rather than adding a second one. No other file is changed.
+  - **The contract:**
+    - `package_cache::no_runner_running`;
+    - `package_cache::cargo::{evictions, Eviction{path, reason, bytes}, Reason{HashMismatch, NoChecksum, OrphanSrc}}`, with paths relative to the Cargo home and one entry per path (a `.crate` and its source each);
+    - `PackageCache::npm_verify_args(&self, image)`;
+    - `docker::verify_package_cache(&PackageCache) -> Result<_, _>`.
+  - **What AC1 and AC2 test:** the pure decision, over index `.cache` fixtures in Cargo's real format.
+  - **What AC3, AC4, AC5 and AC6 test:** the stand-in, extended with:
+    - a `ps` call counter, a hook and a hold;
+    - an npm container that runs attached until it ends by itself or `rm` names it;
+    - a deletion container that deletes the paths after the last `--` inside its mount.
+  - **A warn 1 is pinned in both directions.** The AC4 test and the first pass of test (ii) check that a Start that finished before the pass does not cut the verify short. Test (ii) checks that a Start that waits during the pass's last listing before npm gets the lock in less than 5 s.
+  - **A warn 4 is pinned:** each evicted source's `.cargo-ok` comes before the source in the paths after `--`, and each path resolves inside the mount.
+  - **The re-hash under the lock is pinned:** the stand-in's `ps-hook` repairs a crate, which must then be kept.
+  - **A failed npm verify** must be a WARN record with npm's stderr tail, and the pass must answer `Ok`. The pass logs it itself; `main.rs` does not.
+- **Assumed:**
+  - The npm container runs attached (`docker run`, no `--detach`), as `docker()` runs everything. The stand-in has no `docker wait`.
+  - `verify_package_cache` answers `Ok` when no image is known, when a runner is running, and when a Start cut the verify short.
+  - The pass's last `ps` call before npm is made under the lock that npm runs under. The brief says the pass "runs npm cache verify … after checking that no runner is running".
+  - Cargo's sparse-index cache format is version byte 3, index version 2 as a `u32` LE, the etag and a NUL, then version/JSON pairs. This was checked on `~/.cargo/registry/index/index.crates.io-1949cf8c6b5b557f/.cache/se/rd/serde` (cargo 1.98.1).
+- **Hedged:**
+  - **A warn 3 is not pinned** (the name of the npm container, and `rm -f` before `run`). The brief does not require it.
+  - **The time-of-check/time-of-use FIFO race (A warn 5) is not tested.** It cannot be timed. The in-place FIFO and the link to a FIFO cover the "never blocks" half.
+  - **`Eviction` must have exactly three pub fields**, because the test builds expected values with a struct literal. This constrains F slightly. It was chosen over accessor methods to keep the contract small.
+  - **The 5 s bound in AC5 and test (ii) is wall-clock.** On a loaded CI host the Start's own stand-in calls (inspect, create, start) take tens of milliseconds, which leaves a wide margin.
+- **Evidence:**
+  - The brief, `handoff-A.md` (round 2) and `decisions.md`.
+  - `package_cache.rs` (all); `docker.rs:150-260`, `:400-531`, `:940-995`, `:1340-1400`, `:1500-1545`; `main.rs:420-442`; `tests/package_cache.rs` (all); `tests/git_cache.rs:516-527` and `:1060` (the log capture precedent); #298's `handoff-T-red.md`.
+  - A real index `.cache` file, read with `xxd`.
+  - Compile RED in the worktree, stub v1, stub v2 and 16 mutations in a scratch copy of the workspace under `/tmp` (since removed). The results are in `handoff-T-red.md`.

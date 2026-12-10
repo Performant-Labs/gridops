@@ -1,14 +1,19 @@
 //! The shared host package cache (#298): a `<state dir>/package-cache` that every GitHub runner
 //! container gets at `/gridops-cache`, with `npm_config_cache`, `CARGO_HOME` and
 //! `GRIDOPS_HOST_CACHE` pointing its jobs at it, and an hourly check that empties it when it is
-//! over its limit and no runner runs.
+//! over its limit and no runner runs. Then its integrity pass (#300): Cargo crates checked against
+//! the checksums in Cargo's own index cache, `npm cache verify`, and a Start that cuts the verify
+//! short.
 //!
 //! The Docker side is driven against a stand-in `docker` CLI (its own here, so this file merges
 //! cleanly with #297's changes to `tests/docker_runtime.rs`). The stand-in records every call,
 //! the `docker create` arguments, and whether the cache's folders existed when the container was
-//! created; it answers `ps` from a file the test writes, and it plays the throwaway container that
-//! empties a folder (`run … <folder>:/w … find /w -mindepth 1 -delete`) by emptying that folder,
-//! but only inside the test's state directory.
+//! created; it answers `ps` from a file the test writes, and it plays three throwaway containers:
+//! the one that empties a folder (`run … <folder>:/w … find /w -mindepth 1 -delete`), by emptying
+//! that folder; the one that deletes the integrity pass's evictions (`run … --mount …` with the
+//! paths after `--`), by deleting those paths inside its mount (both only inside the test's state
+//! directory); and the `npm cache verify` container (`run … --name gridops-npm-verify-…`), which
+//! runs until it ends by itself or until `rm -f` names it.
 
 use std::{
     fmt::Write as _,
@@ -16,6 +21,8 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Arc, Mutex, PoisonError, mpsc},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -38,7 +45,10 @@ use gridops_core::{
 use gridops_host_agent::{
     docker::{self, DockerRuntime},
     helper::{Bootstrap, HelperRequest, HelperResponse, RuntimeHelper},
-    package_cache::{self, PackageCache},
+    package_cache::{
+        self, PackageCache,
+        cargo::{self, Eviction, Reason},
+    },
 };
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -51,18 +61,43 @@ const MOUNT_POINT: &str = "/gridops-cache";
 /// What the default limit (30 GB) comes to; any limit far above the test's files will do.
 const PLENTY: u64 = 30 * 1024 * 1024 * 1024;
 const STAND_IN_VAR: &str = "STAND_IN_PACKAGE_CACHE_DOCKER";
+/// The label every runner container of the agent carries, and no throwaway container may.
+const RUNNER_LABEL: &str = "io.gridops.fleet.environment";
 
 /// A `docker` CLI for one runner container. Files beside it: `calls` (every call, one line),
 /// `create-args` (the last `docker create`, NUL-separated), `cache-at-create` (`ready` or
 /// `missing` for each `--mount` source, by whether its `npm/` and `cargo/` existed at that
 /// create), `run-args` (the last `docker run`, NUL-separated), `ps-output` (what `ps` prints),
-/// `marker` (what `logs` prints), `state-dir` (the only tree `run` may empty) and `unsupported`.
+/// `marker` (what `logs` prints), `state-dir` (the only tree `run` may empty or delete in) and
+/// `unsupported`.
+///
+/// For the integrity pass (#300):
+/// - `ps` counts its calls in `ps-count`, runs `ps-hook` when the test wrote one, and when
+///   `ps-hold-at` holds the number of this call, creates `ps-holding` and takes 2 s to answer.
+/// - A `run` named `gridops-npm-verify-…` records its arguments in `npm-run-args` and its name in
+///   `npm-runs`, creates `npm-running`, and then, by `npm-mode`: `fail` fails at once with npm's
+///   stderr; `wait` runs up to 20 s and `quick` (the default) up to 0.5 s, ending early, with
+///   status 137, once an `rm` (or `kill`/`stop`) names it. `npm-ended` says how it ended: `self`
+///   or `removed`. It runs attached, as `docker run` does without `--detach`.
+/// - Any other `run` without a `/w` folder is the deletion container: it records its arguments in
+///   `delete-run-args` and one line in `delete-runs`, and deletes each path after the last `--`
+///   inside the source of its `--mount`: an absolute path under the mount's target, or a relative
+///   one against `--workdir`, which must be the target or inside it. A path with `..` or outside
+///   the mount, or a mount outside the state directory, is refused.
 const STAND_IN: &str = r#"#!/usr/bin/env bash
 d=$(cd "$(dirname "$0")" && pwd)
 printf '%s\n' "$*" >> "$d/calls"
 cmd=$1; shift
 if [ "$cmd" = container ]; then cmd=$1; shift; fi
 source_of() { printf '%s\n' "$1" | tr ',' '\n' | sed -n -e 's/^source=//p' -e 's/^src=//p'; }
+target_of() { printf '%s\n' "$1" | tr ',' '\n' | sed -n -e 's/^target=//p' -e 's/^dst=//p' -e 's/^destination=//p'; }
+refuse() { echo "stand-in docker: $*" >&2; exit 1; }
+mount_arg() {
+  case ",$1," in
+    *,target=/w,*|*,dst=/w,*|*,destination=/w,*) src=$(source_of "$1") ;;
+    *) mnt=$(source_of "$1"); tgt=$(target_of "$1") ;;
+  esac
+}
 case "$cmd" in
   version) echo linux/amd64 ;;
   info) echo stand-in-engine ;;
@@ -91,23 +126,86 @@ case "$cmd" in
     echo fake-container-id ;;
   start) cat > /dev/null ;;
   logs) cat "$d/marker" 2>/dev/null ;;
-  rm|kill|stop) echo "${!#}" ;;
-  ps|ls) cat "$d/ps-output" 2>/dev/null ;;
+  rm|kill|stop)
+    for a in "$@"; do
+      case "$a" in gridops-npm-verify-*) : > "$d/removed-$a" ;; esac
+    done
+    echo "${!#}" ;;
+  ps|ls)
+    n=$(( $(cat "$d/ps-count" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > "$d/ps-count"
+    if [ -x "$d/ps-hook" ]; then "$d/ps-hook"; fi
+    if [ "$(cat "$d/ps-hold-at" 2>/dev/null)" = "$n" ]; then : > "$d/ps-holding"; sleep 2; fi
+    cat "$d/ps-output" 2>/dev/null ;;
   run)
     printf '%s\0' "$@" > "$d/run-args"
     state=$(cat "$d/state-dir")
-    prev=; src=
+    prev=; src=; mnt=; tgt=; name=; wd=; seen=; paths=()
     for a in "$@"; do
       case "$prev" in
         -v|--volume) case "$a" in *:/w|*:/w:*) src=${a%%:/w*} ;; esac ;;
-        --mount) case ",$a," in *,target=/w,*|*,dst=/w,*|*,destination=/w,*) src=$(source_of "$a") ;; esac ;;
+        --mount) mount_arg "$a" ;;
+        --name) name=$a ;;
+        -w|--workdir) wd=$a ;;
       esac
+      case "$a" in
+        --mount=*) mount_arg "${a#--mount=}" ;;
+        --name=*) name=${a#--name=} ;;
+        --workdir=*) wd=${a#--workdir=} ;;
+      esac
+      if [ "$a" = -- ]; then
+        paths=(); seen=1
+      elif [ -n "$seen" ]; then
+        paths+=("$a")
+      fi
       prev=$a
     done
-    case "$src" in
-      "$state"/?*) chmod -R u+w "$src" && find "$src" -mindepth 1 -delete ;;
-      *) echo "stand-in docker: refusing to empty '$src'" >&2; exit 1 ;;
-    esac ;;
+    case "$name" in
+      gridops-npm-verify-*)
+        printf '%s\0' "$@" > "$d/npm-run-args"
+        printf '%s\n' "$name" >> "$d/npm-runs"
+        rm -f "$d/removed-$name" "$d/npm-ended"
+        : > "$d/npm-running"
+        mode=$(cat "$d/npm-mode" 2>/dev/null)
+        if [ "$mode" = fail ]; then
+          echo self > "$d/npm-ended"
+          printf 'npm warn cache verifying\nnpm error code EACCES\nnpm error verify broke on /c/npm/_cacache\n' >&2
+          exit 1
+        fi
+        if [ "$mode" = wait ]; then ticks=400; else ticks=10; fi
+        while [ "$ticks" -gt 0 ]; do
+          if [ -e "$d/removed-$name" ]; then echo removed > "$d/npm-ended"; exit 137; fi
+          sleep 0.05; ticks=$((ticks - 1))
+        done
+        echo self > "$d/npm-ended"
+        echo 'Cache verified and compressed'
+        exit 0 ;;
+    esac
+    if [ -n "$src" ]; then
+      case "$src" in
+        "$state"/?*) chmod -R u+w "$src" && find "$src" -mindepth 1 -delete ;;
+        *) refuse "refusing to empty '$src'" ;;
+      esac
+      exit 0
+    fi
+    printf '%s\0' "$@" > "$d/delete-run-args"
+    echo deleted >> "$d/delete-runs"
+    case "$mnt" in "$state"/?*) ;; *) refuse "refusing to delete inside '$mnt'" ;; esac
+    [ -n "$seen" ] || refuse "no paths after --"
+    for p in "${paths[@]}"; do
+      case "$p" in
+        "$tgt"/?*) rel=${p#"$tgt"/} ;;
+        /*) refuse "path outside the mount $tgt: $p" ;;
+        *)
+          case "$wd" in
+            "$tgt") rel=$p ;;
+            "$tgt"/?*) rel=${wd#"$tgt"/}/$p ;;
+            *) refuse "relative path $p with the working directory '$wd', outside the mount $tgt" ;;
+          esac ;;
+      esac
+      case "/$rel/" in */../*|*/./*|*//*) refuse "unsafe path $p" ;; esac
+      rm -rf -- "${mnt:?}/$rel"
+    done ;;
   *)
     printf '%s\n' "$cmd $*" >> "$d/unsupported"
     echo "stand-in docker: unsupported command $cmd" >&2; exit 2 ;;
@@ -918,6 +1016,1111 @@ fn concurrent_fetches(scratch: &Path) -> Result<()> {
                 && extracted.join(format!("src/m{}.rs", FILES - 1)).exists(),
             "{} was not extracted completely",
             extracted.display()
+        );
+    }
+    Ok(())
+}
+
+// The integrity pass (#300).
+
+/// The folder Cargo names after crates.io's sparse index, under `registry/index`, `registry/cache`
+/// and `registry/src` alike.
+const INDEX: &str = "index.crates.io-1949cf8c6b5b557f";
+
+/// A fresh folder under the system's temp folder.
+fn scratch(prefix: &str) -> Result<PathBuf> {
+    let folder = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&folder)?;
+    Ok(folder)
+}
+
+fn sha256_hex(bytes: &[u8]) -> Result<String> {
+    let mut hex = String::new();
+    for byte in Sha256::digest(bytes) {
+        write!(hex, "{byte:02x}")?;
+    }
+    Ok(hex)
+}
+
+/// The bytes the registry served for `name`-`version` (what its index checksums).
+fn crate_bytes(name: &str, version: &str) -> Vec<u8> {
+    format!("the .crate of {name} {version}, as the registry served it").into_bytes()
+}
+
+/// `registry/cache/<index>/<name>-<version>.crate`, relative to the Cargo home.
+fn crate_file(name: &str, version: &str) -> PathBuf {
+    Path::new("registry/cache")
+        .join(INDEX)
+        .join(format!("{name}-{version}.crate"))
+}
+
+/// `registry/src/<index>/<name>-<version>`, relative to the Cargo home.
+fn src_dir(name: &str, version: &str) -> PathBuf {
+    Path::new("registry/src")
+        .join(INDEX)
+        .join(format!("{name}-{version}"))
+}
+
+/// Where Cargo keeps `name`'s sparse-index cache file: `1/`, `2/`, `3/<first letter>/` or
+/// `<first two>/<next two>/`, then the name in lowercase.
+fn index_cache_file(home: &Path, name: &str) -> PathBuf {
+    let lower = name.to_ascii_lowercase();
+    let prefix = match lower.len() {
+        1 => "1".to_owned(),
+        2 => "2".to_owned(),
+        3 => format!("3/{}", &lower[..1]),
+        _ => format!("{}/{}", &lower[..2], &lower[2..4]),
+    };
+    home.join("registry/index")
+        .join(INDEX)
+        .join(".cache")
+        .join(prefix)
+        .join(lower)
+}
+
+/// Writes `name`'s sparse-index cache file in Cargo's on-disk format: the cache version byte (3),
+/// the index version as a `u32` LE (2), the etag line and a NUL, then for each version the
+/// version, a NUL, its index JSON line and a NUL (as `~/.cargo/registry/index/*/.cache` holds).
+fn write_index(home: &Path, name: &str, versions: &[(&str, &str)]) -> Result<()> {
+    let mut bytes = vec![3_u8];
+    bytes.extend(2_u32.to_le_bytes());
+    bytes.extend_from_slice(b"etag: \"f6430b16562da0306dc1a37b4e740359\"");
+    bytes.push(0);
+    for (version, cksum) in versions {
+        bytes.extend_from_slice(version.as_bytes());
+        bytes.push(0);
+        let line = json!({
+            "name": name,
+            "vers": version,
+            "deps": [],
+            "cksum": cksum,
+            "features": {},
+            "yanked": false,
+        });
+        bytes.extend_from_slice(line.to_string().as_bytes());
+        bytes.push(0);
+    }
+    let file = index_cache_file(home, name);
+    fs::create_dir_all(file.parent().context("an index cache file has a folder")?)?;
+    fs::write(file, bytes)?;
+    Ok(())
+}
+
+/// Writes the `.crate` of `name`-`version` holding `content`, answering its size.
+fn write_crate(home: &Path, name: &str, version: &str, content: &[u8]) -> Result<u64> {
+    let file = home.join(crate_file(name, version));
+    fs::create_dir_all(file.parent().context("a .crate has a folder")?)?;
+    fs::write(file, content)?;
+    Ok(content.len() as u64)
+}
+
+/// Extracts `name`-`version` as Cargo leaves it (its `.cargo-ok` marker and two files),
+/// answering the bytes of its files.
+fn write_src(home: &Path, name: &str, version: &str) -> Result<u64> {
+    let folder = home.join(src_dir(name, version));
+    fs::create_dir_all(folder.join("src"))?;
+    let files = [
+        (".cargo-ok", r#"{"v":1}"#.to_owned()),
+        (
+            "Cargo.toml",
+            format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\n"),
+        ),
+        ("src/lib.rs", "pub fn used() {}\n".repeat(3)),
+    ];
+    let mut bytes = 0;
+    for (file, content) in files {
+        fs::write(folder.join(file), &content)?;
+        bytes += content.len() as u64;
+    }
+    Ok(bytes)
+}
+
+/// A crate the registry served, as Cargo leaves it: its `.crate`, its source and its index
+/// entry (after an older version whose checksum is not its own).
+fn write_good_crate(home: &Path, name: &str, version: &str) -> Result<()> {
+    let content = crate_bytes(name, version);
+    write_crate(home, name, version, &content)?;
+    write_src(home, name, version)?;
+    write_index(
+        home,
+        name,
+        &[
+            ("0.0.1", &"0".repeat(64)),
+            (version, &sha256_hex(&content)?),
+        ],
+    )
+}
+
+/// The eviction decision over `home`, on its own thread: answers an error instead of hanging
+/// when the walk blocks (on a FIFO it opened, say).
+fn evictions_within(home: &Path, limit: Duration) -> Result<Vec<Eviction>> {
+    let (sender, receiver) = mpsc::channel();
+    let home = home.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = sender.send(cargo::evictions(&home));
+    });
+    receiver.recv_timeout(limit).map_err(|_| {
+        anyhow::anyhow!(
+            "the Cargo walk did not finish within {limit:?}: it blocked on what it read"
+        )
+    })
+}
+
+/// `evictions` as `(path, reason, bytes)`, by path.
+fn sorted(evictions: &[Eviction]) -> Vec<(PathBuf, Reason, u64)> {
+    let mut list: Vec<_> = evictions
+        .iter()
+        .map(|eviction| (eviction.path.clone(), eviction.reason, eviction.bytes))
+        .collect();
+    list.sort_by(|left, right| left.0.cmp(&right.0));
+    list
+}
+
+/// AC1, on the pure eviction decision over a Cargo home laid out as Cargo leaves it, with
+/// sparse-index cache files in Cargo's on-disk format. A `.crate` whose SHA-256 is not the
+/// `cksum` its index records for that version is evicted together with its extracted source
+/// (`hash-mismatch`), and so is one whose checksum cannot be found (`no-checksum`: no index file,
+/// or no line for its version, even when another version's line holds its very checksum). Good
+/// crates and their sources are kept whatever their names look like: a `-` in the name (`sha-1`)
+/// or in the version (`0.1.0-alpha.1`), capitals, and two- and three-letter names, whose index
+/// files sit under `2/` and `3/<letter>/`. Each eviction is a path relative to the Cargo home,
+/// with the bytes it frees; the decision itself deletes nothing.
+#[test]
+fn a_crate_that_does_not_match_its_index_checksum_is_evicted_with_its_source() -> Result<()> {
+    let home = scratch("gridops-crate-check")?;
+    let result = crate_check(&home);
+    make_writable(&home);
+    fs::remove_dir_all(&home)?;
+    result
+}
+
+fn crate_check(home: &Path) -> Result<()> {
+    let good = [
+        ("serde", "1.0.200"),
+        ("sha-1", "0.10.1"),
+        ("pre-release", "0.1.0-alpha.1"),
+        ("MixedCase", "1.0.0"),
+        ("cc", "1.2.0"),
+        ("syn", "2.0.0"),
+    ];
+    for (name, version) in good {
+        write_good_crate(home, name, version)?;
+    }
+    // On disk: not the bytes its index checksums.
+    let bad_crate = write_crate(home, "bad-crate", "1.0.0", b"tampered with")?;
+    let bad_src = write_src(home, "bad-crate", "1.0.0")?;
+    write_index(
+        home,
+        "bad-crate",
+        &[("1.0.0", &sha256_hex(&crate_bytes("bad-crate", "1.0.0"))?)],
+    )?;
+    // Its index has no line for 1.0.0, only one for 0.9.0 that holds 1.0.0's checksum.
+    let content = crate_bytes("nochk", "1.0.0");
+    let nochk_crate = write_crate(home, "nochk", "1.0.0", &content)?;
+    let nochk_src = write_src(home, "nochk", "1.0.0")?;
+    write_index(home, "nochk", &[("0.9.0", &sha256_hex(&content)?)])?;
+    // No index file at all, and never extracted.
+    let unindexed_crate = write_crate(
+        home,
+        "unindexed",
+        "3.1.4",
+        &crate_bytes("unindexed", "3.1.4"),
+    )?;
+
+    let evictions = evictions_within(home, Duration::from_secs(20))?;
+    let expected = sorted(&[
+        Eviction {
+            path: crate_file("bad-crate", "1.0.0"),
+            reason: Reason::HashMismatch,
+            bytes: bad_crate,
+        },
+        Eviction {
+            path: src_dir("bad-crate", "1.0.0"),
+            reason: Reason::HashMismatch,
+            bytes: bad_src,
+        },
+        Eviction {
+            path: crate_file("nochk", "1.0.0"),
+            reason: Reason::NoChecksum,
+            bytes: nochk_crate,
+        },
+        Eviction {
+            path: src_dir("nochk", "1.0.0"),
+            reason: Reason::NoChecksum,
+            bytes: nochk_src,
+        },
+        Eviction {
+            path: crate_file("unindexed", "3.1.4"),
+            reason: Reason::NoChecksum,
+            bytes: unindexed_crate,
+        },
+    ]);
+    let got = sorted(&evictions);
+    ensure!(
+        got == expected,
+        "the eviction list is wrong\nexpected: {expected:#?}\ngot:      {got:#?}"
+    );
+    for (name, version) in good
+        .iter()
+        .copied()
+        .chain([("bad-crate", "1.0.0"), ("nochk", "1.0.0")])
+    {
+        ensure!(
+            home.join(crate_file(name, version)).is_file()
+                && home
+                    .join(src_dir(name, version))
+                    .join(".cargo-ok")
+                    .is_file(),
+            "the eviction decision must delete nothing, but {name}-{version} is gone"
+        );
+    }
+    Ok(())
+}
+
+/// AC2 and the brief's untrusted tree, on the same pure decision. An extracted source whose
+/// `.crate` is gone is evicted (`orphan-src`), and a good crate beside it is kept. Links are never
+/// followed and nothing at an entry level is read through:
+/// - a `.crate` that is a link to a FIFO, or a FIFO itself, never blocks the walk (opening either
+///   for reading would wait for a writer that never comes);
+/// - a link at the index level (`registry/cache/<link>`, `registry/src/<link>`) leads no eviction
+///   into the folder it points to;
+/// - a source folder that is a link is at most evicted as the link itself, without counting the
+///   bytes it points at.
+///
+/// Every eviction is a path of plain components under the Cargo home, none of them a link.
+#[test]
+fn an_orphaned_source_is_evicted_and_links_are_never_followed() -> Result<()> {
+    let scratch = scratch("gridops-crate-links")?;
+    let result = untrusted_tree(&scratch);
+    make_writable(&scratch);
+    fs::remove_dir_all(&scratch)?;
+    result
+}
+
+fn untrusted_tree(scratch: &Path) -> Result<()> {
+    const BIG: u64 = 1024 * 1024;
+    let home = scratch.join("cargo");
+    let outside = scratch.join("outside");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(outside.join("big"))?;
+    fs::create_dir_all(outside.join("index/elsewhere-1.0.0"))?;
+    let mkfifo = |path: &Path| -> Result<()> {
+        let status = Command::new("mkfifo").arg(path).status()?;
+        ensure!(status.success(), "mkfifo {} failed", path.display());
+        Ok(())
+    };
+    mkfifo(&outside.join("fifo"))?;
+    fs::write(outside.join("big/blob"), vec![b'x'; BIG as usize])?;
+    fs::write(outside.join("big/.cargo-ok"), r#"{"v":1}"#)?;
+    fs::write(
+        outside.join("index/elsewhere-1.0.0.crate"),
+        crate_bytes("elsewhere", "1.0.0"),
+    )?;
+    fs::write(
+        outside.join("index/elsewhere-1.0.0/.cargo-ok"),
+        r#"{"v":1}"#,
+    )?;
+
+    write_good_crate(&home, "serde", "1.0.200")?;
+    let orphan = write_src(&home, "orphan", "2.0.0")?;
+    let cache = home.join("registry/cache").join(INDEX);
+    let src = home.join("registry/src").join(INDEX);
+    std::os::unix::fs::symlink(outside.join("fifo"), cache.join("linked-1.0.0.crate"))?;
+    write_index(
+        &home,
+        "linked",
+        &[("1.0.0", &sha256_hex(&crate_bytes("linked", "1.0.0"))?)],
+    )?;
+    mkfifo(&cache.join("fifo-1.0.0.crate"))?;
+    write_index(
+        &home,
+        "fifo",
+        &[("1.0.0", &sha256_hex(&crate_bytes("fifo", "1.0.0"))?)],
+    )?;
+    std::os::unix::fs::symlink(outside.join("big"), src.join("linkdir-1.0.0"))?;
+    std::os::unix::fs::symlink(outside.join("index"), home.join("registry/cache/evil"))?;
+    std::os::unix::fs::symlink(outside.join("index"), home.join("registry/src/evil"))?;
+
+    let evictions = evictions_within(&home, Duration::from_secs(20))?;
+    let got = sorted(&evictions);
+    ensure!(
+        got.contains(&(src_dir("orphan", "2.0.0"), Reason::OrphanSrc, orphan)),
+        "the source of a crate whose .crate is gone must be evicted as orphan-src with its bytes: {got:#?}"
+    );
+    ensure!(
+        !got.iter()
+            .any(|(path, _, _)| path == &crate_file("serde", "1.0.200")
+                || path == &src_dir("serde", "1.0.200")),
+        "a good crate must be kept: {got:#?}"
+    );
+    for (path, _, bytes) in &got {
+        ensure!(
+            path.components()
+                .all(|component| matches!(component, std::path::Component::Normal(_))),
+            "an eviction must be a relative path of plain components: {}",
+            path.display()
+        );
+        for ancestor in path.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() {
+                continue;
+            }
+            let kind = fs::symlink_metadata(home.join(ancestor))?.file_type();
+            ensure!(
+                kind.is_dir() && !kind.is_symlink(),
+                "the eviction {} goes through {}, which is not a real folder: a link was followed",
+                path.display(),
+                ancestor.display()
+            );
+        }
+        if path == &src_dir("linkdir", "1.0.0") {
+            ensure!(
+                *bytes < BIG,
+                "a source folder that is a link was followed to count {bytes} bytes"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// AC3's decision over a fake `docker ps -q` listing, which `should_empty` shares: no runner runs
+/// only when the listing names no container. Blank lines name none.
+#[test]
+fn no_runner_runs_only_when_the_listing_names_no_container() {
+    assert!(package_cache::no_runner_running(""));
+    assert!(package_cache::no_runner_running("\n  \n"));
+    assert!(!package_cache::no_runner_running("4f2a9c1d0b7e\n"));
+    assert!(!package_cache::no_runner_running(
+        "\n4f2a9c1d0b7e\n9e8d7c6b5a41"
+    ));
+}
+
+/// The value of `flag` in `args`, given as `flag value` or `flag=value`: the first one.
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let joined = format!("{flag}=");
+    args.iter().enumerate().find_map(|(index, arg)| {
+        if arg == flag {
+            args.get(index + 1).map(String::as_str)
+        } else {
+            arg.strip_prefix(&joined)
+        }
+    })
+}
+
+/// Whether `args` hold `flag value` or `flag=value`.
+fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
+    let joined = format!("{flag}={value}");
+    args.windows(2)
+        .any(|pair| pair[0] == flag && pair[1] == value)
+        || args.contains(&joined)
+}
+
+/// The values of every `--mount` in `args`.
+fn mounts(args: &[String]) -> Vec<String> {
+    let mut found: Vec<String> = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--mount")
+        .map(|pair| pair[1].clone())
+        .collect();
+    found.extend(
+        args.iter()
+            .filter_map(|arg| arg.strip_prefix("--mount=").map(str::to_owned)),
+    );
+    found
+}
+
+/// Where the one `value` in `args` is, failing unless there is exactly one.
+fn single_position(args: &[String], value: &str) -> Result<usize> {
+    let positions: Vec<usize> = args
+        .iter()
+        .enumerate()
+        .filter(|(_, arg)| *arg == value)
+        .map(|(index, _)| index)
+        .collect();
+    match positions.as_slice() {
+        [one] => Ok(*one),
+        _ => anyhow::bail!("{value} must appear exactly once: {args:?}"),
+    }
+}
+
+/// A file of NUL-separated arguments the stand-in wrote.
+fn nul_args(file: &Path) -> Result<Vec<String>> {
+    Ok(fs::read(file)
+        .with_context(|| format!("{} was not written", file.display()))?
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect())
+}
+
+fn is_npm(program: &str) -> bool {
+    program == "npm" || program.ends_with("/npm")
+}
+
+/// Checks the npm verify container's arguments (`args`, from the image's own arguments up to the
+/// command): `npm cache verify --cache <dir>` after the image, where `<dir>` is `root/npm` through
+/// a read-write bind `--mount` before the image (never `-v`), and no runner label. With `whole`,
+/// `args` are a whole recorded `docker run`, so the program itself must be npm: npm as the
+/// entrypoint, or an emptied entrypoint and `npm` first after the image. The pure argument
+/// function may leave the entrypoint to the shared `docker run` helper.
+fn check_npm_verify_args(args: &[String], root: &Path, whole: bool) -> Result<()> {
+    let image_at = single_position(args, IMAGE)?;
+    let (before, rest) = args.split_at(image_at);
+    let after = &rest[1..];
+    ensure!(
+        !args.iter().any(|arg| arg.contains(RUNNER_LABEL)),
+        "the npm verify container must not carry the runner label: {args:?}"
+    );
+    let entrypoint = flag_value(before, "--entrypoint");
+    let command = match after.first() {
+        Some(first) if is_npm(first) => {
+            ensure!(
+                !whole || entrypoint == Some(""),
+                "npm after the image runs only with an emptied --entrypoint: {args:?}"
+            );
+            &after[1..]
+        }
+        _ => {
+            ensure!(
+                entrypoint.is_some_and(is_npm) || (!whole && entrypoint.is_none()),
+                "the npm verify container must run npm: {args:?}"
+            );
+            after
+        }
+    };
+    ensure!(
+        command.starts_with(&["cache".to_owned(), "verify".to_owned()]),
+        "the npm verify container must run `npm cache verify`: {args:?}"
+    );
+    let cache = flag_value(command, "--cache")
+        .with_context(|| format!("`npm cache verify` must be given --cache: {args:?}"))?;
+    ensure!(
+        !before
+            .iter()
+            .any(|arg| arg == "-v" || arg == "--volume" || arg.starts_with("--volume=")),
+        "the npm verify container must mount the cache with --mount, not -v: {args:?}"
+    );
+    let host = mounts(before).iter().find_map(|value| {
+        let fields = mount_fields(value);
+        if mount_field(&fields, &["type"]) != Some("bind")
+            || fields
+                .iter()
+                .any(|(key, _)| *key == "readonly" || *key == "ro")
+        {
+            return None;
+        }
+        let source = mount_field(&fields, &["source", "src"])?;
+        let target = mount_field(&fields, &["target", "destination", "dst"])?;
+        let rest = cache.strip_prefix(target)?;
+        if !(rest.is_empty() || rest.starts_with('/')) {
+            return None;
+        }
+        Some(Path::new(source).join(rest.trim_start_matches('/')))
+    });
+    ensure!(
+        host.as_deref() == Some(root.join("npm").as_path()),
+        "`--cache {cache}` must be the cache's npm/ folder ({}) through a read-write bind --mount: {args:?}",
+        root.join("npm").display()
+    );
+    Ok(())
+}
+
+/// AC4's pure argument function: the npm verify container gets the cache's `npm/` folder
+/// read-write through a bind `--mount`, and runs `npm cache verify --cache <that folder>` from
+/// the image it is given, with no runner label.
+#[test]
+fn npm_cache_verify_gets_the_cache_npm_folder_through_a_bind_mount() -> Result<()> {
+    let cache = PackageCache::new(PathBuf::from("/var/lib/gridops-agent"), PLENTY);
+    let args = cache.npm_verify_args(IMAGE);
+    check_npm_verify_args(&args, &cache.root(), false)
+}
+
+/// Lines of `log` grouped into records: a line that does not start with a timestamp's digit
+/// continues the record before it.
+fn log_records(log: &str) -> Vec<String> {
+    let mut records: Vec<String> = Vec::new();
+    for line in log.lines() {
+        match records.last_mut() {
+            Some(record) if !line.starts_with(|c: char| c.is_ascii_digit()) => {
+                record.push('\n');
+                record.push_str(line);
+            }
+            _ => records.push(line.to_owned()),
+        }
+    }
+    records
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
+    }
+}
+
+/// Everything the agent logs from here on, at debug and above (in a rerun, which is a process of
+/// its own).
+fn capture_logs() -> Result<Captured> {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .try_init()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(captured)
+}
+
+/// A GitHub Start through a runtime with `cache`, which the test needs to succeed: it gives the
+/// cache the runner image its throwaway containers run from.
+async fn start_with(cache: &PackageCache) -> Result<()> {
+    let started = DockerRuntime::new(None, None)
+        .with_package_cache(cache.clone())
+        .call(github_start()?)
+        .await;
+    ensure!(is_succeeded(&started), "the Start failed: {started:?}");
+    Ok(())
+}
+
+fn calls(directory: &Path) -> String {
+    fs::read_to_string(directory.join("calls")).unwrap_or_default()
+}
+
+/// The lines of a file the stand-in appends to.
+fn lines(file: &Path) -> Vec<String> {
+    fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn lists_the_runners(calls: &str) -> bool {
+    calls.lines().any(|line| {
+        (line.starts_with("ps ") || line.starts_with("container "))
+            && (line.contains(RUNNER_LABEL) || line.contains(MOUNT_POINT))
+    })
+}
+
+/// Whether the `docker` call `line` is an `rm -f` (or `--force`) naming `name`.
+fn removes_by_force(line: &str, name: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let words = words
+        .strip_prefix(&["container"])
+        .unwrap_or(words.as_slice());
+    words.first() == Some(&"rm")
+        && words.iter().any(|word| {
+            *word == "--force"
+                || (word.starts_with('-') && !word.starts_with("--") && word.contains('f'))
+        })
+        && words.contains(&name)
+}
+
+async fn wait_for(path: &Path, limit: Duration) -> bool {
+    let began = Instant::now();
+    while began.elapsed() < limit {
+        if path.exists() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    path.exists()
+}
+
+/// AC3: the pass does nothing while a runner container of the agent is running, by the same
+/// listing as the size check (`ps` naming the agent's label): no container runs, nothing is
+/// deleted, a crate that fails its check included. And before any runner got the cache since
+/// the agent started, there is no image to run its containers from, so it does nothing either.
+#[tokio::test]
+async fn the_pass_does_nothing_while_a_runner_runs() -> Result<()> {
+    let Some(directory) = stand_in("the_pass_does_nothing_while_a_runner_runs")? else {
+        return Ok(());
+    };
+    let state = directory.join("state");
+    fs::create_dir(&state)?;
+    let cache = PackageCache::new(state.clone(), PLENTY);
+    cache.prepare()?;
+    let home = cache.root().join("cargo");
+    write_crate(&home, "bad-crate", "1.0.0", b"tampered with")?;
+    write_src(&home, "bad-crate", "1.0.0")?;
+    write_index(
+        &home,
+        "bad-crate",
+        &[("1.0.0", &sha256_hex(&crate_bytes("bad-crate", "1.0.0"))?)],
+    )?;
+    let intact = || {
+        home.join(crate_file("bad-crate", "1.0.0")).exists()
+            && home.join(src_dir("bad-crate", "1.0.0")).exists()
+    };
+    fs::write(directory.join("ps-output"), "")?;
+
+    let verified = docker::verify_package_cache(&cache).await;
+    ensure!(
+        verified.is_ok() && intact() && docker_runs(&directory) == 0,
+        "with no runner image known, the pass must do nothing: {verified:?}\n{}",
+        calls(&directory)
+    );
+
+    start_with(&cache).await?;
+    fs::write(directory.join("ps-output"), "4f2a9c1d0b7e\n")?;
+    let verified = docker::verify_package_cache(&cache).await;
+    ensure!(
+        verified.is_ok(),
+        "a runner running is no failure: {verified:?}"
+    );
+    let calls = calls(&directory);
+    ensure!(
+        docker_runs(&directory) == 0 && intact(),
+        "while a runner runs the pass must run no container and delete nothing:\n{calls}"
+    );
+    ensure!(
+        lists_the_runners(&calls),
+        "the pass must list the agent's runner containers:\n{calls}"
+    );
+    Ok(())
+}
+
+/// AC6, with AC1 and AC2 end to end. With no runner running, the pass deletes its whole eviction
+/// list in **one** throwaway container from the runner's image:
+/// - the cache's `cargo/` bind-mounted with `--mount` (read-write, never `-v`);
+/// - `remove_shared_folder`'s hardening: `--rm --pull=never --network none --cap-drop ALL
+///   --cap-add DAC_OVERRIDE --cap-add FOWNER`, and no runner label;
+/// - `rm` as the entrypoint (never a shell and `-c`), recursive and forced;
+/// - the paths as separate arguments after `--`, each inside the mount (relative to a `--workdir`
+///   in it, or absolute under it), each evicted source's `.cargo-ok` before its folder, so a
+///   deletion cut short leaves Cargo a folder it extracts again.
+///
+/// The evicted crate, its source and the orphaned source are gone; the good crate is kept. So is
+/// a crate Cargo replaced with good bytes between the first hash and the deletion (here while the
+/// pass lists the runners under its lock): the candidates are hashed again before deleting.
+#[tokio::test]
+async fn the_pass_deletes_its_evictions_in_one_hardened_container_after_a_double_dash() -> Result<()>
+{
+    let Some(directory) =
+        stand_in("the_pass_deletes_its_evictions_in_one_hardened_container_after_a_double_dash")?
+    else {
+        return Ok(());
+    };
+    let state = directory.join("state");
+    fs::create_dir(&state)?;
+    let cache = PackageCache::new(state.clone(), PLENTY);
+    start_with(&cache).await?;
+    let home = cache.root().join("cargo");
+    write_good_crate(&home, "serde", "1.0.200")?;
+    write_crate(&home, "bad-crate", "1.0.0", b"tampered with")?;
+    write_src(&home, "bad-crate", "1.0.0")?;
+    write_index(
+        &home,
+        "bad-crate",
+        &[("1.0.0", &sha256_hex(&crate_bytes("bad-crate", "1.0.0"))?)],
+    )?;
+    write_src(&home, "orphan", "2.0.0")?;
+    // Bad when first hashed, good by the time the pass holds its lock and lists the runners.
+    write_crate(&home, "fixed-later", "1.0.0", b"half downloaded")?;
+    write_src(&home, "fixed-later", "1.0.0")?;
+    let fixed = crate_bytes("fixed-later", "1.0.0");
+    write_index(&home, "fixed-later", &[("1.0.0", &sha256_hex(&fixed)?)])?;
+    let good_copy = directory.join("fixed-later.crate");
+    fs::write(&good_copy, &fixed)?;
+    let hook = directory.join("ps-hook");
+    fs::write(
+        &hook,
+        format!(
+            "#!/usr/bin/env bash\ncp '{}' '{}'\n",
+            good_copy.display(),
+            home.join(crate_file("fixed-later", "1.0.0")).display()
+        ),
+    )?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    fs::write(directory.join("ps-output"), "")?;
+
+    let verified = docker::verify_package_cache(&cache).await;
+    ensure!(verified.is_ok(), "the pass failed: {verified:?}");
+    let deletions = lines(&directory.join("delete-runs")).len();
+    ensure!(
+        deletions == 1,
+        "the evictions must be deleted by exactly one throwaway container, not {deletions}:\n{}",
+        calls(&directory)
+    );
+    let args = nul_args(&directory.join("delete-run-args"))?;
+    let image_at = single_position(&args, IMAGE)?;
+    let (before, rest) = args.split_at(image_at);
+    let after = &rest[1..];
+    for (flag, value) in [
+        ("--pull", "never"),
+        ("--network", "none"),
+        ("--cap-drop", "ALL"),
+        ("--cap-add", "DAC_OVERRIDE"),
+        ("--cap-add", "FOWNER"),
+    ] {
+        ensure!(
+            has_pair(before, flag, value),
+            "the deletion container needs {flag} {value} before its image: {args:?}"
+        );
+    }
+    ensure!(
+        before.iter().any(|arg| arg == "--rm"),
+        "the deletion container needs --rm: {args:?}"
+    );
+    ensure!(
+        !args.iter().any(|arg| arg.contains(RUNNER_LABEL)),
+        "the deletion container must not carry the runner label: {args:?}"
+    );
+    ensure!(
+        flag_value(before, "--entrypoint")
+            .is_some_and(|program| program == "rm" || program.ends_with("/rm"))
+            && !args.iter().any(|arg| arg == "-c"),
+        "the deletion container must run rm as its entrypoint, never a shell: {args:?}"
+    );
+    ensure!(
+        !before
+            .iter()
+            .any(|arg| arg == "-v" || arg == "--volume" || arg.starts_with("--volume=")),
+        "the deletion container must mount with --mount, not -v: {args:?}"
+    );
+    let mounted = mounts(before);
+    ensure!(
+        mounted.len() == 1,
+        "the deletion container must have exactly one mount: {args:?}"
+    );
+    let fields = mount_fields(&mounted[0]);
+    let target = mount_field(&fields, &["target", "destination", "dst"])
+        .with_context(|| format!("the mount has no target: {}", mounted[0]))?
+        .to_owned();
+    ensure!(
+        mount_field(&fields, &["type"]) == Some("bind")
+            && mount_field(&fields, &["source", "src"]) == home.to_str()
+            && !fields
+                .iter()
+                .any(|(key, _)| *key == "readonly" || *key == "ro"),
+        "the deletion container must bind-mount the cache's cargo/ ({}) read-write: {}",
+        home.display(),
+        mounted[0]
+    );
+    let dashes = after
+        .iter()
+        .position(|arg| arg == "--")
+        .with_context(|| format!("the paths must come after --: {args:?}"))?;
+    let options = &after[..dashes];
+    let short = |letter: char| {
+        options
+            .iter()
+            .any(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg.contains(letter))
+    };
+    ensure!(
+        (short('r') || short('R') || options.iter().any(|arg| arg == "--recursive"))
+            && (short('f') || options.iter().any(|arg| arg == "--force")),
+        "rm must be recursive and forced: {args:?}"
+    );
+    let workdir = flag_value(before, "--workdir").or_else(|| flag_value(before, "-w"));
+    let mut deleted = Vec::new();
+    for path in &after[dashes + 1..] {
+        let inside = if let Some(absolute) = path.strip_prefix(&format!("{target}/")) {
+            PathBuf::from(absolute)
+        } else {
+            let base = match workdir {
+                Some(folder) if folder == target => String::new(),
+                Some(folder) => folder
+                    .strip_prefix(&format!("{target}/"))
+                    .map(str::to_owned)
+                    .with_context(|| {
+                        format!("the working directory {folder} is outside the mount {target}")
+                    })?,
+                None => anyhow::bail!(
+                    "{path} is relative, so the working directory must be the mount {target}: {args:?}"
+                ),
+            };
+            ensure!(
+                !path.starts_with('/'),
+                "{path} is outside the mount {target}"
+            );
+            Path::new(&base).join(path)
+        };
+        deleted.push(inside);
+    }
+    let marker = |name: &str, version: &str| src_dir(name, version).join(".cargo-ok");
+    let mut expected = vec![
+        crate_file("bad-crate", "1.0.0"),
+        src_dir("bad-crate", "1.0.0"),
+        marker("bad-crate", "1.0.0"),
+        src_dir("orphan", "2.0.0"),
+        marker("orphan", "2.0.0"),
+    ];
+    expected.sort();
+    let mut got = deleted.clone();
+    got.sort();
+    ensure!(
+        got == expected,
+        "the deletion container must get exactly the evictions (and their .cargo-ok markers)\nexpected: {expected:#?}\ngot:      {deleted:#?}"
+    );
+    for (name, version) in [("bad-crate", "1.0.0"), ("orphan", "2.0.0")] {
+        let folder = deleted
+            .iter()
+            .position(|path| *path == src_dir(name, version));
+        let ok = deleted
+            .iter()
+            .position(|path| *path == marker(name, version));
+        ensure!(
+            ok < folder,
+            "{name}-{version}/.cargo-ok must come before its folder: {deleted:#?}"
+        );
+    }
+    ensure!(
+        !home.join(crate_file("bad-crate", "1.0.0")).exists()
+            && !home.join(src_dir("bad-crate", "1.0.0")).exists()
+            && !home.join(src_dir("orphan", "2.0.0")).exists(),
+        "the evicted crate, its source and the orphaned source must be gone"
+    );
+    for (name, version) in [("serde", "1.0.200"), ("fixed-later", "1.0.0")] {
+        ensure!(
+            home.join(crate_file(name, version)).is_file()
+                && home
+                    .join(src_dir(name, version))
+                    .join(".cargo-ok")
+                    .is_file(),
+            "{name}-{version} is good when deleted, so it must be kept"
+        );
+    }
+    Ok(())
+}
+
+/// AC4 through the stand-in, and the brief's interruption in the direction no AC names: a Start
+/// that finished before the pass does not cut it short. With no runner running, the pass runs
+/// `npm cache verify` in its own container named `gridops-npm-verify-…` (`--rm`, no runner label)
+/// from the runner's image, with the cache's `npm/` folder bind-mounted, and lets it run to its
+/// end. A verify that fails is logged at warn with the tail of npm's stderr, and the pass still
+/// answers `Ok`: nothing here fails the agent.
+#[tokio::test]
+async fn npm_cache_verify_runs_in_a_named_container_and_its_failure_is_only_logged() -> Result<()> {
+    let Some(directory) =
+        stand_in("npm_cache_verify_runs_in_a_named_container_and_its_failure_is_only_logged")?
+    else {
+        return Ok(());
+    };
+    let logs = capture_logs()?;
+    let state = directory.join("state");
+    fs::create_dir(&state)?;
+    let cache = PackageCache::new(state.clone(), PLENTY);
+    start_with(&cache).await?;
+    fs::write(directory.join("ps-output"), "")?;
+
+    let verified = docker::verify_package_cache(&cache).await;
+    ensure!(verified.is_ok(), "the pass failed: {verified:?}");
+    let runs = lines(&directory.join("npm-runs"));
+    ensure!(
+        runs.len() == 1,
+        "the pass must run npm cache verify once, in a container named gridops-npm-verify-…: {runs:?}\n{}",
+        calls(&directory)
+    );
+    let args = nul_args(&directory.join("npm-run-args"))?;
+    check_npm_verify_args(&args, &cache.root(), true)?;
+    ensure!(
+        args.iter().any(|arg| arg == "--rm"),
+        "the npm verify container must be removed when it ends (--rm): {args:?}"
+    );
+    let ended = fs::read_to_string(directory.join("npm-ended")).unwrap_or_default();
+    ensure!(
+        ended.trim() == "self",
+        "a Start that finished before the pass must not cut the verify short: it ended {ended:?}\n{}",
+        calls(&directory)
+    );
+
+    fs::write(directory.join("npm-mode"), "fail")?;
+    let verified = docker::verify_package_cache(&cache).await;
+    ensure!(
+        verified.is_ok(),
+        "a failed npm cache verify must not fail the pass: {verified:?}"
+    );
+    ensure!(
+        lines(&directory.join("npm-runs")).len() == 2,
+        "the second pass must run npm cache verify again"
+    );
+    let log = logs.text();
+    ensure!(
+        log_records(&log)
+            .iter()
+            .any(|record| record.contains(" WARN ")
+                && record.contains("Package cache")
+                && record.contains("verify broke")),
+        "a failed npm cache verify must be logged at warn, with the tail of its stderr:\n{log}"
+    );
+    Ok(())
+}
+
+/// AC5: a GitHub Start issued while the pass runs `npm cache verify` gets the package-cache lock
+/// within 5 s: the pass removes the verify container with `docker rm -f` and lets go of the lock.
+/// The stand-in's verify would otherwise run for 20 s.
+#[tokio::test]
+async fn a_start_during_npm_verify_gets_the_lock_within_5_s_and_the_container_is_removed()
+-> Result<()> {
+    let Some(directory) = stand_in(
+        "a_start_during_npm_verify_gets_the_lock_within_5_s_and_the_container_is_removed",
+    )?
+    else {
+        return Ok(());
+    };
+    let state = directory.join("state");
+    fs::create_dir(&state)?;
+    let cache = PackageCache::new(state.clone(), PLENTY);
+    start_with(&cache).await?;
+    fs::write(directory.join("ps-output"), "")?;
+    fs::write(directory.join("npm-mode"), "wait")?;
+
+    let runtime = DockerRuntime::new(None, None).with_package_cache(cache.clone());
+    let request = github_start()?;
+    let running = directory.join("npm-running");
+    let pass = docker::verify_package_cache(&cache);
+    let start = async {
+        if !wait_for(&running, Duration::from_secs(15)).await {
+            return None;
+        }
+        let began = Instant::now();
+        let response = runtime.call(request).await;
+        Some((response, began.elapsed()))
+    };
+    let (verified, started) =
+        tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(pass, start) })
+            .await
+            .with_context(|| {
+                format!(
+                    "the pass and the Start did not end within 60 s:\n{}",
+                    calls(&directory)
+                )
+            })?;
+    let (response, took) = started.with_context(|| {
+        format!(
+            "the pass never ran npm cache verify:\n{}",
+            calls(&directory)
+        )
+    })?;
+    ensure!(is_succeeded(&response), "the Start failed: {response:?}");
+    ensure!(
+        took < Duration::from_secs(5),
+        "a Start during npm cache verify took {took:?} to get the package-cache lock:\n{}",
+        calls(&directory)
+    );
+    ensure!(
+        verified.is_ok(),
+        "a verify cut short by a Start is no failure: {verified:?}"
+    );
+    let name = lines(&directory.join("npm-runs"))
+        .last()
+        .cloned()
+        .context("no npm verify container ran")?;
+    let calls = calls(&directory);
+    let ran_at = calls
+        .lines()
+        .position(|line| {
+            (line.starts_with("run ") || line.starts_with("container run ")) && line.contains(&name)
+        })
+        .with_context(|| format!("no run of {name}:\n{calls}"))?;
+    ensure!(
+        calls
+            .lines()
+            .skip(ran_at + 1)
+            .any(|line| removes_by_force(line, &name)),
+        "the verify container must be removed with `docker rm -f {name}`:\n{calls}"
+    );
+    let ended = fs::read_to_string(directory.join("npm-ended")).unwrap_or_default();
+    ensure!(
+        ended.trim() != "self",
+        "the verify container ran to its end instead of being removed"
+    );
+    Ok(())
+}
+
+/// The interruption in the window architecture review warned about: a Start that begins waiting
+/// while the pass already holds the lock but has not yet started `npm cache verify` (here: while
+/// it lists the runners just before the verify) still gets the lock within 5 s, rather than after
+/// the whole verify. A first pass, with no Start during it, counts the pass's listings, so the
+/// Start lands in the last one; that first pass also shows a Start before it does not cut it
+/// short.
+#[tokio::test]
+async fn a_start_that_waits_before_npm_verify_begins_still_gets_the_lock_within_5_s() -> Result<()>
+{
+    let Some(directory) =
+        stand_in("a_start_that_waits_before_npm_verify_begins_still_gets_the_lock_within_5_s")?
+    else {
+        return Ok(());
+    };
+    let state = directory.join("state");
+    fs::create_dir(&state)?;
+    let cache = PackageCache::new(state.clone(), PLENTY);
+    start_with(&cache).await?;
+    fs::write(directory.join("ps-output"), "")?;
+
+    let verified = docker::verify_package_cache(&cache).await;
+    ensure!(verified.is_ok(), "the first pass failed: {verified:?}");
+    let listings: u32 = fs::read_to_string(directory.join("ps-count"))
+        .unwrap_or_default()
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    let ended = fs::read_to_string(directory.join("npm-ended")).unwrap_or_default();
+    ensure!(
+        listings >= 1 && ended.trim() == "self",
+        "the first pass must list the runners and run npm cache verify to its end ({listings} listings, verify ended {ended:?}):\n{}",
+        calls(&directory)
+    );
+
+    fs::write(directory.join("ps-count"), "0")?;
+    fs::write(directory.join("ps-hold-at"), listings.to_string())?;
+    fs::write(directory.join("npm-mode"), "wait")?;
+    let runtime = DockerRuntime::new(None, None).with_package_cache(cache.clone());
+    let request = github_start()?;
+    let holding = directory.join("ps-holding");
+    let pass = docker::verify_package_cache(&cache);
+    let start = async {
+        if !wait_for(&holding, Duration::from_secs(15)).await {
+            return None;
+        }
+        let began = Instant::now();
+        let response = runtime.call(request).await;
+        Some((response, began.elapsed()))
+    };
+    let (verified, started) =
+        tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(pass, start) })
+            .await
+            .with_context(|| {
+                format!(
+                    "the pass and the Start did not end within 60 s:\n{}",
+                    calls(&directory)
+                )
+            })?;
+    let (response, took) = started.with_context(|| {
+        format!(
+            "the second pass did not list the runners {listings} times:\n{}",
+            calls(&directory)
+        )
+    })?;
+    ensure!(is_succeeded(&response), "the Start failed: {response:?}");
+    ensure!(
+        took < Duration::from_secs(5),
+        "a Start that began waiting while the pass listed the runners before npm cache verify took {took:?} to get the lock:\n{}",
+        calls(&directory)
+    );
+    ensure!(verified.is_ok(), "the second pass failed: {verified:?}");
+    if lines(&directory.join("npm-runs")).len() > 1 {
+        let ended = fs::read_to_string(directory.join("npm-ended")).unwrap_or_default();
+        ensure!(
+            ended.trim() != "self",
+            "the verify ran to its end with a Start waiting"
         );
     }
     Ok(())
