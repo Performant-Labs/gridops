@@ -58,6 +58,15 @@ const REVOKED: &str = "ghs_0297RevokedTokenReadsNothing";
 /// decoder takes it.
 const CORRUPT_GZIP: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03not a deflate stream";
 
+/// `actions/checkout`'s refspecs for `fetch-depth: 0`: every branch and
+/// every tag.
+const ALL_BRANCHES: &str = "+refs/heads/*:refs/remotes/origin/*";
+const ALL_TAGS: &str = "+refs/tags/*:refs/tags/*";
+/// An upload-pack argument no git sends: the cache can't know what it asks.
+const UNKNOWN_ARGUMENT: &str = "frobnicate-a-future-argument";
+/// A commit neither a mirror nor GitHub has.
+const NOWHERE: &str = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+
 /// Set in the rerun: the test's directory, the real `git`, and PATH without
 /// the recording `git`.
 const DIR_VAR: &str = "GRIDOPS_GIT_CACHE_TEST_DIR";
@@ -203,6 +212,9 @@ struct Seen {
     path: String,
     body: Vec<u8>,
     gzip: bool,
+    /// How many objects the pack in GitHub's answer holds, when it holds
+    /// one.
+    objects: Option<u32>,
 }
 
 impl Seen {
@@ -214,6 +226,22 @@ impl Seen {
                 || (!contains(&self.body, b"command=ls-refs")
                     && contains(&self.body, format!("want {sha}").as_bytes())))
     }
+
+    /// An upload-pack call that fetches objects: any but a ref listing (a
+    /// gzipped body is counted, since it can't be read here).
+    fn fetch_call(&self) -> bool {
+        self.path.ends_with("/git-upload-pack")
+            && (self.gzip || !contains(&self.body, b"command=ls-refs"))
+    }
+}
+
+/// The object count of the pack in an upload-pack answer, if it has one.
+fn pack_objects(answer: &[u8]) -> Option<u32> {
+    let at = answer
+        .windows(8)
+        .position(|window| window == b"PACK\0\0\0\x02" || window == b"PACK\0\0\0\x03")?;
+    let count = answer.get(at + 8..at + 12)?;
+    Some(u32::from_be_bytes(count.try_into().ok()?))
 }
 
 /// The stand-in GitHub.
@@ -237,6 +265,14 @@ impl GitHub {
             .count()
     }
 
+    /// How many upload-pack calls that fetch objects GitHub got.
+    fn fetch_calls(&self) -> usize {
+        lock(&self.seen)
+            .iter()
+            .filter(|seen| seen.fetch_call())
+            .count()
+    }
+
     async fn answer(&self, request: Request<Incoming>) -> Result<Response<Full<Bytes>>> {
         let (parts, body) = request.into_parts();
         let body = body.collect().await?.to_bytes();
@@ -254,15 +290,21 @@ impl GitHub {
                 path: path.clone(),
                 body: body.to_vec(),
                 gzip,
+                objects: None,
             }
             .fetches(sha)
         };
         let slow = lock(&self.slow).clone().filter(|sha| wanted(sha));
-        lock(&self.seen).push(Seen {
-            path: path.clone(),
-            body: body.to_vec(),
-            gzip,
-        });
+        let index = {
+            let mut seen = lock(&self.seen);
+            seen.push(Seen {
+                path: path.clone(),
+                body: body.to_vec(),
+                gzip,
+                objects: None,
+            });
+            seen.len() - 1
+        };
 
         // `/<owner>/<repo>[.git]/<service>`, as GitHub takes both forms.
         let mut segments = path.trim_start_matches('/').splitn(3, '/');
@@ -362,9 +404,11 @@ impl GitHub {
                 response = response.header(name.trim(), value.trim());
             }
         }
-        Ok(response
-            .status(status)
-            .body(Full::from(stdout[end + gap..].to_vec()))?)
+        let answer = stdout[end + gap..].to_vec();
+        if let Some(seen) = lock(&self.seen).get_mut(index) {
+            seen.objects = pack_objects(&answer);
+        }
+        Ok(response.status(status).body(Full::from(answer))?)
     }
 }
 
@@ -541,6 +585,8 @@ struct Fixture {
     root: PathBuf,
     cache: git_cache::Handle,
     environment: Vec<(String, String)>,
+    /// The stand-in GitHub's base URL, for a request that skips the cache.
+    upstream: String,
 }
 
 async fn fixture(run: Run) -> Result<Fixture> {
@@ -591,6 +637,7 @@ async fn fixture(run: Run) -> Result<Fixture> {
         root,
         cache,
         environment,
+        upstream: base,
     })
 }
 
@@ -734,27 +781,27 @@ impl Fixture {
         sha: &str,
         encoding: Encoding,
     ) -> Result<(u16, Vec<u8>)> {
-        let pkt = |line: &str| format!("{:04x}{line}", line.len() + 4);
-        let body = [
-            pkt("command=fetch"),
-            pkt("agent=git/2.53.0"),
-            pkt("object-format=sha1"),
-            "0001".to_owned(),
-            pkt("thin-pack\n"),
-            pkt("no-progress\n"),
-            pkt("ofs-delta\n"),
-            pkt("deepen 1\n"),
-            pkt(&format!("want {sha}\n")),
-            pkt("done\n"),
-            "0000".to_owned(),
-        ]
-        .concat();
+        self.request(token, repo, &fetch_arguments(sha, &["deepen 1"]), encoding)
+            .await
+    }
+
+    /// One upload-pack `fetch` with `arguments`, sent through the cache as
+    /// a job holding `token` would send it, without `git`, its body as
+    /// `encoding` says; answers GitHub's or the cache's status and body.
+    async fn request(
+        &self,
+        token: &str,
+        repo: &str,
+        arguments: &[String],
+        encoding: Encoding,
+    ) -> Result<(u16, Vec<u8>)> {
+        let body = fetch_body(arguments);
         let (body, content_encoding) = match encoding {
-            Encoding::Identity => (body.into_bytes(), None),
+            Encoding::Identity => (body, None),
             Encoding::Gzip => {
                 let mut gzip =
                     flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-                gzip.write_all(body.as_bytes())?;
+                gzip.write_all(&body)?;
                 (gzip.finish()?, Some("gzip"))
             }
             Encoding::CorruptGzip => (CORRUPT_GZIP.to_vec(), Some("gzip")),
@@ -768,13 +815,11 @@ impl Fixture {
             .tls_certs_only([reqwest::Certificate::from_pem(&ca)?])
             .timeout(STEP)
             .build()?;
-        let mut request = client
-            .post(format!("https://github.com/{OWNER}/{repo}/git-upload-pack"))
-            .header("content-type", "application/x-git-upload-pack-request")
-            .header("accept", "application/x-git-upload-pack-result")
-            .header("git-protocol", "version=2")
-            .header("user-agent", "git/2.53.0")
-            .header("authorization", format!("basic {}", credential(token)));
+        let mut request = upload_pack_post(
+            &client,
+            format!("https://github.com/{OWNER}/{repo}/git-upload-pack"),
+            token,
+        );
         if let Some(content_encoding) = content_encoding {
             request = request.header("content-encoding", content_encoding);
         }
@@ -782,6 +827,163 @@ impl Fixture {
         let status = response.status().as_u16();
         Ok((status, response.bytes().await?.to_vec()))
     }
+
+    /// `body` sent to the stand-in GitHub itself, as a job without the
+    /// cache would send it; answers GitHub's status and body.
+    async fn direct_request(
+        &self,
+        token: &str,
+        repo: &str,
+        body: Vec<u8>,
+    ) -> Result<(u16, Vec<u8>)> {
+        let ca = fs::read(self.run.dir.join("github-ca.pem"))?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .tls_certs_only([reqwest::Certificate::from_pem(&ca)?])
+            .timeout(STEP)
+            .build()?;
+        let response = upload_pack_post(
+            &client,
+            format!("{}/{OWNER}/{repo}/git-upload-pack", self.upstream),
+            token,
+        )
+        .body(body)
+        .send()
+        .await?;
+        let status = response.status().as_u16();
+        Ok((status, response.bytes().await?.to_vec()))
+    }
+
+    /// A job's `git fetch` through the cache, as `actions/checkout` runs
+    /// it with `args` after `fetch`, in the job's checkout `dir`; it must
+    /// succeed.
+    async fn checkout_fetch(&self, dir: &Path, args: &[&str]) -> Result<()> {
+        let mut command = vec!["-c", "protocol.version=2", "fetch"];
+        command.extend_from_slice(args);
+        succeed(self.runner_git(dir, &command)).await?;
+        Ok(())
+    }
+
+    /// The same fetch (`args`) of `acme/widgets` straight from GitHub's
+    /// repository, no cache in the way, into a new checkout; answers it.
+    async fn direct(&self, args: &[&str]) -> Result<PathBuf> {
+        let dir = self
+            .run
+            .dir
+            .join("direct")
+            .join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&dir)?;
+        run_git(&self.run, &dir, &["init", "-q"]).await?;
+        let url = format!("file://{}", self.widgets.bare.display());
+        run_git(&self.run, &dir, &["remote", "add", "origin", &url]).await?;
+        let mut command = vec!["-c", "protocol.version=2", "fetch"];
+        command.extend_from_slice(args);
+        run_git(&self.run, &dir, &command).await?;
+        Ok(dir)
+    }
+
+    /// Checks that the checkout `through` the cache holds what the one
+    /// made `direct`ly from GitHub holds: the same refs, the same objects,
+    /// the same shallow boundary; and that `git fsck` finds it whole.
+    async fn same_result(&self, through: &Path, direct: &Path) -> Result<()> {
+        for args in [
+            &["for-each-ref", "--format=%(objectname) %(refname)"][..],
+            &[
+                "cat-file",
+                "--batch-all-objects",
+                "--batch-check=%(objectname) %(objecttype)",
+            ],
+            &["rev-parse", "--is-shallow-repository"],
+        ] {
+            let got = run_git(&self.run, through, args).await?;
+            let expected = run_git(&self.run, direct, args).await?;
+            ensure!(
+                got == expected,
+                "`git {}` gives, through the cache:\n{got}\nand straight from GitHub:\n{expected}",
+                args.join(" ")
+            );
+        }
+        let shallow =
+            |dir: &Path| fs::read_to_string(dir.join(".git").join("shallow")).unwrap_or_default();
+        ensure!(
+            shallow(through) == shallow(direct),
+            "the shallow boundary through the cache is {:?}, straight from GitHub {:?}",
+            shallow(through),
+            shallow(direct)
+        );
+        run_git(&self.run, through, &["fsck", "--no-progress"])
+            .await
+            .context("`git fsck` finds the checkout made through the cache broken")?;
+        Ok(())
+    }
+
+    /// Whether `acme/widgets`' mirror is shallow; an error when there is
+    /// none.
+    async fn mirror_is_shallow(&self) -> Result<bool> {
+        let mirror = self.mirror(WIDGETS);
+        ensure!(
+            mirror.join("HEAD").is_file(),
+            "there is no mirror at {}",
+            mirror.display()
+        );
+        let shallow = run_git(
+            &self.run,
+            &mirror,
+            &["rev-parse", "--is-shallow-repository"],
+        )
+        .await?;
+        Ok(shallow == "true")
+    }
+
+    /// Whether GitHub got an upload-pack call with exactly `body`, since
+    /// its `mark`th request.
+    fn github_got(&self, mark: usize, body: &[u8]) -> bool {
+        lock(&self.github.seen)
+            .get(mark..)
+            .unwrap_or_default()
+            .iter()
+            .any(|seen| seen.path.ends_with("/git-upload-pack") && !seen.gzip && seen.body == body)
+    }
+}
+
+/// A protocol v2 upload-pack POST to `url`, with `token` as checkout sends
+/// it.
+fn upload_pack_post(client: &reqwest::Client, url: String, token: &str) -> reqwest::RequestBuilder {
+    client
+        .post(url)
+        .header("content-type", "application/x-git-upload-pack-request")
+        .header("accept", "application/x-git-upload-pack-result")
+        .header("git-protocol", "version=2")
+        .header("user-agent", "git/2.53.0")
+        .header("authorization", format!("basic {}", credential(token)))
+}
+
+/// The arguments of a fetch of `sha`, as git sends them, with `extra`
+/// before the `want`.
+fn fetch_arguments(sha: &str, extra: &[&str]) -> Vec<String> {
+    ["thin-pack", "no-progress", "ofs-delta"]
+        .iter()
+        .chain(extra)
+        .map(|argument| (*argument).to_owned())
+        .chain([format!("want {sha}"), "done".to_owned()])
+        .collect()
+}
+
+/// A protocol v2 `fetch` request with `arguments`, as git sends it.
+fn fetch_body(arguments: &[String]) -> Vec<u8> {
+    let pkt = |line: &str| format!("{:04x}{line}", line.len() + 4);
+    let mut body = [
+        pkt("command=fetch"),
+        pkt("agent=git/2.53.0"),
+        pkt("object-format=sha1"),
+        "0001".to_owned(),
+    ]
+    .concat();
+    for argument in arguments {
+        body.push_str(&pkt(&format!("{argument}\n")));
+    }
+    body.push_str("0000");
+    body.into_bytes()
 }
 
 /// How [`Fixture::upload_pack`] sends its request body.
@@ -812,6 +1014,82 @@ fn files_under(root: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(files)
+}
+
+/// More of `acme/widgets`, for the fetches beyond depth 1.
+struct History {
+    /// `main`'s commits, oldest first: the fixture's two, then two more.
+    main: Vec<String>,
+    /// `main`'s head, which the annotated tag `v1` points at.
+    head: String,
+}
+
+/// Grows `acme/widgets` to four commits on `main` holding eight files (so a
+/// commit that changes one file is a small part of a snapshot), a branch
+/// `feature` with a commit of its own off `main`'s second, a lightweight
+/// tag `v0` on `main`'s third commit and an annotated tag `v1` on its head.
+async fn history(fixture: &Fixture) -> Result<History> {
+    let (run, widgets) = (&fixture.run, &fixture.widgets);
+    let work = &widgets.work;
+    let bare = widgets.bare.to_string_lossy().into_owned();
+    for index in 0..6 {
+        fs::write(
+            work.join(format!("module-{index}.txt")),
+            format!("module {index}\n"),
+        )?;
+    }
+    let mut main = fixture.commits.clone();
+    main.push(commit(run, widgets, "two").await?);
+    main.push(commit(run, widgets, "three").await?);
+    let head = main[3].clone();
+
+    run_git(run, work, &["switch", "-q", "-c", "feature", &main[1]]).await?;
+    fs::write(work.join("feature.txt"), "feature\n")?;
+    run_git(run, work, &["add", "-A"]).await?;
+    run_git(run, work, &["commit", "-q", "-m", "feature"]).await?;
+    run_git(run, work, &["push", "-q", &bare, "HEAD:refs/heads/feature"]).await?;
+    run_git(run, work, &["switch", "-q", "main"]).await?;
+
+    run_git(run, work, &["tag", "v0", &main[2]]).await?;
+    run_git(run, work, &["tag", "-a", "v1", "-m", "release one", &head]).await?;
+    run_git(
+        run,
+        work,
+        &["push", "-q", &bare, "refs/tags/v0", "refs/tags/v1"],
+    )
+    .await?;
+    Ok(History { main, head })
+}
+
+/// GitHub's refs of pull request #7 on `acme/widgets`: `refs/pull/7/head`, a
+/// commit off `main`'s third, and `refs/pull/7/merge`, its merge into
+/// `main`'s head, which no branch reaches. Answers the merge commit.
+async fn pull_request(fixture: &Fixture, history: &History) -> Result<String> {
+    let (run, work) = (&fixture.run, &fixture.widgets.work);
+    let bare = fixture.widgets.bare.to_string_lossy().into_owned();
+    run_git(run, work, &["switch", "-q", "-c", "pr-7", &history.main[2]]).await?;
+    fs::write(work.join("pull-request.txt"), "pull request 7\n")?;
+    run_git(run, work, &["add", "-A"]).await?;
+    run_git(run, work, &["commit", "-q", "-m", "pull request 7"]).await?;
+    run_git(run, work, &["push", "-q", &bare, "HEAD:refs/pull/7/head"]).await?;
+    run_git(run, work, &["switch", "-q", "--detach", &history.head]).await?;
+    run_git(
+        run,
+        work,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "Merge pull request #7",
+            "pr-7",
+        ],
+    )
+    .await?;
+    let merge = run_git(run, work, &["rev-parse", "HEAD"]).await?;
+    run_git(run, work, &["push", "-q", &bare, "HEAD:refs/pull/7/merge"]).await?;
+    run_git(run, work, &["switch", "-q", "main"]).await?;
+    Ok(merge)
 }
 
 /// AC3: a depth-1 fetch of a commit the cache doesn't have fills the mirror
@@ -989,54 +1267,86 @@ async fn a_token_github_refuses_is_refused_as_github_answers_and_nothing_comes_f
     Ok(())
 }
 
-/// AC3: a fetch the cache can't serve (here a full one, without `deepen 1`)
-/// goes to GitHub unchanged, even when the mirror holds the commit, and the
-/// client gets the whole history.
+/// #311 AC7 (this replaces #297's test that a full fetch passes through,
+/// which AC1 reverses): a fetch the cache doesn't recognise, and a fetch of
+/// a commit neither the mirror nor GitHub has, go to GitHub exactly as
+/// sent, and the job gets exactly GitHub's answer, as without the cache.
+/// The control is the same full fetch, without the unknown argument, of a
+/// commit the full mirror holds: the mirror answers it, so a pass-through
+/// is down to the argument or the miss, not to the fetch's shape.
 #[tokio::test]
-async fn a_fetch_without_depth_1_is_passed_through_to_github() -> Result<()> {
-    let Some(run) = rerun("a_fetch_without_depth_1_is_passed_through_to_github")? else {
+async fn an_unrecognised_fetch_and_a_real_miss_pass_through_and_get_githubs_answer() -> Result<()> {
+    let Some(run) =
+        rerun("an_unrecognised_fetch_and_a_real_miss_pass_through_and_get_githubs_answer")?
+    else {
         return Ok(());
     };
     let fixture = fixture(run).await?;
-    let (first, sha) = (fixture.commits[0].clone(), fixture.commits[1].clone());
-    let shallow = fixture.client(ADMIN, WIDGETS).await?;
-    fixture.fetched(&shallow, &sha, false).await?;
-    // The mirror now holds the commit, so only the request decides.
-    run_git(
-        &fixture.run,
-        &fixture.mirror(WIDGETS),
-        &["cat-file", "-e", &format!("{sha}^{{commit}}")],
-    )
-    .await
-    .context("the depth-1 fetch did not put the commit in the mirror")?;
-
-    let full = fixture.client(ADMIN, WIDGETS).await?;
-    fixture.fetched(&full, &sha, true).await?;
+    let sha = fixture.commits[1].clone();
+    let client = fixture.client(ADMIN, WIDGETS).await?;
     fixture
-        .checked_out(&full, &fixture.widgets.bare, &sha)
+        .checkout_fetch(
+            &client,
+            &[
+                "--prune",
+                "--no-recurse-submodules",
+                "origin",
+                ALL_BRANCHES,
+                ALL_TAGS,
+            ],
+        )
         .await?;
-    let is_shallow = run_git(
-        &fixture.run,
-        &full,
-        &["rev-parse", "--is-shallow-repository"],
-    )
-    .await?;
-    ensure!(is_shallow == "false", "a full fetch came back shallow");
-    run_git(
-        &fixture.run,
-        &full,
-        &["cat-file", "-e", &format!("{first}^{{commit}}")],
-    )
-    .await
-    .context("the full fetch lacks the first commit")?;
-    let passed = lock(&fixture.github.seen)
-        .iter()
-        .filter(|seen| seen.fetches(&sha) && !seen.gzip && !contains(&seen.body, b"deepen"))
-        .count();
+
+    let reached = fixture.github.fetch_calls();
+    let (status, body) = fixture
+        .request(
+            ADMIN,
+            WIDGETS,
+            &fetch_arguments(&sha, &[]),
+            Encoding::Identity,
+        )
+        .await?;
     ensure!(
-        passed > 0,
-        "GitHub never got the full fetch of {sha} (an upload-pack call without deepen)"
+        status == 200 && contains(&body, b"packfile"),
+        "the cache did not answer the control, a full fetch of {sha}, with a pack: {status} {}",
+        String::from_utf8_lossy(&body)
     );
+    ensure!(
+        fixture.github.fetch_calls() == reached,
+        "the control, a full fetch of {sha} after a full checkout, reached GitHub: the mirror did not answer it"
+    );
+
+    for (what, arguments) in [
+        (
+            "a fetch with an argument the cache doesn't know",
+            fetch_arguments(&sha, &[UNKNOWN_ARGUMENT]),
+        ),
+        (
+            "a fetch of a commit neither the mirror nor GitHub has",
+            fetch_arguments(NOWHERE, &[]),
+        ),
+    ] {
+        let sent = fetch_body(&arguments);
+        let mark = lock(&fixture.github.seen).len();
+        let through = fixture
+            .request(ADMIN, WIDGETS, &arguments, Encoding::Identity)
+            .await?;
+        ensure!(
+            fixture.github_got(mark, &sent),
+            "{what} never reached GitHub as it was sent; the cache answered {}: {}",
+            through.0,
+            String::from_utf8_lossy(&through.1)
+        );
+        let direct = fixture.direct_request(ADMIN, WIDGETS, sent).await?;
+        ensure!(
+            through == direct,
+            "{what}: through the cache the job got {} {:?}; straight from GitHub {} {:?}",
+            through.0,
+            String::from_utf8_lossy(&through.1),
+            direct.0,
+            String::from_utf8_lossy(&direct.1)
+        );
+    }
     Ok(())
 }
 
@@ -1088,7 +1398,8 @@ async fn concurrent_fetches_of_one_missing_commit_share_one_refresh() -> Result<
 
 /// AC6: the job's token is never in a log line, in the arguments of a child
 /// the cache runs, or in a file the cache writes, whatever it did with it:
-/// a refresh, a served fetch, a refusal and a pass-through.
+/// a refresh, a served fetch, a refusal, a full fetch (from #311 a refresh
+/// of the whole history, then served) and a pass-through.
 #[tokio::test]
 async fn no_token_reaches_a_log_line_a_childs_arguments_or_a_file() -> Result<()> {
     let Some(run) = rerun("no_token_reaches_a_log_line_a_childs_arguments_or_a_file")? else {
@@ -1113,8 +1424,18 @@ async fn no_token_reaches_a_log_line_a_childs_arguments_or_a_file() -> Result<()
         .upload_pack(REVOKED, WIDGETS, &sha, Encoding::Identity)
         .await?;
     ensure!(status == 401, "a revoked token got {status}");
-    let passed = fixture.client(READER, WIDGETS).await?;
-    fixture.fetched(&passed, &sha, true).await?;
+    let full = fixture.client(READER, WIDGETS).await?;
+    fixture.fetched(&full, &sha, true).await?;
+    // A fetch the cache doesn't recognise, which it passes through.
+    let arguments = fetch_arguments(&sha, &[UNKNOWN_ARGUMENT]);
+    let mark = lock(&fixture.github.seen).len();
+    fixture
+        .request(READER, WIDGETS, &arguments, Encoding::Identity)
+        .await?;
+    ensure!(
+        fixture.github_got(mark, &fetch_body(&arguments)),
+        "the fetch with an unknown argument never reached GitHub, so there is no pass-through to check"
+    );
 
     let refreshes = fixture.refreshes(&sha);
     ensure!(
@@ -1272,5 +1593,375 @@ async fn an_unspecified_listen_address_is_refused_before_anything_is_created() -
             root.display()
         );
     }
+    Ok(())
+}
+
+/// #311 AC1: `actions/checkout`'s `fetch-depth: 0` fetch, every branch and
+/// every tag, through the cache gives what the same fetch straight from
+/// GitHub gives: the same refs (annotated tags as tag objects), the same
+/// objects, a whole history `git fsck` passes. The next job's identical
+/// fetch is answered by the mirror: no upload-pack fetch reaches GitHub.
+#[tokio::test]
+async fn a_full_checkout_matches_one_from_github_and_its_repeat_never_reaches_github() -> Result<()>
+{
+    let Some(run) =
+        rerun("a_full_checkout_matches_one_from_github_and_its_repeat_never_reaches_github")?
+    else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    let history = history(&fixture).await?;
+    let full = [
+        "--prune",
+        "--no-recurse-submodules",
+        "origin",
+        ALL_BRANCHES,
+        ALL_TAGS,
+    ];
+    let direct = fixture.direct(&full).await?;
+
+    let first = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.checkout_fetch(&first, &full).await?;
+    fixture.same_result(&first, &direct).await?;
+    let tag = run_git(&fixture.run, &first, &["cat-file", "-t", "refs/tags/v1"]).await?;
+    ensure!(
+        tag == "tag",
+        "v1 reached the checkout as a {tag}, not a tag object"
+    );
+
+    let reached = fixture.github.fetch_calls();
+    let second = fixture.client(READER, WIDGETS).await?;
+    fixture.checkout_fetch(&second, &full).await?;
+    ensure!(
+        fixture.github.fetch_calls() == reached,
+        "the second job's full fetch reached GitHub ({} upload-pack fetch calls, {reached} before): the mirror did not answer it",
+        fixture.github.fetch_calls()
+    );
+    fixture.same_result(&second, &direct).await?;
+    fixture
+        .checked_out(&second, &fixture.widgets.bare, &history.head)
+        .await
+}
+
+/// #311 AC2: `fetch-depth: 2` (`deepen 2`) gives exactly two commits of
+/// history, as the same fetch straight from GitHub does, and the next job's
+/// identical fetch is answered by the mirror.
+#[tokio::test]
+async fn a_depth_2_checkout_gets_two_commits_and_its_repeat_never_reaches_github() -> Result<()> {
+    let Some(run) =
+        rerun("a_depth_2_checkout_gets_two_commits_and_its_repeat_never_reaches_github")?
+    else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    let history = history(&fixture).await?;
+    let refspec = format!("+{}:refs/remotes/origin/main", history.head);
+    let depth_2 = [
+        "--no-tags",
+        "--prune",
+        "--no-recurse-submodules",
+        "--depth=2",
+        "origin",
+        refspec.as_str(),
+    ];
+    let direct = fixture.direct(&depth_2).await?;
+
+    let first = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.checkout_fetch(&first, &depth_2).await?;
+    fixture.same_result(&first, &direct).await?;
+    let count = run_git(
+        &fixture.run,
+        &first,
+        &["rev-list", "--count", "refs/remotes/origin/main"],
+    )
+    .await?;
+    ensure!(count == "2", "a depth-2 fetch gave {count} commits");
+
+    let reached = fixture.github.fetch_calls();
+    let second = fixture.client(READER, WIDGETS).await?;
+    fixture.checkout_fetch(&second, &depth_2).await?;
+    ensure!(
+        fixture.github.fetch_calls() == reached,
+        "the second job's depth-2 fetch reached GitHub ({} upload-pack fetch calls, {reached} before): the mirror did not answer it",
+        fixture.github.fetch_calls()
+    );
+    fixture.same_result(&second, &direct).await?;
+    fixture
+        .checked_out(&second, &fixture.widgets.bare, &history.head)
+        .await
+}
+
+/// #311 AC3: a job that checked out at depth 1 and then runs checkout's
+/// `fetch-depth: 0` fetch in that shallow workspace (`--unshallow`, so
+/// `shallow` lines and `deepen 2147483647`) gets the whole history, as a
+/// full fetch straight from GitHub does. Once the mirror has it, another
+/// job's depth-1 checkout and unshallow are both answered by the mirror.
+#[tokio::test]
+async fn an_unshallow_after_a_depth_1_checkout_completes_from_the_mirror() -> Result<()> {
+    let Some(run) = rerun("an_unshallow_after_a_depth_1_checkout_completes_from_the_mirror")?
+    else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    let history = history(&fixture).await?;
+    let refspec = format!("+{}:refs/remotes/origin/main", history.head);
+    let depth_1 = [
+        "--no-tags",
+        "--prune",
+        "--no-recurse-submodules",
+        "--depth=1",
+        "origin",
+        refspec.as_str(),
+    ];
+    let unshallow = [
+        "--prune",
+        "--no-recurse-submodules",
+        "--unshallow",
+        "origin",
+        ALL_BRANCHES,
+        ALL_TAGS,
+    ];
+    let direct = fixture
+        .direct(&[
+            "--prune",
+            "--no-recurse-submodules",
+            "origin",
+            ALL_BRANCHES,
+            ALL_TAGS,
+        ])
+        .await?;
+
+    let first = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.checkout_fetch(&first, &depth_1).await?;
+    fixture.checkout_fetch(&first, &unshallow).await?;
+    fixture.same_result(&first, &direct).await?;
+
+    let reached = fixture.github.fetch_calls();
+    let second = fixture.client(READER, WIDGETS).await?;
+    fixture.checkout_fetch(&second, &depth_1).await?;
+    let after_depth_1 = fixture.github.fetch_calls();
+    fixture.checkout_fetch(&second, &unshallow).await?;
+    ensure!(
+        fixture.github.fetch_calls() == reached,
+        "the second job's checkout reached GitHub: {} upload-pack fetch calls for its depth-1 fetch, {} for its unshallow; the mirror did not answer them",
+        after_depth_1 - reached,
+        fixture.github.fetch_calls() - after_depth_1
+    );
+    fixture.same_result(&second, &direct).await
+}
+
+/// #311 AC4: `fetch-tags: true` (checkout's fetch without `--no-tags`, so
+/// `include-tag` and tag following) brings every tag in the fetched
+/// history, the annotated `v1` as a tag object and the lightweight `v0`, as
+/// the same fetch straight from GitHub does, and the next job's identical
+/// fetch is answered by the mirror. At `fetch-depth: 1` (served before
+/// #311) only `v1` is in reach; at `fetch-depth: 3` both are. (The
+/// `+refs/tags/*` refspec is AC1's fetch.)
+#[tokio::test]
+async fn fetch_tags_brings_every_tag_in_reach_and_its_repeat_never_reaches_github() -> Result<()> {
+    let Some(run) =
+        rerun("fetch_tags_brings_every_tag_in_reach_and_its_repeat_never_reaches_github")?
+    else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    let history = history(&fixture).await?;
+    let refspec = format!("+{}:refs/remotes/origin/main", history.head);
+    for (depth, tags) in [("--depth=1", &["v1"][..]), ("--depth=3", &["v0", "v1"])] {
+        let with_tags = [
+            "--prune",
+            "--no-recurse-submodules",
+            depth,
+            "origin",
+            refspec.as_str(),
+        ];
+        let direct = fixture.direct(&with_tags).await?;
+        let listed = run_git(
+            &fixture.run,
+            &direct,
+            &["for-each-ref", "--format=%(refname:strip=2)", "refs/tags"],
+        )
+        .await?;
+        ensure!(
+            listed.lines().eq(tags.iter().copied()),
+            "the premise is wrong: {depth} with tags straight from GitHub brings tags {listed:?}, not {tags:?}"
+        );
+
+        let first = fixture.client(ADMIN, WIDGETS).await?;
+        fixture.checkout_fetch(&first, &with_tags).await?;
+        fixture.same_result(&first, &direct).await?;
+        let tag = run_git(&fixture.run, &first, &["cat-file", "-t", "refs/tags/v1"]).await?;
+        ensure!(
+            tag == "tag",
+            "v1 reached the {depth} checkout as a {tag}, not a tag object"
+        );
+
+        let reached = fixture.github.fetch_calls();
+        let second = fixture.client(READER, WIDGETS).await?;
+        fixture.checkout_fetch(&second, &with_tags).await?;
+        ensure!(
+            fixture.github.fetch_calls() == reached,
+            "the second job's {depth} fetch with tags reached GitHub ({} upload-pack fetch calls, {reached} before): the mirror did not answer it",
+            fixture.github.fetch_calls()
+        );
+        fixture.same_result(&second, &direct).await?;
+    }
+    Ok(())
+}
+
+/// #311 AC5: on a `pull_request` event with `fetch-depth: 0`, checkout
+/// fetches every branch and tag plus `refs/pull/7/merge` by its commit. The
+/// merge commit, which no branch reaches, is fetched into the mirror on that
+/// first miss; the next job's identical fetch, and a depth-1 checkout of the
+/// merge (the default), are then answered by the mirror.
+#[tokio::test]
+async fn a_pull_request_merge_commit_is_fetched_into_the_mirror_once_and_then_served() -> Result<()>
+{
+    let Some(run) =
+        rerun("a_pull_request_merge_commit_is_fetched_into_the_mirror_once_and_then_served")?
+    else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    let history = history(&fixture).await?;
+    let merge = pull_request(&fixture, &history).await?;
+    let merge_refspec = format!("+{merge}:refs/remotes/pull/7/merge");
+    let full = [
+        "--prune",
+        "--no-recurse-submodules",
+        "origin",
+        ALL_BRANCHES,
+        ALL_TAGS,
+        merge_refspec.as_str(),
+    ];
+    let direct = fixture.direct(&full).await?;
+
+    let first = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.checkout_fetch(&first, &full).await?;
+    fixture.same_result(&first, &direct).await?;
+    run_git(
+        &fixture.run,
+        &fixture.mirror(WIDGETS),
+        &["cat-file", "-e", &format!("{merge}^{{commit}}")],
+    )
+    .await
+    .context("the merge commit of pull request #7 is not in the mirror after a job fetched it")?;
+
+    let reached = fixture.github.fetch_calls();
+    let second = fixture.client(READER, WIDGETS).await?;
+    fixture.checkout_fetch(&second, &full).await?;
+    ensure!(
+        fixture.github.fetch_calls() == reached,
+        "the second job's pull request fetch reached GitHub ({} upload-pack fetch calls, {reached} before): the mirror did not answer it",
+        fixture.github.fetch_calls()
+    );
+    fixture.same_result(&second, &direct).await?;
+    run_git(
+        &fixture.run,
+        &second,
+        &["checkout", "-q", "--detach", "refs/remotes/pull/7/merge"],
+    )
+    .await?;
+    let head = run_git(&fixture.run, &second, &["rev-parse", "HEAD"]).await?;
+    ensure!(head == merge, "checked out {head}, not the merge {merge}");
+
+    let third = fixture.client(READER, WIDGETS).await?;
+    fixture
+        .checkout_fetch(
+            &third,
+            &[
+                "--no-tags",
+                "--prune",
+                "--no-recurse-submodules",
+                "--depth=1",
+                "origin",
+                merge_refspec.as_str(),
+            ],
+        )
+        .await?;
+    ensure!(
+        fixture.github.fetch_calls() == reached,
+        "a depth-1 checkout of the merge reached GitHub after the mirror had it"
+    );
+    let fetched = run_git(
+        &fixture.run,
+        &third,
+        &["rev-parse", "refs/remotes/pull/7/merge"],
+    )
+    .await?;
+    ensure!(
+        fetched == merge,
+        "the depth-1 checkout fetched {fetched}, not {merge}"
+    );
+    Ok(())
+}
+
+/// #311 AC6: once a mirror holds the full history, a commit pushed after
+/// that is fetched into it incrementally: GitHub sends a pack of that
+/// commit's new objects only (the commit, its root tree and the one file it
+/// changes), not a snapshot of the repository (ten objects here). The
+/// depth-1 checkout whose miss causes it leaves the mirror full.
+#[tokio::test]
+async fn a_commit_pushed_after_the_mirror_went_full_is_fetched_into_it_incrementally() -> Result<()>
+{
+    let Some(run) =
+        rerun("a_commit_pushed_after_the_mirror_went_full_is_fetched_into_it_incrementally")?
+    else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    let history = history(&fixture).await?;
+    let first = fixture.client(ADMIN, WIDGETS).await?;
+    fixture
+        .checkout_fetch(
+            &first,
+            &[
+                "--prune",
+                "--no-recurse-submodules",
+                "origin",
+                ALL_BRANCHES,
+                ALL_TAGS,
+            ],
+        )
+        .await?;
+    ensure!(
+        !fixture.mirror_is_shallow().await?,
+        "after a full checkout the mirror is still shallow"
+    );
+
+    let new = commit(&fixture.run, &fixture.widgets, "four").await?;
+    let mark = lock(&fixture.github.seen).len();
+    let job = fixture.client(READER, WIDGETS).await?;
+    fixture.fetched(&job, &new, false).await?;
+    fixture
+        .checked_out(&job, &fixture.widgets.bare, &new)
+        .await?;
+    let packs: Vec<u32> = lock(&fixture.github.seen)
+        .get(mark..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|seen| seen.path.ends_with("/git-upload-pack"))
+        .filter_map(|seen| seen.objects)
+        .collect();
+    let objects: u32 = packs.iter().sum();
+    ensure!(
+        (1..=3).contains(&objects),
+        "fetching {new} took {objects} object(s) from GitHub (packs {packs:?}); only its commit, root tree and changed file are new"
+    );
+    ensure!(
+        !fixture.mirror_is_shallow().await?,
+        "a depth-1 checkout of a new commit made the full mirror shallow again"
+    );
+    let count = run_git(
+        &fixture.run,
+        &fixture.mirror(WIDGETS),
+        &["rev-list", "--count", &new],
+    )
+    .await?;
+    ensure!(
+        count == (history.main.len() + 1).to_string(),
+        "the mirror holds {count} commits of {new}'s history, not {}",
+        history.main.len() + 1
+    );
     Ok(())
 }
