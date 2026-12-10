@@ -166,6 +166,13 @@ pub(crate) fn older_than(now: SystemTime, then: SystemTime, age: Duration) -> bo
     now.duration_since(then).is_ok_and(|elapsed| elapsed > age)
 }
 
+/// Whether `path`, not followed if it is a link, is still the file or folder `identity` was read
+/// from: an eviction that listed an entry before taking the lock checks this, since a harvest or
+/// a rebuild may have put a new one under the same name meanwhile.
+pub(crate) fn still_is(path: &Path, identity: &std::fs::Metadata) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|now| platform::same_file(identity, &now))
+}
+
 /// File modes, links and identity, which the caches need and which only Unix has.
 #[cfg(unix)]
 pub(crate) mod platform {

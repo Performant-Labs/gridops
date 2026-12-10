@@ -29,8 +29,8 @@ use gridops_core::fleet::ids::PreparedEnvironmentId;
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::tree::{
-    children, file_name, is_direct_child, is_real_dir, modified, older_than, platform, remove_tree,
-    shared_folder, tree_bytes, with_suffix,
+    children, file_name, is_direct_child, is_real_dir, modified, older_than, remove_tree,
+    shared_folder, still_is, tree_bytes, with_suffix,
 };
 use crate::verified_tree::{
     self, CopyError, PassSummary, Reason, copy_checked, place_harvest, stage_harvest, verify_entry,
@@ -97,8 +97,7 @@ impl StoreEntry {
     }
 
     fn is(&self, identity: &fs::Metadata) -> bool {
-        self.identity()
-            .is_some_and(|now| platform::same_file(identity, &now))
+        still_is(&self.dir, identity)
     }
 }
 
@@ -506,23 +505,27 @@ impl PlaywrightCache {
                 self.root.display(),
                 self.max_bytes
             );
-            let mut entries: Vec<(SystemTime, StoreEntry)> = self
+            // Each entry's identity is taken with the listing: a harvest may replace an evicted
+            // entry under the same name before the lock is held, and the fresh one is kept.
+            let mut entries: Vec<(SystemTime, StoreEntry, fs::Metadata)> = self
                 .store_entries()
                 .into_iter()
-                .map(|entry| {
-                    (
+                .filter_map(|entry| {
+                    let identity = entry.identity()?;
+                    Some((
                         modified(&entry.manifest).unwrap_or(SystemTime::UNIX_EPOCH),
                         entry,
-                    )
+                        identity,
+                    ))
                 })
                 .collect();
-            entries.sort_by_key(|(at, _)| *at);
-            for (_, entry) in entries {
+            entries.sort_by_key(|(at, _, _)| *at);
+            for (_, entry, identity) in entries {
                 if used <= target {
                     break;
                 }
                 let _held = self.writing().await;
-                if is_real_dir(&entry.dir) {
+                if is_real_dir(&entry.dir) && entry.is(&identity) {
                     let freed = evict(&entry, Reason::OverCap);
                     used = used.saturating_sub(freed);
                     summary.add(freed);

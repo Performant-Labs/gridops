@@ -732,8 +732,8 @@ so jobs cannot write to it.
 
 **Tools.** The agent keeps a store of the tool folders setup actions leave behind
 (`tools/store/<tool>/<version>/<arch>/`, the layout of `@actions/tool-cache`), each with a manifest
-`<arch>.sha256` that lists every folder, every file with its mode and SHA-256, and every link with
-the SHA-256 of its target, followed by the hash of that list.
+`<arch>.sha256`: a first line holding the SHA-256 of the list that follows, then every folder,
+every file with its mode and SHA-256, and every link with the SHA-256 of its target.
 
 - *Per runner.* Each runner gets its own folder, `tools/runners/<environment id>` (mode 0777, as are
   its `<tool>/` and `<tool>/<version>/` folders, since a job may run as a non-root user), mounted at
@@ -880,9 +880,9 @@ the systemd unit), on one file system, so every move inside it is a rename:
 
 - `store/<browser>-<revision>/`: a stored browser, in Playwright's own layout (`chromium-1228`,
   `chromium_headless_shell-1228`, `firefox-5678`, `webkit-2100`, `ffmpeg-1011`);
-- `store/<browser>-<revision>.sha256`: its manifest, in the runner cache's format: every folder,
-  every file with its mode and SHA-256, and every link with the SHA-256 of its target, followed by
-  the hash of that list. Its time is when the browser was harvested;
+- `store/<browser>-<revision>.sha256`: its manifest, in the runner cache's format: a first line holding
+  the SHA-256 of the list that follows, then every folder, every file with its mode and SHA-256,
+  and every link with the SHA-256 of its target. Its time is when the browser was harvested;
 - `runners/<environment id>/`: each runner's own folder;
 - `staging/` and `removing/`: the agent's own work in progress, never counted or mounted.
 

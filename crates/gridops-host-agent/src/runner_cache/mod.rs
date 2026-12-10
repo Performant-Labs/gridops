@@ -39,7 +39,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::tree::{
     children, file_name, hex, is_direct_child, is_real_dir, modified, older_than, remove_tree,
-    remove_tree_blocking, shared_folder, touch, tree_bytes, with_suffix,
+    remove_tree_blocking, shared_folder, still_is, touch, tree_bytes, with_suffix,
 };
 use crate::verified_tree::{
     self, CopyError, PassSummary, Reason, copy_checked, place_harvest, stage_harvest, verify_entry,
@@ -1022,47 +1022,53 @@ impl RunnerCache {
                 self.root.display(),
                 self.max_bytes
             );
-            let mut archives: Vec<(SystemTime, Archive)> = self
+            // Identities are read with the listing: an archive rebuilt or a tool harvested again
+            // under the same name before the lock is held is the new one, and it is kept.
+            let mut archives: Vec<(SystemTime, Archive, std::fs::Metadata)> = self
                 .archives()
                 .into_iter()
-                .map(|archive| {
-                    (
+                .filter_map(|archive| {
+                    let identity = std::fs::symlink_metadata(&archive.path).ok()?;
+                    Some((
                         archive
                             .last_use()
                             .map_or(SystemTime::UNIX_EPOCH, |(at, _)| at),
                         archive,
-                    )
+                        identity,
+                    ))
                 })
                 .collect();
-            archives.sort_by_key(|(at, _)| *at);
-            for (_, archive) in archives {
+            archives.sort_by_key(|(at, _, _)| *at);
+            for (_, archive, identity) in archives {
                 if used <= target {
                     break;
                 }
                 let _held = self.lock().await;
-                if archive.path.is_file() {
+                if archive.path.is_file() && still_is(&archive.path, &identity) {
                     let freed = evict_archive(&archive, Reason::OverCap);
                     used = used.saturating_sub(freed);
                     summary.add(freed);
                 }
             }
-            let mut tools: Vec<(SystemTime, StoreEntry)> = self
+            let mut tools: Vec<(SystemTime, StoreEntry, std::fs::Metadata)> = self
                 .store_entries()
                 .into_iter()
-                .map(|entry| {
-                    (
+                .filter_map(|entry| {
+                    let identity = std::fs::symlink_metadata(&entry.dir).ok()?;
+                    Some((
                         modified(&entry.manifest).unwrap_or(SystemTime::UNIX_EPOCH),
                         entry,
-                    )
+                        identity,
+                    ))
                 })
                 .collect();
-            tools.sort_by_key(|(at, _)| *at);
-            for (_, entry) in tools {
+            tools.sort_by_key(|(at, _, _)| *at);
+            for (_, entry, identity) in tools {
                 if used <= target {
                     break;
                 }
                 let _held = self.lock().await;
-                if is_real_dir(&entry.dir) {
+                if is_real_dir(&entry.dir) && still_is(&entry.dir, &identity) {
                     let freed = evict_tool(&entry, Reason::OverCap);
                     used = used.saturating_sub(freed);
                     summary.add(freed);
