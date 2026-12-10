@@ -51,6 +51,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
+pub(crate) use store::git;
 pub use store::mirror_path;
 
 /// Where a runner container finds the cache's CA certificate.

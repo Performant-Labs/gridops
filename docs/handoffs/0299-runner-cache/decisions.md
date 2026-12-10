@@ -112,3 +112,34 @@ Rigor/arch gate: BLOCKED, overridden by aangel: round-4 architecture review run 
   - On `origin/master`: `tests/package_cache.rs`, the `docker.rs` and `main.rs` diffs, and `0298-package-cache/handoff-T-red.md`.
   - Upstream: actions/runner f9900d8, `ActionManager.cs:1225-1300` and `HostTraceListener.cs` `WriteHeader` (`[{0:u} {1} {2}] `).
   - Runs: under the run's build env and process guard (rustc 1.98.1, git 2.53.0, uid 1001). The scratch copies under /tmp were deleted.
+
+## Phase 6 Feature (F) - 2026-12-10
+- **Decided:** I implemented the runner cache against T's RED; all 16 tests in `tests/runner_cache.rs` are GREEN (docs/handoffs/0299-runner-cache/handoff-F.md).
+  - I rebased the branch onto `origin/master` (66e044a) first, as the brief directs. It was local only and carried only handoff docs and T's test file.
+  - New `runner_cache` module (no Docker calls). The Docker side lives in `docker.rs`:
+    - Prepare's verified copy;
+    - Start's verify, lock and mounts;
+    - Cleanup's `docker cp` of `_diag` before `rm`, with harvest after `rm` and before `remove_shared_folders`;
+    - `check_runner_cache`, with `docker ps -a` keyed by the environment label.
+  - `link_out_of`, `remove_tree` and `is_real_dir` moved unchanged to a new `tree.rs`, so `runner_cache` reuses them without depending on `docker.rs`. #297's `git()` became `pub(crate)` for the archive builder.
+  - One `Arc<tokio::sync::Mutex>` inside the cache handle, held per entry. Start holds it from creating the folders through `docker create` only.
+  - The requeue after a Start eviction comes from the next worker log's `Check if action archive` line, never from splitting `<owner>_<repo>`.
+- **Assumed:**
+  - `@actions/tool-cache` treats `<arch>.complete` beside `<arch>` as cached (checked: `tool-cache.ts:527`, `:685`).
+  - pl-runner's worker log is `<WorkingDir>/_diag/Worker_*.log` in a non-socket container (T's stand-in and A's `docker image inspect` show `WorkingDir=/actions-runner`).
+  - The state dir and `SHARED_WORK_ROOT` share a file system under the systemd unit (`evidence.md`).
+- **Hedged:**
+  - There is no size-and-mtime fast path: I could not measure on Io, so Start always hashes fully.
+  - A narrow FIFO-swap race in harvest: an `open` could block if a live process swaps a file. Only a socket profile's leftover job containers could do it.
+  - `gridops-core`'s lock-hold timing test failed under the full parallel workspace run and passed alone. That crate is unchanged here.
+- **Evidence:**
+  - Runs under the run's build env and process guard:
+    - `cargo test -p gridops-host-agent --test runner_cache`: 16/16;
+    - `cargo test --locked -p gridops-host-agent`: all pass;
+    - CI's clippy command: exit 0;
+    - `cargo fmt --all -- --check`: clean;
+    - `cargo test --workspace --locked --no-fail-fast`: all pass but the one `gridops-core` timing test.
+  - Read:
+    - the brief, `handoff-A.md`, `handoff-T-red.md`, `decisions.md` and `tests/runner_cache.rs` (whole);
+    - `docker.rs` (whole), `package_cache.rs`, `git_cache/mod.rs` and `store.rs` (validator, `git()`), `main.rs`;
+    - `gridops-core` `work_folder.rs`, the systemd unit and the CI workflow (toolchain, clippy and test commands).

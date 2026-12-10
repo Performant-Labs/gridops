@@ -400,8 +400,9 @@ fn command(config: &[(&str, String)]) -> Command {
 }
 
 /// Runs `git args`, as `docker()` runs `docker`: bounded by `timeout`, killed
-/// if dropped, its stdout on success.
-pub(super) async fn git(
+/// if dropped, its stdout on success. The runner cache's archive builder
+/// (#299) uses it too.
+pub(crate) async fn git(
     args: &[&OsStr],
     config: &[(&str, String)],
     input: Option<Vec<u8>>,
