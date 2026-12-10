@@ -299,13 +299,15 @@ sudo systemctl enable --now gridops-host-agent
 | Variable | Purpose |
 |---|---|
 | `GRIDOPS_FLEET_URL` | GridOps address, overriding the one saved at enrollment. Must be HTTPS except on loopback. |
-| `GRIDOPS_AGENT_STATE_DIR` | Journal, credential, saved address, native runner files and the Git cache (`git-cache`) (default `~/.gridops/host-agent`). |
+| `GRIDOPS_AGENT_STATE_DIR` | Journal, credential, saved address, native runner files, the Git cache (`git-cache`) and the package cache (`package-cache`) (default `~/.gridops/host-agent`). |
 | `GRIDOPS_AGENT_NAME` | Machine name shown in GridOps (default: hostname). |
 | `GRIDOPS_AGENT_DOCKER_NETWORK` | Docker network for runner containers. |
 | `GRIDOPS_AGENT_DOCKER_SOCKET` | Host Docker socket (usually `/var/run/docker.sock`) to share with profiles that need Docker-in-job, when the machine's grant allows it. Must be set for the agent to advertise the capability at all; see below. |
 | `GRIDOPS_AGENT_HELPER_SOCKET` | Use a separate privileged helper (`gridops-host-agent helper <socket>`) instead of running runtimes in-process. The Git cache does not run with it. |
 | `GRIDOPS_AGENT_GIT_CACHE_LISTEN` | Turns on the [Git cache](#git-cache): the address and port it listens on, one the runner containers reach, such as the docker0 gateway `172.17.0.1:7878`. Never `0.0.0.0`. Unset: no cache. |
 | `GRIDOPS_AGENT_GIT_CACHE_MAX_GB` | The Git cache's size limit in GB (default 20). Above it, the least recently used mirrors are removed. |
+| `GRIDOPS_AGENT_PACKAGE_CACHE` | `on` shares an npm and Cargo cache between the machine's GitHub runner containers; unset or any other value leaves it off. See [Package cache](#package-cache). |
+| `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB` | Size of the package cache above which the agent empties it when no runner runs (default `30`). |
 
 Native profiles use the image `native:actions-runner` and must be ephemeral.
 
@@ -493,7 +495,6 @@ the agent user only).
 On Linux, add the setting with a drop-in, then restart the agent. Use the
 docker0 gateway (`ip -4 addr show docker0`) or the gateway of the network your
 runners use:
-
 ```sh
 sudo systemctl edit gridops-host-agent
 # [Service]
@@ -527,6 +528,114 @@ hour the agent drops the commits no job has fetched for 7 days, runs
 meanwhile), and, while the mirrors are over `GRIDOPS_AGENT_GIT_CACHE_MAX_GB`
 (default 20), removes the least recently used mirror whole. A removed mirror
 fills again on demand.
+
+## Package cache
+
+On a machine with a slow uplink, each Docker runner downloads its jobs' npm packages and crates again,
+because every runner is a fresh container with an empty npm cache and an empty Cargo home. The package
+cache shares both between the machine's runners, so a machine downloads each package once. It is off
+unless you turn it on for a machine.
+
+### What is shared
+
+With `GRIDOPS_AGENT_PACKAGE_CACHE=on`, every **GitHub** runner container the agent creates gets:
+
+- The folder `<state dir>/package-cache` (`/var/lib/gridops-agent/package-cache` with the systemd unit),
+  mounted read-write at `/gridops-cache`. The agent creates it, with `npm/` and `cargo/` in it (mode
+  0755), before each runner starts.
+- `npm_config_cache=/gridops-cache/npm`, so `npm ci` and `npm install` use the shared npm cache. A job
+  that passes its own `--cache` still uses its own.
+- `CARGO_HOME=/gridops-cache/cargo`, so the crates.io index, the crate files, their extracted sources and
+  git dependencies are shared. The image's `cargo`, `rustc` and `rustup` stay on `PATH` from the image
+  (`/usr/local/cargo/bin` in pl-runner), and the toolchains stay in `RUSTUP_HOME`.
+- `GRIDOPS_HOST_CACHE=on`, a signal for workflows (see below).
+
+GitLab runners and native runners never get it. No build output is shared: no target directory and no
+sccache, because a build folder written by two jobs at once is not safe, and on a slow uplink the
+downloads are the cost, not the compile.
+
+The cache is in the runner container, so it serves the steps that run there. The steps of a
+`container:` job and Docker actions run in other containers and do not see it.
+
+It needs the agent to run its runtimes in-process. With `GRIDOPS_AGENT_HELPER_SOCKET` set, the agent logs
+a warning and leaves the cache off.
+
+### Turning it on
+
+On Linux, add the setting with a drop-in, then restart the agent:
+```sh
+sudo systemctl edit gridops-host-agent
+# [Service]
+# Environment=GRIDOPS_AGENT_PACKAGE_CACHE=on
+# Environment=GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB=30
+sudo systemctl daemon-reload && sudo systemctl restart gridops-host-agent
+```
+
+Runners started after the restart get the cache. If the agent cannot create the cache's folders (the
+state directory is missing or the agent may not write to it), each GitHub runner's start fails with a
+configuration error, and the agent logs why: a runner is never started without the cache it was
+configured with.
+
+### Concurrent jobs
+
+Several jobs on the machine use the cache at once. npm's cache is content-addressed, written atomically
+and checked against the lockfile's `integrity` on every read, so a damaged entry is downloaded again,
+never used. Cargo keeps its own lock files (`.package-cache`, `.package-cache-mutate`, `.global-cache`) in
+the root of `CARGO_HOME`. That root is shared, and Cargo locks those files with `flock`, which holds across
+containers on one host file system. So two jobs download and extract crates one after the other, exactly
+as two `cargo` processes on one machine do.
+
+### Trust
+
+Every job on the machine can write to the cache, so one job can plant content that another job then
+uses. npm checks integrity on read, but Cargo trusts an extracted source folder that is marked complete.
+Turn the cache on only on machines whose jobs are all trusted to the same degree. That already holds on a
+machine whose profiles share the host Docker socket, because such jobs can reach the whole host.
+
+Moving `CARGO_HOME` also moves what Cargo keeps there besides downloads:
+
+- `cargo install` puts tools in `/gridops-cache/cargo/bin`, which is shared and not on `PATH`.
+- `cargo login` writes its `credentials.toml` there, where every later job on the machine can read it.
+
+The cache is made for runner images that run as root, as pl-runner does. In an image that runs its jobs
+as another user (GridOps' own CI image ends with `USER runner`), jobs cannot write to the cache's folders,
+and Cargo fails on an unwritable `CARGO_HOME`. Don't turn the cache on for machines that run such images.
+
+### Disk and cleanup
+
+Every hour the agent adds up the cache's size. When it is over `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB`
+(default 30) and none of the agent's runner containers is running, the agent empties it: it moves the
+folder aside, creates fresh empty `npm/` and `cargo/` in its place, and deletes the old files with a
+throwaway container from the image of the last runner that used the cache (the files a job wrote belong
+to root, so the agent cannot delete them itself). No job loses files mid-use, because a runner's start
+waits while the agent checks. The next jobs fill the cache again on demand.
+
+- Every runner container of the agent counts, GitLab runners included. A machine that always runs a
+  runner, such as one with a persistent runner, never has its cache emptied.
+- Until a runner has used the cache since the agent started, there is no image to empty it with, so the
+  agent leaves it as it is.
+- If the throwaway container fails, or the agent stops before it finishes, the moved-aside folder
+  (`package-cache.emptying-<id>`) stays. The agent deletes it at the first check after a runner has
+  used the cache since the agent started, because it needs that runner's image. With the setting turned
+  off it is never deleted: remove it by hand with `sudo rm -rf`.
+
+Turning the setting off stops new runners from getting the cache. The folder stays: remove
+`<state dir>/package-cache` by hand. Its files belong to root, so use `sudo rm -rf`.
+
+### Skipping a workflow's own dependency cache
+
+On a machine with the cache, uploading a dependency cache to GitHub costs uplink time and saves nothing.
+A step can read `GRIDOPS_HOST_CACHE` and copy it into `$GITHUB_ENV`, so later steps can decide with
+`env.GRIDOPS_HOST_CACHE`:
+
+```yaml
+- name: Detect the host package cache
+  run: echo "GRIDOPS_HOST_CACHE=${GRIDOPS_HOST_CACHE:-off}" >> "$GITHUB_ENV"
+- uses: actions/setup-node@v4
+  with:
+    node-version: 22
+    cache: ${{ env.GRIDOPS_HOST_CACHE != 'on' && 'npm' || '' }}
+```
 
 ## When runners fail to start on a machine
 

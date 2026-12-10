@@ -21,14 +21,19 @@
 //! Docker access), `GRIDOPS_AGENT_GIT_CACHE_LISTEN` (an address this
 //! machine's runner containers reach, such as the docker0 gateway: turns on
 //! the Git cache, which `run` serves there from `git-cache` in the state
-//! directory) and `GRIDOPS_AGENT_GIT_CACHE_MAX_GB` (its size limit, default
-//! 20).
+//! directory), `GRIDOPS_AGENT_GIT_CACHE_MAX_GB` (its size limit, default
+//! 20), `GRIDOPS_AGENT_PACKAGE_CACHE` (`on` shares an npm and Cargo
+//! cache between this machine's GitHub runner containers) and
+//! `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB` (the size above which it is emptied;
+//! default 30).
 
 use std::{
     env,
     io::{BufRead as _, IsTerminal as _, Write as _},
     path::{Path, PathBuf},
     process::ExitCode,
+    str::FromStr,
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result};
@@ -42,6 +47,7 @@ use gridops_host_agent::{
     journal::Journal,
     logs::LogBuffer,
     native::NativeRuntime,
+    package_cache::{self, PackageCache},
     runtime::HostRuntime,
     supervisor::{Stop, Supervisor},
 };
@@ -199,6 +205,7 @@ async fn serve(journal: Journal) -> Result<ExitCode> {
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
     };
+    let package_cache = package_cache()?;
     let stop = match env::var("GRIDOPS_AGENT_HELPER_SOCKET") {
         #[cfg(unix)]
         Ok(socket) => {
@@ -213,8 +220,15 @@ async fn serve(journal: Journal) -> Result<ExitCode> {
                 .await?
         }
         _ => {
+            let mut docker = docker_runtime();
+            if let Some(cache) = package_cache {
+                docker = docker.with_package_cache(cache);
+            }
+            if let Some(cache) = start_git_cache().await {
+                docker = docker.with_git_cache(cache);
+            }
             supervisor
-                .with_runtime(host_runtime_with(start_git_cache().await)?, trust)
+                .with_runtime(host_runtime_with(docker)?, trust)
                 .run(shutdown)
                 .await?
         }
@@ -310,15 +324,11 @@ async fn helper(_socket: String) -> Result<ExitCode> {
 }
 
 fn host_runtime() -> Result<HostRuntime> {
-    host_runtime_with(None)
+    host_runtime_with(docker_runtime())
 }
 
-/// The in-process runtime, its GitHub runners using `git_cache` if given.
-fn host_runtime_with(git_cache: Option<git_cache::Handle>) -> Result<HostRuntime> {
-    let docker = match git_cache {
-        Some(cache) => docker_runtime().with_git_cache(cache),
-        None => docker_runtime(),
-    };
+/// [`host_runtime`] with the caller's Docker runtime.
+fn host_runtime_with(docker: DockerRuntime) -> Result<HostRuntime> {
     Ok(HostRuntime::new(
         docker,
         NativeRuntime::new(state_dir()?.join("native")),
@@ -373,6 +383,80 @@ fn docker_runtime() -> DockerRuntime {
         env::var("GRIDOPS_AGENT_DOCKER_NETWORK").ok(),
         env::var("GRIDOPS_AGENT_DOCKER_SOCKET").ok(),
     )
+}
+
+/// The host package cache (#298) for `serve`'s in-process runtime, when
+/// `GRIDOPS_AGENT_PACKAGE_CACHE=on`, with its hourly check started. With a
+/// separate helper (`GRIDOPS_AGENT_HELPER_SOCKET`) it stays off: the runtime
+/// is in another process. Its folders are prepared here too, but a failure
+/// only warns: each runner's start prepares them again and refuses without
+/// them.
+fn package_cache() -> Result<Option<PackageCache>> {
+    if !package_cache::enabled(env::var("GRIDOPS_AGENT_PACKAGE_CACHE").ok().as_deref()) {
+        return Ok(None);
+    }
+    if cfg!(unix) && env::var("GRIDOPS_AGENT_HELPER_SOCKET").is_ok() {
+        tracing::warn!(
+            "GRIDOPS_AGENT_PACKAGE_CACHE is on, but the package cache works only without GRIDOPS_AGENT_HELPER_SOCKET, so it stays off"
+        );
+        return Ok(None);
+    }
+    let max_gb: u64 = env_value(
+        "GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB",
+        package_cache::DEFAULT_MAX_GB,
+    )?;
+    let cache = PackageCache::new(
+        state_dir()?,
+        max_gb.saturating_mul(package_cache::BYTES_PER_GB),
+    );
+    if let Err(error) = cache.prepare() {
+        tracing::warn!(
+            "Could not prepare the package cache {}: {error}; runners that need it will not start until it can be",
+            cache.root().display()
+        );
+    }
+    tracing::info!(
+        "Package cache on at {}, emptied above {max_gb} GB when no runner runs",
+        cache.root().display()
+    );
+    tokio::spawn(check_package_cache_hourly(cache.clone()));
+    Ok(Some(cache))
+}
+
+/// Checks the package cache every hour, for as long as the agent runs. A
+/// failed check is logged and tried again the next hour.
+async fn check_package_cache_hourly(cache: PackageCache) {
+    let mut hourly = tokio::time::interval(Duration::from_hours(1));
+    hourly.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick is immediate; the first check is an hour after the start.
+    hourly.tick().await;
+    loop {
+        hourly.tick().await;
+        if let Err(error) = gridops_host_agent::docker::check_package_cache(&cache).await {
+            tracing::warn!(
+                "Could not check the package cache {}: {error:#}",
+                cache.root().display()
+            );
+        }
+    }
+}
+
+/// The setting `name` parsed, or `default` when it is unset or blank. A value
+/// that does not parse is an error naming the setting.
+fn env_value<T>(name: &str, default: T) -> Result<T>
+where
+    T: FromStr,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map_or(Ok(default), |value| {
+            value
+                .trim()
+                .parse()
+                .with_context(|| format!("{name} is invalid"))
+        })
 }
 
 /// `GRIDOPS_AGENT_STATE_DIR`, else `.gridops/host-agent` in the user's home,

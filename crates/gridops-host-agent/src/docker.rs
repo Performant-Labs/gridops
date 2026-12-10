@@ -44,6 +44,7 @@ use crate::helper::{
     Bootstrap, ChildOutput, HelperRequest, HelperResponse, RunnerOutput, RuntimeHelper,
     StartRemains,
 };
+use crate::package_cache::{self, PackageCache};
 
 const LABEL: &str = "io.gridops.fleet.environment";
 /// How many times, 3 s apart, an interrupted start waits for Docker to answer.
@@ -57,6 +58,8 @@ pub struct DockerRuntime {
     /// Held while an externals cache is filled and the stale ones swept, as
     /// `NativeRuntime` holds its `release_lock` while it stages a release.
     externals_lock: tokio::sync::Mutex<()>,
+    /// The host package cache GitHub runners get (#298), when the agent has one.
+    package_cache: Option<PackageCache>,
     /// The machine's Git cache (#297), which GitHub runners use when it is up.
     git_cache: Option<crate::git_cache::Handle>,
 }
@@ -86,6 +89,7 @@ impl DockerRuntime {
             socket,
             last_problem: std::sync::Mutex::new(None),
             externals_lock: tokio::sync::Mutex::new(()),
+            package_cache: None,
             git_cache: None,
         }
     }
@@ -198,6 +202,11 @@ impl DockerRuntime {
         env.push("RUNNER_ALLOW_RUNASROOT=1".into());
         let mut args = self.create_args(&name, environment, prepared);
         let mut image = String::from(prepared.image.clone());
+        // Held until the runner runs, so the hourly check never empties the cache under it.
+        let _package_cache = match self.add_package_cache(&mut args, &image).await {
+            Ok(held) => held,
+            Err(refusal) => return refusal.answer(),
+        };
         let mut folders = Vec::new();
         if shared {
             let Some(socket) = &self.socket else {
@@ -401,6 +410,122 @@ impl DockerRuntime {
             .await
             .err()
             .map(|error| format!("{error:#}"))
+    }
+}
+
+/// The host package cache (#298).
+impl DockerRuntime {
+    /// GitHub runner containers get `cache` (see [`PackageCache::runner_args`]); GitLab runners
+    /// never do.
+    #[must_use]
+    pub fn with_package_cache(mut self, cache: PackageCache) -> Self {
+        self.package_cache = Some(cache);
+        self
+    }
+
+    /// A GitHub Start's part of the package cache, when the agent has one: prepares its folders
+    /// (on every Start, since the hourly check or an operator may have taken them away), adds
+    /// its arguments to `args`, and remembers `image` for emptying it. Answers the lock to hold
+    /// until the runner runs. A missing or unwritable state directory refuses the Start
+    /// (`Configuration, false`), so no runner starts without its cache; another IO error is
+    /// `Runtime, true`.
+    async fn add_package_cache(
+        &self,
+        args: &mut Vec<String>,
+        image: &str,
+    ) -> Result<Option<tokio::sync::RwLockReadGuard<'_, ()>>, Refusal> {
+        let Some(cache) = &self.package_cache else {
+            return Ok(None);
+        };
+        let held = cache.starting().await;
+        cache.prepare().map_err(|error| {
+            let reason = format!(
+                "Could not prepare the package cache {}, so the runner is not started without it: {error}",
+                cache.root().display()
+            );
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) {
+                Refusal::configuration(reason)
+            } else {
+                Refusal::runtime(reason)
+            }
+        })?;
+        args.extend(cache.runner_args());
+        cache.remember_image(image);
+        Ok(Some(held))
+    }
+}
+
+/// The hourly check of the host package cache (#298): when it holds more than its limit and none
+/// of the agent's runner containers is running, it is moved aside (under the lock Start holds,
+/// so no runner starts in between), fresh empty folders take its place, and the old tree is
+/// deleted by a throwaway container from the image of the last runner that got the cache
+/// (`remove_shared_folder`): the files a root job wrote are not the agent's to delete. Answers
+/// whether it emptied the cache.
+///
+/// Every container with the agent's label counts as running a job, GitLab runners included,
+/// although they never get the cache: that is the plain reading of "no runner container of the
+/// agent", and it never empties the cache under a job. A machine that always runs a runner (a
+/// persistent one) therefore never has its cache emptied.
+///
+/// Before any runner got the cache since the agent started, there is no image to empty it with,
+/// so it is left alone. A tree a failed emptying left behind is emptied again on the next check.
+pub async fn check_package_cache(cache: &PackageCache) -> anyhow::Result<bool> {
+    let Some(image) = cache.image() else {
+        tracing::debug!(
+            "Package cache: no runner has used it since the agent started, so it is not checked"
+        );
+        return Ok(false);
+    };
+    remove_package_cache_leftovers(cache, &image).await;
+    let used = cache.used_bytes().await?;
+    if used <= cache.max_bytes() {
+        tracing::debug!(
+            "Package cache {}: {used} bytes, within its limit of {} bytes",
+            cache.root().display(),
+            cache.max_bytes()
+        );
+        return Ok(false);
+    }
+    let aside = {
+        let _held = cache.checking().await;
+        let listing = docker(&[
+            "ps",
+            "-q",
+            "--no-trunc",
+            "--filter",
+            &format!("label={LABEL}"),
+        ])
+        .await?;
+        if !package_cache::should_empty(used, cache.max_bytes(), &listing) {
+            tracing::debug!(
+                "Package cache {}: {used} bytes, over its limit of {} bytes, but a runner is running, so it is kept for now",
+                cache.root().display(),
+                cache.max_bytes()
+            );
+            return Ok(false);
+        }
+        cache.move_aside()?
+    };
+    tracing::info!(
+        "Emptying the package cache {}: {used} bytes, over its limit of {} bytes, and no runner is running",
+        cache.root().display(),
+        cache.max_bytes()
+    );
+    remove_shared_folder(&aside.display().to_string(), &image).await;
+    Ok(true)
+}
+
+/// Deletes the caches an earlier check moved aside and could not delete.
+async fn remove_package_cache_leftovers(cache: &PackageCache, image: &str) {
+    for leftover in cache.leftovers() {
+        tracing::info!(
+            "Removing {}, which an earlier emptying of the package cache left",
+            leftover.display()
+        );
+        remove_shared_folder(&leftover.display().to_string(), image).await;
     }
 }
 
