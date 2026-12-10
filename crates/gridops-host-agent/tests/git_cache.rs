@@ -1835,6 +1835,85 @@ async fn no_token_reaches_a_log_line_a_childs_arguments_or_a_file() -> Result<()
     Ok(())
 }
 
+/// #320: the token scan above runs once the cache's background work has
+/// finished, so this covers the mirror that work builds while it exists.
+/// While the check of a mirror made whole is held, the `.verifying-*` mirror
+/// it builds holds no token: not in any of its files, its config, its
+/// remotes, or a credential helper or extra header.
+#[tokio::test]
+async fn a_mirror_being_verified_holds_no_token() -> Result<()> {
+    let Some(run) = rerun("a_mirror_being_verified_holds_no_token")? else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    let history = history(&fixture).await?;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &history.head, false).await?;
+
+    fixture.hold_pack_making()?;
+    let job = fixture.client(READER, WIDGETS).await?;
+    tokio::time::timeout(SOON, fixture.checkout_fetch(&job, &FULL))
+        .await
+        .context(format!(
+            "the history fetch that makes the mirror whole got no answer within {SOON:?} while the check was held"
+        ))??;
+    let deadline = Instant::now() + SOON;
+    let verifying = loop {
+        let found = walk(&fixture.root)?.1.into_iter().find(|directory| {
+            directory
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(".verifying-"))
+        });
+        if let Some(directory) = found {
+            break directory;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "no mirror was being verified within {SOON:?} of the history fetch that made it whole, so there is nothing to check"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+
+    let secrets: Vec<String> = [ADMIN, READER, REVOKED]
+        .into_iter()
+        .flat_map(|token| [token.to_owned(), credential(token)])
+        .collect();
+    let mut config_list = git(&fixture.run, &verifying);
+    config_list.args(["config", "--local", "--list"]);
+    let config = succeed(config_list).await?;
+    let mut remote_list = git(&fixture.run, &verifying);
+    remote_list.args(["remote", "-v"]);
+    let remotes = succeed(remote_list).await?;
+    for key in ["credential.", "http.extraheader", ".extraheader="] {
+        ensure!(
+            !config.to_lowercase().contains(key),
+            "the mirror being verified at {} configures `{key}`:\n{config}",
+            verifying.display()
+        );
+    }
+    for secret in &secrets {
+        for file in walk(&verifying)?.0 {
+            let Some(bytes) = read_unless_gone(&file)? else {
+                continue;
+            };
+            ensure!(
+                !contains(&bytes, secret.as_bytes()),
+                "a token is in {} while the mirror is being verified",
+                file.display()
+            );
+        }
+        ensure!(
+            !config.contains(secret.as_str()) && !remotes.contains(secret.as_str()),
+            "a token is in the config or remotes of the mirror being verified at {}",
+            verifying.display()
+        );
+    }
+
+    fixture.release_pack_making()?;
+    settled_files_under(&fixture.root).await?;
+    Ok(())
+}
+
 /// AC5: a mirror's path is built only from names in GitHub's character set,
 /// without `..`, so a request cannot name a path outside the cache.
 #[test]
