@@ -69,3 +69,15 @@
   - Probe (git 2.53, `GIT_TRACE_PACKET`, scratch repositories): `git ls-remote <url> HEAD`, `… HEAD 'refs/heads/*'` and `… --heads` each send `command=ls-refs` with no `ref-prefix`, and the server lists `refs/pull/1/head` too. `git fetch <url> HEAD` sends `ref-prefix HEAD` and its expansions.
   - `cargo fmt --all --check` and the CI clippy command pass. `cargo test --workspace --no-fail-fast` fails only those 3 tests (`git_cache`: 32 passed, 3 failed).
   - The source facts relied on are in `evidence.md`.
+
+## T (Phase 7, GREEN + Tier 2) — 2026-12-10
+- **Decided:**
+  - Repaired my 3 tests (reordered `same_result` before `checked_out`, as every earlier test does); F's diagnosis was correct. Test file only; no timing assertion weakened.
+  - PASS: no production change needed. AC6/AC7 gaps are disclosed as deferred, not blocking, since F's code is correct for what it covers and A finding 12 lets O split.
+- **Assumed:**
+  - The `gridops-core` classifier "speed_check" failure under full-workspace load is an unrelated timing flake (passes alone; crate untouched).
+- **Hedged:**
+  - AC6 measurement and a hung-listing test are not covered.
+- **Evidence:**
+  - git_cache 35/35 four times on git 2.53 and once on git 2.43.0 (ubuntu:24.04); fmt and clippy clean.
+  - Mutation (`within` made unbounded) fails all three limit tests on their own assertion; reverted.

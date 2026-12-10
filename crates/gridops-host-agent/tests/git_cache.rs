@@ -3082,11 +3082,13 @@ async fn a_fetch_waits_no_longer_than_the_limit_for_a_held_refresh_which_then_co
         fixture.github.stalled() == 1,
         "the cache's refresh of {sha} never reached GitHub, so nothing was held"
     );
+    // `same_result` first: `checked_out` creates `main` in the job's
+    // repository, which the direct fetch never has.
+    let direct = fixture.direct_depth_1(&sha).await?;
+    fixture.same_result(&job, &direct).await?;
     fixture
         .checked_out(&job, &fixture.widgets.bare, &sha)
         .await?;
-    let direct = fixture.direct_depth_1(&sha).await?;
-    fixture.same_result(&job, &direct).await?;
     let hit = captured.logged(|line| {
         line.contains(&format!("{OWNER}/{WIDGETS}")) && line.to_lowercase().contains("limit")
     });
@@ -3147,9 +3149,6 @@ async fn two_fetches_waiting_on_one_held_refresh_are_each_answered_within_the_li
         let (fixture, sha) = (Arc::clone(&fixture), sha.clone());
         tokio::spawn(async move {
             fixture.fetched_within(&dir, &sha, LIMIT + MARGIN).await?;
-            fixture
-                .checked_out(&dir, &fixture.widgets.bare, &sha)
-                .await?;
             Ok::<_, anyhow::Error>(dir)
         })
     };
@@ -3164,7 +3163,12 @@ async fn two_fetches_waiting_on_one_held_refresh_are_each_answered_within_the_li
         let dir = job.await?.context(format!(
             "the {which} of two jobs waiting on one held refresh"
         ))?;
+        // `same_result` first: `checked_out` creates `main` in the job's
+        // repository, which the direct fetch never has.
         fixture.same_result(&dir, &direct).await?;
+        fixture
+            .checked_out(&dir, &fixture.widgets.bare, &sha)
+            .await?;
     }
     ensure!(
         fixture.github.stalled() == 1,
@@ -3469,11 +3473,13 @@ async fn a_fetch_waits_no_longer_than_the_limit_on_a_held_warm_up() -> Result<()
         .context(format!(
             "with a warm-up's fetch of the commit held at GitHub, the job waited past the {LIMIT:?} limit"
         ))?;
+    // `same_result` first: `checked_out` creates `main` in the job's
+    // repository, which the direct fetch never has.
+    let direct = fixture.direct_depth_1(&new_head).await?;
+    fixture.same_result(&next, &direct).await?;
     fixture
         .checked_out(&next, &fixture.widgets.bare, &new_head)
-        .await?;
-    let direct = fixture.direct_depth_1(&new_head).await?;
-    fixture.same_result(&next, &direct).await
+        .await
 }
 
 /// #323 design item 4 (handoff-A finding 10): the warm-up has no credential,
