@@ -9,8 +9,10 @@
 //! over the size limit, the least recently used is removed whole; it fills
 //! again on demand. What a crash left beside the mirrors (a new mirror half
 //! made, a check's scratch repository, a replaced mirror) is removed once it
-//! is [`LEFTOVER_AFTER`] old. There is no periodic fetch: the agent holds no
-//! credential to fetch with.
+//! is [`LEFTOVER_AFTER`] old. The upkeep fetches nothing: the mirrors jobs
+//! used recently are warmed by a task of their own, every few minutes, with
+//! no credential ([`super::warm`]), so a warm-up never waits on a `git gc`
+//! here.
 //!
 //! A mirror whose shared lock a runner keeps (one that stopped reading a
 //! pack, say) is skipped for the pass after `LOCK_TIMEOUT`, so it can't stall

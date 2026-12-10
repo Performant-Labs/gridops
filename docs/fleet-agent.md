@@ -306,6 +306,9 @@ sudo systemctl enable --now gridops-host-agent
 | `GRIDOPS_AGENT_HELPER_SOCKET` | Use a separate privileged helper (`gridops-host-agent helper <socket>`) instead of running runtimes in-process. The Git cache, the package cache, the runner cache and the Playwright browser cache do not run with it. |
 | `GRIDOPS_AGENT_GIT_CACHE_LISTEN` | Turns on the [Git cache](#git-cache): the address and port it listens on, one the runner containers reach, such as the docker0 gateway `172.17.0.1:7878`. Never `0.0.0.0`. Unset: no cache. |
 | `GRIDOPS_AGENT_GIT_CACHE_MAX_GB` | The Git cache's size limit in GB (default 20). Above it, the least recently used mirrors are removed. |
+| `GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS` | The longest, in whole seconds, a job's fetch waits for the Git cache to fetch what it lacks from GitHub (default 60, at most 3600). Past it the job's fetch goes to GitHub and the cache's fetch carries on in the background. `0`: a fetch the mirror can't answer at once goes to GitHub at once. See [Git cache](#git-cache). |
+| `GRIDOPS_AGENT_GIT_CACHE_WARM_INTERVAL_SECS` | How often, in whole seconds, the Git cache warms each mirror a job used recently (default 180, plus up to a quarter more at random). `0` turns the warm-up off. |
+| `GRIDOPS_AGENT_GIT_CACHE_WARM_WINDOW_SECS` | How long, in whole seconds, after a job last used a mirror the Git cache keeps warming it (default 3600). `0` turns the warm-up off. |
 | `GRIDOPS_AGENT_PACKAGE_CACHE` | `on` shares an npm and Cargo cache between the machine's GitHub runner containers; unset or any other value leaves it off. See [Package cache](#package-cache). |
 | `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB` | Size of the package cache above which the agent empties it when no runner runs (default `30`). |
 | `GRIDOPS_AGENT_RUNNER_CACHE` | `on` caches action archives and tool versions for the machine's GitHub runner containers, each verified by hash; unset or any other value leaves it off. See [Runner cache](#runner-cache). |
@@ -519,13 +522,42 @@ reads it (see [Security](#security)):
   mirror never goes back to shallow; a multi-pack-index without a bitmap, a
   `.rev` file and a `.keep` file record where objects are, or that a pack is
   kept, not which objects a commit reaches.
-- **A miss is fetched once.** When the mirror lacks a commit (or tag) a job
-  wants, the job waits while the cache fetches it from GitHub into the mirror,
-  with the job's own token, then is served. One fetch runs at a time per
-  repository, and concurrent jobs wait for it rather than fetch again. A
-  depth-1 job whose commit is missing also waits behind a running
-  `--unshallow` of the same repository, which over a slow uplink can take
-  minutes; a job whose commit is already in the mirror never waits for it.
+- **A miss is fetched once, and a job waits for it at most the limit.** When
+  the mirror lacks a commit (or tag) a job wants, the cache fetches it from
+  GitHub into the mirror, with the job's own token, and the job waits, then
+  is served. One fetch runs at a time per repository, and concurrent jobs
+  wait for it rather than fetch again; that includes a depth-1 job whose
+  commit is missing behind a running `--unshallow`, and any job behind a
+  warm-up. No job waits on its mirror longer than
+  `GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS` (default 60) from the start
+  of its fetch, for the fetch it started or another's: past it, the job's
+  fetch goes to GitHub at once, as a miss does without the cache, and the
+  cache's fetch carries on in the background (for up to an hour), so the
+  next job finds the commit in the mirror. When the cache's fetch fails (a
+  reset connection, say), every job waiting on it goes to GitHub at once,
+  not after the limit, and none starts another fetch. A job whose commit is
+  already in the mirror never waits for a fetch. The cache can't answer
+  part of a fetch from the mirror and the rest from GitHub: a fetch is one
+  request with one answer, so a job past the limit gets all of it from
+  GitHub.
+- **Busy mirrors are kept warm.** Every
+  `GRIDOPS_AGENT_GIT_CACHE_WARM_INTERVAL_SECS` (default 180, plus up to a
+  quarter more at random), the cache warms each mirror a job used within
+  `GRIDOPS_AGENT_GIT_CACHE_WARM_WINDOW_SECS` (default 3600): it asks GitHub
+  for the repository's default branch and branches (`ls-refs` for `HEAD` and
+  `refs/heads/` only, so no pull request refs), and fetches into the mirror
+  the tips it lacks of the default branch and of the branches whose tip a
+  job fetched within the window: at depth 1 while the mirror is shallow,
+  incrementally once it is whole. A job's fetch then finds the commit there,
+  or little to fetch. A warm-up runs only while no other fetch into that
+  mirror runs, and a job waits on it as on any fetch, at most the limit. A
+  warm-up that fails backs off: the next waits twice as long after each
+  failure after the first, up to 30 minutes, and a warm-up that succeeds
+  goes back to the interval. A warm-up does not count as a use of the
+  mirror, for the window or for eviction. **It uses no credential** (see
+  [Security](#security)), so it warms only repositories GitHub serves without
+  one: a private repository is listed once, refused, logged once and not
+  warmed again until the agent restarts. Its jobs still get the limit.
 - **Pull request refs.** Checkout fetches `refs/pull/<n>/merge` by its commit,
   so the cache fetches that commit into the mirror on the first miss, like any
   other. GitHub recomputes the merge commit when the base moves; the new one is
@@ -537,10 +569,11 @@ reads it (see [Security](#security)):
   keep, so it would resolve them stale), filters other
   than those above (`sparse:`, `combine:`), arguments or capabilities the
   cache does not know, and any fetch the mirror can't answer: GitHub's
-  authorization answer was unclear, the fetch into the mirror failed, the
-  object is still missing after it (a real miss), or the fetch needs history
-  and the mirror is not verified yet, failed its check or is being rebuilt. A
-  stale, empty or broken cache gives the same result as no cache.
+  authorization answer was unclear, the fetch into the mirror failed or took
+  longer than the limit, the object is still missing after it (a real miss),
+  or the fetch needs history and the mirror is not verified yet, failed its
+  check or is being rebuilt. A stale, empty or broken cache gives the same
+  result as no cache.
 
 The agent logs one info line per fetch it serves, naming its shape and the
 bytes sent (`Git cache: served a full, tags fetch of acme/widgets from its
@@ -548,8 +581,28 @@ mirror: 81234 bytes`), and one per fetch it passes through, with the reason
 (`Git cache: passed a fetch of /acme/widgets/git-upload-pack to GitHub (the
 mirror lacks an object asked for after a refresh): 200 OK`, or `(the mirror's
 history is not verified yet)`, `(the mirror failed its check and is being
-rebuilt)`). Ref listings and other requests are logged at debug. Checks and
-rebuilds are logged too:
+rebuilt)`, `(the mirror's refresh took over the 60s request limit; it carries
+on in the background)`). Ref listings and other requests are logged at
+debug. The fetches into the mirror, the limit, warm-ups, checks and rebuilds
+are logged too:
+
+- `Git cache: fetched <n> wanted object(s) of acme/widgets into its mirror at
+  depth 1 in 2.1s` (info; `incrementally`, `with its whole history
+  (unshallow)`; `for a warm-up` when a warm-up fetched them), and
+  `Git cache: refreshing acme/widgets failed after 30.2s: <error>` (warning),
+  logged whether or not a job still waits on it;
+- `Git cache: a fetch of acme/widgets waited the 60s request limit for its
+  mirror's refresh; passing it to GitHub while the refresh carries on in the
+  background (<n> time(s) since the agent started)` (warning), or `… for its
+  mirror's upkeep; passing it to GitHub …` when an hourly `git gc` held the
+  mirror;
+- `Git cache: warmed acme/widgets, <n> commit(s) fetched, in 1.3s (warm-up
+  <n> since the agent started)` (info; a warm-up that found the mirror
+  current is logged at debug), `Git cache: warming acme/widgets failed after
+  0.4s (<n> in a row, <n> since the agent started); the next warm-up in
+  <s>s: <error>` (warning), and, once per repository, `Git cache: GitHub
+  refuses to list acme/widgets without a credential (401 Unauthorized), so
+  its mirror is not warmed until the agent restarts; …` (info);
 
 - `Git cache: verified the history in the mirror of acme/widgets in 2.4s`
   (info), once a check passes;
@@ -578,10 +631,12 @@ rebuilds are logged too:
   repository. A job therefore never gets a repository from the cache that its
   token cannot read on GitHub.
 - A header lives only in memory for its request, or until the fetch into the
-  mirror that request started ends (a rebuild included, which can outlast the
-  request: the request itself goes to GitHub). It reaches a `git fetch` only
-  through that process's environment, never its arguments or a file, and it is
-  never logged. A mirror's check uses no header: it reads only the mirror.
+  mirror that request started ends (a rebuild included, and a fetch that
+  carries on in the background after the request reached the limit; both can
+  outlast the request, which itself goes to GitHub). It reaches a `git fetch`
+  only through that process's environment, never its arguments or a file, and
+  it is never logged. A mirror's check uses no header: it reads only the
+  mirror. A warm-up uses no header either: no job's token is kept for it.
 - Listen on a bridge address the runners reach, never on `0.0.0.0`. Any
   address you listen on makes the agent a `github.com` proxy for everything
   that can reach it.
@@ -637,13 +692,15 @@ much more: size `GRIDOPS_AGENT_GIT_CACHE_MAX_GB` for the whole mirrors of the
 repositories a machine builds, not their snapshots. New commits add only what
 changed.
 
-Every hour the agent drops the commits and tags no job has fetched for 7 days
+Every hour the agent drops the commits and tags no job has fetched (and no
+warm-up has fetched) for 7 days
 (history they share with newer ones stays), runs `git gc --prune=now` on each
 mirror that changed (writing no reachability bitmap), and, while the mirrors
 are over `GRIDOPS_AGENT_GIT_CACHE_MAX_GB` (default 20), removes the least
 recently used mirror whole. A removed mirror fills again on demand. `git gc`
 runs while nothing else uses that mirror, so that repository's jobs wait for
-it; on a whole mirror it repacks the whole history, which takes longer than on
+it, at most `GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS`, then go to GitHub;
+on a whole mirror it repacks the whole history, which takes longer than on
 a shallow one.
 
 A check of a whole mirror writes a copy of its pack beside it, in
