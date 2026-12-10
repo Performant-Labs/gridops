@@ -9,8 +9,9 @@
 //! arguments and, for each `--mount`, what its source held at that moment. It plays one runner
 //! container at a time: `inspect` answers from files the test writes, `rm` writes the job's last
 //! file (when the test asks) into each mount source as the container ends, `ps` lists containers
-//! from a file (all states only with `-a`), and `run` plays the throwaway container that empties a
-//! folder inside the test's state directory.
+//! from a file (all states only with `-a`), and `run` plays the throwaway containers that empty a
+//! folder inside the test's state directory or make it readable (running the agent's own script on
+//! it).
 //!
 //! Store entries are never written by hand: each one comes from a harvest at Cleanup, so the tests
 //! fix the manifest's location (`store/<name>.sha256`) and its meaning (the next Prepare copies the
@@ -183,8 +184,14 @@ case "$cmd" in
       esac
       prev=$a
     done
+    script=; prev=
+    for a in "$@"; do [ "$prev" = -c ] && script=$a; prev=$a; done
     case "$src" in
-      "$state"/?*) chmod -R u+w "$src" && find "$src" -mindepth 1 -delete ;;
+      "$state"/?*)
+        case "$script" in
+          *chmod*) sh -c "$script" sh "$src" ;;
+          *) chmod -R u+w "$src" && find "$src" -mindepth 1 -delete ;;
+        esac ;;
       *) echo "stand-in docker: refusing to empty '$src'" >&2; exit 1 ;;
     esac ;;
   *)
@@ -1042,6 +1049,128 @@ async fn harvest_refuses_escaping_links_special_files_and_names_off_the_pattern(
             && tree(&elsewhere)? == elsewhere_before,
         "harvest and Cleanup must leave what a link leads to alone"
     );
+    Ok(())
+}
+
+/// Writes a Chromium install `<folder>/<name>/<build>/` shaped as `npx playwright install chromium`
+/// (playwright-core 1.63.0, revision 1243) leaves one: executables 0755, data 0644, both markers,
+/// no links, and `deb.deps` and `rpm.deps` unpacked with mode 0600. Here they are made 0000, so the
+/// test's own user cannot read them either, as the agent cannot read the job user's 0600 files.
+/// Answers the install and what harvest must store of it, read before those two were closed.
+fn write_real_chromium(
+    folder: &Path,
+    name: &str,
+    build: &str,
+    executable: &str,
+) -> Result<(PathBuf, BTreeMap<String, Node>)> {
+    let entry = folder.join(name);
+    let bin = entry.join(build);
+    for sub in ["locales", "hyphen-data", "resources"] {
+        fs::create_dir_all(bin.join(sub))?;
+    }
+    for (file, mode, len) in [
+        (executable, 0o755, 64 * 1024),
+        ("chrome_crashpad_handler", 0o755, 4096),
+        ("libEGL.so", 0o755, 4096),
+        ("icudtl.dat", 0o644, 8192),
+        ("ABOUT", 0o644, 64),
+        ("locales/en-US.pak", 0o644, 2048),
+        ("hyphen-data/hyph-en-us.hyb", 0o644, 1024),
+        ("deb.deps", 0o600, 512),
+        ("rpm.deps", 0o600, 512),
+    ] {
+        let path = bin.join(file);
+        fs::write(&path, noise(&format!("{name}/{file}"), len))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+    }
+    fs::write(entry.join(COMPLETE), "")?;
+    fs::write(entry.join(VALIDATED), "")?;
+    let nodes = harvestable(&entry)?;
+    for file in ["deb.deps", "rpm.deps"] {
+        fs::set_permissions(bin.join(file), fs::Permissions::from_mode(0o000))?;
+    }
+    Ok((entry, nodes))
+}
+
+/// The defect seen on the first Chromium job with the cache on: the job's user unpacks Chromium's
+/// `deb.deps` and `rpm.deps` readable only by itself, so the agent could not read them and refused
+/// both Chromium installs, harvesting only ffmpeg. Cleanup now first makes the runner's folder
+/// readable with a throwaway container of the runner's image (after `docker rm`), so both
+/// installs are stored whole and verify for the next runner. That step follows no link: a file
+/// outside the folder that a link in it leads to keeps its mode, and that install is still
+/// refused.
+#[tokio::test]
+async fn cleanup_harvests_chromium_installs_with_files_only_the_job_user_could_read() -> Result<()>
+{
+    let Some(directory) =
+        stand_in("cleanup_harvests_chromium_installs_with_files_only_the_job_user_could_read")?
+    else {
+        return Ok(());
+    };
+    let state = directory.join("state");
+    let outside = directory.join("outside");
+    fs::create_dir(&outside)?;
+    let private = outside.join("private");
+    fs::write(&private, "not the job's\n")?;
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o600))?;
+
+    let expected = harvest_through_cleanup(&directory, &state, |folder| {
+        let (_, chromium) =
+            write_real_chromium(folder, "chromium-1243", "chrome-linux64", "chrome")?;
+        let (_, shell) = write_real_chromium(
+            folder,
+            "chromium_headless_shell-1243",
+            "chrome-headless-shell-linux64",
+            "chrome-headless-shell",
+        )?;
+        let escaping = write_browser(folder, "firefox-5678", 4096, true)?;
+        symlink(&private, escaping.join("lib/private"))?;
+        Ok([
+            ("chromium-1243", chromium),
+            ("chromium_headless_shell-1243", shell),
+        ])
+    })
+    .await?;
+
+    let calls = fs::read_to_string(directory.join("calls"))?;
+    ensure!(
+        calls
+            .lines()
+            .any(|call| call.starts_with("run ") && call.contains("chmod")),
+        "Cleanup must make the runner's folder readable with a throwaway container:\n{calls}"
+    );
+    ensure!(
+        names_in(&store(&state))
+            == [
+                "chromium-1243",
+                "chromium-1243.sha256",
+                "chromium_headless_shell-1243",
+                "chromium_headless_shell-1243.sha256",
+            ],
+        "both Chromium installs, and only they, must be stored: {:?}",
+        names_in(&store(&state))
+    );
+    for (name, nodes) in &expected {
+        ensure!(
+            tree(&store_entry(&state, name))? == *nodes,
+            "{name} must be stored whole, deb.deps and rpm.deps included"
+        );
+    }
+    ensure!(
+        mode(&private)? & 0o777 == 0o600,
+        "making the folder readable must not follow a link out of it"
+    );
+
+    let runtime = cached_runtime(&state);
+    let next = new_environment()?;
+    let prepared = runtime.call(github_prepare(next)?).await;
+    ensure!(is_succeeded(&prepared), "prepare: {prepared:?}");
+    for (name, nodes) in &expected {
+        ensure!(
+            tree(&runner_folder(&state, next).join(name))? == *nodes,
+            "{name}'s manifest must verify, so the next runner gets a copy"
+        );
+    }
     Ok(())
 }
 

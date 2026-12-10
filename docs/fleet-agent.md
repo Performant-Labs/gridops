@@ -745,8 +745,11 @@ every file with its mode and SHA-256, and every link with the SHA-256 of its tar
   `_tool`: the agent moves the prepared folder there when the runner starts, and adds no second pair
   of variables.
 - *Harvest.* When the agent cleans up a runner, after the container is removed (so no process of the
-  job can still write), each `<tool>/<version>/<arch>` in the runner's tool cache that has its
-  `.complete` marker and is not in the store yet is copied, while hashed, into an agent-owned staging
+  job can still write), a throwaway container of the runner's own image first gives everyone read
+  access to every file and folder in the runner's tool cache (the job ran as another user, and may
+  leave files only that user can read). It follows no link and changes nothing else. Then each
+  `<tool>/<version>/<arch>` in the runner's tool cache that has its `.complete` marker and is not in
+  the store yet is copied, while hashed, into an agent-owned staging
   folder, its manifest written, and both moved into the store. Harvest never follows a link: it
   refuses a whole entry that holds an absolute link, a link that leads outside the entry, or
   anything that is not a file, folder or link. Then the runner's folder is removed.
@@ -855,8 +858,11 @@ whose profile shares the Docker socket gets the same folder and variable.
 - *The job.* Playwright finds the browsers its version needs in that folder, or downloads the
   missing ones into it, as it would without the cache.
 - *Harvest.* When the agent cleans up the runner, after the container is removed (so no process of
-  the job can still write), each `<browser>-<revision>` folder in the runner's folder that Playwright
-  finished installing (it has Playwright's own `INSTALLATION_COMPLETE` marker) and that the store
+  the job can still write), a throwaway container of the runner's own image first gives everyone
+  read access to every file and folder in the runner's folder: the job ran as another user, and
+  Playwright unpacks Chromium's `deb.deps` and `rpm.deps` readable only by that user. It follows no
+  link and changes nothing else. Then each `<browser>-<revision>` folder in the runner's folder that
+  Playwright finished installing (it has Playwright's own `INSTALLATION_COMPLETE` marker) and that the store
   does not have yet is copied, while hashed, into an agent-owned staging folder, its manifest
   written, and both moved into the store. A partial install, with no marker, is never stored, so a
   half-finished download is never reused. Playwright's `DEPENDENCIES_VALIDATED` marker is left out,
