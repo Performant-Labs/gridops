@@ -90,3 +90,23 @@
   - `package_cache.rs` (all); `docker.rs:150-260`, `:400-531`, `:940-995`, `:1340-1400`, `:1500-1545`; `main.rs:420-442`; `tests/package_cache.rs` (all); `tests/git_cache.rs:516-527` and `:1060` (the log capture precedent); #298's `handoff-T-red.md`.
   - A real index `.cache` file, read with `xxd`.
   - Compile RED in the worktree, stub v1, stub v2 and 16 mutations in a scratch copy of the workspace under `/tmp` (since removed). The results are in `handoff-T-red.md`.
+
+## Phase 6 Feature (F, implementation) - 2026-12-10T01:10:05+00:00
+- **Decided:**
+  - **The Start signal:** a `tokio::sync::Notify` in `PackageCache`. `starting()` calls `notify_waiters()` before it waits for the read lock (no permit, so nothing goes stale). The pass makes and `enable()`s its `Notified` before `checking().await`, checks it without waiting after the listing and after the Cargo deletion, and `select!`s on it during npm, then runs `docker rm -f`.
+  - **A Start that waits after the listing puts off the whole pass,** Cargo deletion included, so the Start waits less.
+  - **The npm container:** named `gridops-npm-verify-<12 hex of SHA-256 of the cache root>` (A warn 3). It gets `rm -f` before `run`, on the signal and on any `run` error. `missing()` and "already in progress" count as done. It gets the shared hardening and `--entrypoint npm`, and mounts only `npm/`, at `/c/npm`.
+  - **The deletion container:** `throwaway_run("rm")`, `--mount type=bind` of `cargo/` at `/c/cargo`, `--workdir /c/cargo`, `-rf --`, then relative paths. Each `.cargo-ok` comes first, and a source that is a link gets none. The list is bounded at 256 KiB of path text; the rest waits for the next pass.
+  - **The walk:** it does not follow links. A `.crate` or source entry that is not a regular file or real folder is evicted. Files are opened with `O_NONBLOCK` (`0o4000`, Linux x86_64/aarch64), and the open handle's type and `(dev, ino)` must match the earlier `lstat`. The index file is read only up to 64 MiB, through real folders. The parser is lenient about the version byte, and the JSON `vers` must equal the key.
+  - **`throwaway_run`:** `remove_shared_folder` now uses it, with the same arguments.
+- **Assumed:**
+  - tokio's documented guarantee that a `Notified` receives `notify_waiters()` from the moment it is made (tokio-1.53.1 `src/sync/notify.rs:530`).
+  - `O_NONBLOCK` is `0o4000` on Linux x86_64 and aarch64, the agent's two architectures.
+  - Real `docker rm -f` on a missing container fails with "No such container" (tolerated).
+- **Hedged:**
+  - The warn for a failed npm verify logs `docker()`'s error (stderr), not an exit code. `docker()`'s shared message was not changed (A warn 6).
+  - Not run against real Docker or the pl-runner image: `--cap-drop ALL` with npm as root, and `rm` with `--workdir`. That is left to Tier 2/3.
+- **Evidence:**
+  - T's 16 tests GREEN; host-agent crate tests all green; workspace clippy (CI's command) and `cargo fmt --all --check` clean.
+  - `docs/handoffs/0300-package-cache-verify/evidence.md`, with four source facts.
+  - Read: the brief, handoff-A.md, handoff-T-red.md, `package_cache.rs` (all), `docker.rs` (`:1-80`, `:400-560`, `:940-1010`, `:1340-1400`, `:1495-1560`), `main.rs:400-450`, `tests/package_cache.rs` (all new parts and the stand-in), and `docs/fleet-agent.md:528-630`.

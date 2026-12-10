@@ -589,6 +589,9 @@ as two `cargo` processes on one machine do.
 
 Every job on the machine can write to the cache, so one job can plant content that another job then
 uses. npm checks integrity on read, but Cargo trusts an extracted source folder that is marked complete.
+The hourly [integrity pass](#integrity-pass) evicts a crate whose `.crate` does not match the index, but
+it does not compare an extracted folder with its `.crate`, and a job can still plant content between
+two passes.
 Turn the cache on only on machines whose jobs are all trusted to the same degree. That already holds on a
 machine whose profiles share the host Docker socket, because such jobs can reach the whole host.
 
@@ -621,6 +624,44 @@ waits while the agent checks. The next jobs fill the cache again on demand.
 
 Turning the setting off stops new runners from getting the cache. The folder stays: remove
 `<state dir>/package-cache` by hand. Its files belong to root, so use `sudo rm -rf`.
+
+### Integrity pass
+
+Every cached item is checked by hash, and one that fails is removed so the next job downloads it again,
+instead of the job breaking or using it. Right after the hourly size check (when that check did not
+empty the cache), the agent runs an integrity pass. Like the emptying, it works only while none of the
+agent's runner containers is running, from the image of the last runner that used the cache, and it is
+skipped until a runner has used the cache since the agent started.
+
+- **Cargo.** Cargo checks a `.crate` against the index only when it downloads it, and uses an extracted
+  source folder marked complete as it is. The pass hashes each `registry/cache/<index>/<name>-<version>.crate`
+  with SHA-256 and compares it with the checksum Cargo recorded for that version in its index cache
+  (`registry/index/<index>/.cache/`). It evicts:
+  - a `.crate` whose hash differs (`hash-mismatch`), or for which no checksum can be found
+    (`no-checksum`), together with its extracted `registry/src/<index>/<name>-<version>/`;
+  - an extracted source folder whose `.crate` is gone (`orphan-src`).
+
+  Cargo then downloads the crate again and checks it against the index and `Cargo.lock`. Every job can
+  write to the cache, so the pass never follows a link: a link or another unexpected file at an entry is
+  evicted, never read through. The hashing runs while runners may be working; just before deleting, with
+  starts held back, the agent checks that no runner is running and hashes the candidates again. One
+  throwaway container from the runner image deletes them, each source folder's `.cargo-ok` marker first,
+  so a deletion cut short leaves a folder Cargo extracts again.
+- **npm.** `npm ci` already checks every package against the lockfile, but nothing removes damaged or
+  unreferenced entries. The pass runs `npm cache verify` on the shared npm cache in a container named
+  `gridops-npm-verify-<id>`, which re-hashes every entry, drops corrupt ones and garbage-collects
+  unreferenced content. The next `npm ci` downloads anything missing.
+
+A runner's start never waits for the pass for more than a few seconds. The Cargo deletion takes seconds.
+A GitHub start that arrives while `npm cache verify` runs **cuts it short**: the agent removes the
+verify container (`docker rm -f`) and lets the start go ahead, and the verify runs again at the next
+hour. npm writes each cache entry atomically, so a verify cut short leaves the cache valid. A start that
+arrives while the pass is under way, before the verify begins, puts the verify off to the next hour in
+the same way.
+
+The agent logs each eviction (path, reason, bytes) and a summary at info, and a verify cut short at info.
+A failed `npm cache verify` or deletion is logged as a warning with Docker's error; it never stops the
+agent, and the pass is tried again the next hour.
 
 ### Skipping a workflow's own dependency cache
 

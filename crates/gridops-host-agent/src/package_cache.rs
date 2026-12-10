@@ -4,9 +4,13 @@
 //! rather than once per job.
 //!
 //! This module holds the parts that need no Docker: the setting, the paths, the folders, the
-//! arguments a runner gets, the size of the cache and the decision to empty it. The Docker side
-//! (adding the arguments to a Start, listing the running runners, emptying the cache through a
-//! throwaway container) is in [`crate::docker`].
+//! arguments a runner gets, the size of the cache and the decision to empty it, and for the hourly
+//! integrity pass (#300) the arguments of `npm cache verify` and the Cargo eviction decision
+//! ([`cargo`]). The Docker side (adding the arguments to a Start, listing the running runners,
+//! emptying the cache, verifying it and deleting its evictions through throwaway containers) is in
+//! [`crate::docker`].
+
+pub mod cargo;
 
 use std::{
     fs, io,
@@ -14,10 +18,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tokio::sync::{Notify, RwLock, RwLockReadGuard, RwLockWriteGuard, futures::Notified};
 
 /// Where a runner container sees the cache.
 const MOUNT_POINT: &str = "/gridops-cache";
+/// Where the `npm cache verify` container sees the cache's `npm/` folder.
+const NPM_VERIFY_MOUNT_POINT: &str = "/c/npm";
 /// The cache's folder in the state directory.
 const FOLDER: &str = "package-cache";
 /// The prefix of a cache moved aside to be emptied, beside [`FOLDER`].
@@ -37,7 +43,13 @@ pub fn enabled(value: Option<&str>) -> bool {
 /// `listing` (the output of `docker ps -q` for the agent's runner containers, one id per line)
 /// names no running container, so no job loses files mid-use. Blank lines name no container.
 pub fn should_empty(used_bytes: u64, max_bytes: u64, listing: &str) -> bool {
-    used_bytes > max_bytes && listing.lines().all(|line| line.trim().is_empty())
+    used_bytes > max_bytes && no_runner_running(listing)
+}
+
+/// Whether `listing` (the output of `docker ps -q` for the agent's runner containers, one id per
+/// line) names no running container. Blank lines name none.
+pub fn no_runner_running(listing: &str) -> bool {
+    listing.lines().all(|line| line.trim().is_empty())
 }
 
 /// The package cache of one agent. Clones share everything: the lock between Start and the
@@ -54,6 +66,9 @@ pub struct PackageCache {
     /// empties the cache runs from it, because the files a root job wrote are not the agent's to
     /// delete.
     image: Arc<Mutex<Option<String>>>,
+    /// Signalled by every Start before it waits for the lock, so the integrity pass lets go of
+    /// the lock for it (#300). It keeps no permit: a Start no pass was listening for is forgotten.
+    start: Arc<Notify>,
 }
 
 impl PackageCache {
@@ -65,6 +80,7 @@ impl PackageCache {
             max_bytes,
             lock: Arc::new(RwLock::new(())),
             image: Arc::new(Mutex::new(None)),
+            start: Arc::new(Notify::new()),
         }
     }
 
@@ -109,9 +125,38 @@ impl PackageCache {
         ]
     }
 
-    /// Start's side of the lock, held until the runner runs.
+    /// What `docker run` gives the `npm cache verify` container, from its mount to its command:
+    /// the cache's `npm/` folder bind-mounted read-write (with `--mount`, as for a runner), then
+    /// `image`, then the arguments of `npm cache verify` on that folder. The program (`npm`, as
+    /// the entrypoint), the name and the hardening come from the Docker side.
+    pub fn npm_verify_args(&self, image: &str) -> Vec<String> {
+        vec![
+            "--mount".into(),
+            format!(
+                "type=bind,source={},target={NPM_VERIFY_MOUNT_POINT}",
+                self.root().join("npm").display()
+            ),
+            image.into(),
+            "cache".into(),
+            "verify".into(),
+            "--cache".into(),
+            NPM_VERIFY_MOUNT_POINT.into(),
+        ]
+    }
+
+    /// Start's side of the lock, held until the runner runs. It first signals an integrity pass
+    /// that holds the lock (see [`Self::next_start`]), so the Start does not wait for its
+    /// `npm cache verify`.
     pub(crate) async fn starting(&self) -> RwLockReadGuard<'_, ()> {
+        self.start.notify_waiters();
         self.lock.read().await
+    }
+
+    /// Completes at the first Start after it is made: a Start signals with `notify_waiters`, which
+    /// wakes every `Notified` made before it, polled or not. Never at a Start before that: the
+    /// signal keeps no permit.
+    pub(crate) fn next_start(&self) -> Notified<'_> {
+        self.start.notified()
     }
 
     /// The check's side of the lock, held from listing the runners until the cache is moved aside.

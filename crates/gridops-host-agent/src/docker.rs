@@ -9,7 +9,9 @@
 
 use std::{
     path::{Path, PathBuf},
+    pin::Pin,
     process::Stdio,
+    task::{Context, Waker},
     time::{Duration, Instant},
 };
 
@@ -44,9 +46,14 @@ use crate::helper::{
     Bootstrap, ChildOutput, HelperRequest, HelperResponse, RunnerOutput, RuntimeHelper,
     StartRemains,
 };
-use crate::package_cache::{self, PackageCache};
+use crate::package_cache::{
+    self, PackageCache,
+    cargo::{self, Eviction},
+};
 
 const LABEL: &str = "io.gridops.fleet.environment";
+/// Where the container that deletes the integrity pass's evictions sees the cache's `cargo/`.
+const CARGO_DELETION_MOUNT_POINT: &str = "/c/cargo";
 /// How many times, 3 s apart, an interrupted start waits for Docker to answer.
 const DOCKER_WAIT_ATTEMPTS: u32 = 20;
 
@@ -529,6 +536,243 @@ async fn remove_package_cache_leftovers(cache: &PackageCache, image: &str) {
     }
 }
 
+/// The hourly integrity pass of the host package cache (#300), run after the size check when that
+/// check did not empty the cache. It works only while none of the agent's runner containers is
+/// running, from the image of the last runner that got the cache (with none since the agent
+/// started, it is skipped), and it never keeps a GitHub Start waiting for more than a few seconds:
+///
+/// - **Cargo.** Outside the lock, every `.crate` is hashed against its index cache
+///   ([`cargo::evictions`]), on a blocking thread. Under the lock, after listing the runners, only
+///   the candidates are hashed again (Cargo may have replaced one since), and those still failing
+///   are deleted in one throwaway container ([`delete_cargo_evictions`]). That takes seconds.
+/// - **npm.** Still under the lock, `npm cache verify` runs in its own named container until it
+///   ends, or until a Start signals ([`PackageCache::starting`]): then the container is removed
+///   with `docker rm -f` and the lock let go. cacache writes each entry atomically, so a verify cut
+///   short leaves the cache valid.
+///
+/// The Start signal is listened for from before the lock is asked for, so a Start that waits for
+/// the lock at any point of the pass is seen, and one before the pass is not. Answers an error only
+/// when the walk or the listing fails; a failed deletion or verify is logged, never an error.
+pub async fn verify_package_cache(cache: &PackageCache) -> anyhow::Result<()> {
+    let Some(image) = cache.image() else {
+        tracing::debug!(
+            "Package cache: no runner has used it since the agent started, so its integrity pass is skipped"
+        );
+        return Ok(());
+    };
+    let root = cache.root();
+    let home = root.join("cargo");
+    let candidates = {
+        let home = home.clone();
+        tokio::task::spawn_blocking(move || cargo::evictions(&home)).await?
+    };
+    let start = cache.next_start();
+    tokio::pin!(start);
+    start.as_mut().enable();
+    let _held = cache.checking().await;
+    let listing = docker(&[
+        "ps",
+        "-q",
+        "--no-trunc",
+        "--filter",
+        &format!("label={LABEL}"),
+    ])
+    .await?;
+    if !package_cache::no_runner_running(&listing) {
+        tracing::debug!(
+            "Package cache {}: a runner is running, so the integrity pass is skipped",
+            root.display()
+        );
+        return Ok(());
+    }
+    if start_waiting(start.as_mut()) {
+        tracing::info!(
+            "Package cache {}: a GitHub Start is waiting, so the integrity pass is put off to the next hour",
+            root.display()
+        );
+        return Ok(());
+    }
+    let evicted = delete_cargo_evictions(&home, &image, candidates).await;
+    if start_waiting(start.as_mut()) {
+        tracing::info!(
+            "Package cache {}: a GitHub Start is waiting, so npm cache verify is put off to the next hour",
+            root.display()
+        );
+        return Ok(());
+    }
+    let verified = verify_npm_cache(cache, &image, start).await;
+    if evicted == 0 && verified {
+        tracing::debug!(
+            "Package cache {}: the integrity pass found nothing to evict",
+            root.display()
+        );
+    }
+    Ok(())
+}
+
+/// Whether the Start signal `start` has fired, without waiting for it.
+fn start_waiting(start: Pin<&mut tokio::sync::futures::Notified<'_>>) -> bool {
+    start
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_ready()
+}
+
+/// The Cargo half of the integrity pass, under the lock with no runner running: the `candidates`
+/// hashed again, and those still failing deleted in **one** throwaway container from `image`,
+/// with the Cargo home bind-mounted and the paths as separate arguments after `--` (never through
+/// a shell). Answers how many entries it deleted; a failure is logged.
+async fn delete_cargo_evictions(home: &Path, image: &str, candidates: Vec<Eviction>) -> usize {
+    if candidates.is_empty() {
+        return 0;
+    }
+    let confirmed = {
+        let walked = home.to_path_buf();
+        match tokio::task::spawn_blocking(move || cargo::recheck(&walked, &candidates)).await {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                tracing::warn!(
+                    "Package cache {}: could not hash the crates again before deleting them: {error}",
+                    home.display()
+                );
+                return 0;
+            }
+        }
+    };
+    if confirmed.is_empty() {
+        return 0;
+    }
+    let (paths, covered) = cargo::deletion_paths(home, &confirmed);
+    let mount = format!(
+        "type=bind,source={},target={CARGO_DELETION_MOUNT_POINT}",
+        home.display()
+    );
+    let mut args = throwaway_run("rm");
+    args.extend([
+        "--mount",
+        &mount,
+        "--workdir",
+        CARGO_DELETION_MOUNT_POINT,
+        image,
+        "-rf",
+        "--",
+    ]);
+    args.extend(paths.iter().map(String::as_str));
+    if let Err(error) = docker(&args).await {
+        tracing::warn!(
+            "Package cache {}: could not delete the crates that failed their check: {error:#}",
+            home.display()
+        );
+        return 0;
+    }
+    let deleted = confirmed.get(..covered).unwrap_or_default();
+    for eviction in deleted {
+        tracing::info!(
+            "Package cache {}: evicted {} ({}, {} bytes)",
+            home.display(),
+            eviction.path.display(),
+            eviction.reason,
+            eviction.bytes
+        );
+    }
+    let bytes: u64 = deleted.iter().map(|eviction| eviction.bytes).sum();
+    tracing::info!(
+        "Package cache {}: the integrity pass evicted {} entries, {bytes} bytes",
+        home.display(),
+        deleted.len()
+    );
+    if covered < confirmed.len() {
+        tracing::info!(
+            "Package cache {}: {} more entries to evict wait for the next pass",
+            home.display(),
+            confirmed.len() - covered
+        );
+    }
+    deleted.len()
+}
+
+/// The npm half of the integrity pass, under the lock with no runner running: `npm cache verify`
+/// in a container named after the cache, from `image`, until it ends or `start` fires. Any way
+/// it ends other than by itself removes the container with `docker rm -f`, since stopping the
+/// `docker run` client leaves the container running. Answers whether the verify ran to its end
+/// and succeeded; a failure is logged at warn, a verify cut short at info.
+async fn verify_npm_cache(
+    cache: &PackageCache,
+    image: &str,
+    start: Pin<&mut tokio::sync::futures::Notified<'_>>,
+) -> bool {
+    let root = cache.root();
+    let name = npm_verify_container(&root);
+    // One a stopped agent left running.
+    if let Err(error) = remove_container(&name).await {
+        tracing::warn!(
+            "Package cache {}: could not remove a leftover npm cache verify container {name}, so npm cache verify is skipped: {error:#}",
+            root.display()
+        );
+        return false;
+    }
+    let verify = cache.npm_verify_args(image);
+    let mut args = throwaway_run("npm");
+    args.extend(["--name", &name]);
+    args.extend(verify.iter().map(String::as_str));
+    tokio::select! {
+        biased;
+        () = start => {
+            if let Err(error) = remove_container(&name).await {
+                tracing::warn!(
+                    "Package cache {}: could not remove the npm cache verify container {name}: {error:#}",
+                    root.display()
+                );
+            }
+            tracing::info!(
+                "Package cache {}: npm cache verify was cut short for a GitHub Start; the cache stays valid",
+                root.display()
+            );
+            false
+        }
+        result = docker(&args) => match result {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(
+                    "Package cache {}: npm cache verify failed: {error:#}",
+                    root.display()
+                );
+                // Still running when `docker` gave up waiting for it.
+                let _ = remove_container(&name).await;
+                false
+            }
+        },
+    }
+}
+
+/// The name of the `npm cache verify` container of the cache at `root`: the same on every pass,
+/// so a leftover one is found, and different for two agents sharing one Docker daemon.
+fn npm_verify_container(root: &Path) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    let mut name = String::from("gridops-npm-verify-");
+    for byte in digest.iter().take(6) {
+        use std::fmt::Write as _;
+        let _ = write!(name, "{byte:02x}");
+    }
+    name
+}
+
+/// `docker rm -f name`; a container that is already gone, or already being removed, is no error.
+async fn remove_container(name: &str) -> anyhow::Result<()> {
+    match docker(&["rm", "-f", name]).await {
+        Err(error)
+            if !missing(&error)
+                && !error
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("already in progress") =>
+        {
+            Err(error)
+        }
+        _ => Ok(()),
+    }
+}
+
 impl RuntimeHelper for DockerRuntime {
     async fn call(&self, request: HelperRequest) -> HelperResponse {
         match &request.operation {
@@ -966,7 +1210,20 @@ async fn remove_shared_folder(folder: &str, image: &str) {
         return;
     }
     let mount = format!("{folder}:/w");
-    let emptied = docker(&[
+    let mut args = throwaway_run("/bin/sh");
+    args.extend(["-v", &mount, image, "-c", "find /w -mindepth 1 -delete"]);
+    let emptied = docker(&args).await.is_ok();
+    if !emptied || std::fs::remove_dir(folder).is_err() {
+        tracing::warn!("Could not remove the runner folder {folder}");
+    }
+}
+
+/// The start of every throwaway container's `docker run` (the ones that empty a runner folder or
+/// the package cache, and the package cache's integrity pass): removed when it ends, from an
+/// image already pulled, with no network, only the capabilities that let root act on files it
+/// does not own, `entrypoint` as its program, and no runner label.
+fn throwaway_run(entrypoint: &str) -> Vec<&str> {
+    vec![
         "run",
         "--rm",
         "--pull=never",
@@ -979,18 +1236,8 @@ async fn remove_shared_folder(folder: &str, image: &str) {
         "--cap-add",
         "FOWNER",
         "--entrypoint",
-        "/bin/sh",
-        "-v",
-        &mount,
-        image,
-        "-c",
-        "find /w -mindepth 1 -delete",
-    ])
-    .await
-    .is_ok();
-    if !emptied || std::fs::remove_dir(folder).is_err() {
-        tracing::warn!("Could not remove the runner folder {folder}");
-    }
+        entrypoint,
+    ]
 }
 
 /// Why a Prepare or a Start refuses, and how it answers. `reason` names what is missing or failed

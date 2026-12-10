@@ -423,8 +423,9 @@ fn package_cache() -> Result<Option<PackageCache>> {
     Ok(Some(cache))
 }
 
-/// Checks the package cache every hour, for as long as the agent runs. A
-/// failed check is logged and tried again the next hour.
+/// Checks the package cache every hour, for as long as the agent runs, and
+/// when the check did not empty it, runs its integrity pass (#300). A failed
+/// check or pass is logged and tried again the next hour.
 async fn check_package_cache_hourly(cache: PackageCache) {
     let mut hourly = tokio::time::interval(Duration::from_hours(1));
     hourly.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -432,11 +433,22 @@ async fn check_package_cache_hourly(cache: PackageCache) {
     hourly.tick().await;
     loop {
         hourly.tick().await;
-        if let Err(error) = gridops_host_agent::docker::check_package_cache(&cache).await {
-            tracing::warn!(
-                "Could not check the package cache {}: {error:#}",
-                cache.root().display()
-            );
+        match gridops_host_agent::docker::check_package_cache(&cache).await {
+            Ok(false) => {
+                if let Err(error) = gridops_host_agent::docker::verify_package_cache(&cache).await {
+                    tracing::warn!(
+                        "Could not verify the package cache {}: {error:#}",
+                        cache.root().display()
+                    );
+                }
+            }
+            Ok(true) => {}
+            Err(error) => {
+                tracing::warn!(
+                    "Could not check the package cache {}: {error:#}",
+                    cache.root().display()
+                );
+            }
         }
     }
 }
