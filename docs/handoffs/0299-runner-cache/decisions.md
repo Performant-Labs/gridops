@@ -158,3 +158,9 @@ Rigor/arch gate: BLOCKED, overridden by aangel: round-4 architecture review run 
 - **Assumed:** 16 files and 256 actions are generous. An ephemeral runner writes one worker log, and a real job names tens of actions.
 - **Hedged:** an action past the 256th is not recorded, so its `.used` is not refreshed and no build is queued for it. It ages out like an unused archive, and the next runner that names it within the bound queues it again.
 - **Evidence:** handoff-F.md (this round): fmt clean, CI's clippy command exit 0, `cargo test -p gridops-host-agent` all pass (runner_cache 16/16).
+
+## T (Phase 7 round 2, GREEN + Tier 2 after S rework)
+- **Decided:** PASS, no production change requested. Added one count-based test, `a_worker_log_naming_more_actions_than_the_bound_is_read_only_up_to_the_bound`, through the public `record_worker_logs` (S finding 1). The suite is 17 tests and GREEN; fmt and CI's clippy command pass; `cargo test -p gridops-host-agent` all ok.
+- **Assumed:** the bound on log files (`MAX_WORKER_LOGS`, private) needs no test of its own, since the action bound dominates it and the brief names no file count.
+- **Hedged:** the two load-sensitive timing tests in untouched crates remain a CI question, as in the first round.
+- **Evidence:** two mutations of F's code, both reverted: removing the action bound fails the new test (`got 306`), and adding `Mount::Tools` to `mounts(true)` fails the socket test. handoff-T-green.md.

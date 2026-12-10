@@ -1395,6 +1395,57 @@ async fn a_socket_runner_is_harvested_from_its_work_folder_and_its_log_read_from
     Ok(())
 }
 
+/// AC9 (untrusted job output): the worker log is written by the job, so the read is bounded. A
+/// `_diag` log naming more distinct, valid actions than `MAX_WORKER_LOG_ACTIONS` (each twice, so
+/// de-duplication is exercised too) is answered with exactly that many. Count-based: no timing.
+#[tokio::test]
+async fn a_worker_log_naming_more_actions_than_the_bound_is_read_only_up_to_the_bound() -> Result<()>
+{
+    let scratch = Scratch::new("worker-log-bound")?;
+    let state = scratch.0.join("state");
+    let diag = scratch.0.join("_diag");
+    fs::create_dir_all(&diag)?;
+    let bound = runner_cache::MAX_WORKER_LOG_ACTIONS;
+    let mut log = String::new();
+    for index in 0..bound + 50 {
+        let line = worker_log_line(&format!("octo-org/tool@{index:040x}"));
+        log.push_str(&line);
+        log.push('\n');
+        log.push_str(&line);
+        log.push('\n');
+    }
+    fs::write(diag.join("Worker_20261210-091402-utc.log"), log)?;
+
+    let cache = offline_cache(&state, PLENTY);
+    let counted = cache
+        .record_worker_logs(&diag)
+        .await
+        .map_err(|error| anyhow!("reading the worker log: {error:?}"))?;
+    ensure!(
+        counted == bound,
+        "{} distinct actions in the log must give exactly the bound ({bound}), got {counted}",
+        bound + 50
+    );
+
+    // Under the bound, every distinct action is counted once however often it is named.
+    let small = scratch.0.join("small");
+    fs::create_dir_all(&small)?;
+    fs::write(
+        small.join("Worker_20261210-091402-utc.log"),
+        worker_log(&[
+            &format!("actions/checkout@{SHA_A}"),
+            &format!("actions/checkout@{SHA_A}"),
+            &format!("actions/setup-node@{SHA_B}"),
+        ]),
+    )?;
+    let counted = cache
+        .record_worker_logs(&small)
+        .await
+        .map_err(|error| anyhow!("reading the small worker log: {error:?}"))?;
+    ensure!(counted == 2, "two distinct actions, got {counted}");
+    Ok(())
+}
+
 /// AC6: the parser takes `<owner>/<repo>` and the SHA from each `Check if action archive` line of
 /// a pl-runner worker log (with its `[<timestamp> INFO ActionManager]` prefix), including
 /// composite actions' nested ones, and ignores a line that names no action, one with a malformed
