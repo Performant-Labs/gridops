@@ -67,6 +67,22 @@ Known problems in the current release are in the README's
   after harvest are evicted, and `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` (default 10)
   limits its disk use. Off by default; no workflow change. See
   [Runner cache](docs/fleet-agent.md#runner-cache). (#299)
+- **Playwright browser cache on a machine.** With
+  `GRIDOPS_AGENT_PLAYWRIGHT_CACHE=on`, each GitHub runner container gets its
+  own folder at `/gridops-playwright` with `PLAYWRIGHT_BROWSERS_PATH` pointing
+  there. The agent fills it with verified copies of the browsers it keeps
+  under `<state dir>/playwright-cache`, and at cleanup stores each browser the
+  job finished installing (Playwright's `INSTALLATION_COMPLETE` marker), so
+  the machine downloads each browser revision once rather than once per job.
+  Every stored browser is checked against a recorded SHA-256 before use and
+  every hour, and a mismatch removes it rather than breaking the job. Browsers
+  are evicted 30 days after harvest, and
+  `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB` (default 10) limits its disk use.
+  It overrides an image's own `PLAYWRIGHT_BROWSERS_PATH`, so a browser the
+  image ships is downloaded once more on each machine. Off by default; no
+  workflow change. See
+  [Playwright browser cache](docs/fleet-agent.md#playwright-browser-cache).
+  (#304)
 - **Recover a machine with an API token.** A new token scope,
   `fleet:recover`, lets a bot issue a recovery code
   (`POST /api/v1/fleet/hosts/{host_id}/recover`), so a quarantined machine

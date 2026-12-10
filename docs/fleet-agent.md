@@ -299,17 +299,19 @@ sudo systemctl enable --now gridops-host-agent
 | Variable | Purpose |
 |---|---|
 | `GRIDOPS_FLEET_URL` | GridOps address, overriding the one saved at enrollment. Must be HTTPS except on loopback. |
-| `GRIDOPS_AGENT_STATE_DIR` | Journal, credential, saved address, native runner files, the Git cache (`git-cache`), the package cache (`package-cache`) and the runner cache (`runner-cache`) (default `~/.gridops/host-agent`). |
+| `GRIDOPS_AGENT_STATE_DIR` | Journal, credential, saved address, native runner files, the Git cache (`git-cache`), the package cache (`package-cache`), the runner cache (`runner-cache`) and the Playwright browser cache (`playwright-cache`) (default `~/.gridops/host-agent`). |
 | `GRIDOPS_AGENT_NAME` | Machine name shown in GridOps (default: hostname). |
 | `GRIDOPS_AGENT_DOCKER_NETWORK` | Docker network for runner containers. |
 | `GRIDOPS_AGENT_DOCKER_SOCKET` | Host Docker socket (usually `/var/run/docker.sock`) to share with profiles that need Docker-in-job, when the machine's grant allows it. Must be set for the agent to advertise the capability at all; see below. |
-| `GRIDOPS_AGENT_HELPER_SOCKET` | Use a separate privileged helper (`gridops-host-agent helper <socket>`) instead of running runtimes in-process. The Git cache, the package cache and the runner cache do not run with it. |
+| `GRIDOPS_AGENT_HELPER_SOCKET` | Use a separate privileged helper (`gridops-host-agent helper <socket>`) instead of running runtimes in-process. The Git cache, the package cache, the runner cache and the Playwright browser cache do not run with it. |
 | `GRIDOPS_AGENT_GIT_CACHE_LISTEN` | Turns on the [Git cache](#git-cache): the address and port it listens on, one the runner containers reach, such as the docker0 gateway `172.17.0.1:7878`. Never `0.0.0.0`. Unset: no cache. |
 | `GRIDOPS_AGENT_GIT_CACHE_MAX_GB` | The Git cache's size limit in GB (default 20). Above it, the least recently used mirrors are removed. |
 | `GRIDOPS_AGENT_PACKAGE_CACHE` | `on` shares an npm and Cargo cache between the machine's GitHub runner containers; unset or any other value leaves it off. See [Package cache](#package-cache). |
 | `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB` | Size of the package cache above which the agent empties it when no runner runs (default `30`). |
 | `GRIDOPS_AGENT_RUNNER_CACHE` | `on` caches action archives and tool versions for the machine's GitHub runner containers, each verified by hash; unset or any other value leaves it off. See [Runner cache](#runner-cache). |
 | `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` | Size of the runner cache's action archives and stored tools above which the hourly pass evicts (default `10`). A value that is not a number of GB logs a warning and uses 10; it does not stop the agent. |
+| `GRIDOPS_AGENT_PLAYWRIGHT_CACHE` | `on` caches the Playwright browsers the machine's GitHub runner containers install, each verified by hash; unset or any other value leaves it off. See [Playwright browser cache](#playwright-browser-cache). |
+| `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB` | Size of the stored browsers above which the hourly pass evicts (default `10`). A value that is not a number of GB logs a warning and uses 10; it does not stop the agent. |
 
 Native profiles use the image `native:actions-runner` and must be ephemeral.
 
@@ -766,11 +768,12 @@ summary line for the pass.
 and `runner-cache/tools/store/`. Runners' own tool folders and the agent's staging are not counted and
 never cause an eviction. Over the limit, the pass evicts action archives least recently used first,
 then stored tools oldest harvest first, until the cache is under 90% of the limit (`over-cap`). It
-never deletes anything outside `runner-cache/`: the Git cache and the package cache keep their own
-limits (`GRIDOPS_AGENT_GIT_CACHE_MAX_GB`, `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB`).
+never deletes anything outside `runner-cache/`: the Git cache, the package cache and the Playwright
+browser cache keep their own limits (`GRIDOPS_AGENT_GIT_CACHE_MAX_GB`,
+`GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB`, `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB`).
 
-The machine's worst case for all three caches is the sum of the three limits (20 + 30 + 10 GB with the
-defaults) plus one copy of the tool store for each runner running at that moment.
+The machine's worst case for all the caches is in
+[Disk use of the browser cache](#disk-use-of-the-browser-cache).
 
 Turning the setting off stops new runners from getting the cache, and stops the pass. The folder stays:
 remove `<state dir>/runner-cache` by hand (`sudo rm -rf`, since a root job may have written into a
@@ -785,6 +788,125 @@ runner's tool folder).
   The place to cache those is the workflow, which already knows the file and usually checks its own
   pinned SHA-256 (as Holler's install script does for `NEXTEST_URL`). Holler's jobs on Io also run on
   Holler's own native runners, not in GridOps containers, so the agent could not serve them anyway.
+
+## Playwright browser cache
+
+A job that runs Playwright tests installs the browser builds its Playwright version needs
+(`npx playwright install`): a few hundred MB per job, and about 4 minutes on a machine with a slow
+uplink, because each runner is a fresh container. The Playwright browser cache keeps those builds on
+the machine. It is off unless you turn it on for a machine.
+
+The same rule as the [runner cache](#runner-cache) applies: **every stored browser is checked against
+a SHA-256 recorded when it was stored, and one that does not match is removed rather than used.** A
+job never fails over a damaged cache: Playwright then downloads what it needs itself.
+
+### How runners use it
+
+With `GRIDOPS_AGENT_PLAYWRIGHT_CACHE=on`, every **GitHub** runner container the agent creates gets
+its own folder, `<state dir>/playwright-cache/runners/<environment id>` (mode 0777, since a job may
+run as a non-root user), mounted read-write at `/gridops-playwright`, and
+`PLAYWRIGHT_BROWSERS_PATH=/gridops-playwright`. GitLab runners and native runners never do. A runner
+whose profile shares the Docker socket gets the same folder and variable.
+
+- *Prepare.* While the runner is being prepared, the agent copies every stored browser into the
+  runner's folder while hashing every file, and keeps only the copies that match their manifest.
+  An entry that does not match, or has no manifest, is evicted from the store and not copied.
+- *The job.* Playwright finds the browsers its version needs in that folder, or downloads the
+  missing ones into it, as it would without the cache.
+- *Harvest.* When the agent cleans up the runner, after the container is removed (so no process of
+  the job can still write), each `<browser>-<revision>` folder in the runner's folder that Playwright
+  finished installing (it has Playwright's own `INSTALLATION_COMPLETE` marker) and that the store
+  does not have yet is copied, while hashed, into an agent-owned staging folder, its manifest
+  written, and both moved into the store. A partial install, with no marker, is never stored, so a
+  half-finished download is never reused. Playwright's `DEPENDENCIES_VALIDATED` marker is left out,
+  so the next runner, possibly of another image, runs Playwright's own host-dependency check again.
+  Then the runner's folder is removed.
+- No folder is writable by two running jobs, so concurrent installs never write over each other.
+
+A runner's own folder belongs to that runner: Cleanup removes it, a failed start removes it, and the
+hourly pass removes one that is older than an hour and whose runner has no container left (a
+stopped container that still waits for its cleanup keeps it).
+
+**The image's own browsers.** `pl-runner` sets `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright` and ships
+browsers there. With the cache on, the agent's `PLAYWRIGHT_BROWSERS_PATH=/gridops-playwright`
+overrides it and hides them. So the first job on a machine that needs one of those revisions
+downloads it once; after that it comes from the store.
+
+### Layout
+
+Everything is under `<state dir>/playwright-cache/` (`/var/lib/gridops-agent/playwright-cache` with
+the systemd unit), on one file system, so every move inside it is a rename:
+
+- `store/<browser>-<revision>/`: a stored browser, in Playwright's own layout (`chromium-1228`,
+  `chromium_headless_shell-1228`, `firefox-5678`, `webkit-2100`, `ffmpeg-1011`);
+- `store/<browser>-<revision>.sha256`: its manifest, in the runner cache's format: every folder,
+  every file with its mode and SHA-256, and every link with the SHA-256 of its target, followed by
+  the hash of that list. Its time is when the browser was harvested;
+- `runners/<environment id>/`: each runner's own folder;
+- `staging/` and `removing/`: the agent's own work in progress, never counted or mounted.
+
+### Turning it on
+
+On Linux, add the settings with a drop-in, then restart the agent:
+```sh
+sudo systemctl edit gridops-host-agent
+# [Service]
+# Environment=GRIDOPS_AGENT_PLAYWRIGHT_CACHE=on
+# Environment=GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB=10
+sudo systemctl daemon-reload && sudo systemctl restart gridops-host-agent
+```
+
+Runners started after the restart get the cache. It needs the agent to run its runtimes in-process:
+with `GRIDOPS_AGENT_HELPER_SOCKET` set, the agent logs a warning and leaves the cache off. It does not
+need the runner cache, and has its own hourly pass. A failure of the cache (a folder it cannot create,
+a copy that fails) is logged, and the runner starts without cached browsers; it never stops a runner
+from starting or being cleaned up.
+
+### Integrity and trust
+
+The browsers come from a job: what its `npx playwright install` wrote into the runner's folder. The
+manifest protects a stored browser against damage *after* it was harvested (a disk error, a truncated
+file, a change by hand): such an entry is never copied to a runner again. It does not protect against
+a job that planted content in its own folder before the harvest; the next runners on the machine get
+that content. This is the same machine-level trust the [package cache](#trust) and the runner cache's
+tools already accept: turn the cache on only on machines whose jobs are all trusted to the same
+degree.
+
+Harvest treats the runner's folder as untrusted. It never follows a link, takes only folders named
+`<lowercase letters and _>-<digits>`, takes the `INSTALLATION_COMPLETE` marker only as a regular file,
+and refuses a whole install that holds an absolute link, a link that leads outside the install, or
+anything that is not a file, folder or link (such as a FIFO).
+
+### The hourly pass and expiry
+
+Every hour the agent:
+
+- re-hashes every stored browser, and evicts those that do not match (`hash-mismatch`) or have no
+  manifest (`no-manifest`);
+- evicts a stored browser **30 days after it was harvested** (`expired`, from its manifest's time).
+  Prepare copies every stored browser into every runner, so a copy says nothing about which revision
+  a job needed, and browsers are not kept by use: a job that still needs that revision downloads it
+  again, and the next harvest stores it again, verified;
+- removes runners' folders that no container holds any more, as above;
+- applies the size limit (below).
+
+Every eviction is logged at info with the browser, the reason and the bytes freed, followed by one
+summary line for the pass.
+
+### Disk use of the browser cache
+
+`GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB` (default 10) limits `playwright-cache/store/`. Runners' own
+folders and the agent's staging are not counted and never cause an eviction. Over the limit, the pass
+evicts the oldest-harvested browsers first until the store is under 90% of the limit (`over-cap`).
+It never deletes anything outside `playwright-cache/`.
+
+The machine's worst case for all four caches is the sum of the four limits (20 + 30 + 10 + 10 GB with
+the defaults), plus one copy of the runner cache's tool store and one copy of the browser store for
+each GitHub runner running at that moment, since Prepare copies each whole store into each runner.
+
+Turning the setting off stops new runners from getting the cache, and stops the pass. The folder stays:
+remove `<state dir>/playwright-cache` by hand (`sudo rm -rf`, since a root job may have written into a
+runner's folder).
 
 ## When runners fail to start on a machine
 

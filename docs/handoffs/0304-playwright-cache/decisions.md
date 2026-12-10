@@ -76,3 +76,22 @@
   - Lint: `cargo fmt -p gridops-host-agent --check` is clean. `cargo clippy --test playwright_cache -- -D warnings` is clean in scratch.
   - Playwright source: `playwright-core` 1.63.0 `lib/coreBundle.js:32532`/`:32710` (`INSTALLATION_COMPLETE`), `:33636` (`DEPENDENCIES_VALIDATED`), `:32704` (`replace(/-/g, "_") + "-" + revision`), and `:33540` (`.links`).
   - Pre-existing: `cargo clippy -p gridops-host-agent --lib -- -D warnings` fails on clean code at `helper.rs:188` and `native.rs:200`, with `--lib` only.
+
+## Phase 6 Feature (F, implementation) - 2026-12-10T03:51:35+00:00
+- **Decided:** Implemented against T's RED, and all 10 tests in `tests/playwright_cache.rs` pass (docs/handoffs/0304-playwright-cache/handoff-F.md).
+  - #299's verified-tree mechanics move into a crate-private `verified_tree.rs`, and the small filesystem helpers plus `platform` into `tree.rs`. Both caches call them; `runner_cache` keeps its behaviour, and its 17 tests stay green.
+  - The new `playwright_cache.rs` holds only what is Playwright-specific. It has its own `RwLock` (shared per entry copy and at Start; exclusive for eviction, harvest placement and orphan move-aside) and its own remembered image.
+  - The `DEPENDENCIES_VALIDATED` skip is a `stage_harvest` parameter, empty for the runner cache.
+  - In `docker.rs`: one `owned_environments` listing for both passes, `parse_shared_folders_leftover_in` takes a slice of roots, and `remove_runner_folder` takes the cache's name for its warning.
+  - In `main.rs`: one `max_gb` helper and an hourly task of the cache's own.
+  - Docs and CHANGELOG are written.
+- **Assumed:**
+  - A's round-2 warns are rulings: the manifest is `.sha256`, the lock bound is "one entry's copy", and the cache keeps its own image.
+  - Cleanup finds the runner's folder from the container's mounts, as the runner cache does.
+- **Hedged:**
+  - An eviction re-checks the entry folder's dev/inode under the exclusive lock, so a harvest that replaced an evicted entry in between is not deleted. Inode reuse in that window is not guarded.
+  - AC6's clippy command fails on master's own code: 7 `unused_async_trait_impl` errors in untouched files across four crates. With only that lint allowed, the workspace is clean. They are not fixed here (out of scope).
+- **Evidence:**
+  - `cargo test -p gridops-host-agent`: all suites green, playwright_cache 10/10 and runner_cache 17/17.
+  - `cargo clippy --workspace --all-targets --keep-going -- -D warnings -A clippy::unused_async_trait_impl` is clean.
+  - The evidence appendix is docs/handoffs/0304-playwright-cache/evidence.md.

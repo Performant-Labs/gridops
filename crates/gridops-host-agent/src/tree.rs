@@ -1,7 +1,14 @@
-//! Folder trees the agent checks and removes: the externals cache ([`crate::docker`]) and the
-//! runner cache ([`crate::runner_cache`]) share these, and neither depends on the other for them.
+//! Folder trees the agent checks and removes: the externals cache ([`crate::docker`]), the runner
+//! cache ([`crate::runner_cache`]) and the Playwright cache ([`crate::playwright_cache`]) share
+//! these, and none depends on another for them.
 
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsStr,
+    fmt::Write as _,
+    fs, io,
+    path::{Component, Path, PathBuf},
+    time::{Duration, SystemTime},
+};
 
 /// Whether `path` is a folder itself, not a link to one.
 pub(crate) fn is_real_dir(path: &Path) -> bool {
@@ -64,4 +71,144 @@ pub(crate) fn remove_tree_blocking(path: &Path) -> std::io::Result<()> {
         }
     }
     std::fs::remove_dir_all(path)
+}
+
+/// Whether `path` is one plain name inside `root` (never `root` itself, `..` or deeper).
+pub(crate) fn is_direct_child(path: &Path, root: &Path) -> bool {
+    path.parent() == Some(root)
+        && matches!(path.components().next_back(), Some(Component::Normal(_)))
+}
+
+/// Creates `folder` (and `root`, mode 0755, if missing) with mode 0777 whatever the umask, since
+/// it belongs to one runner whose job may run as a non-root user.
+pub(crate) fn shared_folder(root: &Path, folder: &Path) -> io::Result<()> {
+    fs::create_dir_all(root)?;
+    match fs::create_dir(folder) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    if !is_real_dir(folder) {
+        return Err(io::Error::other(format!(
+            "{} is not a folder",
+            folder.display()
+        )));
+    }
+    platform::set_mode(folder, 0o777)
+}
+
+/// Creates `path` if it is missing and sets its mtime to now.
+pub(crate) fn touch(path: &Path) -> io::Result<()> {
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .set_modified(SystemTime::now())
+}
+
+/// `bytes` as lowercase hexadecimal.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(64), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+/// The bytes of the files under `root`, links not followed; an unreadable folder counts as empty.
+pub(crate) fn tree_bytes(root: &Path) -> u64 {
+    let mut total = 0_u64;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else if metadata.is_file() {
+                total = total.saturating_add(metadata.len());
+            }
+        }
+    }
+    total
+}
+
+/// The entries of `folder`, none when it cannot be read.
+pub(crate) fn children(folder: &Path) -> Vec<PathBuf> {
+    fs::read_dir(folder)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default()
+}
+
+/// The last component of `path`, when it is UTF-8.
+pub(crate) fn file_name(path: &Path) -> Option<String> {
+    path.file_name().and_then(OsStr::to_str).map(str::to_owned)
+}
+
+/// `path` with `suffix` appended to its last component.
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// The mtime of `path` itself, a link not followed.
+pub(crate) fn modified(path: &Path) -> io::Result<SystemTime> {
+    fs::symlink_metadata(path)?.modified()
+}
+
+/// Whether `then` is more than `age` before `now`.
+pub(crate) fn older_than(now: SystemTime, then: SystemTime, age: Duration) -> bool {
+    now.duration_since(then).is_ok_and(|elapsed| elapsed > age)
+}
+
+/// File modes, links and identity, which the caches need and which only Unix has.
+#[cfg(unix)]
+pub(crate) mod platform {
+    use std::{
+        fs, io,
+        os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+        path::Path,
+    };
+
+    pub(crate) fn mode(metadata: &fs::Metadata) -> u32 {
+        metadata.permissions().mode() & 0o777
+    }
+
+    pub(crate) fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    }
+
+    pub(crate) fn symlink(target: &Path, link: &Path) -> io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    pub(crate) fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) mod platform {
+    use std::{fs, io, path::Path};
+
+    pub(crate) fn mode(_metadata: &fs::Metadata) -> u32 {
+        0o644
+    }
+
+    pub(crate) fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(crate) fn symlink(_target: &Path, _link: &Path) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    pub(crate) fn same_file(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
+        true
+    }
 }
