@@ -49,3 +49,23 @@
   - On a scratch copy of af093b1 with no-op API stubs, the suite gave 25 passed, 10 failed: every feature test on its own assertion. Clippy `--all-targets -D warnings` was clean and `cargo fmt --check` was clean.
   - The first RED run showed that curl resends a request once when a reused connection closes before any reply. So the stand-in's "reset" cuts the answer mid-body, as Io's `curl 56` was cut.
   - A throwaway probe confirmed the stand-in's public read, outage, hold and release.
+
+## F (Phase 6, implementation) — 2026-12-10
+- **Decided:**
+  - **Items 1 and 2.** One deadline per job fetch, starting when `Store::ready` starts, over every wait on the mirror: both shared-lock reads (A finding 11 is in scope), the `refresh` mutex and the refresh task's join. Past it, the handle is dropped (detached, not cancelled) and the fetch is answered with `NotReady::OverLimit` or `Busy`. The limit is clamped to `REFRESH_TIMEOUT`.
+  - **AC3.** A per-mirror failure counter on `Locks`, bumped before the `refresh` mutex is let go. A fetch that sees it change while it waited goes to GitHub at once and starts no refresh.
+  - **Item 4.** A new sibling `git_cache/warm.rs` with no locks of its own. It warms `HEAD` plus the branches whose tip a job asked for within the window, through `Store::warm` → `refresh(…, None, By::Warm)`. Backoff is `super::backoff`; jitter is at most a quarter of the wait.
+  - **Listing.** A credential-less protocol v2 `ls-refs` (`ref-prefix HEAD`, `refs/heads/`) through the proxy's upstream client, not `git ls-remote`.
+  - **What 0 means:** a limit of 0 means never wait; an interval or window of 0 turns the warm-up off.
+  - **Items 3 and 5.** No code: item 3 needs a measurement on Io, and item 5 is a table in handoff-F.
+- **Assumed:**
+  - GitHub answers a credential-less `GET info/refs` and an `ls-refs` POST with `ref-prefix` as git-http-backend does. The stand-in GitHub is git-http-backend.
+  - A 401, 403 or 404 to that request means the repository is private or gone, so it is not retried until restart.
+- **Hedged:**
+  - Three of T's new tests compare `for-each-ref` after `git checkout -B main` against a direct fetch with no checkout, so they fail for any implementation. They are flagged for T and not edited.
+  - On a scratch copy with only `same_result` moved before `checked_out`, all 35 tests passed 5 times out of 5.
+  - AC6's measurement and argument changes, and AC7's code for any step without a limit, are left for a follow-up or O's split.
+- **Evidence:**
+  - Probe (git 2.53, `GIT_TRACE_PACKET`, scratch repositories): `git ls-remote <url> HEAD`, `… HEAD 'refs/heads/*'` and `… --heads` each send `command=ls-refs` with no `ref-prefix`, and the server lists `refs/pull/1/head` too. `git fetch <url> HEAD` sends `ref-prefix HEAD` and its expansions.
+  - `cargo fmt --all --check` and the CI clippy command pass. `cargo test --workspace --no-fail-fast` fails only those 3 tests (`git_cache`: 32 passed, 3 failed).
+  - The source facts relied on are in `evidence.md`.

@@ -22,7 +22,12 @@
 //! machine's runner containers reach, such as the docker0 gateway: turns on
 //! the Git cache, which `run` serves there from `git-cache` in the state
 //! directory), `GRIDOPS_AGENT_GIT_CACHE_MAX_GB` (its size limit, default
-//! 20), `GRIDOPS_AGENT_PACKAGE_CACHE` (`on` shares an npm and Cargo
+//! 20), `GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS` (the longest a job's
+//! fetch waits for its mirror's refresh before it goes to GitHub, default
+//! 60), `GRIDOPS_AGENT_GIT_CACHE_WARM_INTERVAL_SECS` and
+//! `GRIDOPS_AGENT_GIT_CACHE_WARM_WINDOW_SECS` (how often the mirrors jobs
+//! used within the window are warmed, default 180, and the window, default
+//! 3600; 0 turns the warm-up off), `GRIDOPS_AGENT_PACKAGE_CACHE` (`on` shares an npm and Cargo
 //! cache between this machine's GitHub runner containers) and
 //! `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB` (the size above which it is emptied;
 //! default 30), `GRIDOPS_AGENT_RUNNER_CACHE` (`on` caches action archives and
@@ -386,7 +391,24 @@ async fn start_git_cache() -> Option<git_cache::Handle> {
             return None;
         }
     };
-    match git_cache::start(git_cache::Config::new(root, listen).with_max_bytes(max_bytes)).await {
+    let seconds = |name: &str, default| {
+        git_cache::seconds_setting(name, env::var(name).ok().as_deref(), default)
+    };
+    let config = git_cache::Config::new(root, listen)
+        .with_max_bytes(max_bytes)
+        .with_request_refresh_limit(seconds(
+            "GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS",
+            git_cache::DEFAULT_REQUEST_REFRESH_LIMIT,
+        ))
+        .with_warm_interval(seconds(
+            "GRIDOPS_AGENT_GIT_CACHE_WARM_INTERVAL_SECS",
+            git_cache::DEFAULT_WARM_INTERVAL,
+        ))
+        .with_warm_window(seconds(
+            "GRIDOPS_AGENT_GIT_CACHE_WARM_WINDOW_SECS",
+            git_cache::DEFAULT_WARM_WINDOW,
+        ));
+    match git_cache::start(config).await {
         Ok(cache) => Some(cache),
         Err(error) => {
             tracing::error!("running without the Git cache: {error:#}");
