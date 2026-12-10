@@ -2671,6 +2671,15 @@ async fn a_stale_bitmap_in_a_verified_mirror_is_never_used_to_serve() -> Result<
     fixture.until_served(&FULL).await?;
 
     let mirror = fixture.mirror(WIDGETS);
+    // The mirror's own `pack.useBitmaps=false` is a second layer; with it
+    // gone only the setting the serving upload-pack runs with keeps the
+    // bitmap unread, which is what this test pins.
+    run_git(
+        &fixture.run,
+        &mirror,
+        &["config", "--unset-all", "pack.useBitmaps"],
+    )
+    .await?;
     for kind in [Bitmap::Pack, Bitmap::MultiPackIndex] {
         fixture.plant_stale_bitmap(&mirror, kind).await?;
         let reached = fixture.github.fetch_calls();

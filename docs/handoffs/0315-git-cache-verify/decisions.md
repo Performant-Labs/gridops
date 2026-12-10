@@ -65,3 +65,16 @@
   - Probes (git 2.53): pack-objects names `Could not read <missing>`; fsck names `missing <type> <oid>`; a stale-bitmap pack indexed into scratch fails fsck, and with `useBitmaps=false` it passes; blobs work as wants; no commit-graph is written while shallow.
   - Check time on a 248 MiB aftersight bare clone: about 4.0 s.
   - evidence.md lists the unchanged-source facts the change relies on.
+
+## T (Phase 7, GREEN + Tier 2)
+
+- **Decided:**
+  - The suite is GREEN: git_cache 24/24 in 10 runs, host-agent lib 32/32, all host-agent binaries ok; fmt and workspace clippy clean.
+  - I repaired one test of mine, `a_stale_bitmap_in_a_verified_mirror_is_never_used_to_serve`: it now unsets the mirror's own `pack.useBitmaps` before planting the stale bitmap, so the serve-time setting is pinned alone.
+  - Verdict PASS: no production change is needed.
+- **Assumed:**
+  - The `gridops-core` lock-timing failure is load-related and unrelated to this change (passes alone, crate untouched).
+- **Hedged:**
+  - AC9 (git 2.43, a real seeded fetch) is not run here; it stays with the operator's session.
+- **Evidence:**
+  - Mutation 1 (serve history without verification): 3 tests fail. Mutation 2 (drop `pack.useBitmaps=false` from `UPLOAD_PACK_CONFIG`): before the repair 24/24 stayed green (the mirror config covered it), after the repair the stale-bitmap test fails with "Failed to traverse parents of commit". Production was restored after each.
