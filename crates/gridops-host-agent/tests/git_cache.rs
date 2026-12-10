@@ -21,26 +21,41 @@
 //! `git` by its path. While a test holds pack making ([`HOLD`]), the
 //! recording `git` makes every `upload-pack` and `pack-objects` the cache
 //! runs wait (after recording it) until the test lets go.
+//!
+//! A job's `git` says it is one in its user agent ([`JOB_AGENT`]), which the
+//! cache passes on with whatever of the job's it sends to GitHub; so the
+//! stand-in tells the cache's own requests (a refresh's `git fetch`, a
+//! warm-up) from a job's. It can hold the cache's own fetches of a commit
+//! until the test releases them, then answer or cut the answer short as a
+//! reset connection does ([`Treatment`]); cut short every answer to the
+//! cache's own requests ([`GitHub::outage`]);
+//! and serve a repository to a request with no credential, as GitHub serves
+//! a public one ([`GitHub::publish`]).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     convert::Infallible,
     fs,
     io::{self, Write as _},
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
+    pin::Pin,
     process::Output,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::Poll,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, ensure};
 use base64::Engine as _;
 use gridops_host_agent::git_cache;
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::{BodyExt as _, Full, combinators::UnsyncBoxBody};
 use hyper::{
     Request, Response,
-    body::{Bytes, Incoming},
+    body::{Bytes, Frame, Incoming},
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
@@ -85,6 +100,31 @@ const PACK_MAKING: [&str; 2] = ["upload-pack", "pack-objects"];
 /// How long a test waits for the cache to answer a fetch it must not hold
 /// up, or for something it does in the background.
 const SOON: Duration = Duration::from_secs(20);
+/// A job's `git`'s user agent (`http.userAgent`). The cache passes it on with
+/// whatever of the job's it sends GitHub; its own `git` sends git's own.
+const JOB_AGENT: &str = "git/2.53.0 (a GridOps job)";
+/// What in a user agent marks a job's request.
+const JOB_MARK: &str = "GridOps job";
+/// #323: the request-path refresh limit the tests set
+/// (`Config::with_request_refresh_limit`).
+const LIMIT: Duration = Duration::from_secs(3);
+/// What a fetch answered after [`LIMIT`] may take beyond it: the job's own
+/// `git`, and its fetch passed through to GitHub. Less than the limit, so a
+/// request that waits the limit twice is not answered in time.
+const MARGIN: Duration = Duration::from_millis(2500);
+/// #323 AC3: a limit long enough that an answer "at once" and one "after the
+/// limit" cannot be confused.
+const LONG_LIMIT: Duration = Duration::from_secs(30);
+/// #323 AC3: how soon after the refresh fails every request waiting on it
+/// must be answered.
+const AT_ONCE: Duration = Duration::from_secs(5);
+/// #323 AC4: the warm-up interval the tests set (`Config::with_warm_interval`).
+const WARM: Duration = Duration::from_millis(400);
+/// #323 AC4: the window the tests set (`Config::with_warm_window`).
+const WINDOW: Duration = Duration::from_secs(3);
+/// Requests of the cache's own that come within this of the one before are
+/// one warm-up run.
+const ONE_RUN: Duration = Duration::from_millis(150);
 
 /// `actions/checkout`'s fetch for `fetch-depth: 0`, after `fetch`.
 const FULL: [&str; 5] = [
@@ -241,6 +281,13 @@ struct Seen {
     /// How many objects the pack in GitHub's answer holds, when it holds
     /// one.
     objects: Option<u32>,
+    /// When it came.
+    at: Instant,
+    /// A job's ([`JOB_AGENT`]), passed through by the cache; otherwise the
+    /// cache's own.
+    job: bool,
+    /// GitHub cut its answer short ([`Cut`]).
+    reset: bool,
 }
 
 impl Seen {
@@ -280,9 +327,180 @@ struct GitHub {
     seen: Mutex<Vec<Seen>>,
     /// A commit whose fetches GitHub holds for two seconds.
     slow: Mutex<Option<String>>,
+    /// The repositories (`owner/repo`) a request with no credential reads,
+    /// as GitHub's public ones.
+    public: Mutex<HashSet<String>>,
+    /// What GitHub does with the cache's own fetches of a commit.
+    stall: Mutex<Option<Stall>>,
+    /// Counts the test's releases of the fetches [`Treatment`] holds.
+    releases: tokio::sync::watch::Sender<u64>,
+    /// While set, GitHub cuts short its answer to every request of the
+    /// cache's own ([`Cut`]): an outage the jobs' requests do not see.
+    outage: AtomicBool,
+}
+
+/// What the stand-in GitHub does with one of the cache's own fetches of the
+/// commit a [`Stall`] names; a job's are always answered.
+#[derive(Clone, Copy, Debug)]
+enum Treatment {
+    /// Holds it until the test's next [`GitHub::release`], then answers it.
+    Hold,
+    /// Holds it until the test's next [`GitHub::release`], then cuts its
+    /// answer short ([`Cut`]): the refresh fails as on a reset connection.
+    HoldThenReset,
+}
+
+/// The cache's own fetches of `sha`, treated by `plan` in turn; once it is
+/// used up its last applies to every later one.
+struct Stall {
+    sha: String,
+    plan: Vec<Treatment>,
+    /// How many have come.
+    taken: usize,
+}
+
+/// The stand-in cut the connection in the middle of its answer.
+#[derive(Debug)]
+struct Reset;
+
+impl std::fmt::Display for Reset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the stand-in GitHub cut the connection")
+    }
+}
+
+impl std::error::Error for Reset {}
+
+/// A stand-in answer's body: GitHub's, or [`Cut`].
+type Body = UnsyncBoxBody<Bytes, Reset>;
+
+/// The body of an answer cut short, as a reset connection cuts it: a first
+/// chunk, then, once that is sent, the end of the connection. Not an answer
+/// that never starts: curl sends a request again, once, when a connection it
+/// reused closes before the answer starts.
+struct Cut {
+    /// Sent the first chunk; the connection ends once this sleep is over.
+    after: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl hyper::body::Body for Cut {
+    type Data = Bytes;
+    type Error = Reset;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Reset>>> {
+        match self.after.as_mut() {
+            None => {
+                self.after = Some(Box::pin(tokio::time::sleep(Duration::from_millis(200))));
+                Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"0008NAK\n")))))
+            }
+            Some(after) => after.as_mut().poll(context).map(|()| Some(Err(Reset))),
+        }
+    }
+}
+
+/// A `200` upload-pack answer [`Cut`] short.
+fn cut() -> Response<Body> {
+    let mut response = Response::new(Cut { after: None }.boxed_unsync());
+    response.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("application/x-git-upload-pack-result"),
+    );
+    response
 }
 
 impl GitHub {
+    /// From now on, the cache's own fetches of `sha` are treated by `plan`.
+    fn stall(&self, sha: &str, plan: &[Treatment]) {
+        *lock(&self.stall) = Some(Stall {
+            sha: sha.to_owned(),
+            plan: plan.to_vec(),
+            taken: 0,
+        });
+    }
+
+    /// Lets go of every fetch held now; one that comes later waits for the
+    /// next release.
+    fn release(&self) {
+        self.releases.send_modify(|releases| *releases += 1);
+    }
+
+    /// How many of the cache's own fetches of the stalled commit have come.
+    fn stalled(&self) -> usize {
+        lock(&self.stall).as_ref().map_or(0, |stall| stall.taken)
+    }
+
+    /// Waits, at most [`SOON`], until `count` of the cache's own fetches of
+    /// the stalled commit have come; an error saying `what` otherwise.
+    async fn until_stalled(&self, count: usize, what: &str) -> Result<()> {
+        let deadline = Instant::now() + SOON;
+        while self.stalled() < count {
+            ensure!(Instant::now() < deadline, "{what} within {SOON:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+
+    /// `acme/<repo>` reads with no credential from now on.
+    fn publish(&self, repo: &str) {
+        lock(&self.public).insert(format!("{OWNER}/{repo}"));
+    }
+
+    /// Starts or ends an outage of the cache's own requests.
+    fn outage(&self, on: bool) {
+        self.outage.store(on, Ordering::Release);
+    }
+
+    /// When each request of the cache's own for `acme/widgets` came after
+    /// GitHub's `mark`th request, and whether its answer was cut short.
+    fn cache_requests(&self, mark: usize) -> Vec<(Instant, bool)> {
+        let prefix = format!("/{OWNER}/{WIDGETS}");
+        lock(&self.seen)
+            .get(mark..)
+            .unwrap_or_default()
+            .iter()
+            .filter(|seen| !seen.job && seen.path.starts_with(&prefix))
+            .map(|seen| (seen.at, seen.reset))
+            .collect()
+    }
+
+    /// How many of a job's requests ending in `suffix` GitHub got.
+    fn job_requests(&self, suffix: &str) -> usize {
+        lock(&self.seen)
+            .iter()
+            .filter(|seen| seen.job && seen.path.ends_with(suffix))
+            .count()
+    }
+
+    /// The treatment of the cache's own request, which `fetches` tells
+    /// whether it fetches a commit, when it fetches the stalled one.
+    fn treatment(&self, fetches: impl Fn(&str) -> bool) -> Option<Treatment> {
+        let mut stall = lock(&self.stall);
+        let stall = stall.as_mut().filter(|stall| fetches(&stall.sha))?;
+        let treatment = stall
+            .plan
+            .get(stall.taken)
+            .or_else(|| stall.plan.last())
+            .copied();
+        stall.taken += 1;
+        treatment
+    }
+
+    /// Holds a request until the test's next release.
+    async fn held(&self) {
+        let mut releases = self.releases.subscribe();
+        let at = *releases.borrow_and_update();
+        let _ = releases.wait_for(|releases| *releases > at).await;
+    }
+
+    fn mark_reset(&self, index: usize) {
+        if let Some(seen) = lock(&self.seen).get_mut(index) {
+            seen.reset = true;
+        }
+    }
+
     /// How many upload-pack calls asked for `sha`'s objects.
     fn fetches(&self, sha: &str) -> usize {
         lock(&self.seen)
@@ -299,7 +517,8 @@ impl GitHub {
             .count()
     }
 
-    async fn answer(&self, request: Request<Incoming>) -> Result<Response<Full<Bytes>>> {
+    /// GitHub's answer to `request`; `None` to cut it short ([`Cut`]).
+    async fn answer(&self, request: Request<Incoming>) -> Result<Option<Response<Full<Bytes>>>> {
         let (parts, body) = request.into_parts();
         let body = body.collect().await?.to_bytes();
         let header = |name: &str| {
@@ -311,33 +530,34 @@ impl GitHub {
         };
         let path = parts.uri.path().to_owned();
         let gzip = header("content-encoding").is_some_and(|encoding| encoding.contains("gzip"));
-        let wanted = |sha: &str| {
-            Seen {
-                path: path.clone(),
-                body: body.to_vec(),
-                gzip,
-                objects: None,
-            }
-            .fetches(sha)
+        let job = header("user-agent").is_some_and(|agent| agent.contains(JOB_MARK));
+        let outage = !job && self.outage.load(Ordering::Acquire);
+        let seen = |reset| Seen {
+            path: path.clone(),
+            body: body.to_vec(),
+            gzip,
+            objects: None,
+            at: Instant::now(),
+            job,
+            reset,
         };
+        let wanted = |sha: &str| seen(false).fetches(sha);
         let slow = lock(&self.slow).clone().filter(|sha| wanted(sha));
         let index = {
-            let mut seen = lock(&self.seen);
-            seen.push(Seen {
-                path: path.clone(),
-                body: body.to_vec(),
-                gzip,
-                objects: None,
-            });
-            seen.len() - 1
+            let mut recorded = lock(&self.seen);
+            recorded.push(seen(outage));
+            recorded.len() - 1
         };
+        if outage {
+            return Ok(None);
+        }
 
         // `/<owner>/<repo>[.git]/<service>`, as GitHub takes both forms.
         let mut segments = path.trim_start_matches('/').splitn(3, '/');
         let (Some(owner), Some(repo), Some(service)) =
             (segments.next(), segments.next(), segments.next())
         else {
-            return text(404, "Not Found");
+            return text(404, "Not Found").map(Some);
         };
         let repo = repo.trim_end_matches(".git");
         let credential = header("authorization").and_then(|value| {
@@ -346,20 +566,33 @@ impl GitHub {
                 .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
                 .map(|(_, credential)| credential.trim().to_owned())
         });
-        match credential.and_then(|credential| self.readers.get(&credential)) {
-            None => {
-                return Ok(Response::builder()
-                    .status(401)
-                    .header("www-authenticate", "Basic realm=\"GitHub\"")
-                    .body(Full::from("Unauthorized"))?);
+        let name = format!("{owner}/{repo}");
+        let public = lock(&self.public).contains(&name);
+        match credential.map(|credential| self.readers.get(&credential)) {
+            None if public => {}
+            None | Some(None) => {
+                return Ok(Some(
+                    Response::builder()
+                        .status(401)
+                        .header("www-authenticate", "Basic realm=\"GitHub\"")
+                        .body(Full::from("Unauthorized"))?,
+                ));
             }
-            Some(repositories) if !repositories.contains(&format!("{owner}/{repo}")) => {
-                return text(404, "Repository not found.");
+            Some(Some(repositories)) if !public && !repositories.contains(&name) => {
+                return text(404, "Repository not found.").map(Some);
             }
-            Some(_) => {}
+            Some(Some(_)) => {}
         }
         if slow.is_some() {
             tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let treatment = if job { None } else { self.treatment(wanted) };
+        if let Some(treatment) = treatment {
+            self.held().await;
+            if matches!(treatment, Treatment::HoldThenReset) {
+                self.mark_reset(index);
+                return Ok(None);
+            }
         }
 
         let mut command = Command::new(&self.git);
@@ -434,7 +667,7 @@ impl GitHub {
         if let Some(seen) = lock(&self.seen).get_mut(index) {
             seen.objects = pack_objects(&answer);
         }
-        Ok(response.status(status).body(Full::from(answer))?)
+        Ok(Some(response.status(status).body(Full::from(answer))?))
     }
 }
 
@@ -488,12 +721,19 @@ async fn serve(github: Arc<GitHub>, acceptor: TlsAcceptor) -> Result<String> {
                 let service = service_fn(move |request| {
                     let github = Arc::clone(&github);
                     async move {
-                        Ok::<_, Infallible>(github.answer(request).await.unwrap_or_else(|error| {
-                            Response::builder()
+                        Ok::<_, Infallible>(match github.answer(request).await {
+                            Ok(Some(response)) => response
+                                .map(|body| body.map_err(|never| match never {}).boxed_unsync()),
+                            Ok(None) => cut(),
+                            Err(error) => Response::builder()
                                 .status(500)
-                                .body(Full::from(format!("{error:#}")))
-                                .unwrap_or_default()
-                        }))
+                                .body(
+                                    Full::from(format!("{error:#}"))
+                                        .map_err(|never| match never {})
+                                        .boxed_unsync(),
+                                )
+                                .unwrap_or_default(),
+                        })
                     }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -628,6 +868,17 @@ impl Captured {
     }
 }
 
+impl Captured {
+    /// The lines logged at info or warning level for which `matches` holds.
+    fn logged(&self, matches: impl Fn(&str) -> bool) -> Vec<String> {
+        self.lines()
+            .lines()
+            .filter(|line| (line.contains(" INFO ") || line.contains(" WARN ")) && matches(line))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
 impl io::Write for Captured {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         lock(&self.0).extend_from_slice(buf);
@@ -655,6 +906,14 @@ struct Fixture {
 }
 
 async fn fixture(run: Run) -> Result<Fixture> {
+    fixture_with(run, |config| config).await
+}
+
+/// [`fixture`], its cache configured by `configure` as well.
+async fn fixture_with(
+    run: Run,
+    configure: impl FnOnce(git_cache::Config) -> git_cache::Config,
+) -> Result<Fixture> {
     fs::create_dir_all(run.dir.join("home"))?;
     let projects = run.dir.join("github");
     let widgets = repository(&run, &projects, WIDGETS).await?;
@@ -676,6 +935,10 @@ async fn fixture(run: Run) -> Result<Fixture> {
         ]),
         seen: Mutex::new(Vec::new()),
         slow: Mutex::new(None),
+        public: Mutex::new(HashSet::new()),
+        stall: Mutex::new(None),
+        releases: tokio::sync::watch::Sender::new(0),
+        outage: AtomicBool::new(false),
     });
     let (acceptor, github_ca) = tls()?;
     let base = serve(Arc::clone(&github), acceptor).await?;
@@ -687,10 +950,10 @@ async fn fixture(run: Run) -> Result<Fixture> {
     fs::create_dir(&state)?;
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
     let root = state.join("git-cache");
-    let cache = git_cache::start(
+    let cache = git_cache::start(configure(
         git_cache::Config::new(root.clone(), "127.0.0.1:0".parse()?)
             .with_upstream(&base, Some(github_ca_file)),
-    )
+    ))
     .await?;
     let environment = runner_environment(&cache.runner_args())?;
     Ok(Fixture {
@@ -739,6 +1002,12 @@ impl Fixture {
             ],
         )
         .await?;
+        run_git(
+            &self.run,
+            &dir,
+            &["config", "--local", "http.userAgent", JOB_AGENT],
+        )
+        .await?;
         Ok(dir)
     }
 
@@ -776,6 +1045,57 @@ impl Fixture {
             "the fetch of {sha} through the cache failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        Ok(())
+    }
+
+    /// `fetch` of `sha` at depth 1, which must succeed within `bound`;
+    /// answers when it was answered.
+    async fn fetched_within(&self, dir: &Path, sha: &str, bound: Duration) -> Result<Instant> {
+        let output = tokio::time::timeout(bound, self.fetch(dir, sha, false))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "a job's depth-1 fetch of {sha} through the cache got no answer within {bound:?}"
+                )
+            })??;
+        ensure!(
+            output.status.success(),
+            "the fetch of {sha} through the cache failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(Instant::now())
+    }
+
+    /// The same depth-1 fetch of `sha` as [`Fixture::fetch`], straight from
+    /// GitHub's repository; answers the checkout.
+    async fn direct_depth_1(&self, sha: &str) -> Result<PathBuf> {
+        let refspec = format!("+{sha}:refs/remotes/origin/main");
+        self.direct(&[
+            "--no-tags",
+            "--prune",
+            "--no-recurse-submodules",
+            "--depth=1",
+            "origin",
+            &refspec,
+        ])
+        .await
+    }
+
+    /// Whether `acme/widgets`' mirror holds the commit `sha`.
+    async fn mirror_has(&self, sha: &str) -> Result<bool> {
+        let mut command = git(&self.run, &self.mirror(WIDGETS));
+        command.args(["cat-file", "-e", &format!("{sha}^{{commit}}")]);
+        Ok(output(command).await?.status.success())
+    }
+
+    /// Waits, at most `bound`, until `acme/widgets`' mirror holds `sha`; an
+    /// error saying `what` otherwise.
+    async fn until_mirror_has(&self, sha: &str, bound: Duration, what: &str) -> Result<()> {
+        let deadline = Instant::now() + bound;
+        while !self.mirror_has(sha).await? {
+            ensure!(Instant::now() < deadline, "{what} within {bound:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         Ok(())
     }
 
@@ -2727,5 +3047,617 @@ async fn upload_pack_failing_after_it_started_sending_is_a_warning_naming_the_re
             |line| line.contains(&format!("{OWNER}/{WIDGETS}")) && line.contains("upload-pack"),
         )
         .await?;
+    Ok(())
+}
+
+/// #323 AC1 (design item 1), and item 6: with GitHub's side of the cache's
+/// refresh held, a job's fetch through the cache is answered within the
+/// request-path limit plus a margin, with what a fetch straight from GitHub
+/// gets, and the cache logs that the refresh hit the limit, naming the
+/// repository. The refresh is not cancelled: released, it completes in the
+/// background, and the next job's fetch is served from the mirror with no
+/// second refresh.
+#[tokio::test]
+async fn a_fetch_waits_no_longer_than_the_limit_for_a_held_refresh_which_then_completes_in_the_background()
+-> Result<()> {
+    let Some(run) = rerun(
+        "a_fetch_waits_no_longer_than_the_limit_for_a_held_refresh_which_then_completes_in_the_background",
+    )?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture_with(run, |config| config.with_request_refresh_limit(LIMIT)).await?;
+    let sha = fixture.commits[1].clone();
+    fixture.github.stall(&sha, &[Treatment::Hold]);
+
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture
+        .fetched_within(&job, &sha, LIMIT + MARGIN)
+        .await
+        .context(format!(
+            "with GitHub's side of the refresh held, the job waited past the {LIMIT:?} limit"
+        ))?;
+    ensure!(
+        fixture.github.stalled() == 1,
+        "the cache's refresh of {sha} never reached GitHub, so nothing was held"
+    );
+    fixture
+        .checked_out(&job, &fixture.widgets.bare, &sha)
+        .await?;
+    let direct = fixture.direct_depth_1(&sha).await?;
+    fixture.same_result(&job, &direct).await?;
+    let hit = captured.logged(|line| {
+        line.contains(&format!("{OWNER}/{WIDGETS}")) && line.to_lowercase().contains("limit")
+    });
+    ensure!(
+        !hit.is_empty(),
+        "no info or warning line names {OWNER}/{WIDGETS} and the limit its refresh hit; the log:\n{}",
+        captured.lines()
+    );
+
+    fixture.github.release();
+    fixture
+        .until_mirror_has(
+            &sha,
+            SOON,
+            "the held refresh, released, did not complete in the background: the mirror never got the commit",
+        )
+        .await?;
+    let reached = fixture.github.fetches(&sha);
+    let next = fixture.client(READER, WIDGETS).await?;
+    fixture.fetched(&next, &sha, false).await?;
+    fixture
+        .checked_out(&next, &fixture.widgets.bare, &sha)
+        .await?;
+    ensure!(
+        fixture.github.fetches(&sha) == reached,
+        "the next fetch of {sha}, after the background refresh, reached GitHub: the mirror did not serve it"
+    );
+    let refreshes = fixture.refreshes(&sha);
+    ensure!(
+        refreshes.len() == 1,
+        "expected the one refresh of {sha}, carried on in the background; got {refreshes:?}"
+    );
+    Ok(())
+}
+
+/// #323 AC2 (design item 2): two jobs fetch the same missing commit while its
+/// refresh is held at GitHub, the second once the first's refresh is under
+/// way. Each is answered within the limit plus a margin of its own start,
+/// with GitHub's result, and only one refresh ran: the second waited on the
+/// first's for no longer than the limit and started none of its own.
+#[tokio::test]
+async fn two_fetches_waiting_on_one_held_refresh_are_each_answered_within_the_limit() -> Result<()>
+{
+    let Some(run) =
+        rerun("two_fetches_waiting_on_one_held_refresh_are_each_answered_within_the_limit")?
+    else {
+        return Ok(());
+    };
+    let fixture =
+        Arc::new(fixture_with(run, |config| config.with_request_refresh_limit(LIMIT)).await?);
+    let sha = fixture.commits[1].clone();
+    fixture.github.stall(&sha, &[Treatment::Hold]);
+    let (first, second) = (
+        fixture.client(ADMIN, WIDGETS).await?,
+        fixture.client(READER, WIDGETS).await?,
+    );
+    let job = |dir: PathBuf| {
+        let (fixture, sha) = (Arc::clone(&fixture), sha.clone());
+        tokio::spawn(async move {
+            fixture.fetched_within(&dir, &sha, LIMIT + MARGIN).await?;
+            fixture
+                .checked_out(&dir, &fixture.widgets.bare, &sha)
+                .await?;
+            Ok::<_, anyhow::Error>(dir)
+        })
+    };
+    let first = job(first);
+    fixture
+        .github
+        .until_stalled(1, "the first job's refresh never reached GitHub")
+        .await?;
+    let second = job(second);
+    let direct = fixture.direct_depth_1(&sha).await?;
+    for (which, job) in [("first", first), ("second", second)] {
+        let dir = job.await?.context(format!(
+            "the {which} of two jobs waiting on one held refresh"
+        ))?;
+        fixture.same_result(&dir, &direct).await?;
+    }
+    ensure!(
+        fixture.github.stalled() == 1,
+        "{} refreshes of {sha} reached GitHub for two jobs: the second started its own",
+        fixture.github.stalled()
+    );
+
+    fixture.github.release();
+    fixture
+        .until_mirror_has(
+            &sha,
+            SOON,
+            "the held refresh, released, did not complete in the background",
+        )
+        .await?;
+    let refreshes = fixture.refreshes(&sha);
+    ensure!(
+        refreshes.len() == 1,
+        "two jobs caused {} refreshes: {refreshes:?}",
+        refreshes.len()
+    );
+    Ok(())
+}
+
+/// #323 AC3: a refresh that fails (GitHub resets the connection in the
+/// middle of its answer) answers at once, not after the limit (here 30 s),
+/// both the job that started it and a job waiting on it. The waiting job
+/// starts no refresh of its own after the failure: GitHub holds any later
+/// one, so a job that started one would not be answered at once.
+#[tokio::test]
+async fn a_failed_refresh_answers_every_fetch_waiting_on_it_at_once_not_after_the_limit()
+-> Result<()> {
+    let Some(run) =
+        rerun("a_failed_refresh_answers_every_fetch_waiting_on_it_at_once_not_after_the_limit")?
+    else {
+        return Ok(());
+    };
+    let fixture =
+        Arc::new(fixture_with(run, |config| config.with_request_refresh_limit(LONG_LIMIT)).await?);
+    let sha = fixture.commits[1].clone();
+    fixture
+        .github
+        .stall(&sha, &[Treatment::HoldThenReset, Treatment::Hold]);
+    let (first, second) = (
+        fixture.client(ADMIN, WIDGETS).await?,
+        fixture.client(READER, WIDGETS).await?,
+    );
+    let job = |dir: PathBuf| {
+        let (fixture, sha) = (Arc::clone(&fixture), sha.clone());
+        tokio::spawn(async move {
+            let answered = fixture.fetched_within(&dir, &sha, STEP).await?;
+            fixture
+                .checked_out(&dir, &fixture.widgets.bare, &sha)
+                .await?;
+            Ok::<_, anyhow::Error>(answered)
+        })
+    };
+    let first = job(first);
+    fixture
+        .github
+        .until_stalled(1, "the first job's refresh never reached GitHub")
+        .await?;
+    // The second job is waiting on that refresh once its own `git` has
+    // listed the refs through the cache and sent its fetch.
+    let listed = fixture.github.job_requests("/info/refs");
+    let second = job(second);
+    let deadline = Instant::now() + SOON;
+    while fixture.github.job_requests("/info/refs") <= listed {
+        ensure!(
+            Instant::now() < deadline,
+            "the second job's git never reached GitHub through the cache"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let failed = Instant::now();
+    fixture.github.release();
+    for (which, job) in [("first", first), ("second", second)] {
+        let answered = tokio::time::timeout_at((failed + AT_ONCE).into(), job)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "the {which} job got no answer within {AT_ONCE:?} of its refresh failing (the limit is {LONG_LIMIT:?})"
+                )
+            })??
+            .context(format!("the {which} job"))?;
+        ensure!(
+            answered.duration_since(failed) < AT_ONCE,
+            "the {which} job was answered {:?} after the refresh failed",
+            answered.duration_since(failed)
+        );
+    }
+    Ok(())
+}
+
+/// #323 AC4, first bullet: a mirror a job used recently is refreshed on the
+/// warm-up timer. `acme/widgets` reads with no credential here, as a public
+/// repository: the warm-up has none (#323 handoff-A finding 10). A commit
+/// pushed to `main` afterwards reaches the mirror with no job asking for it,
+/// and a job's fetch of it is then served from the mirror.
+#[tokio::test]
+async fn a_mirror_a_job_used_recently_is_refreshed_on_the_warm_up_timer() -> Result<()> {
+    let Some(run) = rerun("a_mirror_a_job_used_recently_is_refreshed_on_the_warm_up_timer")? else {
+        return Ok(());
+    };
+    let fixture = fixture_with(run, |config| config.with_warm_interval(WARM)).await?;
+    fixture.github.publish(WIDGETS);
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &fixture.commits[1], false).await?;
+
+    let new = commit(&fixture.run, &fixture.widgets, "two").await?;
+    fixture
+        .until_mirror_has(
+            &new,
+            SOON,
+            "no warm-up fetched main's new head into the mirror a job used",
+        )
+        .await?;
+    let reached = fixture.github.fetches(&new);
+    let next = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&next, &new, false).await?;
+    fixture
+        .checked_out(&next, &fixture.widgets.bare, &new)
+        .await?;
+    ensure!(
+        fixture.github.fetches(&new) == reached,
+        "a job's fetch of the warmed commit {new} reached GitHub"
+    );
+    Ok(())
+}
+
+/// #323 AC4, second bullet: a mirror no job used within the window is not
+/// refreshed. While the job's use is within the (3 s) window, the warm-up
+/// reaches GitHub for the mirror; from a little past it, the cache sends
+/// GitHub nothing for it, and a commit pushed then does not reach the
+/// mirror. A warm-up does not count as a use.
+#[tokio::test]
+async fn a_mirror_no_job_used_within_the_window_is_not_refreshed() -> Result<()> {
+    let Some(run) = rerun("a_mirror_no_job_used_within_the_window_is_not_refreshed")? else {
+        return Ok(());
+    };
+    let fixture = fixture_with(run, |config| {
+        config.with_warm_interval(WARM).with_warm_window(WINDOW)
+    })
+    .await?;
+    fixture.github.publish(WIDGETS);
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &fixture.commits[1], false).await?;
+    let used = Instant::now();
+    let mark = lock(&fixture.github.seen).len();
+
+    let premise = used + WINDOW;
+    while fixture.github.cache_requests(mark).is_empty() {
+        ensure!(
+            Instant::now() < premise,
+            "no warm-up of the mirror reached GitHub within the {WINDOW:?} window after a job used it"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Past the window, with time for a warm-up already under way to end.
+    let quiet = used + WINDOW + WARM * 2 + Duration::from_secs(1);
+    tokio::time::sleep_until(quiet.into()).await;
+    let mark = lock(&fixture.github.seen).len();
+    let new = commit(&fixture.run, &fixture.widgets, "two").await?;
+    tokio::time::sleep(WARM * 10).await;
+    let late = fixture.github.cache_requests(mark);
+    ensure!(
+        late.is_empty(),
+        "the cache sent GitHub {} request(s) for the mirror between {:?} and {:?} after the job's last use, past the {WINDOW:?} window",
+        late.len(),
+        quiet.duration_since(used),
+        Instant::now().duration_since(used)
+    );
+    ensure!(
+        !fixture.mirror_has(&new).await?,
+        "a commit pushed past the window reached the mirror no job used within it"
+    );
+    Ok(())
+}
+
+/// #323 AC4, third bullet: a warm-up that fails backs off, and a success
+/// resets the backoff. While the cache's own requests are cut short, the gaps
+/// between its warm-ups of the mirror grow: the one after the third failure
+/// in a row is at least three warm intervals (with no backoff it is at most
+/// two, jitter included). Once GitHub answers again, a warm-up succeeds (the
+/// commit pushed meanwhile reaches the mirror); and the next warm-up after it
+/// comes within the interval again, not after the backed-off wait.
+#[tokio::test]
+async fn warm_up_failures_back_off_and_a_success_resets_the_backoff() -> Result<()> {
+    let Some(run) = rerun("warm_up_failures_back_off_and_a_success_resets_the_backoff")? else {
+        return Ok(());
+    };
+    let fixture = fixture_with(run, |config| config.with_warm_interval(WARM)).await?;
+    fixture.github.publish(WIDGETS);
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &fixture.commits[1], false).await?;
+
+    let mark = lock(&fixture.github.seen).len();
+    fixture.github.outage(true);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let failed = loop {
+        let failed = runs(
+            &fixture
+                .github
+                .cache_requests(mark)
+                .into_iter()
+                .filter(|(_, reset)| *reset)
+                .map(|(at, _)| at)
+                .collect::<Vec<_>>(),
+        );
+        if failed.len() >= 4 {
+            break failed;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "{} failed warm-up(s) of the mirror in 30s while GitHub cut short its answers to the cache; expected 4",
+            failed.len()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let gaps: Vec<Duration> = failed
+        .windows(2)
+        .map(|pair| pair[1].duration_since(pair[0]))
+        .collect();
+    ensure!(
+        gaps[2] >= WARM * 3,
+        "the warm-up after the third failure in a row came {:?} after it, the gaps {gaps:?} for a {WARM:?} interval: no backoff",
+        gaps[2]
+    );
+
+    let new = commit(&fixture.run, &fixture.widgets, "two").await?;
+    fixture.github.outage(false);
+    fixture
+        .until_mirror_has(
+            &new,
+            Duration::from_secs(40),
+            "no warm-up succeeded once GitHub answered again",
+        )
+        .await?;
+    let succeeded = Instant::now();
+    let mark = lock(&fixture.github.seen).len();
+    fixture.github.outage(true);
+    let next = succeeded + WARM * 6;
+    while fixture.github.cache_requests(mark).is_empty() {
+        ensure!(
+            Instant::now() < next,
+            "no warm-up came within {:?} of a successful one, for a {WARM:?} interval: the success did not reset the backoff",
+            WARM * 6
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+/// #323 AC4, last bullet: no request waits on a warm-up past the limit. A
+/// warm-up's fetch of main's new head is held at GitHub; a job's fetch of
+/// that commit is answered within the limit plus a margin, with GitHub's
+/// result.
+#[tokio::test]
+async fn a_fetch_waits_no_longer_than_the_limit_on_a_held_warm_up() -> Result<()> {
+    let Some(run) = rerun("a_fetch_waits_no_longer_than_the_limit_on_a_held_warm_up")? else {
+        return Ok(());
+    };
+    let fixture = fixture_with(run, |config| {
+        config
+            .with_request_refresh_limit(LIMIT)
+            .with_warm_interval(WARM)
+    })
+    .await?;
+    fixture.github.publish(WIDGETS);
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &fixture.commits[1], false).await?;
+
+    let new_head = {
+        // The stall is in place before the commit exists, so no warm-up
+        // fetches it unheld.
+        let work = &fixture.widgets.work;
+        fs::write(work.join("notes.txt"), "two\n")?;
+        run_git(&fixture.run, work, &["add", "-A"]).await?;
+        run_git(&fixture.run, work, &["commit", "-q", "-m", "two"]).await?;
+        run_git(&fixture.run, work, &["rev-parse", "HEAD"]).await?
+    };
+    fixture.github.stall(&new_head, &[Treatment::Hold]);
+    let bare = fixture.widgets.bare.to_string_lossy().into_owned();
+    run_git(
+        &fixture.run,
+        &fixture.widgets.work,
+        &["push", "-q", &bare, "HEAD:refs/heads/main"],
+    )
+    .await?;
+    fixture
+        .github
+        .until_stalled(1, "no warm-up asked GitHub for main's new head")
+        .await?;
+
+    let next = fixture.client(ADMIN, WIDGETS).await?;
+    fixture
+        .fetched_within(&next, &new_head, LIMIT + MARGIN)
+        .await
+        .context(format!(
+            "with a warm-up's fetch of the commit held at GitHub, the job waited past the {LIMIT:?} limit"
+        ))?;
+    fixture
+        .checked_out(&next, &fixture.widgets.bare, &new_head)
+        .await?;
+    let direct = fixture.direct_depth_1(&new_head).await?;
+    fixture.same_result(&next, &direct).await
+}
+
+/// #323 design item 4 (handoff-A finding 10): the warm-up has no credential,
+/// so a repository GitHub does not serve without one is skipped once GitHub
+/// refuses it: the cache stops asking GitHub about it (no backoff, no retry)
+/// and logs it once, naming the repository.
+#[tokio::test]
+async fn a_repository_github_refuses_to_the_warm_up_is_skipped_and_logged_once() -> Result<()> {
+    let Some(run) = rerun("a_repository_github_refuses_to_the_warm_up_is_skipped_and_logged_once")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture_with(run, |config| config.with_warm_interval(WARM)).await?;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &fixture.commits[1], false).await?;
+    let mark = lock(&fixture.github.seen).len();
+
+    let deadline = Instant::now() + SOON;
+    let first = loop {
+        if let Some((at, _)) = fixture.github.cache_requests(mark).first() {
+            break *at;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "no warm-up of the mirror a job used reached GitHub within {SOON:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    tokio::time::sleep(WARM * 10).await;
+    let later: Vec<Duration> = fixture
+        .github
+        .cache_requests(mark)
+        .into_iter()
+        .map(|(at, _)| at.duration_since(first))
+        .filter(|after| *after > Duration::from_secs(1))
+        .collect();
+    ensure!(
+        later.is_empty(),
+        "the warm-up kept asking GitHub about a repository it refused: requests {later:?} after the first"
+    );
+    let logged = captured.logged(|line| {
+        line.contains(&format!("{OWNER}/{WIDGETS}")) && line.to_lowercase().contains("warm")
+    });
+    ensure!(
+        logged.len() == 1,
+        "expected one info or warning line about warming {OWNER}/{WIDGETS}, got {}: {logged:?}",
+        logged.len()
+    );
+    Ok(())
+}
+
+/// The instants of `requests` that start a warm-up run: a request that comes
+/// within [`ONE_RUN`] of the one before is part of the same run.
+fn runs(requests: &[Instant]) -> Vec<Instant> {
+    let mut runs: Vec<Instant> = Vec::new();
+    let mut last: Option<Instant> = None;
+    for &at in requests {
+        if last.is_none_or(|last| at.duration_since(last) > ONE_RUN) {
+            runs.push(at);
+        }
+        last = Some(at);
+    }
+    runs
+}
+
+/// #323 AC5: the request-path limit, the warm-up interval and its window
+/// default to 60 s, 3 min and 1 h, and each setting is a whole number of
+/// seconds: unset or blank is the default, as is anything else that is not
+/// a whole number (which never stops the agent).
+#[test]
+fn the_refresh_limit_and_warm_up_settings_are_whole_seconds_with_defaults() -> Result<()> {
+    ensure!(
+        git_cache::DEFAULT_REQUEST_REFRESH_LIMIT == Duration::from_secs(60),
+        "the default request refresh limit is {:?}",
+        git_cache::DEFAULT_REQUEST_REFRESH_LIMIT
+    );
+    ensure!(
+        git_cache::DEFAULT_WARM_INTERVAL == Duration::from_mins(3),
+        "the default warm interval is {:?}",
+        git_cache::DEFAULT_WARM_INTERVAL
+    );
+    ensure!(
+        git_cache::DEFAULT_WARM_WINDOW == Duration::from_hours(1),
+        "the default warm window is {:?}",
+        git_cache::DEFAULT_WARM_WINDOW
+    );
+    let default = Duration::from_secs(7);
+    for (value, expected) in [
+        (None, default),
+        (Some(""), default),
+        (Some("  "), default),
+        (Some("90"), Duration::from_secs(90)),
+        (Some(" 90\n"), Duration::from_secs(90)),
+        (Some("0"), Duration::ZERO),
+        (Some("1.5"), default),
+        (Some("-1"), default),
+        (Some("90s"), default),
+        (Some("ninety"), default),
+    ] {
+        let got = git_cache::seconds_setting("GRIDOPS_AGENT_GIT_CACHE_TEST_SECS", value, default);
+        ensure!(
+            got == expected,
+            "the setting {value:?} gives {got:?}, not {expected:?}"
+        );
+    }
+    Ok(())
+}
+
+/// #323 AC5: `docs/fleet-agent.md`'s settings table has a row for each new
+/// setting, with its default in seconds.
+#[test]
+fn the_refresh_limit_and_warm_up_settings_are_documented_with_their_defaults() -> Result<()> {
+    const DOC: &str = include_str!("../../../docs/fleet-agent.md");
+    for (name, default) in [
+        ("GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS", "60"),
+        ("GRIDOPS_AGENT_GIT_CACHE_WARM_INTERVAL_SECS", "180"),
+        ("GRIDOPS_AGENT_GIT_CACHE_WARM_WINDOW_SECS", "3600"),
+    ] {
+        let row = DOC
+            .lines()
+            .find(|line| line.starts_with(&format!("| `{name}` |")));
+        ensure!(
+            row.is_some_and(|row| {
+                row.contains(&format!("default {default}"))
+                    || row.contains(&format!("default `{default}`"))
+            }),
+            "docs/fleet-agent.md's settings table has no row for {name} with \"default {default}\": {row:?}"
+        );
+    }
+    Ok(())
+}
+
+/// #323 AC6 (design item 3), the part that holds whatever the measurement
+/// finds: a refresh asks GitHub, over protocol v2, for the commit the job
+/// wants and nothing else: no ref listing, no tag sweep, no refspec but the
+/// want ref's. A guard: on the code before #323 this already holds.
+#[tokio::test]
+async fn a_refresh_asks_github_over_protocol_v2_for_the_wanted_commit_only() -> Result<()> {
+    let Some(run) = rerun("a_refresh_asks_github_over_protocol_v2_for_the_wanted_commit_only")?
+    else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    let sha = fixture.commits[1].clone();
+    let mark = lock(&fixture.github.seen).len();
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &sha, false).await?;
+
+    let bodies: Vec<Vec<u8>> = lock(&fixture.github.seen)
+        .get(mark..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|seen| !seen.job && seen.path.ends_with("/git-upload-pack"))
+        .map(|seen| seen.body.clone())
+        .collect();
+    ensure!(
+        !bodies.is_empty(),
+        "the refresh sent GitHub no upload-pack call"
+    );
+    for body in &bodies {
+        let shown = String::from_utf8_lossy(body);
+        ensure!(
+            contains(body, b"command=fetch") && !contains(body, b"command=ls-refs"),
+            "a refresh call is not a protocol v2 fetch alone: {shown}"
+        );
+        ensure!(
+            !contains(body, b"include-tag"),
+            "a refresh call sweeps tags: {shown}"
+        );
+        let wants = body.windows(5).filter(|window| window == b"want ").count();
+        ensure!(
+            wants == 1 && contains(body, format!("want {sha}").as_bytes()),
+            "a refresh call wants more than {sha}: {shown}"
+        );
+    }
+    for call in fixture.refreshes(&sha) {
+        ensure!(
+            call.split_whitespace().any(|word| word == "--no-tags")
+                && !call.contains("refs/heads")
+                && !call.contains("refs/tags")
+                && !call.contains('*'),
+            "the refresh is not a fetch of the want ref alone with no tags: `git {call}`"
+        );
+    }
     Ok(())
 }

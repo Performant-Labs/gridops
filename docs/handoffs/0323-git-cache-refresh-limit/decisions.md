@@ -23,3 +23,29 @@
 - **Evidence:**
   - Read `brief.md`, all of `git_cache/{mod,store,proxy,maintenance}.rs`, the head of `protocol.rs`, `main.rs` (settings and environment helpers), the timeout call sites across `src/`, the GitHub stand-in in `tests/git_cache.rs` (`slow`, `hold_pack_making`, the concurrent-refresh test), the Settings table and Git cache section of `docs/fleet-agent.md`, #315's handoff-A and decisions.md, and `gh issue view 318`.
   - Probe on scratch repositories, git 2.53 with `GIT_TRACE_PACKET`: a fetch by exact SHA sends no `ls-refs`, and a fetch by ref name sends `ls-refs` with `ref-prefix`.
+
+## T (Phase 4, RED) — 2026-12-10
+- **Decided:** the RED is valid (handoff-T-red.md). There are 11 new tests in `crates/gridops-host-agent/tests/git_cache.rs`:
+  - 8 end-to-end tests for AC1, AC2, AC3, AC4's four bullets and item 4's "logged once";
+  - 2 unit tests for AC5 (parsing the settings with their defaults, and the docs table);
+  - 1 end-to-end guard for the part of AC6 that holds before any measurement.
+
+  I settled A's open points the tests need:
+  - **API and settings:** `Config::with_request_refresh_limit`/`with_warm_interval`/`with_warm_window`, the `DEFAULT_*` constants, `git_cache::seconds_setting(name, value, default)` and the `…_SECS` settings, with A's names.
+  - **The limit line (item 6):** names the repository and contains "limit".
+  - **AC3:** a request waiting on a refresh that fails starts no refresh of its own.
+  - **Warm-up cadence:** each wait is in [w, 2w], doubling from the interval after each failure in a row, and reset by a success.
+  - **Warm-up credential:** none. Public repositories only. A refused repository is skipped until restart and logged once, in a line containing "warm".
+- **Assumed:**
+  - The stand-in tells a job's request from the cache's own by User-Agent (`http.userAgent` in the job's checkout). The cache passes it on today, and its own `git` sends git's own.
+  - A 400 ms warm interval and a 3 s limit are workable timer scales for the implementation.
+- **Hedged:**
+  - **AC6 changes and AC7 limits:** the tests for them are deferred to Phase 6, because they depend on F's measurement and sweep; F lists each one in handoff-F.
+  - **AC6 guard:** it passes on base by design.
+  - **The backoff test** depends on reading 5's jitter bound; with full jitter (random in [0, w]) it would flake.
+  - **Not pinned:** what 0 means for each setting.
+- **Evidence:**
+  - On the committed tree, `cargo test --no-run` fails with 15 errors, all naming the #323 API.
+  - On a scratch copy of af093b1 with no-op API stubs, the suite gave 25 passed, 10 failed: every feature test on its own assertion. Clippy `--all-targets -D warnings` was clean and `cargo fmt --check` was clean.
+  - The first RED run showed that curl resends a request once when a reused connection closes before any reply. So the stand-in's "reset" cuts the answer mid-body, as Io's `curl 56` was cut.
+  - A throwaway probe confirmed the stand-in's public read, outage, hold and release.
