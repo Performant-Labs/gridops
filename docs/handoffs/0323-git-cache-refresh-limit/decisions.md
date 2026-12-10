@@ -1,0 +1,25 @@
+## A (Phase 3, up-front plan review) — 2026-12-10
+- **Decided:** PASS, with 0 block and 14 warn findings (handoff-A.md). The plan extends `Store::ready`, `Store::refresh` and `Store::fetch`, the `Store` in-memory maps, the `Config` builders and `main.rs::start_git_cache`, and the `NotReady` → `Declined` → `pass_through` path. Nothing in it needs a parallel path.
+  - **Items 1 and 2:** one deadline per request (`timeout_at`) over the `refresh` mutex, the shared read after it and the task join. On expiry, drop the JoinHandle so the refresh carries on in the background, and answer with a new `NotReady` variant. Log refresh failures inside the spawned task.
+  - **Item 6:** counts kept in a `Store` map and reported in `Git cache:` log lines. No metrics surface.
+  - **Settings:** environment variables named with their unit, parsed with `max_gb`'s warn-and-default rule, through public `Config` builders. No config file.
+  - **Item 3:** changes only in `Store::fetch`. Config goes through the `command()` environment seam, never as `-c`.
+  - **Item 4:**
+    - a separate warm task beside `maintenance::run`, reusing `super::backoff` and `rand` jitter;
+    - two clocks: a job-only clock for the window, and `served` for tidy;
+    - tips resolved by a credential-less, bounded `ls-remote` and fed through `Store::refresh` into want refs;
+    - no new ref namespace and no new credential seam.
+  - **Item 5:** limits set per module, beside the call. #318's docker pull and long poll are left to #318.
+- **Assumed:**
+  - The brief's "Notes for the implementor" stands in for the missing `survey.md`.
+  - The agent has no GitHub App installation token: grep shows `installation_id` only in the externals test fixtures, and the module and doc headers say the cache holds no credential.
+  - The aftersight repository is private, from the project's CLAUDE.md. I did not check the visibility of every repository Io's cache serves.
+  - tokio's `RwLock` is write-preferring, as documented.
+- **Hedged:**
+  - Item 4 can warm public repositories only, which I raised to O; the incident's repository would not be warmed.
+  - The meaning of "refs jobs fetched recently" is my proposal (`HEAD` plus branches whose tips match served SHAs). The brief does not define it.
+  - Whether the unbounded shared-lock read before any refresh (`store.rs:390`) is in scope is left to O.
+  - Item 5's breadth is reported to O as scope, not blocked.
+- **Evidence:**
+  - Read `brief.md`, all of `git_cache/{mod,store,proxy,maintenance}.rs`, the head of `protocol.rs`, `main.rs` (settings and environment helpers), the timeout call sites across `src/`, the GitHub stand-in in `tests/git_cache.rs` (`slow`, `hold_pack_making`, the concurrent-refresh test), the Settings table and Git cache section of `docs/fleet-agent.md`, #315's handoff-A and decisions.md, and `gh issue view 318`.
+  - Probe on scratch repositories, git 2.53 with `GIT_TRACE_PACKET`: a fetch by exact SHA sends no `ls-refs`, and a fetch by ref name sends `ls-refs` with `ref-prefix`.
