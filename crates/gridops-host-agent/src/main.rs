@@ -27,7 +27,10 @@
 //! `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB` (the size above which it is emptied;
 //! default 30), `GRIDOPS_AGENT_RUNNER_CACHE` (`on` caches action archives and
 //! tool versions for this machine's GitHub runner containers, verified by
-//! hash) and `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` (its size limit; default 10).
+//! hash) and `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` (its size limit; default 10),
+//! `GRIDOPS_AGENT_PLAYWRIGHT_CACHE` (`on` caches the Playwright browsers this
+//! machine's GitHub runner containers install, verified by hash) and
+//! `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB` (its size limit; default 10).
 
 use std::{
     env,
@@ -50,6 +53,7 @@ use gridops_host_agent::{
     logs::LogBuffer,
     native::NativeRuntime,
     package_cache::{self, PackageCache},
+    playwright_cache::{self, PlaywrightCache},
     runner_cache::{self, RunnerCache},
     runtime::HostRuntime,
     supervisor::{Stop, Supervisor},
@@ -210,6 +214,7 @@ async fn serve(journal: Journal) -> Result<ExitCode> {
     };
     let package_cache = package_cache()?;
     let runner_cache = runner_cache();
+    let playwright_cache = playwright_cache();
     let stop = match env::var("GRIDOPS_AGENT_HELPER_SOCKET") {
         #[cfg(unix)]
         Ok(socket) => {
@@ -233,6 +238,9 @@ async fn serve(journal: Journal) -> Result<ExitCode> {
             }
             if let Some(cache) = runner_cache {
                 docker = docker.with_runner_cache(cache);
+            }
+            if let Some(cache) = playwright_cache {
+                docker = docker.with_playwright_cache(cache);
             }
             supervisor
                 .with_runtime(host_runtime_with(docker)?, trust)
@@ -479,22 +487,9 @@ fn runner_cache() -> Option<RunnerCache> {
         );
         return None;
     }
-    let max_gb = env::var("GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB").map_or(
+    let max_gb = max_gb(
+        "GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB",
         runner_cache::DEFAULT_MAX_GB,
-        |value| {
-            value
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .filter(|gb| gb.checked_mul(runner_cache::BYTES_PER_GB).is_some())
-                .unwrap_or_else(|| {
-                    tracing::warn!(
-                        "GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB={value:?} is not a number of GB; using {} GB",
-                        runner_cache::DEFAULT_MAX_GB
-                    );
-                    runner_cache::DEFAULT_MAX_GB
-                })
-        },
     );
     let state = match state_dir() {
         Ok(state) => state,
@@ -528,6 +523,79 @@ async fn check_runner_cache_hourly(cache: RunnerCache) {
             );
         }
     }
+}
+
+/// The Playwright browser cache (#304) for `serve`'s in-process runtime, when
+/// `GRIDOPS_AGENT_PLAYWRIGHT_CACHE=on`, with its own hourly pass started (it
+/// can be on without the runner cache). With a separate helper
+/// (`GRIDOPS_AGENT_HELPER_SOCKET`) it stays off: the runtime is in another
+/// process. A `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB` that is not a number of
+/// GB is logged and the default used; a state directory that cannot be found
+/// leaves the cache off. Nothing here stops the agent.
+fn playwright_cache() -> Option<PlaywrightCache> {
+    if !playwright_cache::enabled(env::var("GRIDOPS_AGENT_PLAYWRIGHT_CACHE").ok().as_deref()) {
+        return None;
+    }
+    if cfg!(unix) && env::var("GRIDOPS_AGENT_HELPER_SOCKET").is_ok() {
+        tracing::warn!(
+            "GRIDOPS_AGENT_PLAYWRIGHT_CACHE is on, but the Playwright cache works only without GRIDOPS_AGENT_HELPER_SOCKET, so it stays off"
+        );
+        return None;
+    }
+    let max_gb = max_gb(
+        "GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB",
+        playwright_cache::DEFAULT_MAX_GB,
+    );
+    let state = match state_dir() {
+        Ok(state) => state,
+        Err(error) => {
+            tracing::error!("running without the Playwright cache: {error:#}");
+            return None;
+        }
+    };
+    let cache = PlaywrightCache::new(state, max_gb.saturating_mul(runner_cache::BYTES_PER_GB));
+    tracing::info!(
+        "Playwright cache on at {}, verified hourly and pruned above {max_gb} GB",
+        cache.root().display()
+    );
+    tokio::spawn(check_playwright_cache_hourly(cache.clone()));
+    Some(cache)
+}
+
+/// Runs the Playwright cache's pass every hour, for as long as the agent runs.
+/// A failed pass is logged and tried again the next hour.
+async fn check_playwright_cache_hourly(cache: PlaywrightCache) {
+    let mut hourly = tokio::time::interval(Duration::from_hours(1));
+    hourly.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick is immediate; the first pass is an hour after the start.
+    hourly.tick().await;
+    loop {
+        hourly.tick().await;
+        if let Err(error) = gridops_host_agent::docker::check_playwright_cache(&cache).await {
+            tracing::warn!(
+                "Could not finish the Playwright cache pass over {}: {error:#}",
+                cache.root().display()
+            );
+        }
+    }
+}
+
+/// A cache's size limit in GB from the setting `name`, or `default` when it is
+/// unset. A value that is not a number of GB (or too large to count in bytes)
+/// is logged and `default` used: it never stops the agent. The runner cache and
+/// the Playwright cache share it.
+fn max_gb(name: &str, default: u64) -> u64 {
+    env::var(name).map_or(default, |value| {
+        value
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|gb| gb.checked_mul(runner_cache::BYTES_PER_GB).is_some())
+            .unwrap_or_else(|| {
+                tracing::warn!("{name}={value:?} is not a number of GB; using {default} GB");
+                default
+            })
+    })
 }
 
 /// The setting `name` parsed, or `default` when it is unset or blank. A value

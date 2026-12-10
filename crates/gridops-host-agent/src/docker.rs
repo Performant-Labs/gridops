@@ -50,8 +50,10 @@ use crate::package_cache::{
     self, PackageCache,
     cargo::{self, Eviction},
 };
+use crate::playwright_cache::PlaywrightCache;
 use crate::runner_cache::{self, RunnerCache};
-use crate::tree::{is_real_dir, link_out_of, remove_tree};
+use crate::tree::{is_direct_child, is_real_dir, link_out_of, remove_tree};
+use crate::verified_tree::PassSummary;
 
 const LABEL: &str = "io.gridops.fleet.environment";
 /// Where the container that deletes the integrity pass's evictions sees the cache's `cargo/`.
@@ -73,6 +75,8 @@ pub struct DockerRuntime {
     git_cache: Option<crate::git_cache::Handle>,
     /// The verified runner cache GitHub runners get (#299), when the agent has one.
     runner_cache: Option<RunnerCache>,
+    /// The Playwright browser cache GitHub runners get (#304), when the agent has one.
+    playwright_cache: Option<PlaywrightCache>,
 }
 
 /// Registration material produced by the reconciler.
@@ -103,6 +107,7 @@ impl DockerRuntime {
             package_cache: None,
             git_cache: None,
             runner_cache: None,
+            playwright_cache: None,
         }
     }
 
@@ -157,6 +162,13 @@ impl DockerRuntime {
         {
             cache.fill_runner_tools(prepared_environment_id).await;
         }
+        if let Some(cache) = self
+            .playwright_cache
+            .as_ref()
+            .filter(|_| !prepare.target.is_gitlab())
+        {
+            cache.fill_runner_folder(prepared_environment_id).await;
+        }
         succeeded(SuccessEvidence::PreparedEnvironment {
             prepared_environment_id,
         })
@@ -166,6 +178,8 @@ impl DockerRuntime {
         let response = self.start_runner(request).await;
         if !matches!(response, HelperResponse::Succeeded { .. }) {
             self.remove_runner_tools_after_failed_start(request).await;
+            self.remove_playwright_folder_after_failed_start(request)
+                .await;
         }
         response
     }
@@ -257,8 +271,12 @@ impl DockerRuntime {
         if let Some(cache) = self.git_cache.as_ref().filter(|cache| cache.is_up()) {
             args.extend(cache.runner_args());
         }
+        // In a fixed order: the runner cache's lock, then the Playwright cache's.
         let runner_cache = self
             .add_runner_cache(&mut args, environment, shared, &image)
+            .await;
+        let playwright_cache = self
+            .add_playwright_cache(&mut args, environment, &image)
             .await;
         for variable in env {
             args.extend(["-e".into(), variable]);
@@ -266,6 +284,7 @@ impl DockerRuntime {
         args.extend([image.clone(), "/bin/bash".into(), "-lc".into(), script]);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let created = docker(&args).await;
+        drop(playwright_cache);
         drop(runner_cache);
         let Ok(id) = created else {
             // No container holds the folders, so no Cleanup could ever find them.
@@ -846,7 +865,7 @@ impl DockerRuntime {
             .as_ref()
             .map(|prepared| String::from(prepared.image.clone()))
             .or_else(|| cache.image());
-        remove_runner_folder(&folder, image.as_deref()).await;
+        remove_runner_folder(&folder, image.as_deref(), "Runner cache").await;
     }
 
     /// Cleanup's part before `docker rm`: where the runner's tool cache and worker log are, and,
@@ -952,9 +971,10 @@ async fn copy_worker_logs(cache: &RunnerCache, id: &str) -> Option<PathBuf> {
     }
 }
 
-/// Removes a runner's tool folder: directly when it holds only what the agent can delete, else
-/// with [`remove_shared_folder`] from `image` (a root job's files are not the agent's to delete).
-async fn remove_runner_folder(folder: &Path, image: Option<&str>) {
+/// Removes a runner's own folder of the cache named `cache` (for its log line): directly when it
+/// holds only what the agent can delete, else with [`remove_shared_folder`] from `image` (a root
+/// job's files are not the agent's to delete).
+async fn remove_runner_folder(folder: &Path, image: Option<&str>, cache: &str) {
     if remove_tree(folder).await.is_ok() {
         return;
     }
@@ -962,7 +982,7 @@ async fn remove_runner_folder(folder: &Path, image: Option<&str>) {
         remove_shared_folder(&folder.display().to_string(), image).await;
     } else {
         tracing::warn!(
-            "Runner cache: could not remove {}; no runner has used the cache since the agent started, so there is no image to remove it with yet",
+            "{cache}: could not remove {}; no runner has used the cache since the agent started, so there is no image to remove it with yet",
             folder.display()
         );
     }
@@ -979,7 +999,7 @@ async fn remove_runner_folder(folder: &Path, image: Option<&str>) {
 /// It logs every eviction and one summary line. A Docker listing that fails skips only the
 /// runner folders, and is answered as the error.
 pub async fn check_runner_cache(cache: &RunnerCache) -> anyhow::Result<()> {
-    let mut summary = runner_cache::PassSummary::default();
+    let mut summary = PassSummary::default();
     cache.verify_and_expire(&mut summary).await;
     let removed = remove_stale_runner_tools(cache).await;
     if let Ok(count) = &removed {
@@ -1002,27 +1022,148 @@ pub async fn check_runner_cache(cache: &RunnerCache) -> anyhow::Result<()> {
 async fn remove_stale_runner_tools(cache: &RunnerCache) -> anyhow::Result<usize> {
     let moved = {
         let _held = cache.lock().await;
-        let listing = docker(&[
-            "ps",
-            "-a",
-            "--no-trunc",
-            "--filter",
-            &format!("label={LABEL}"),
-            "--format",
-            &format!("{{{{.Label \"{LABEL}\"}}}}"),
-        ])
-        .await?;
-        let owned: std::collections::HashSet<String> = listing
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect();
+        let owned = owned_environments().await?;
         cache.move_stale_runner_tools_aside(&owned)?
     };
     let image = cache.image();
     for leftover in cache.removal_leftovers() {
-        remove_runner_folder(&leftover, image.as_deref()).await;
+        remove_runner_folder(&leftover, image.as_deref(), "Runner cache").await;
+    }
+    Ok(moved)
+}
+
+/// The environments that have a container of the agent, in any state (`docker ps -a`): a stopped
+/// one still waits for its Cleanup, which needs the runner's folders. The hourly passes of the
+/// runner cache and the Playwright cache call it, each under its own lock.
+async fn owned_environments() -> anyhow::Result<std::collections::HashSet<String>> {
+    let listing = docker(&[
+        "ps",
+        "-a",
+        "--no-trunc",
+        "--filter",
+        &format!("label={LABEL}"),
+        "--format",
+        &format!("{{{{.Label \"{LABEL}\"}}}}"),
+    ])
+    .await?;
+    Ok(listing
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The Playwright browser cache (#304).
+impl DockerRuntime {
+    /// GitHub runner containers get `cache` (see [`PlaywrightCache::runner_args`]): Prepare fills
+    /// each runner's own folder with verified copies, Start mounts it, and Cleanup harvests the
+    /// complete installs in it. GitLab runners never get it. A cache error never fails a runner: it
+    /// is logged, and the runner goes on without cached browsers.
+    #[must_use]
+    pub fn with_playwright_cache(mut self, cache: PlaywrightCache) -> Self {
+        self.playwright_cache = Some(cache);
+        self
+    }
+
+    /// A GitHub Start's part of the Playwright cache, when the agent has one: under the cache's
+    /// shared lock (answered, to hold until `docker create`), creates the runner's own folder when
+    /// Prepare made none and adds its arguments to `args`.
+    async fn add_playwright_cache(
+        &self,
+        args: &mut Vec<String>,
+        environment: PreparedEnvironmentId,
+        image: &str,
+    ) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let cache = self.playwright_cache.as_ref()?;
+        let held = cache.reading().await;
+        args.extend(cache.start_args(environment));
+        cache.remember_image(image);
+        Some(held)
+    }
+
+    /// After a failed Start: no container holds the runner's Playwright folder, so no Cleanup could
+    /// ever find it. It is removed directly, or through a throwaway container of the runner's image
+    /// (else of the last image the cache remembered) when a job wrote into it as root.
+    async fn remove_playwright_folder_after_failed_start(&self, request: &HelperRequest) {
+        let (Some(cache), Some(environment)) = (&self.playwright_cache, request.environment_id)
+        else {
+            return;
+        };
+        let Some(folder) = cache.runner_folder_present(environment) else {
+            return;
+        };
+        let image = request
+            .prepared
+            .as_ref()
+            .map(|prepared| String::from(prepared.image.clone()))
+            .or_else(|| cache.image());
+        remove_runner_folder(&folder, image.as_deref(), "Playwright cache").await;
+    }
+
+    /// Cleanup's part before `docker rm`: the runner's own Playwright folder, from the container's
+    /// mounts (`container_mounts`: the image, then one source per line).
+    fn playwright_folder_before_rm(&self, mounts: Option<&str>) -> Option<PathBuf> {
+        let cache = self.playwright_cache.as_ref()?;
+        let sources: Vec<&str> = mounts?.lines().skip(1).collect();
+        cache.mounted_folder(&sources)
+    }
+
+    /// Cleanup's part after `docker rm`, before the runner's folder is removed: harvests it into
+    /// the store. Failures are logged: they never fail the Cleanup.
+    async fn harvest_playwright_folder(&self, folder: &Path) {
+        let Some(cache) = &self.playwright_cache else {
+            return;
+        };
+        if let Err(error) = cache.harvest(folder).await {
+            tracing::warn!(
+                "Playwright cache: could not harvest the runner folder {}: {error:#}",
+                folder.display()
+            );
+        }
+    }
+}
+
+/// The hourly pass of the Playwright cache (#304):
+/// - re-hashes every stored browser and evicts what does not match, what has no manifest and what
+///   was harvested over 30 days ago;
+/// - removes runners' Playwright folders older than an hour that no container of the agent holds
+///   (in any state), listed and moved aside under the cache's exclusive lock so no Start can mount
+///   one in between, then deleted outside it;
+/// - evicts over `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB`, oldest harvest first.
+///
+/// It logs every eviction and one summary line. A Docker listing that fails skips only the runner
+/// folders, and is answered as the error.
+pub async fn check_playwright_cache(cache: &PlaywrightCache) -> anyhow::Result<()> {
+    let mut summary = PassSummary::default();
+    cache.verify_and_expire(&mut summary).await;
+    let removed = remove_stale_playwright_folders(cache).await;
+    if let Ok(count) = &removed {
+        summary.runner_folders_removed = *count;
+    }
+    cache.enforce_cap(&mut summary).await;
+    tracing::info!(
+        "Playwright cache {}: {} entries evicted ({} bytes freed), {} runner folders removed; {} of {} bytes used",
+        cache.root().display(),
+        summary.evicted,
+        summary.freed_bytes,
+        summary.runner_folders_removed,
+        summary.used_bytes,
+        cache.max_bytes()
+    );
+    removed.map(|_| ())
+}
+
+/// See [`check_playwright_cache`]: answers how many folders were moved aside this pass.
+async fn remove_stale_playwright_folders(cache: &PlaywrightCache) -> anyhow::Result<usize> {
+    let moved = {
+        let _held = cache.writing().await;
+        let owned = owned_environments().await?;
+        cache.move_stale_runner_folders_aside(&owned)?
+    };
+    let image = cache.image();
+    for leftover in cache.removal_leftovers() {
+        remove_runner_folder(&leftover, image.as_deref(), "Playwright cache").await;
     }
     Ok(moved)
 }
@@ -1097,22 +1238,34 @@ impl RuntimeHelper for DockerRuntime {
                 if let Some(id) = self.owned(expected_resource).await {
                     // Read the shared folders and image before the container goes.
                     let mounts = container_mounts(&id).await;
-                    let tools_root = self
+                    let runner_roots: Vec<PathBuf> = self
                         .runner_cache
                         .as_ref()
-                        .map(RunnerCache::runner_tools_root);
-                    let leftover = mounts.as_deref().and_then(|mounts| {
-                        parse_shared_folders_leftover_in(mounts, tools_root.as_deref())
-                    });
+                        .map(RunnerCache::runner_tools_root)
+                        .into_iter()
+                        .chain(
+                            self.playwright_cache
+                                .as_ref()
+                                .map(PlaywrightCache::runners_root),
+                        )
+                        .collect();
+                    let runner_roots: Vec<&Path> =
+                        runner_roots.iter().map(PathBuf::as_path).collect();
+                    let leftover = mounts
+                        .as_deref()
+                        .and_then(|mounts| parse_shared_folders_leftover_in(mounts, &runner_roots));
                     // The runner cache's worker log too, for a GitHub runner.
                     let github = !request
                         .prepared
                         .as_ref()
                         .is_some_and(|prepared| prepared.target.is_gitlab());
-                    let runner_cache = if github {
-                        self.runner_cache_before_rm(&id, mounts.as_deref()).await
+                    let (runner_cache, playwright_folder) = if github {
+                        (
+                            self.runner_cache_before_rm(&id, mounts.as_deref()).await,
+                            self.playwright_folder_before_rm(mounts.as_deref()),
+                        )
                     } else {
-                        None
+                        (None, None)
                     };
                     if docker(&["rm", "-f", &id]).await.is_err() {
                         if let Some(cleanup) = runner_cache {
@@ -1124,6 +1277,9 @@ impl RuntimeHelper for DockerRuntime {
                     // folders go.
                     if let Some(cleanup) = runner_cache {
                         cleanup.finish().await;
+                    }
+                    if let Some(folder) = &playwright_folder {
+                        self.harvest_playwright_folder(folder).await;
                     }
                     if let Some((image, folders)) = leftover {
                         remove_shared_folders(&folders, &image).await;
@@ -1444,19 +1600,20 @@ async fn container_mounts(id: &str) -> Option<String> {
     .ok()
 }
 
-/// [`parse_shared_folders_leftover_in`] with no runner cache.
+/// [`parse_shared_folders_leftover_in`] with no cache's per-runner folders.
 #[cfg(test)]
 fn parse_shared_folders_leftover(inspect: &str) -> Option<(String, Vec<String>)> {
-    parse_shared_folders_leftover_in(inspect, None)
+    parse_shared_folders_leftover_in(inspect, &[])
 }
 
 /// The image and the shared folders of a runner container, from [`container_mounts`]. First line
 /// is the image; every later line that is a direct child of the shared work root or of the runners
-/// root, or of `runner_tools_root` (the runner cache's `tools/runners`, #299) when given, is a
-/// folder to remove. The externals cache is never one: other runners of the image share it.
+/// root, or of one of `runner_roots` (the caches' per-runner roots: the runner cache's
+/// `tools/runners`, #299, and the Playwright cache's `runners`, #304), is a folder to remove. The
+/// externals cache is never one: other runners of the image share it.
 fn parse_shared_folders_leftover_in(
     inspect: &str,
-    runner_tools_root: Option<&Path>,
+    runner_roots: &[&Path],
 ) -> Option<(String, Vec<String>)> {
     let mut lines = inspect.lines();
     let image = lines.next()?.trim();
@@ -1473,8 +1630,9 @@ fn parse_shared_folders_leftover_in(
                     .is_some_and(|rest| {
                         !rest.is_empty() && !rest.contains('/') && rest != ".." && rest != "."
                     })
-            }) || runner_tools_root
-                .is_some_and(|root| runner_cache::is_direct_child(Path::new(line), root))
+            }) || runner_roots
+                .iter()
+                .any(|root| is_direct_child(Path::new(line), root))
         })
         .map(str::to_owned)
         .collect();

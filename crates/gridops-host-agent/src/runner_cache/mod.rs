@@ -23,12 +23,11 @@
 //! harvesting at Cleanup, listing the containers for the hourly pass) is in [`crate::docker`].
 
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     ffi::OsStr,
-    fmt::Write as _,
     fs,
-    io::{self, Read as _, Write as _},
-    path::{Component, Path, PathBuf},
+    io::{self, Read as _},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex, PoisonError},
     time::{Duration, SystemTime},
 };
@@ -38,7 +37,13 @@ use gridops_core::fleet::ids::PreparedEnvironmentId;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use crate::tree::{is_real_dir, link_out_of, remove_tree, remove_tree_blocking};
+use crate::tree::{
+    children, file_name, hex, is_direct_child, is_real_dir, modified, older_than, remove_tree,
+    remove_tree_blocking, shared_folder, still_is, touch, tree_bytes, with_suffix,
+};
+use crate::verified_tree::{
+    self, CopyError, PassSummary, Reason, copy_checked, place_harvest, stage_harvest, verify_entry,
+};
 
 /// The cache's folder in the state directory.
 const FOLDER: &str = "runner-cache";
@@ -56,10 +61,6 @@ const GITHUB: &str = "https://github.com";
 const UNUSED_AFTER: Duration = Duration::from_hours(14 * 24);
 /// A tool-store entry is evicted this long after it was harvested.
 const TOOL_EXPIRES_AFTER: Duration = Duration::from_hours(30 * 24);
-/// A runner's tool folder with no container is removed once it is this old.
-const ORPHAN_AFTER: Duration = Duration::from_hours(1);
-/// Staging older than this is left by a crash, not by work in progress.
-const STAGING_STALE_AFTER: Duration = Duration::from_hours(2);
 /// The longest one action's `git fetch` may take: the machines this is for have a slow uplink.
 const FETCH_TIMEOUT: Duration = Duration::from_mins(30);
 /// The longest any other `git` command of an archive build may take.
@@ -206,58 +207,8 @@ pub fn cleanup_sources(
     }
 }
 
-/// Whether `path` is one plain name inside `root` (never `root` itself, `..` or deeper).
-pub(crate) fn is_direct_child(path: &Path, root: &Path) -> bool {
-    path.parent() == Some(root)
-        && matches!(path.components().next_back(), Some(Component::Normal(_)))
-}
-
 fn runner_tools_root(root: &Path) -> PathBuf {
     root.join("tools").join("runners")
-}
-
-/// Why an entry left the cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reason {
-    /// Its content does not match what was recorded, or could not be read.
-    HashMismatch,
-    /// Nothing was recorded for it.
-    NoManifest,
-    /// An archive no runner looked up for [`UNUSED_AFTER`].
-    Unused,
-    /// An archive with no `.used`, built [`UNUSED_AFTER`] ago, or a tool harvested
-    /// [`TOOL_EXPIRES_AFTER`] ago.
-    Expired,
-    /// The cache was over its limit.
-    OverCap,
-}
-
-impl Reason {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::HashMismatch => "hash-mismatch",
-            Self::NoManifest => "no-manifest",
-            Self::Unused => "unused",
-            Self::Expired => "expired",
-            Self::OverCap => "over-cap",
-        }
-    }
-}
-
-/// What one hourly pass did, logged as its summary line.
-#[derive(Debug, Default)]
-pub(crate) struct PassSummary {
-    pub(crate) evicted: usize,
-    pub(crate) freed_bytes: u64,
-    pub(crate) runner_folders_removed: usize,
-    pub(crate) used_bytes: u64,
-}
-
-impl PassSummary {
-    fn add(&mut self, bytes: u64) {
-        self.evicted += 1;
-        self.freed_bytes = self.freed_bytes.saturating_add(bytes);
-    }
 }
 
 /// The archives waiting for the background builder.
@@ -326,17 +277,11 @@ struct StoreEntry {
 
 impl StoreEntry {
     fn bytes(&self) -> u64 {
-        tree_bytes(&self.dir).saturating_add(
-            fs::symlink_metadata(&self.manifest)
-                .ok()
-                .filter(fs::Metadata::is_file)
-                .map_or(0, |metadata| metadata.len()),
-        )
+        verified_tree::entry_bytes(&self.dir, &self.manifest)
     }
 
     fn remove(&self) {
-        let _ = remove_tree_blocking(&self.dir);
-        let _ = fs::remove_file(&self.manifest);
+        verified_tree::remove_entry(&self.dir, &self.manifest);
     }
 }
 
@@ -489,12 +434,7 @@ impl RunnerCache {
 
     /// A fresh, empty folder `staging/<kind>-<id>` for the agent's own work in progress.
     pub(crate) fn new_staging(&self, kind: &str) -> io::Result<PathBuf> {
-        fs::create_dir_all(self.staging())?;
-        let folder = self
-            .staging()
-            .join(format!("{kind}-{}", uuid::Uuid::new_v4().simple()));
-        fs::create_dir(&folder)?;
-        Ok(folder)
+        verified_tree::new_staging(&self.staging(), kind)
     }
 }
 
@@ -832,7 +772,7 @@ impl RunnerCache {
                 format!("creating a staging folder in {}", self.staging().display())
             })?;
             let (source, staged) = (entry.clone(), staging.clone());
-            let copied = tokio::task::spawn_blocking(move || stage_harvest(&source, &staged))
+            let copied = tokio::task::spawn_blocking(move || stage_harvest(&source, &staged, &[]))
                 .await
                 .unwrap_or_else(|error| Err(CopyError::Target(io::Error::other(error))));
             match copied {
@@ -1034,11 +974,7 @@ impl RunnerCache {
             }
             let _ = fs::remove_dir(&tool);
         }
-        for staging in children(&self.staging()) {
-            if modified(&staging).is_ok_and(|made| older_than(now, made, STAGING_STALE_AFTER)) {
-                let _ = remove_tree(&staging).await;
-            }
-        }
+        verified_tree::remove_stale_staging(&self.staging(), now).await;
     }
 
     /// Under the lock, with `owned` the environments that have a container of the agent (in any
@@ -1049,30 +985,17 @@ impl RunnerCache {
         &self,
         owned: &HashSet<String>,
     ) -> io::Result<usize> {
-        let now = SystemTime::now();
-        let mut moved = 0;
-        for folder in children(&self.runner_tools_root()) {
-            let Some(name) = file_name(&folder) else {
-                continue;
-            };
-            let stale = is_real_dir(&folder)
-                && !owned.contains(&name)
-                && modified(&folder).is_ok_and(|made| older_than(now, made, ORPHAN_AFTER));
-            if stale {
-                fs::create_dir_all(self.removing())?;
-                fs::rename(
-                    &folder,
-                    self.removing()
-                        .join(format!("{name}-{}", uuid::Uuid::new_v4().simple())),
-                )?;
+        verified_tree::move_stale_aside(
+            &self.runner_tools_root(),
+            &self.removing(),
+            owned,
+            |folder| {
                 tracing::info!(
                     "Runner cache: removing the tool folder {}: no container of its runner, and older than an hour",
                     folder.display()
                 );
-                moved += 1;
-            }
-        }
-        Ok(moved)
+            },
+        )
     }
 
     /// Everything in `removing/`: runner folders moved aside, this pass or an earlier one whose
@@ -1099,47 +1022,53 @@ impl RunnerCache {
                 self.root.display(),
                 self.max_bytes
             );
-            let mut archives: Vec<(SystemTime, Archive)> = self
+            // Identities are read with the listing: an archive rebuilt or a tool harvested again
+            // under the same name before the lock is held is the new one, and it is kept.
+            let mut archives: Vec<(SystemTime, Archive, std::fs::Metadata)> = self
                 .archives()
                 .into_iter()
-                .map(|archive| {
-                    (
+                .filter_map(|archive| {
+                    let identity = std::fs::symlink_metadata(&archive.path).ok()?;
+                    Some((
                         archive
                             .last_use()
                             .map_or(SystemTime::UNIX_EPOCH, |(at, _)| at),
                         archive,
-                    )
+                        identity,
+                    ))
                 })
                 .collect();
-            archives.sort_by_key(|(at, _)| *at);
-            for (_, archive) in archives {
+            archives.sort_by_key(|(at, _, _)| *at);
+            for (_, archive, identity) in archives {
                 if used <= target {
                     break;
                 }
                 let _held = self.lock().await;
-                if archive.path.is_file() {
+                if archive.path.is_file() && still_is(&archive.path, &identity) {
                     let freed = evict_archive(&archive, Reason::OverCap);
                     used = used.saturating_sub(freed);
                     summary.add(freed);
                 }
             }
-            let mut tools: Vec<(SystemTime, StoreEntry)> = self
+            let mut tools: Vec<(SystemTime, StoreEntry, std::fs::Metadata)> = self
                 .store_entries()
                 .into_iter()
-                .map(|entry| {
-                    (
+                .filter_map(|entry| {
+                    let identity = std::fs::symlink_metadata(&entry.dir).ok()?;
+                    Some((
                         modified(&entry.manifest).unwrap_or(SystemTime::UNIX_EPOCH),
                         entry,
-                    )
+                        identity,
+                    ))
                 })
                 .collect();
-            tools.sort_by_key(|(at, _)| *at);
-            for (_, entry) in tools {
+            tools.sort_by_key(|(at, _, _)| *at);
+            for (_, entry, identity) in tools {
                 if used <= target {
                     break;
                 }
                 let _held = self.lock().await;
-                if is_real_dir(&entry.dir) {
+                if is_real_dir(&entry.dir) && still_is(&entry.dir, &identity) {
                     let freed = evict_tool(&entry, Reason::OverCap);
                     used = used.saturating_sub(freed);
                     summary.add(freed);
@@ -1209,208 +1138,6 @@ async fn check_archive(archive: &Archive) -> Option<Reason> {
         (Some(recorded), Ok(actual)) if recorded == actual => None,
         _ => Some(Reason::HashMismatch),
     }
-}
-
-/// Why a tool copy failed: a source that must not be used (refused, unreadable, or not what its
-/// manifest says), or a target that could not be written.
-#[derive(Debug)]
-enum CopyError {
-    Source(Reason),
-    Target(io::Error),
-}
-
-/// One node of a tool entry, as its manifest lists it.
-enum Node {
-    Folder,
-    File { mode: u32, sha256: String },
-    Link { sha256: String },
-}
-
-impl Node {
-    fn line(&self, path: &str) -> String {
-        match self {
-            Self::Folder => format!("d {path}"),
-            Self::File { mode, sha256 } => format!("f {mode:04o} {sha256} {path}"),
-            Self::Link { sha256 } => format!("l {sha256} {path}"),
-        }
-    }
-}
-
-/// Walks `source` without following a link and, with `target`, copies it there while hashing
-/// every file: links are recreated with the same target, files get the source's permission bits.
-/// Answers the manifest's lines, sorted by path. An absolute link, anything that is not a file,
-/// folder or link, a name that is not UTF-8 or holds a line break, or a file swapped between
-/// being listed and opened is [`CopyError::Source`]; so is any read error.
-fn copy_tree(source: &Path, target: Option<&Path>) -> Result<String, CopyError> {
-    let refused = |_| CopyError::Source(Reason::HashMismatch);
-    if let Some(target) = target {
-        fs::create_dir(target).map_err(CopyError::Target)?;
-    }
-    let mut lines = BTreeMap::new();
-    let mut pending = vec![String::new()];
-    while let Some(relative) = pending.pop() {
-        let folder = source.join(&relative);
-        let mut entries: Vec<_> = fs::read_dir(&folder)
-            .map_err(refused)?
-            .collect::<io::Result<_>>()
-            .map_err(refused)?;
-        entries.sort_by_key(fs::DirEntry::file_name);
-        for entry in entries {
-            let name = entry.file_name();
-            let Some(name) = name.to_str().filter(|name| !name.contains(['\n', '\r'])) else {
-                return Err(CopyError::Source(Reason::HashMismatch));
-            };
-            let path = if relative.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{relative}/{name}")
-            };
-            let from = source.join(&path);
-            let to = target.map(|target| target.join(&path));
-            let metadata = fs::symlink_metadata(&from).map_err(refused)?;
-            let kind = metadata.file_type();
-            let node = if kind.is_symlink() {
-                let link = fs::read_link(&from).map_err(refused)?;
-                if link.is_absolute() {
-                    return Err(CopyError::Source(Reason::HashMismatch));
-                }
-                if let Some(to) = &to {
-                    platform::symlink(&link, to).map_err(CopyError::Target)?;
-                }
-                Node::Link {
-                    sha256: hex(&Sha256::digest(link.as_os_str().as_encoded_bytes())),
-                }
-            } else if kind.is_dir() {
-                if let Some(to) = &to {
-                    fs::create_dir(to).map_err(CopyError::Target)?;
-                }
-                pending.push(path.clone());
-                Node::Folder
-            } else if kind.is_file() {
-                let mode = platform::mode(&metadata);
-                let sha256 = copy_file(&from, &metadata, to.as_deref(), mode)?;
-                Node::File { mode, sha256 }
-            } else {
-                return Err(CopyError::Source(Reason::HashMismatch));
-            };
-            lines.insert(path.clone(), node.line(&path));
-        }
-    }
-    Ok(lines.into_values().fold(String::new(), |mut text, line| {
-        text.push_str(&line);
-        text.push('\n');
-        text
-    }))
-}
-
-/// Hashes `from` (and copies it to `to`, with `mode`), refusing a file that is not the one
-/// `listed` describes: one swapped for another, a link or a special file after it was listed.
-fn copy_file(
-    from: &Path,
-    listed: &fs::Metadata,
-    to: Option<&Path>,
-    mode: u32,
-) -> Result<String, CopyError> {
-    let refused = |_| CopyError::Source(Reason::HashMismatch);
-    let mut file = fs::File::open(from).map_err(refused)?;
-    let opened = file.metadata().map_err(refused)?;
-    if !opened.is_file() || !platform::same_file(listed, &opened) {
-        return Err(CopyError::Source(Reason::HashMismatch));
-    }
-    let mut out = match to {
-        Some(to) => Some(
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(to)
-                .map_err(CopyError::Target)?,
-        ),
-        None => None,
-    };
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).map_err(refused)?;
-        if read == 0 {
-            break;
-        }
-        let chunk = buffer.get(..read).unwrap_or_default();
-        hasher.update(chunk);
-        if let Some(out) = out.as_mut() {
-            out.write_all(chunk).map_err(CopyError::Target)?;
-        }
-    }
-    if let (Some(out), Some(to)) = (out, to) {
-        out.sync_all().map_err(CopyError::Target)?;
-        drop(out);
-        platform::set_mode(to, mode).map_err(CopyError::Target)?;
-    }
-    Ok(hex(&hasher.finalize()))
-}
-
-/// The manifest of an entry whose lines are `listing`: their SHA-256, then the lines.
-fn manifest_text(listing: &str) -> String {
-    format!("{}\n{listing}", hex(&Sha256::digest(listing.as_bytes())))
-}
-
-/// Whether `manifest` (read from disk) is intact and lists exactly `listing`.
-fn manifest_matches(manifest: &str, listing: &str) -> bool {
-    manifest.split_once('\n').is_some_and(|(hash, recorded)| {
-        recorded == listing && hash == hex(&Sha256::digest(recorded.as_bytes()))
-    })
-}
-
-/// Copies the store entry `source` to `target` while hashing it, and checks the copy against
-/// `manifest`. A mismatch is [`CopyError::Source`].
-fn copy_checked(source: &Path, manifest: &Path, target: &Path) -> Result<(), CopyError> {
-    let recorded =
-        fs::read_to_string(manifest).map_err(|_| CopyError::Source(Reason::HashMismatch))?;
-    let listing = copy_tree(source, Some(target))?;
-    if manifest_matches(&recorded, &listing) {
-        Ok(())
-    } else {
-        Err(CopyError::Source(Reason::HashMismatch))
-    }
-}
-
-/// The pass's check of a store entry: hashes it, without copying, against its manifest.
-fn verify_entry(dir: &Path, manifest: &Path) -> Result<(), CopyError> {
-    let recorded =
-        fs::read_to_string(manifest).map_err(|_| CopyError::Source(Reason::HashMismatch))?;
-    let listing = copy_tree(dir, None)?;
-    if manifest_matches(&recorded, &listing) {
-        Ok(())
-    } else {
-        Err(CopyError::Source(Reason::HashMismatch))
-    }
-}
-
-/// Harvest's copy of a runner's entry `source` into `<staging>/entry`, with its manifest in
-/// `<staging>/manifest`. The staged copy is the agent's own, so its links are checked there: one
-/// that does not resolve inside it refuses the entry.
-fn stage_harvest(source: &Path, staging: &Path) -> Result<(), CopyError> {
-    let entry = staging.join("entry");
-    let listing = copy_tree(source, Some(&entry))?;
-    match link_out_of(&entry) {
-        Ok(None) => {}
-        Ok(Some(_)) => return Err(CopyError::Source(Reason::HashMismatch)),
-        Err(error) => return Err(CopyError::Target(error)),
-    }
-    fs::write(staging.join("manifest"), manifest_text(&listing)).map_err(CopyError::Target)
-}
-
-/// Renames a staged harvest into the store, the entry before its manifest (so an entry is never
-/// listed by a manifest before it is whole). Answers false when the store got the entry meanwhile.
-fn place_harvest(staging: &Path, target: &Path, manifest: &Path) -> io::Result<bool> {
-    if fs::symlink_metadata(target).is_ok() || fs::symlink_metadata(manifest).is_ok() {
-        return Ok(false);
-    }
-    if let Some(version) = target.parent() {
-        fs::create_dir_all(version)?;
-    }
-    fs::rename(staging.join("entry"), target)?;
-    fs::rename(staging.join("manifest"), manifest)?;
-    Ok(true)
 }
 
 /// Puts a verified copy in a runner's tool folder as `<version>/<arch>`, with `<arch>.complete`.
@@ -1515,32 +1242,6 @@ fn read_worker_logs(diag: &Path) -> io::Result<Vec<ActionRef>> {
     Ok(actions)
 }
 
-/// Creates `folder` (and `root`, mode 0755, if missing) with mode 0777 whatever the umask, since
-/// it belongs to one runner whose job may run as a non-root user.
-fn shared_folder(root: &Path, folder: &Path) -> io::Result<()> {
-    fs::create_dir_all(root)?;
-    match fs::create_dir(folder) {
-        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
-        _ => {}
-    }
-    if !is_real_dir(folder) {
-        return Err(io::Error::other(format!(
-            "{} is not a folder",
-            folder.display()
-        )));
-    }
-    platform::set_mode(folder, 0o777)
-}
-
-/// Creates `path` if it is missing and sets its mtime to now.
-fn touch(path: &Path) -> io::Result<()> {
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?
-        .set_modified(SystemTime::now())
-}
-
 /// `git args` with #297's hardened helper: no user or system configuration, no prompt, no
 /// credentials, bounded by `timeout`.
 async fn git(args: &[&OsStr], timeout: Duration) -> Result<String> {
@@ -1552,107 +1253,4 @@ fn hash_file(path: &Path) -> io::Result<String> {
     let mut hasher = Sha256::new();
     io::copy(&mut file, &mut hasher)?;
     Ok(hex(&hasher.finalize()))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .fold(String::with_capacity(64), |mut out, byte| {
-            let _ = write!(out, "{byte:02x}");
-            out
-        })
-}
-
-/// The bytes of the files under `root`, links not followed; an unreadable folder counts as empty.
-fn tree_bytes(root: &Path) -> u64 {
-    let mut total = 0_u64;
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(folder) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&folder) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
-            if metadata.is_dir() {
-                pending.push(entry.path());
-            } else if metadata.is_file() {
-                total = total.saturating_add(metadata.len());
-            }
-        }
-    }
-    total
-}
-
-/// The entries of `folder`, none when it cannot be read.
-fn children(folder: &Path) -> Vec<PathBuf> {
-    fs::read_dir(folder)
-        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
-        .unwrap_or_default()
-}
-
-fn file_name(path: &Path) -> Option<String> {
-    path.file_name().and_then(OsStr::to_str).map(str::to_owned)
-}
-
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
-fn modified(path: &Path) -> io::Result<SystemTime> {
-    fs::symlink_metadata(path)?.modified()
-}
-
-fn older_than(now: SystemTime, then: SystemTime, age: Duration) -> bool {
-    now.duration_since(then).is_ok_and(|elapsed| elapsed > age)
-}
-
-/// File modes, links and identity, which the cache needs and which only Unix has.
-#[cfg(unix)]
-mod platform {
-    use std::{
-        fs, io,
-        os::unix::fs::{MetadataExt as _, PermissionsExt as _},
-        path::Path,
-    };
-
-    pub(super) fn mode(metadata: &fs::Metadata) -> u32 {
-        metadata.permissions().mode() & 0o777
-    }
-
-    pub(super) fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
-    }
-
-    pub(super) fn symlink(target: &Path, link: &Path) -> io::Result<()> {
-        std::os::unix::fs::symlink(target, link)
-    }
-
-    pub(super) fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-        a.dev() == b.dev() && a.ino() == b.ino()
-    }
-}
-
-#[cfg(not(unix))]
-mod platform {
-    use std::{fs, io, path::Path};
-
-    pub(super) fn mode(_metadata: &fs::Metadata) -> u32 {
-        0o644
-    }
-
-    pub(super) fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
-        Ok(())
-    }
-
-    pub(super) fn symlink(_target: &Path, _link: &Path) -> io::Result<()> {
-        Err(io::Error::from(io::ErrorKind::Unsupported))
-    }
-
-    pub(super) fn same_file(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
-        true
-    }
 }
