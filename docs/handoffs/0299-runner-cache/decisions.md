@@ -1,0 +1,166 @@
+## Phase 3 Architecture (A, up-front plan review) - 2026-12-09T22:46:11+00:00
+- **Decided:** BLOCK, with 2 block findings and 9 warn findings (docs/handoffs/0299-runner-cache/handoff-A.md).
+  - Block 1 [completeness]: the total disk cap `GRIDOPS_AGENT_CACHE_MAX_GB` covers #297's and #298's caches.
+    - Each of those already has its own cap, eviction policy and lock, and the brief does not say how the three caps relate (40 < 20 + 30).
+    - Neither module is on this branch, so the cap can only be built by deleting inside their folders without their locks, or by writing their eviction again.
+    - The brief must decide how the caps relate, the evict-through-the-owner seam, and the order of the work.
+  - Block 2 [correctness]: touching `.used` at every start that "uses" an entry touches every entry, because every start mounts every archive and copies every tool entry. The 14-day unused rule and the LRU order then never discriminate. The brief must name a signal of real use: the worker log at cleanup for archives, and a decision for tools.
+  - Warns:
+    - (3) The tool-store copy goes in Prepare, not Start: Start has a 30 s deadline, and `docker.rs:115-117` is #126's rule.
+    - (4) The seam is `with_runner_cache` with a pure `runner_args`, using `--mount` (read-only for actions), and no second pair of tool-cache variables for a profile that shares the socket.
+    - (5) The cache is wired into `serve` only. Its failures never fail a runner. The worker log is read with `docker cp` before `docker rm`, and the harvest runs before the shared folders are removed. Archive builds run in a background worker.
+    - (6) Root-owned files: harvest copies into an agent-owned staging folder and then renames it. Deletes go through `remove_shared_folder` or a throwaway container.
+    - (7) Job-controlled input: never follow links (reuse `link_out_of`), refuse special files, and validate owner, repository and SHA.
+    - (8) Docker calls stay in `docker.rs` (`docker` depends on `runner_cache`). One `git()` helper. Reuse `remove_tree`.
+    - (9) One cache lock, plus a gate on Start that the pass gives way to.
+    - (10) The package-cache paths sit in one function, and the docs say the package cache is verified only while the runner cache is on.
+    - (11) Layout, settings parse, tests in `tests/runner_cache.rs`, and the docs, state-dir row and CHANGELOG.
+- **Assumed:**
+  - With no `survey.md`, the brief's Work list, the externals and shared-folder code in `docker.rs` (#126), and the A decisions of #297 and #298 serve as the Reuse map.
+  - #297's and #298's caps and eviction stay as their briefs and A reviews describe them. Neither branch has production code yet.
+  - Production Linux agents run as `User=gridops-agent`, in-process, with no helper socket, and pl-runner jobs run as root. So what a job writes under the state dir is owned by root.
+  - actions/runner logs `Download action repository … (SHA:…)` even when the archive cache serves the action. Not checked against the runner source; block 2's suggested fix asks F to confirm it.
+- **Hedged:**
+  - Block 2 could arguably be read as a spec defect rather than architecture. It is a block because the eviction contract it shapes (AC9, the 14-day rule) cannot work as written, and the tools half has no reading that does not need an operator decision.
+  - Warn 3 (Prepare, not Start) is left as a warn because "at start" can be read as the runner's start-up, which Prepare is part of. Notes for O recommends stating it in the amendment.
+  - The non-root image risk (`.github/runner/Dockerfile` ends `USER runner`) is outside the architecture dimensions. It is noted for O and S, not made a finding.
+- **Evidence:**
+  - Read: the brief; `docker.rs` (whole file), `main.rs`, `runtime.rs`, `helper.rs` (boundary), `lib.rs`, `Cargo.toml`, `supervisor.rs` (builders, `in_flight`), `activity.rs` (log levels), `native.rs` (sha2, copy and download) and `tests/docker_runtime.rs` (stand-in pattern) in `crates/gridops-host-agent`; `docker/externals_tests.rs` (the tool-cache `.env` test).
+  - Also read: `gridops-core/src/fleet/work_folder.rs`; `gridops-core/src/provisioning.rs:60-70`; `gridops-reconciler/src/fleet.rs:40-56`; `deploy/systemd/gridops-host-agent.service`; `scripts/install.sh`; `docs/fleet-agent.md` (settings, "Docker actions and container jobs"); `CHANGELOG.md`; `docs/handoffs/126-brief.md` (Start budget citations).
+  - On `feat/297-git-cache` (b1771d8): `brief.md`, `handoff-A.md`, `decisions.md` and the head of `tests/git_cache.rs`. On `feat/298-package-cache` (671c91d): `brief.md`, `handoff-A.md` and `decisions.md`.
+  - `docker image inspect` of `pl-runner:1.70.4`: `WorkingDir=/actions-runner`, no `User`, `AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache`.
+  - A throwaway `docker run --rm --network none` of `pl-runner:1.70.4`: no `/actions-runner/.env`, `_diag` present, and `/opt/hostedtoolcache` owned by `runner`.
+  - `git worktree list`: the primary checkout and the #297, #298 and #299 worktrees, all based on decc23d.
+
+## Phase 3 Architecture (A, up-front plan review, round 2) - 2026-12-09
+- **Decided:** BLOCK, with 1 new block finding and 6 warn findings (docs/handoffs/0299-runner-cache/handoff-A.md). Both round-1 blocks are resolved.
+  - Resolved, round-1 block 1 (the total cap): the cap now covers only `runner-cache/` (`GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB`). The siblings keep their own caps, and the package-cache verify moved to #298's own module.
+  - Resolved, round-1 block 2 (last use): archives are touched from the worker log at cleanup. Tools expire 30 days after harvest.
+  - New block [completeness]: per-runner tool folders are made in Prepare, but the brief gives no way to remove one that no container ever holds (`abandon_unstarted`, a failed or retried start, any Start failure path). It also does not say whether the cap counts them. Read literally, the cap empties the store whenever several runners run; read the other way, the leak is unbounded.
+    - Fix: remove the folder at Cleanup through the container's mounts, on every Start failure path, and in the pass when no container holds it. The cap measures only `actions/` and `tools/store/`. Add an AC.
+  - Warns:
+    - (2) The lock lives inside the cloneable cache handle and is held per entry, so Start never waits for the pass.
+    - (3) `ActionManager` evidence on where the download line goes; the queue-mtime fallback does not work.
+    - (4) Harvest runs after `docker rm`.
+    - (5) 0777 on the `<tool>/` and `<tool>/<version>/` levels; `--mount`, not `-v`; `EXDEV` on the socket rename.
+    - (6) One `git()` helper and one validator with #297; requeue split at the first `_`; archive bookkeeping.
+    - (7) `_MAX_GB` parse and `host_runtime_with` merge order.
+- **Assumed:**
+  - The reconciler sends no Cleanup for a placement that never got a container. Seen in `fleet.rs`: `expire_registering` and `finish` abandon such a placement, and Cleanup needs a `LocalResourceIdentity`.
+  - The siblings as implemented (#297 7d8cdd2, #298 9bc5626) are the pattern baseline; neither is merged.
+- **Hedged:**
+  - The new block follows from round-1 warn 3 (copy in Prepare), which I recommended without its teardown. It is a block because the cap's measured set is self-contradictory and the leak has no owner, not because the Prepare choice is wrong.
+  - Warn 3 rests on reading actions/runner source (`ExecutionContext.Write` goes to the paging logger). Not run against a live pl-runner; F confirms with real `_diag` fixtures.
+- **Evidence:**
+  - Read: the amended brief and its diff against f9e09a8; `docker.rs` (prepare, start, Cleanup, the shared-folder helpers, `shared_socket_args`, `shared_runner`, `link_out_of`, `remove_tree`, `docker()`); `main.rs` (`state_dir`, wiring); `supervisor.rs:480-500`; `gridops-core/src/fleet/work_folder.rs`; `gridops-reconciler/src/fleet.rs` (deadlines, `expire_registering`, `register_and_start`, `finish`, the Cleanup issue); `deploy/systemd/gridops-host-agent.service`.
+  - On the siblings: `git diff decc23d..feat/298-package-cache` and `git diff decc23d..feat/297-git-cache` for `docker.rs` and `main.rs`, plus the function index of #297's `git_cache/store.rs`.
+  - Upstream: `actions/runner` `ActionManager.cs:1183-1300` and `ExecutionContext.cs:1101-1122`.
+
+## Phase 3 Architecture (A, up-front plan review, round 3) - 2026-12-09T23:20:55+00:00
+- **Decided:** BLOCK, with 1 block finding (correctness) and 3 warn findings (docs/handoffs/0299-runner-cache/handoff-A.md). The round-2 block is resolved.
+  - Resolved, round-2 block 1 (per-runner tool folders): they are now removed at Cleanup (found through the mounts), on every Start failure path, and by the hourly pass. The cap measures only `actions/` and `tools/store/`. AC10 tests it.
+  - New block [correctness]: §1 and §3 read `_diag/Worker_*.log` for `Download action repository … (SHA:…)` lines. A release runner writes that line only to the job log (`executionContext.Output`, the paging logger), and the job-log pages are deleted after upload.
+    - Effect: the parser matches nothing, so no archive is queued or built and no `.used` is touched.
+    - Fix: use the Info trace `Check if action archive '<owner>/<repo>@<sha>' already exists in cache directory` that does reach `Worker_*.log`, drop the queue-mtime fallback, and adjust AC6's fixtures.
+  - Warns:
+    - (2) Per-runner removal in the pass needs the lock Start holds and `docker ps -a` keyed by environment, as in #298's `check_package_cache`.
+    - (3) For a socket profile, harvest must read `<work folder>/_tool`.
+    - (4) The brief's header says the warn findings were adopted, but round-2 warns 2, 4, 5, 6 and 7 are not in its text.
+- **Assumed:**
+  - pl-runner runs a release build of actions/runner, with no `GITHUB_ACTIONS_RUNNER_TRACE`. Nothing in the repository sets it.
+  - The siblings are unmerged (`master` is decc23d), and their S-passed heads are the pattern baseline: #297 3f9323b, #298 d2dcf8b.
+- **Hedged:**
+  - The block was round-2 warn 3. It is raised to a block because the round-2 hedge ("not run against a live pl-runner") is now settled from source:
+    - `ExecutionContext.Write` makes no trace call, and `QueueWebConsoleLine` does not trace;
+    - the trace level is Info in a release build;
+    - pages are deleted on upload.
+  - The brief also did not change for that warn, while saying it had.
+  - Not run against a live runner. F should still take the AC6 fixtures from a real `Worker_*.log`.
+  - This is the third review, so only correctness blocks. Warns 2 to 4 are advisory.
+- **Evidence:**
+  - Read: the amended brief and its diff against db00e50; `docker.rs` (`start`, the Cleanup arm, the shared-folder helpers, `shared_socket_args`).
+  - On the siblings: #298 d2dcf8b `docker.rs` `check_package_cache` and `main.rs`; #297 3f9323b `main.rs`.
+  - Upstream: `actions/runner` f9900d8 (`ActionManager.cs` `DownloadRepositoryActionAsync`, `ExecutionContext.cs` `Write`, `JobServerQueue.cs`, `TraceSetting.cs`, `Logging.cs`).
+Rigor/arch gate: BLOCKED, overridden by aangel: round-4 architecture review run manually and PASSed (verdict on #299); cap lifted on operator approval (stop reason: per-gate-consecutive-block; scope review-loop: the brief gate and the arch gate, journaled once for both; A's findings are in handoff-A.md under the run's handoff directory)
+
+## Phase 4 Tester (T, RED) - 2026-12-10T00:36:28+00:00
+- **Decided:** RED is valid; F may implement (docs/handoffs/0299-runner-cache/handoff-T-red.md).
+  - 16 tests in one new file, `crates/gridops-host-agent/tests/runner_cache.rs`, with its own stand-in `docker`. Every AC with a test requirement (AC1-AC10) is covered; AC11 is clippy and docs.
+  - The contract, from the brief's seams:
+    - `runner_cache::{enabled, ActionRef, parse_worker_log, cleanup_sources, CleanupSources, WorkerLog, RunnerCache}`;
+    - `RunnerCache::{new, with_upstream, runner_args, build_archive, harvest, record_worker_logs}`;
+    - `DockerRuntime::with_runner_cache` and `docker::check_runner_cache`.
+  - Compile RED: 12 errors, all contract items. The same against `origin/master` (66e044a), which F rebases onto.
+  - Runtime RED: stub v1 (today's behaviour) fails all 16 on their feature assertions.
+  - Satisfiable: stub v2, a minimal implementation, passes all 16. Each of 20 mutations is caught by its intended test.
+  - Harvest-after-rm is pinned by the stand-in's `rm` writing the job's last file. My first version (an at-rm listing) missed mutation M3, because harvest copies rather than moves; I replaced it.
+- **Assumed:**
+  - A's precondition is met by the operator's round-4 PASS on #299 (run by hand) and the journaled `review-loop` override, not by a pipeline A verdict. The last pipeline A verdict (682a105) is BLOCK.
+  - `.sha256` files hold the hex digest as their first token. Last use is the `.used` mtime, harvest time the manifest's mtime, and a per-runner folder's age its own mtime.
+  - `RunnerCache::new` needs no tokio runtime. The archive URL is `<upstream>/<owner>/<repo>.git`.
+  - The hourly pass lists containers with a `--format` naming the environment label.
+- **Hedged:**
+  - Four tests build their store fixtures through `harvest`, so against stub v1 they stop at "manifest missing" rather than at their own assertion. Stub v2 and the mutations show each then checks its own behaviour.
+  - The stand-in answers `inspect` templates by substring. A template that mixes `.Mounts` with `.Config.WorkingDir` would get only the mounts answer; this is noted for F.
+  - Not tested, as on #297/#298:
+    - the `main.rs` wiring (the `_MAX_GB` parse, off with a helper socket, the interval);
+    - the background builder and requeue;
+    - the socket Start's rename to `<work>/_tool` and `EXDEV` (absolute roots);
+    - root-owned files; the lock; log lines.
+- **Evidence:**
+  - Read: the brief and its uncommitted amendment; `handoff-A.md` (round 3); `decisions.md`; the #299 round-4 comment; `docker.rs` (start, Cleanup, `owned`, the shared-folder helpers, `shared_socket_args`, `link_out_of`, `remove_tree`, `docker()`, `feed_secret`); `helper.rs` `HelperRequest`; `tests/docker_runtime.rs`.
+  - On `origin/master`: `tests/package_cache.rs`, the `docker.rs` and `main.rs` diffs, and `0298-package-cache/handoff-T-red.md`.
+  - Upstream: actions/runner f9900d8, `ActionManager.cs:1225-1300` and `HostTraceListener.cs` `WriteHeader` (`[{0:u} {1} {2}] `).
+  - Runs: under the run's build env and process guard (rustc 1.98.1, git 2.53.0, uid 1001). The scratch copies under /tmp were deleted.
+
+## Phase 6 Feature (F) - 2026-12-10
+- **Decided:** I implemented the runner cache against T's RED; all 16 tests in `tests/runner_cache.rs` are GREEN (docs/handoffs/0299-runner-cache/handoff-F.md).
+  - I rebased the branch onto `origin/master` (66e044a) first, as the brief directs. It was local only and carried only handoff docs and T's test file.
+  - New `runner_cache` module (no Docker calls). The Docker side lives in `docker.rs`:
+    - Prepare's verified copy;
+    - Start's verify, lock and mounts;
+    - Cleanup's `docker cp` of `_diag` before `rm`, with harvest after `rm` and before `remove_shared_folders`;
+    - `check_runner_cache`, with `docker ps -a` keyed by the environment label.
+  - `link_out_of`, `remove_tree` and `is_real_dir` moved unchanged to a new `tree.rs`, so `runner_cache` reuses them without depending on `docker.rs`. #297's `git()` became `pub(crate)` for the archive builder.
+  - One `Arc<tokio::sync::Mutex>` inside the cache handle, held per entry. Start holds it from creating the folders through `docker create` only.
+  - The requeue after a Start eviction comes from the next worker log's `Check if action archive` line, never from splitting `<owner>_<repo>`.
+- **Assumed:**
+  - `@actions/tool-cache` treats `<arch>.complete` beside `<arch>` as cached (checked: `tool-cache.ts:527`, `:685`).
+  - pl-runner's worker log is `<WorkingDir>/_diag/Worker_*.log` in a non-socket container (T's stand-in and A's `docker image inspect` show `WorkingDir=/actions-runner`).
+  - The state dir and `SHARED_WORK_ROOT` share a file system under the systemd unit (`evidence.md`).
+- **Hedged:**
+  - There is no size-and-mtime fast path: I could not measure on Io, so Start always hashes fully.
+  - A narrow FIFO-swap race in harvest: an `open` could block if a live process swaps a file. Only a socket profile's leftover job containers could do it.
+  - `gridops-core`'s lock-hold timing test failed under the full parallel workspace run and passed alone. That crate is unchanged here.
+- **Evidence:**
+  - Runs under the run's build env and process guard:
+    - `cargo test -p gridops-host-agent --test runner_cache`: 16/16;
+    - `cargo test --locked -p gridops-host-agent`: all pass;
+    - CI's clippy command: exit 0;
+    - `cargo fmt --all -- --check`: clean;
+    - `cargo test --workspace --locked --no-fail-fast`: all pass but the one `gridops-core` timing test.
+  - Read:
+    - the brief, `handoff-A.md`, `handoff-T-red.md`, `decisions.md` and `tests/runner_cache.rs` (whole);
+    - `docker.rs` (whole), `package_cache.rs`, `git_cache/mod.rs` and `store.rs` (validator, `git()`), `main.rs`;
+    - `gridops-core` `work_folder.rs`, the systemd unit and the CI workflow (toolchain, clippy and test commands).
+
+## T (Phase 7, GREEN + Tier 2)
+- **Decided:** PASS, no production change requested. The 16-test suite is GREEN, fmt and CI's clippy command pass, and three fresh mutations of F's code (hash not compared, verify no-op, loose SHA) are each caught by the intended test.
+- **Assumed:** the two workspace failures (a `gridops-core` and a `gridops-api` timing test) are load-related and not caused by this branch, because those crates are unchanged against `origin/master` and each passes when run alone.
+- **Hedged:** advisory only that `check_archive` fails open on a join error; not a blocker because `hash_file` does not panic.
+- **Evidence:** handoff-T-green.md; `cargo test -p gridops-host-agent` exit 0, runner_cache 16 passed.
+
+## F (Phase 6 rework, S round 1)
+- **Decided:**
+  - Finding 1: `read_worker_logs` now dedupes with a `HashSet` and keeps first-seen order in a `Vec`. It reads at most `MAX_WORKER_LOGS` (16) `Worker_*.log` files, and `MAX_LOG_BYTES` (64 MiB) is now a budget for all of them together rather than per file. It parses lazily and stops at `MAX_WORKER_LOG_ACTIONS` (256, `pub` so T's count-based test can name it). The cost is now linear in the bytes read and bounded overall.
+  - Finding 2, option (a): a private `Mount` enum and `mounts(shared)` are the one place the socket decision is made. `runner_args` flattens `mounts(shared)`. `start_args` sets up each part of `mounts(work.is_some())` and keeps the ones that worked, then does the socket rename. T's socket test now guards the production decision.
+  - Advisory 1: `check_archive` treats a join error as a hash mismatch, so it fails closed.
+- **Assumed:** 16 files and 256 actions are generous. An ephemeral runner writes one worker log, and a real job names tens of actions.
+- **Hedged:** an action past the 256th is not recorded, so its `.used` is not refreshed and no build is queued for it. It ages out like an unused archive, and the next runner that names it within the bound queues it again.
+- **Evidence:** handoff-F.md (this round): fmt clean, CI's clippy command exit 0, `cargo test -p gridops-host-agent` all pass (runner_cache 16/16).
+
+## T (Phase 7 round 2, GREEN + Tier 2 after S rework)
+- **Decided:** PASS, no production change requested. Added one count-based test, `a_worker_log_naming_more_actions_than_the_bound_is_read_only_up_to_the_bound`, through the public `record_worker_logs` (S finding 1). The suite is 17 tests and GREEN; fmt and CI's clippy command pass; `cargo test -p gridops-host-agent` all ok.
+- **Assumed:** the bound on log files (`MAX_WORKER_LOGS`, private) needs no test of its own, since the action bound dominates it and the brief names no file count.
+- **Hedged:** the two load-sensitive timing tests in untouched crates remain a CI question, as in the first round.
+- **Evidence:** two mutations of F's code, both reverted: removing the action bound fails the new test (`got 306`), and adding `Mount::Tools` to `mounts(true)` fails the socket test. handoff-T-green.md.

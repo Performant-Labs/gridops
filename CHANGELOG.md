@@ -55,6 +55,18 @@ Known problems in the current release are in the README's
   runner runs. Off by default; turn it on only where all jobs are trusted to
   the same degree ([Package cache](docs/fleet-agent.md#package-cache)).
   (#298)
+- **Verified runner cache on a machine.** With `GRIDOPS_AGENT_RUNNER_CACHE=on`,
+  the agent keeps the actions and tool versions its GitHub runner containers
+  download, under `<state dir>/runner-cache`. Runners read action archives
+  (built with git from exactly the commit they looked up) through
+  `ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE`, mounted read-only, and get verified
+  copies of stored tools in their own `RUNNER_TOOL_CACHE`; a runner's new tools
+  are harvested into the store when it is cleaned up. Every item is checked
+  against a recorded SHA-256 before use and every hour, and a mismatch removes
+  it rather than breaking the job. Archives unused for 14 days and tools 30 days
+  after harvest are evicted, and `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` (default 10)
+  limits its disk use. Off by default; no workflow change. See
+  [Runner cache](docs/fleet-agent.md#runner-cache). (#299)
 - **Recover a machine with an API token.** A new token scope,
   `fleet:recover`, lets a bot issue a recovery code
   (`POST /api/v1/fleet/hosts/{host_id}/recover`), so a quarantined machine
