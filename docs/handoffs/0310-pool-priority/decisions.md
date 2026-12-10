@@ -112,3 +112,6 @@
 - **Assumed:** the classifier write-lock timing test failure in a full parallel run is the known load flake (passes alone, unrelated to pools).
 - **Hedged:** Playwright e2e not run (needs a seeded server); U walks the two forms live.
 - **Evidence:** workspace cargo test (one flake only), 11 authored Rust tests and `fleet_schema` 17 pass, `npm test` 764/764, fmt, clippy, lint, validate:openapi clean; mutation of the tier macro fails 4 tests including the repaired GitLab one.
+
+## A (Phase 7 anti-duplication gate) - 2026-12-10
+Verdict PASS. F extended the existing objects: one `pool_choice_tier!` macro used at all four pool-choice queries, one `validate_pool_choice` helper shared by create and PUT, `maybe_scale_down` changed in place. No parallel path. Two warns, neither a duplication: the `dead_code` allow on `Pool.choose_first`, and the `poolChoicePayload` helper. Written to handoff-A-dup.md.
