@@ -81,3 +81,9 @@
 - **Evidence:**
   - git_cache 35/35 four times on git 2.53 and once on git 2.43.0 (ubuntu:24.04); fmt and clippy clean.
   - Mutation (`within` made unbounded) fails all three limit tests on their own assertion; reverted.
+
+## A (Phase 7, anti-duplication gate) — 2026-12-10
+- **Decided:** PASS. F extended `Store::ready`, `refresh` and `fetch` (the `By` parameter), `Locks`, the `Store` maps, the `Config` builders, `main.rs::start_git_cache` and `NotReady` -> `Declined`. `warm.rs` is the sibling module A allowed in Phase 3 and holds no locks of its own.
+- **Assumed:** F's deviation from A finding 9 (a hand-built `ls-refs` in `Proxy::list` and `protocol.rs`, in place of `git ls-remote`) is justified by its probe, and creates no second fetch builder or ref namespace.
+- **Hedged:** four warn findings (the `info/refs` URL and header setup repeated between `authorize` and `listing`, and three deliberate overlaps), none a parallel path; items 3 and 5 are left to O as a follow-up.
+- **Evidence:** read the full diff `1e860a3..ce648a7`, `warm.rs` in full, `proxy.rs` `authorize`, `relay_refusal` and the new `list`, and grepped for an existing pkt-line writer or `ls-refs` parser: none.
