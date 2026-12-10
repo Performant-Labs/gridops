@@ -78,3 +78,7 @@
   - AC9 (git 2.43, a real seeded fetch) is not run here; it stays with the operator's session.
 - **Evidence:**
   - Mutation 1 (serve history without verification): 3 tests fail. Mutation 2 (drop `pack.useBitmaps=false` from `UPLOAD_PACK_CONFIG`): before the repair 24/24 stayed green (the mirror config covered it), after the repair the stale-bitmap test fails with "Failed to traverse parents of commit". Production was restored after each.
+
+## A-dup (Phase 7) - 2026-12-10
+- **Verdict:** PASS. F extended `Store::ready`/`refresh`/`create`, the `command()` seam, `exclusive` and the maintenance walker; no parallel path.
+- **Warns:** `maintenance::exclusive` wrapper is thin; the walker hoist is reused, not duplicated.
