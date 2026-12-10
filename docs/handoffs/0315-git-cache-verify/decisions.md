@@ -18,3 +18,23 @@
   - Read `brief.md` (from d606cb7), all of `git_cache/{mod,store,proxy,maintenance}.rs`, `tests/git_cache.rs` (harness, fixtures, token test), `docs/fleet-agent.md` § Git cache, `verified_tree.rs` (head), #311's handoff-A, handoff-A-dup and decisions.md.
   - `gh issue view 315` body diffed against the brief.
   - Scratch-repo probes (git 2.53): stale bitmap after gc-while-shallow then unshallow reproduces `Could not read <oid>` (bitmap 53 vs 131 objects). `pack.useBitmaps=false` in upload-pack's own env fixes it, but on a local-path `git fetch` it does not reach upload-pack. Deleting the bitmap fixes it. gc with `repack.writeBitmaps=false` drops the old bitmap. Without the gc, unshallow of one want completes every earlier tip.
+
+## T (Phase 4, RED) — 2026-12-10
+- **Decided:** RED is valid. 9 new e2e tests are in `tests/git_cache.rs`.
+  - 8 fail on their feature assertion: AC1(a), AC1(b), AC4/5, the AC6 trigger, AC6 config, AC6 one-time delete, AC6 serve-time, and design item 4.
+  - AC3 passes on ec57fac. AC3 allows this when the reason is recorded: unshallow deepens every `shallow` line.
+  - 6 existing tests wait with `until_served` before asserting that a repeat history fetch is served (AC5), and they still pass on ec57fac.
+  - The recording `git` can hold `upload-pack`/`pack-objects`. That makes the background check observable and holdable (AC4).
+- **Assumed:**
+  - Brief = d606cb7 (`refs/aftersight/interrupted/315-A_ARCH-2`), since `brief.md` is absent from the worktree.
+  - "Opened" = first use in this process (A finding 6).
+  - The check fails while any `*.bitmap` is present (A finding 11). A bitmap appearing after verification does not unverify the mirror, so it is served without bitmaps (A finding 13).
+  - The check makes a pack with `upload-pack` or `pack-objects` (A finding 1).
+  - WARN wording: a failed check names `owner/repo` and contains "verif", plus the missing object's id when there is one. A serve failure names `owner/repo` and `upload-pack`.
+- **Hedged:**
+  - The commit-graph, multi-pack-index, `.rev` and `.keep` are recorded as unable to go stale. The multi-pack-index bitmap can, and it is covered as a `*.bitmap`. F's review may overturn this, in which case T adds tests at Phase 6.
+  - The AC4 hold presumes that neither the refresh nor the pass-through runs `upload-pack`/`pack-objects` at top level.
+- **Evidence:**
+  - RED run: `cargo test -p gridops-host-agent --locked --test git_cache` gave 16 passed, 8 failed; exact lines are in handoff-T-red.md. fmt and clippy are clean.
+  - Scratch probes (git 2.53): a stale pack bitmap and a stale midx bitmap both reproduce "did not send all necessary objects", and `pack.useBitmaps=false` serves both whole. A missing object makes upload-pack write `packfile` then die with 128. Nested git children bypass the PATH wrapper. A shallow repository writes no commit-graph.
+  - The first RED run showed that AC1(b) needs the PR merge refspec: without it, `v0` (an unbitmapped want) makes the served pack whole.

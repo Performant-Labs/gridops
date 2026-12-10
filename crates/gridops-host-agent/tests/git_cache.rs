@@ -18,7 +18,9 @@
 //! test reruns itself with a `git` first on PATH that records its arguments
 //! (one call per line, in `git-calls`) and then runs the real one, so a test
 //! sees every git command the cache runs. The tests themselves run the real
-//! `git` by its path.
+//! `git` by its path. While a test holds pack making ([`HOLD`]), the
+//! recording `git` makes every `upload-pack` and `pack-objects` the cache
+//! runs wait (after recording it) until the test lets go.
 
 use std::{
     collections::HashMap,
@@ -29,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
     process::Output,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -74,6 +76,24 @@ const GIT_VAR: &str = "GRIDOPS_GIT_CACHE_TEST_GIT";
 const PATH_VAR: &str = "GRIDOPS_GIT_CACHE_TEST_PATH";
 /// No step of a test may take longer than this.
 const STEP: Duration = Duration::from_secs(60);
+/// While this file is in the test's directory, the cache's `upload-pack`
+/// and `pack-objects` wait (#315: a check that proves what a client gets
+/// makes a pack).
+const HOLD: &str = "hold-pack-making";
+/// The git commands [`HOLD`] stops.
+const PACK_MAKING: [&str; 2] = ["upload-pack", "pack-objects"];
+/// How long a test waits for the cache to answer a fetch it must not hold
+/// up, or for something it does in the background.
+const SOON: Duration = Duration::from_secs(20);
+
+/// `actions/checkout`'s fetch for `fetch-depth: 0`, after `fetch`.
+const FULL: [&str; 5] = [
+    "--prune",
+    "--no-recurse-submodules",
+    "origin",
+    ALL_BRANCHES,
+    ALL_TAGS,
+];
 
 /// The test's directory, the real `git` and PATH without the recording one.
 struct Run {
@@ -101,12 +121,18 @@ fn rerun(test: &str) -> Result<Option<Run>> {
     let bin = dir.join("bin");
     fs::create_dir_all(&bin)?;
     let recording = bin.join("git");
+    let held = PACK_MAKING
+        .iter()
+        .map(|command| format!("*\" {command} \"*"))
+        .collect::<Vec<_>>()
+        .join("|");
     fs::write(
         &recording,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
-            dir.join("git-calls").display(),
-            git.display()
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\ncase \" $* \" in {held}) while [ -e '{hold}' ]; do sleep 0.1; done ;; esac\nexec '{git}' \"$@\"\n",
+            calls = dir.join("git-calls").display(),
+            hold = dir.join(HOLD).display(),
+            git = git.display()
         ),
     )?;
     fs::set_permissions(&recording, fs::Permissions::from_mode(0o755))?;
@@ -563,6 +589,45 @@ async fn commit(run: &Run, repository: &Repository, content: &str) -> Result<Str
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
 
+impl Captured {
+    /// Captures every log line of this test's process from now on.
+    fn start() -> Result<Self> {
+        let captured = Self::default();
+        let writer = captured.clone();
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .try_init()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        Ok(captured)
+    }
+
+    fn lines(&self) -> String {
+        String::from_utf8_lossy(&lock(&self.0)).into_owned()
+    }
+
+    /// The first warning, within [`SOON`], for which `matches` holds; an
+    /// error naming `what` when none comes.
+    async fn warning(&self, what: &str, matches: impl Fn(&str) -> bool) -> Result<String> {
+        let deadline = Instant::now() + SOON;
+        loop {
+            let lines = self.lines();
+            if let Some(line) = lines
+                .lines()
+                .find(|line| line.contains(" WARN ") && matches(line))
+            {
+                return Ok(line.to_owned());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "the cache logged no warning {what} within {SOON:?}; its log:\n{lines}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
 impl io::Write for Captured {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         lock(&self.0).extend_from_slice(buf);
@@ -944,6 +1009,249 @@ impl Fixture {
             .iter()
             .any(|seen| seen.path.ends_with("/git-upload-pack") && !seen.gzip && seen.body == body)
     }
+
+    /// Repeats a job's fetch (`args` after `fetch`) of `acme/widgets`, each
+    /// time in a new checkout, until the mirror answers one: no upload-pack
+    /// fetch reaches GitHub for it. Until the mirror is verified (#315), a
+    /// history fetch is passed through to GitHub. Every fetch must succeed.
+    /// Answers the checkout the mirror served.
+    async fn until_served(&self, args: &[&str]) -> Result<PathBuf> {
+        let deadline = Instant::now() + STEP;
+        loop {
+            let dir = self.client(ADMIN, WIDGETS).await?;
+            let reached = self.github.fetch_calls();
+            self.checkout_fetch(&dir, args).await?;
+            if self.github.fetch_calls() == reached {
+                return Ok(dir);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "for {STEP:?} the mirror answered none of these fetches: `git fetch {}`; each went to GitHub",
+                args.join(" ")
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Makes the cache's `upload-pack` and `pack-objects` wait ([`HOLD`]).
+    fn hold_pack_making(&self) -> Result<()> {
+        fs::write(self.run.dir.join(HOLD), "")?;
+        Ok(())
+    }
+
+    fn release_pack_making(&self) -> Result<()> {
+        fs::remove_file(self.run.dir.join(HOLD))?;
+        Ok(())
+    }
+
+    /// The `upload-pack` and `pack-objects` calls the cache made after its
+    /// first `mark` git calls.
+    fn pack_making_since(&self, mark: usize) -> Vec<String> {
+        self.calls()
+            .into_iter()
+            .skip(mark)
+            .filter(|call| {
+                call.split_whitespace()
+                    .any(|word| PACK_MAKING.contains(&word))
+            })
+            .collect()
+    }
+
+    /// A mirror of `acme/widgets` at the cache's path for it, as the build
+    /// before #315 created one (`Store::create`'s config) and as an agent
+    /// restarted over it finds it: each of `objects` fetched from GitHub's
+    /// repository with its whole history, under its want ref.
+    async fn plant_mirror(&self, objects: &[String]) -> Result<PathBuf> {
+        let mirror = self.mirror(WIDGETS);
+        fs::create_dir_all(&mirror)?;
+        run_git(&self.run, &mirror, &["init", "-q", "--bare"]).await?;
+        let mut config = fs::OpenOptions::new()
+            .append(true)
+            .open(mirror.join("config"))?;
+        config.write_all(
+            b"[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[uploadpack]\n\tallowAnySHA1InWant = true\n",
+        )?;
+        drop(config);
+        let url = format!("file://{}", self.widgets.bare.display());
+        let refspecs: Vec<String> = objects
+            .iter()
+            .map(|sha| format!("+{sha}:refs/gridops/want/{sha}"))
+            .collect();
+        let mut args = vec!["fetch", "--quiet", "--no-tags", url.as_str()];
+        args.extend(refspecs.iter().map(String::as_str));
+        run_git(&self.run, &mirror, &args).await?;
+        Ok(mirror)
+    }
+
+    /// Every object GitHub's `acme/widgets` has a branch or tag at.
+    async fn tips(&self) -> Result<Vec<String>> {
+        let listed = run_git(
+            &self.run,
+            &self.widgets.bare,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/heads",
+                "refs/tags",
+            ],
+        )
+        .await?;
+        Ok(listed.lines().map(str::to_owned).collect())
+    }
+
+    /// Removes `sha` from the mirror at `mirror`, which keeps everything
+    /// else: its packs are unpacked into loose objects first.
+    async fn drop_object(&self, mirror: &Path, sha: &str) -> Result<()> {
+        let packs = mirror.join("objects").join("pack");
+        for entry in fs::read_dir(&packs)? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|extension| extension != "pack") {
+                continue;
+            }
+            let moved = self.run.dir.join(format!("{}.pack", uuid::Uuid::new_v4()));
+            fs::rename(&path, &moved)?;
+            let mut unpack = git(&self.run, mirror);
+            unpack
+                .args(["unpack-objects", "-q"])
+                .stdin(std::process::Stdio::from(fs::File::open(&moved)?));
+            succeed(unpack).await?;
+            fs::remove_file(&moved)?;
+        }
+        // What is left indexes the packs moved away.
+        for entry in fs::read_dir(&packs)? {
+            fs::remove_file(entry?.path())?;
+        }
+        let (directory, file) = sha.split_at(2);
+        fs::remove_file(mirror.join("objects").join(directory).join(file))
+            .context(format!("{sha} is not a loose object of the mirror"))?;
+        Ok(())
+    }
+
+    /// The bitmaps (`*.bitmap`: a pack's or a multi-pack-index's) in the
+    /// mirror at `mirror`.
+    fn bitmaps(mirror: &Path) -> Result<Vec<PathBuf>> {
+        Ok(fs::read_dir(mirror.join("objects").join("pack"))?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "bitmap")
+            })
+            .collect())
+    }
+
+    /// Whether the mirror at `mirror` has a bitmap that leaves out history
+    /// it holds: what `rev-list --objects --all` lists with it and without
+    /// it differs.
+    async fn stale_bitmap(&self, mirror: &Path) -> Result<bool> {
+        let without = run_git(&self.run, mirror, &["rev-list", "--objects", "--all"]).await?;
+        let with = run_git(
+            &self.run,
+            mirror,
+            &["rev-list", "--objects", "--all", "--use-bitmap-index"],
+        )
+        .await?;
+        Ok(without.lines().count() != with.lines().count())
+    }
+
+    /// Gives the whole mirror at `mirror` a `kind` bitmap written while it
+    /// looked shallow at its want refs' commits, as a gc while it was
+    /// shallow writes one: the history behind those commits is left out of
+    /// it, though every object stays in the mirror.
+    async fn plant_stale_bitmap(&self, mirror: &Path, kind: Bitmap) -> Result<()> {
+        let boundary = run_git(
+            &self.run,
+            mirror,
+            &["rev-list", "--no-walk", "--glob=refs/gridops/want/*"],
+        )
+        .await?;
+        fs::write(mirror.join("shallow"), format!("{boundary}\n"))?;
+        let repack = match kind {
+            Bitmap::Pack => run_git(&self.run, mirror, &["repack", "-A", "-d", "-q", "-b"]).await,
+            Bitmap::MultiPackIndex => {
+                run_git(
+                    &self.run,
+                    mirror,
+                    &[
+                        "-c",
+                        "repack.writeBitmaps=false",
+                        "repack",
+                        "-A",
+                        "-d",
+                        "-q",
+                        "--write-midx",
+                        "-b",
+                    ],
+                )
+                .await
+            }
+        };
+        fs::remove_file(mirror.join("shallow"))?;
+        repack?;
+        ensure!(
+            self.stale_bitmap(mirror).await?,
+            "the premise is wrong: the {kind:?} bitmap planted in {} leaves out no history",
+            mirror.display()
+        );
+        Ok(())
+    }
+
+    /// `key` of the mirror at `mirror`'s config as a boolean, `None` when it
+    /// is not set.
+    async fn config_bool(&self, mirror: &Path, key: &str) -> Result<Option<String>> {
+        let mut command = git(&self.run, mirror);
+        command.args(["config", "--type=bool", "--get", key]);
+        let output = output(command).await?;
+        Ok(output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned()))
+    }
+
+    /// #315 AC1, then AC2, for `acme/widgets`' mirror, which the check must
+    /// fail: a job's full fetch (`full` after `fetch`) gets GitHub's
+    /// complete answer, the same as `direct`, not the mirror's; the cache warns that verifying the
+    /// mirror failed, naming `missing` when given (the first missing
+    /// object); and a later full fetch is served from the rebuilt mirror
+    /// and is whole.
+    async fn passed_through_then_rebuilt(
+        &self,
+        captured: &Captured,
+        full: &[&str],
+        direct: &Path,
+        missing: Option<&str>,
+    ) -> Result<()> {
+        let reached = self.github.fetch_calls();
+        let first = self.client(ADMIN, WIDGETS).await?;
+        self.checkout_fetch(&first, full).await?;
+        ensure!(
+            self.github.fetch_calls() > reached,
+            "the full fetch never reached GitHub: the mirror the check must fail answered it"
+        );
+        self.same_result(&first, direct).await?;
+        captured
+            .warning(
+                "that verifying acme/widgets' mirror failed (naming the repository and the first missing object)",
+                |line| {
+                    line.contains(&format!("{OWNER}/{WIDGETS}"))
+                        && line.to_lowercase().contains("verif")
+                        && missing.is_none_or(|sha| line.contains(sha))
+                },
+            )
+            .await?;
+        let served = self.until_served(full).await?;
+        self.same_result(&served, direct).await
+    }
+}
+
+/// What kind of bitmap [`Fixture::plant_stale_bitmap`] plants.
+#[derive(Clone, Copy, Debug)]
+enum Bitmap {
+    /// A pack's `pack-<hash>.bitmap`, as `git gc` writes in a bare
+    /// repository by default.
+    Pack,
+    /// A multi-pack-index's `multi-pack-index-<hash>.bitmap`.
+    MultiPackIndex,
 }
 
 /// A protocol v2 upload-pack POST to `url`, with `token` as checkout sends
@@ -1296,6 +1604,8 @@ async fn an_unrecognised_fetch_and_a_real_miss_pass_through_and_get_githubs_answ
             ],
         )
         .await?;
+    // #315: a history fetch is served once the whole mirror is verified.
+    fixture.until_served(&FULL).await?;
 
     let reached = fixture.github.fetch_calls();
     let (status, body) = fixture
@@ -1405,15 +1715,7 @@ async fn no_token_reaches_a_log_line_a_childs_arguments_or_a_file() -> Result<()
     let Some(run) = rerun("no_token_reaches_a_log_line_a_childs_arguments_or_a_file")? else {
         return Ok(());
     };
-    let captured = Captured::default();
-    let writer = captured.clone();
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .try_init()
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-
+    let captured = Captured::start()?;
     let fixture = fixture(run).await?;
     let sha = fixture.commits[1].clone();
     let refreshed = fixture.client(ADMIN, WIDGETS).await?;
@@ -1460,7 +1762,7 @@ async fn no_token_reaches_a_log_line_a_childs_arguments_or_a_file() -> Result<()
                 file.display()
             );
         }
-        let lines = String::from_utf8_lossy(&lock(&captured.0)).into_owned();
+        let lines = captured.lines();
         ensure!(
             !lines.contains(secret.as_str()),
             "a token is in the log:\n{lines}"
@@ -1628,6 +1930,8 @@ async fn a_full_checkout_matches_one_from_github_and_its_repeat_never_reaches_gi
         tag == "tag",
         "v1 reached the checkout as a {tag}, not a tag object"
     );
+    // #315: a history fetch is served once the whole mirror is verified.
+    fixture.until_served(&full).await?;
 
     let reached = fixture.github.fetch_calls();
     let second = fixture.client(READER, WIDGETS).await?;
@@ -1676,6 +1980,8 @@ async fn a_depth_2_checkout_gets_two_commits_and_its_repeat_never_reaches_github
     )
     .await?;
     ensure!(count == "2", "a depth-2 fetch gave {count} commits");
+    // #315: a history fetch is served once the whole mirror is verified.
+    fixture.until_served(&depth_2).await?;
 
     let reached = fixture.github.fetch_calls();
     let second = fixture.client(READER, WIDGETS).await?;
@@ -1735,6 +2041,8 @@ async fn an_unshallow_after_a_depth_1_checkout_completes_from_the_mirror() -> Re
     fixture.checkout_fetch(&first, &depth_1).await?;
     fixture.checkout_fetch(&first, &unshallow).await?;
     fixture.same_result(&first, &direct).await?;
+    // #315: a history fetch is served once the whole mirror is verified.
+    fixture.until_served(&FULL).await?;
 
     let reached = fixture.github.fetch_calls();
     let second = fixture.client(READER, WIDGETS).await?;
@@ -1795,6 +2103,8 @@ async fn fetch_tags_brings_every_tag_in_reach_and_its_repeat_never_reaches_githu
             tag == "tag",
             "v1 reached the {depth} checkout as a {tag}, not a tag object"
         );
+        // #315: a history fetch is served once the whole mirror is verified.
+        fixture.until_served(&with_tags).await?;
 
         let reached = fixture.github.fetch_calls();
         let second = fixture.client(READER, WIDGETS).await?;
@@ -1846,6 +2156,8 @@ async fn a_pull_request_merge_commit_is_fetched_into_the_mirror_once_and_then_se
     )
     .await
     .context("the merge commit of pull request #7 is not in the mirror after a job fetched it")?;
+    // #315: a history fetch is served once the whole mirror is verified.
+    fixture.until_served(&full).await?;
 
     let reached = fixture.github.fetch_calls();
     let second = fixture.client(READER, WIDGETS).await?;
@@ -1963,5 +2275,448 @@ async fn a_commit_pushed_after_the_mirror_went_full_is_fetched_into_it_increment
         "the mirror holds {count} commits of {new}'s history, not {}",
         history.main.len() + 1
     );
+    Ok(())
+}
+
+/// #315 AC1 (a), then AC2: a mirror that looks whole (no `shallow` file)
+/// but lacks a parent commit, as an agent restarted over it finds it, is
+/// never served from. A job's full fetch gets GitHub's complete answer, the
+/// cache warns that verifying it failed, naming the repository and the
+/// missing commit, and rebuilds it; a later full fetch is then served from
+/// the rebuilt mirror, with no pack from GitHub, and is whole.
+#[tokio::test]
+async fn a_whole_looking_mirror_missing_a_parent_is_passed_through_and_rebuilt() -> Result<()> {
+    let Some(run) = rerun("a_whole_looking_mirror_missing_a_parent_is_passed_through_and_rebuilt")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture(run).await?;
+    let history = history(&fixture).await?;
+    let direct = fixture.direct(&FULL).await?;
+
+    let mirror = fixture.plant_mirror(&fixture.tips().await?).await?;
+    let lost = history.main[1].clone();
+    fixture.drop_object(&mirror, &lost).await?;
+    ensure!(
+        !fixture.mirror_is_shallow().await?,
+        "the premise is wrong: the planted mirror is shallow"
+    );
+
+    fixture
+        .passed_through_then_rebuilt(&captured, &FULL, &direct, Some(&lost))
+        .await
+}
+
+/// #315 AC1 (b), then AC2: a mirror that holds every object but has a
+/// bitmap written while it was shallow (Io's, 2026-12-10) is never served
+/// from. The cache has used the mirror (opened it) before the bitmap is
+/// written, so the bitmap is not one it deletes on opening; the check fails
+/// while a `*.bitmap` is in the mirror (handoff-T-red, from handoff-A
+/// finding 11). A job's full fetch gets GitHub's complete answer, the cache
+/// warns that verifying the mirror failed, and a later full fetch is served
+/// from the rebuilt mirror and is whole.
+#[tokio::test]
+async fn a_whole_mirror_with_a_bitmap_from_its_shallow_days_is_passed_through_and_rebuilt()
+-> Result<()> {
+    let Some(run) =
+        rerun("a_whole_mirror_with_a_bitmap_from_its_shallow_days_is_passed_through_and_rebuilt")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture(run).await?;
+    let history = history(&fixture).await?;
+    let merge = pull_request(&fixture, &history).await?;
+    // With the merge: the pull request's head, its second parent, is
+    // reached through no other want, so a bitmap that leaves it out loses
+    // it.
+    let merge_refspec = format!("+{merge}:refs/remotes/pull/7/merge");
+    let mut full = FULL.to_vec();
+    full.push(&merge_refspec);
+    let direct = fixture.direct(&full).await?;
+    let feature = run_git(
+        &fixture.run,
+        &fixture.widgets.bare,
+        &["rev-parse", "refs/heads/feature"],
+    )
+    .await?;
+    for tip in [&history.head, &feature, &merge] {
+        let job = fixture.client(ADMIN, WIDGETS).await?;
+        fixture.fetched(&job, tip, false).await?;
+    }
+    ensure!(
+        fixture.mirror_is_shallow().await?,
+        "the premise is wrong: depth-1 fetches left a whole mirror"
+    );
+
+    // The gc the build before #315 ran while the mirror was shallow, then
+    // the unshallow, done outside the cache.
+    let mirror = fixture.mirror(WIDGETS);
+    run_git(
+        &fixture.run,
+        &mirror,
+        &[
+            "-c",
+            "repack.writeBitmaps=true",
+            "gc",
+            "--quiet",
+            "--prune=now",
+        ],
+    )
+    .await?;
+    let url = format!("file://{}", fixture.widgets.bare.display());
+    let refspec = format!("+{0}:refs/gridops/want/{0}", history.head);
+    run_git(
+        &fixture.run,
+        &mirror,
+        &[
+            "fetch",
+            "--quiet",
+            "--unshallow",
+            "--no-tags",
+            &url,
+            &refspec,
+        ],
+    )
+    .await?;
+    ensure!(
+        !fixture.mirror_is_shallow().await? && fixture.stale_bitmap(&mirror).await?,
+        "the premise is wrong: the mirror is not whole with a stale bitmap"
+    );
+
+    fixture
+        .passed_through_then_rebuilt(&captured, &full, &direct, None)
+        .await
+}
+
+/// #315 AC3: a depth-1 mirror holding several earlier tips (`main`, the
+/// branch `feature`, and pull request #7's merge, whose parents are `main`
+/// and the pull request's head, also held) is made whole by a history fetch
+/// of `feature` only. Every want ref then has its whole history in the
+/// mirror, and a full fetch served from it is whole. (Green before #315 as
+/// well: git's unshallow deepens every `shallow` line the mirror sends;
+/// handoff-T-red records it.)
+#[tokio::test]
+async fn several_depth_1_tips_made_whole_by_a_history_fetch_of_one_all_get_their_history()
+-> Result<()> {
+    let Some(run) =
+        rerun("several_depth_1_tips_made_whole_by_a_history_fetch_of_one_all_get_their_history")?
+    else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    let history = history(&fixture).await?;
+    let merge = pull_request(&fixture, &history).await?;
+    let bare = &fixture.widgets.bare;
+    let feature = run_git(&fixture.run, bare, &["rev-parse", "refs/heads/feature"]).await?;
+    let pull = run_git(&fixture.run, bare, &["rev-parse", "refs/pull/7/head"]).await?;
+    let tips = [history.head.clone(), feature.clone(), pull, merge.clone()];
+    for tip in &tips {
+        let job = fixture.client(ADMIN, WIDGETS).await?;
+        fixture.fetched(&job, tip, false).await?;
+    }
+    ensure!(
+        fixture.mirror_is_shallow().await?,
+        "the premise is wrong: depth-1 fetches left a whole mirror"
+    );
+
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &feature, true).await?;
+    ensure!(
+        !fixture.mirror_is_shallow().await?,
+        "a history fetch of {feature} left the mirror shallow"
+    );
+    let mirror = fixture.mirror(WIDGETS);
+    run_git(
+        &fixture.run,
+        &mirror,
+        &[
+            "fsck",
+            "--connectivity-only",
+            "--no-dangling",
+            "--no-progress",
+        ],
+    )
+    .await
+    .context("the mirror made whole is not connected")?;
+    for tip in &tips {
+        let held = run_git(&fixture.run, &mirror, &["rev-list", "--count", tip]).await?;
+        let upstream = run_git(&fixture.run, bare, &["rev-list", "--count", tip]).await?;
+        ensure!(
+            held == upstream,
+            "the mirror holds {held} commits of {tip}'s history, GitHub {upstream}"
+        );
+    }
+
+    let merge_refspec = format!("+{merge}:refs/remotes/pull/7/merge");
+    let mut full = FULL.to_vec();
+    full.push(&merge_refspec);
+    let direct = fixture.direct(&full).await?;
+    let served = fixture.until_served(&full).await?;
+    fixture.same_result(&served, &direct).await
+}
+
+/// #315 AC4 and AC5: the check runs off the job's path. While it is held
+/// (its `upload-pack` or `pack-objects` waits), the history fetch that made
+/// the mirror whole and the next one are each passed through and get
+/// GitHub's answer at once; the check did run (a pack was being made with
+/// no fetch served); once it is let go, the next full fetch is served from
+/// the mirror and is whole.
+#[tokio::test]
+async fn a_history_fetch_while_the_mirror_is_verified_is_passed_through_and_the_next_after_is_served()
+-> Result<()> {
+    let Some(run) = rerun(
+        "a_history_fetch_while_the_mirror_is_verified_is_passed_through_and_the_next_after_is_served",
+    )?
+    else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    let history = history(&fixture).await?;
+    let direct = fixture.direct(&FULL).await?;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &history.head, false).await?;
+
+    fixture.hold_pack_making()?;
+    let mark = fixture.calls().len();
+    for (index, which) in [
+        "the history fetch that makes the mirror whole",
+        "the next history fetch",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reached = fixture.github.fetch_calls();
+        let job = fixture.client(ADMIN, WIDGETS).await?;
+        tokio::time::timeout(SOON, fixture.checkout_fetch(&job, &FULL))
+            .await
+            .context(format!(
+                "{which} got no answer within {SOON:?} while the check's pack making was held: the cache waited for the check, or served it from the mirror before it was verified"
+            ))??;
+        ensure!(
+            fixture.github.fetch_calls() > reached,
+            "{which} never reached GitHub while the mirror's check was held"
+        );
+        fixture.same_result(&job, &direct).await?;
+        if index == 0 {
+            ensure!(
+                !fixture.mirror_is_shallow().await?,
+                "the history fetch did not make the mirror whole"
+            );
+            let deadline = Instant::now() + SOON;
+            while fixture.pack_making_since(mark).is_empty() {
+                ensure!(
+                    Instant::now() < deadline,
+                    "no check of the mirror made whole ran within {SOON:?}: the cache made no pack after it ({:?})",
+                    fixture.calls().get(mark..)
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+
+    fixture.release_pack_making()?;
+    let served = fixture.until_served(&FULL).await?;
+    fixture.same_result(&served, &direct).await
+}
+
+/// #315 AC6, the trigger: a depth-1 mirror of several tips is gc'd while it
+/// is shallow, with maintenance's own command and the mirror's own config,
+/// then made whole by a history fetch. A full fetch through the cache is
+/// whole, both the one that made it whole and the next one served from it.
+/// (Before #315 the gc wrote a bitmap and the fetch failed with "did not
+/// send all necessary objects".)
+#[tokio::test]
+async fn a_mirror_gcd_while_shallow_then_made_whole_serves_a_whole_full_fetch() -> Result<()> {
+    let Some(run) = rerun("a_mirror_gcd_while_shallow_then_made_whole_serves_a_whole_full_fetch")?
+    else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    let history = history(&fixture).await?;
+    let merge = pull_request(&fixture, &history).await?;
+    let feature = run_git(
+        &fixture.run,
+        &fixture.widgets.bare,
+        &["rev-parse", "refs/heads/feature"],
+    )
+    .await?;
+    for tip in [&history.head, &feature, &merge] {
+        let job = fixture.client(ADMIN, WIDGETS).await?;
+        fixture.fetched(&job, tip, false).await?;
+    }
+    ensure!(
+        fixture.mirror_is_shallow().await?,
+        "the premise is wrong: depth-1 fetches left a whole mirror"
+    );
+    // maintenance::tidy's gc.
+    run_git(
+        &fixture.run,
+        &fixture.mirror(WIDGETS),
+        &["gc", "--quiet", "--prune=now"],
+    )
+    .await?;
+
+    let merge_refspec = format!("+{merge}:refs/remotes/pull/7/merge");
+    let mut full = FULL.to_vec();
+    full.push(&merge_refspec);
+    let direct = fixture.direct(&full).await?;
+    let first = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.checkout_fetch(&first, &full).await?;
+    fixture.same_result(&first, &direct).await?;
+    ensure!(
+        !fixture.mirror_is_shallow().await?,
+        "the full fetch did not make the mirror whole"
+    );
+    let served = fixture.until_served(&full).await?;
+    fixture.same_result(&served, &direct).await
+}
+
+/// #315 AC6, config: every mirror is configured to write no bitmap
+/// (`repack.writeBitmaps=false`): one the cache creates (`acme/secret`'s),
+/// and one the build before #315 created, once the cache has opened it.
+#[tokio::test]
+async fn every_mirror_new_or_existing_is_configured_to_write_no_bitmap() -> Result<()> {
+    let Some(run) = rerun("every_mirror_new_or_existing_is_configured_to_write_no_bitmap")? else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    let new = fixture.client(ADMIN, SECRET).await?;
+    fixture.fetched(&new, &fixture.secret, false).await?;
+    let sha = fixture.commits[1].clone();
+    let existing = fixture.plant_mirror(std::slice::from_ref(&sha)).await?;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &sha, false).await?;
+
+    for (which, mirror) in [
+        ("the mirror the cache created", fixture.mirror(SECRET)),
+        ("the mirror an earlier build created", existing),
+    ] {
+        let deadline = Instant::now() + SOON;
+        loop {
+            let set = fixture.config_bool(&mirror, "repack.writeBitmaps").await?;
+            if set.as_deref() == Some("false") {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "{which} has repack.writeBitmaps {set:?}, not false, {SOON:?} after the cache used it"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    Ok(())
+}
+
+/// #315 AC6, the one-time delete: a mirror an earlier build created and
+/// gc'd holds a pack's bitmap and a multi-pack-index's; once the cache has
+/// opened it (a job's depth-1 fetch), neither is left.
+#[tokio::test]
+async fn the_bitmaps_an_existing_mirror_holds_are_deleted_when_the_cache_opens_it() -> Result<()> {
+    let Some(run) =
+        rerun("the_bitmaps_an_existing_mirror_holds_are_deleted_when_the_cache_opens_it")?
+    else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    let sha = fixture.commits[1].clone();
+    let mirror = fixture.plant_mirror(std::slice::from_ref(&sha)).await?;
+    run_git(&fixture.run, &mirror, &["gc", "--quiet", "--prune=now"]).await?;
+    run_git(
+        &fixture.run,
+        &mirror,
+        &["multi-pack-index", "write", "--bitmap"],
+    )
+    .await?;
+    let planted = Fixture::bitmaps(&mirror)?;
+    ensure!(
+        planted.len() == 2,
+        "the premise is wrong: the planted mirror holds bitmaps {planted:?}, not a pack's and a multi-pack-index's"
+    );
+
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &sha, false).await?;
+    fixture
+        .checked_out(&job, &fixture.widgets.bare, &sha)
+        .await?;
+    let deadline = Instant::now() + SOON;
+    loop {
+        let left = Fixture::bitmaps(&mirror)?;
+        if left.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "{SOON:?} after the cache opened the mirror it still holds {left:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// #315 AC6, serving: `upload-pack` never uses a bitmap. A whole, verified
+/// mirror that a stale bitmap appears in afterwards (a pack's, then a
+/// multi-pack-index's) still serves a full fetch from the mirror, and it is
+/// whole.
+#[tokio::test]
+async fn a_stale_bitmap_in_a_verified_mirror_is_never_used_to_serve() -> Result<()> {
+    let Some(run) = rerun("a_stale_bitmap_in_a_verified_mirror_is_never_used_to_serve")? else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    history(&fixture).await?;
+    let direct = fixture.direct(&FULL).await?;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.checkout_fetch(&job, &FULL).await?;
+    fixture.until_served(&FULL).await?;
+
+    let mirror = fixture.mirror(WIDGETS);
+    for kind in [Bitmap::Pack, Bitmap::MultiPackIndex] {
+        fixture.plant_stale_bitmap(&mirror, kind).await?;
+        let reached = fixture.github.fetch_calls();
+        let job = fixture.client(ADMIN, WIDGETS).await?;
+        fixture.checkout_fetch(&job, &FULL).await.context(format!(
+            "a full fetch served with a stale {kind:?} bitmap in the mirror"
+        ))?;
+        ensure!(
+            fixture.github.fetch_calls() == reached,
+            "with a stale {kind:?} bitmap in the verified mirror the full fetch went to GitHub: the mirror did not serve it"
+        );
+        fixture.same_result(&job, &direct).await?;
+    }
+    Ok(())
+}
+
+/// #315 design item 4: when `upload-pack` on a whole mirror fails after it
+/// has started sending (here a verified mirror loses a commit), the cache
+/// logs it at warning level with the repository.
+#[tokio::test]
+async fn upload_pack_failing_after_it_started_sending_is_a_warning_naming_the_repository()
+-> Result<()> {
+    let Some(run) =
+        rerun("upload_pack_failing_after_it_started_sending_is_a_warning_naming_the_repository")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture(run).await?;
+    let history = history(&fixture).await?;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.checkout_fetch(&job, &FULL).await?;
+    fixture.until_served(&FULL).await?;
+
+    let mirror = fixture.mirror(WIDGETS);
+    fixture.drop_object(&mirror, &history.main[1]).await?;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    let mut args = vec!["-c", "protocol.version=2", "fetch"];
+    args.extend(FULL);
+    // The job's fetch fails: the mirror answered it, then upload-pack died.
+    output(fixture.runner_git(&job, &args)).await?;
+    captured
+        .warning(
+            "that upload-pack on acme/widgets' mirror failed after it started sending",
+            |line| line.contains(&format!("{OWNER}/{WIDGETS}")) && line.contains("upload-pack"),
+        )
+        .await?;
     Ok(())
 }
