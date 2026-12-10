@@ -1306,22 +1306,83 @@ enum Encoding {
     CorruptGzip,
 }
 
-/// Every regular file under `root`.
-fn files_under(root: &Path) -> Result<Vec<PathBuf>> {
+/// Every regular file under `root`, once the cache's background work there
+/// has finished. A mirror being created (`.creating-*`) or verified
+/// (`.verifying-*`) is a directory the cache removes when it is done, so a
+/// walk during that work races it (#320). Waits up to [`SOON`] for none to be
+/// left, then walks; an entry that still vanishes mid-walk is skipped, since
+/// it no longer holds anything.
+async fn settled_files_under(root: &Path) -> Result<Vec<PathBuf>> {
+    let deadline = Instant::now() + SOON;
+    loop {
+        let (files, directories) = walk(root)?;
+        let busy = directories
+            .iter()
+            .any(|directory| in_background_work(root, directory));
+        if !busy {
+            return Ok(files);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "the cache's background work under {} did not finish within {SOON:?}",
+            root.display()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Whether `path` is, or is inside, a mirror the cache is still creating or
+/// verifying.
+fn in_background_work(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|relative| {
+        relative.components().any(|component| {
+            let name = component.as_os_str().to_string_lossy();
+            name.starts_with(".creating-") || name.starts_with(".verifying-")
+        })
+    })
+}
+
+/// The contents of `file`, or `None` if it was removed before it was read.
+fn read_unless_gone(file: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(file) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The regular files and the directories under `root`; an entry removed while
+/// it is walked is skipped.
+fn walk(root: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut files = Vec::new();
+    let mut directories = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
-        for entry in fs::read_dir(&directory)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
             if kind.is_dir() {
+                directories.push(entry.path());
                 pending.push(entry.path());
             } else if kind.is_file() {
                 files.push(entry.path());
             }
         }
     }
-    Ok(files)
+    Ok((files, directories))
 }
 
 /// More of `acme/widgets`, for the fetches beyond depth 1.
@@ -1755,9 +1816,12 @@ async fn no_token_reaches_a_log_line_a_childs_arguments_or_a_file() -> Result<()
                 "a token is in the arguments of the cache's `git {call}`"
             );
         }
-        for file in files_under(&fixture.root)? {
+        for file in settled_files_under(&fixture.root).await? {
+            let Some(bytes) = read_unless_gone(&file)? else {
+                continue;
+            };
             ensure!(
-                !contains(&fs::read(&file)?, secret.as_bytes()),
+                !contains(&bytes, secret.as_bytes()),
                 "a token is in {}",
                 file.display()
             );
