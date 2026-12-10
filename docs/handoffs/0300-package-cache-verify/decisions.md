@@ -30,3 +30,30 @@
   - Issue #299's body (through `gh api`). Issue #300 has no comments.
   - Checked a real sparse-index `.cache` file on this host (`~/.cargo/registry/index/index.crates.io-*/.cache/se/rd/serde`, cargo 1.98.1).
   - Grepped for `START_COMMAND_DEADLINE_MILLIS`, `externals_lock` and the crate's SHA-256 uses.
+
+## Phase 3 Architecture (A, up-front plan review, round 2) - 2026-12-10T00:28:38+00:00
+- **Decided:** PASS, with 0 block and 6 warn findings (docs/handoffs/0300-package-cache-verify/handoff-A.md).
+  - **Resolved:** round 1's block (B-1, Start's unbounded wait on the lock). The amended brief resolves it with option (a):
+    - Cargo hashing runs outside the lock.
+    - The Cargo work under `checking()` takes seconds.
+    - `starting()` signals the pass, which then runs `docker rm -f` on the named npm verify container and releases the lock.
+    - AC5 pins the limit at 5 s.
+  - **Round-1 warns 2 to 8:** all folded in.
+  - **New warns:**
+    - (1) The `Notify` semantics. A `notify_one` permit stays stale between passes and cuts every verify short. A `notify_waiters` with the `Notified` made late loses a Start that signals during the listing or the Cargo phase. Fix: enable the `Notified` before `checking().await`, or count the waiting Starts.
+    - (2) The stand-in's `run` does not sleep today and refuses non-`/w` runs, so T extends it.
+    - (3) The npm container needs a deterministic name, `rm -f` before `run`, and `rm -f` on every way the wait ends other than the container's own exit (the externals fill is the precedent).
+    - (4) The deletion order puts `<src>/.cargo-ok` before `<src>`. Set `--workdir` to the mount target.
+    - (5) The hashing walk checks the type on the opened handle and must not block on a FIFO swapped in.
+    - (6) `docker()` gives no exit code. Log its error as `main.rs` does.
+- **Assumed:**
+  - The pipeline gave no labels for the earlier findings ("none could be read"), so B-1 numbers round 1's only block.
+  - `tokio::sync::RwLock` is fair (FIFO), so a Start queued before the pass's write lock goes first. This is from tokio's documentation and was not run here.
+  - `rm` handles its operands in order (POSIX).
+  - Cargo extracts a `src` folder again when its `.cargo-ok` is missing. This is from how Cargo behaves and was not run here.
+- **Hedged:**
+  - Warn 1 is a warn, not a block. The brief's mechanism is sound and names `Notify` only "for example", and this handoff reaches F and T. Blocking would stop the run for a human amendment of a detail of how to build it.
+  - Warn 5's exposure needs a job that is deliberately malicious and well timed.
+- **Evidence:**
+  - Read: `git diff` of the brief (round 1 to round 2); `package_cache.rs` (all); `docker.rs:40-60`, `:195-250`, `:410-660`, `:740-845`, `:945-1000`, `:1340-1400`, `:1505-1545`; `main.rs:380-450`; `tests/package_cache.rs:1-140`; `docs/fleet-agent.md:576-626`; `activity.rs:1-4`; the crate's `Cargo.toml` (no `libc`).
+  - #299's brief on `feat/299-runner-cache` (no `docker run` helper, no change to `remove_shared_folder`).
