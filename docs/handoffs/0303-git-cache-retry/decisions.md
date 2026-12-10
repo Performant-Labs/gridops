@@ -36,3 +36,10 @@
   - The once-a-minute cadence beyond the first minute is not exercised by a test (T noted the same). It is a two-line `Instant` comparison.
   - In two full workspace runs, `gridops-core`'s `classifying_inside_a_gitlab_write_transaction_holds_the_lock_briefly` (52 ms against a 50 ms limit) and `gridops-api`'s `concurrent_misses_on_every_window_share_one_live_reading` each failed once under load. Neither crate has a diff, and both pass 3 out of 3 when run alone.
 - **Evidence:** `handoff-F.md` (Tier 1 output), `evidence.md` (the `is_up()` filter in `docker.rs`, `main.rs`'s `Err` arm, and the shared `access` lock in `store.rs`).
+
+## T (Phase 7, GREEN + Tier 2)
+- **Decided:** PASS. The host-agent suite and the workspace suite are green, fmt and CI's clippy are clean, and every AC has a passing test.
+- **Decided:** No test needed repair (F flagged none).
+- **Assumed:** F's two reported flakes in `gridops-core` and `gridops-api` are load-sensitive and unrelated; they did not recur in two full workspace runs.
+- **Hedged:** The mutation spot-check was done in the worktree (the run's hook forbids a separate build dir) and restored with `git checkout`; `git status` was clean afterwards.
+- **Evidence:** F's four evidence.md excerpts were compared with docker.rs:220-222, main.rs:364-370 and store.rs:117-130, 143-145: verbatim.
