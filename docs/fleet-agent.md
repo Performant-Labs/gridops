@@ -475,6 +475,7 @@ reads it (see [Security](#security)):
 | `fetch-tags: true` on checkout v6/v7 | the fetch keeps `--no-tags` and adds `+refs/tags/*:refs/tags/*` (tags wanted by name, no `include-tag`) | its depth (`depth-1`, `deepen N` or `full`), with no `, tags` suffix |
 | a `pull_request` event | `+<sha>:refs/remotes/pull/<n>/merge`, a want by commit | by its depth |
 | `filter: blob:none`, `tree:0`, `blob:limit=<n>` | `--filter=<spec>` | `…, filter <spec>` |
+| `sparse-checkout` (checkout sets `filter: blob:none`), and the lazy blob fetches `git checkout` then makes | `--filter=blob:none`; the lazy fetch sends `shallow` lines, `filter blob:none` and blob wants, with no `deepen` | `full, filter blob:none`: this makes a shallow mirror whole once, although the fetch needs no history |
 | `git fetch --shallow-since` in a job | `deepen-since` | `deepen-since` |
 
 - **A mirror holds what jobs asked for.** It starts shallow: while only
