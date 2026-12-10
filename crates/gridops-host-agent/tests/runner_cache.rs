@@ -8,8 +8,8 @@
 //! container: `inspect` answers from files the test writes, `cp` copies out of a fake container file
 //! system (and fails once the container is removed, as Docker does), `rm` records what the
 //! container's mount sources held at that moment, `ps` lists containers from a file (all states only
-//! with `-a`), and `run` plays the throwaway container that empties a folder inside the test's state
-//! directory.
+//! with `-a`), and `run` plays the throwaway containers that empty a folder inside the test's state
+//! directory or make it readable (running the agent's own script on it).
 //!
 //! Every cache here builds archives from a `file://` upstream that does not exist, so nothing ever
 //! reaches the network.
@@ -184,8 +184,14 @@ case "$cmd" in
       esac
       prev=$a
     done
+    script=; prev=
+    for a in "$@"; do [ "$prev" = -c ] && script=$a; prev=$a; done
     case "$src" in
-      "$state"/?*) chmod -R u+w "$src" && find "$src" -mindepth 1 -delete ;;
+      "$state"/?*)
+        case "$script" in
+          *chmod*) sh -c "$script" sh "$src" ;;
+          *) chmod -R u+w "$src" && find "$src" -mindepth 1 -delete ;;
+        esac ;;
       *) echo "stand-in docker: refusing to empty '$src'" >&2; exit 1 ;;
     esac ;;
   *)
@@ -1241,7 +1247,8 @@ fn container_worker_log(directory: &Path, log: &str) -> Result<()> {
 }
 
 /// AC5, a runner that does not share the socket: Cleanup harvests from the runner's own tool
-/// folder after `docker rm`, and stores only the entries with their `.complete` marker. The stored
+/// folder after `docker rm`, and stores only the entries with their `.complete` marker, whole even
+/// when the job left a file only its own user could read. The stored
 /// entry's manifest verifies: the next Prepare copies it into another runner. The runner's folder
 /// is gone after Cleanup.
 #[tokio::test]
@@ -1264,7 +1271,12 @@ async fn cleanup_harvests_only_complete_tool_entries_after_the_container_is_remo
     // A process of the job still writes until its container is removed.
     let late = "node/20.1.0/x64/lib/written-as-the-job-ended.txt";
     fs::write(directory.join("written-at-exit"), late)?;
+    // A file only the job's user could read (as Playwright leaves Chromium's deb.deps): Cleanup
+    // makes the folder readable first, so the entry is still stored whole.
+    let private = node.join("lib/only-the-job-user-reads.txt");
+    fs::write(&private, "the job's own\n")?;
     let mut harvested = tree(&node)?;
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o000))?;
     harvested.insert(
         "lib/written-as-the-job-ended.txt".to_owned(),
         Node::File {

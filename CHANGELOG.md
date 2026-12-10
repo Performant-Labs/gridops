@@ -82,7 +82,10 @@ Known problems in the current release are in the README's
   image ships is downloaded once more on each machine. Off by default; no
   workflow change. See
   [Playwright browser cache](docs/fleet-agent.md#playwright-browser-cache).
-  (#304)
+  (#304) Chromium is stored too: Playwright unpacks its `deb.deps` and
+  `rpm.deps` readable only by the job's user, so before a harvest the agent
+  makes the runner's folder readable with a throwaway container of the
+  runner's image. The runner cache's tool harvest gets the same step.
 - **Recover a machine with an API token.** A new token scope,
   `fleet:recover`, lets a bot issue a recovery code
   (`POST /api/v1/fleet/hosts/{host_id}/recover`), so a quarantined machine

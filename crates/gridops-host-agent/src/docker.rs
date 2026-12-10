@@ -1275,6 +1275,22 @@ impl RuntimeHelper for DockerRuntime {
                     }
                     // After `docker rm`, so no process of the job can still write, and before the
                     // folders go.
+                    let image = mounts
+                        .as_deref()
+                        .and_then(|mounts| mounts.lines().next())
+                        .map(str::trim)
+                        .filter(|image| !image.is_empty());
+                    if let Some(image) = image {
+                        if let Some(tool_cache) = runner_cache
+                            .as_ref()
+                            .and_then(|cleanup| cleanup.tool_cache.as_deref())
+                        {
+                            make_readable(tool_cache, image, "Runner cache").await;
+                        }
+                        if let Some(folder) = &playwright_folder {
+                            make_readable(folder, image, "Playwright cache").await;
+                        }
+                    }
                     if let Some(cleanup) = runner_cache {
                         cleanup.finish().await;
                     }
@@ -1661,6 +1677,47 @@ async fn remove_shared_folder(folder: &str, image: &str) {
     let emptied = docker(&args).await.is_ok();
     if !emptied || std::fs::remove_dir(folder).is_err() {
         tracing::warn!("Could not remove the runner folder {folder}");
+    }
+}
+
+/// The script a throwaway container runs on a runner's folder (mounted at its `$1`) before a
+/// harvest: it gives everyone read access to every file and read and search access to every folder,
+/// touching only those that lack it. `find` lists links and special files but never follows or
+/// matches them, so it changes nothing a link leads to, and nothing else is changed: owners, links
+/// and special files stay as the job left them, for the harvest's own checks to refuse.
+pub const MAKE_READABLE: &str = r#"find "$1" \( -type f ! -perm -0444 \) -exec chmod a+r {} + -o \( -type d ! -perm -0555 \) -exec chmod a+rx {} +"#;
+
+/// Before a harvest, after `docker rm` (so no process of the job can still swap a file for a
+/// link): makes everything in the runner's `folder` readable by the agent with a throwaway
+/// container of the runner's own `image` running [`MAKE_READABLE`]. The job ran as another user
+/// (pl-runner's `runner`, or root) and may leave files only that user can read: Playwright 1.63
+/// unpacks Chromium's `deb.deps` and `rpm.deps` with mode 0600, and the harvest refuses, whole, an
+/// install holding a file the agent cannot read. Best effort: on a failure the harvest refuses as
+/// before.
+async fn make_readable(folder: &Path, image: &str, cache: &str) {
+    if !is_real_dir(folder) {
+        return;
+    }
+    let mount = format!("type=bind,src={},dst=/w", folder.display());
+    let mut args = throwaway_run("/bin/sh");
+    // As root whatever the image's own user (GitHub's image runs as `runner`): with FOWNER it
+    // may change the mode of a file it does not own.
+    args.extend([
+        "--user",
+        "0",
+        "--mount",
+        &mount,
+        image,
+        "-c",
+        MAKE_READABLE,
+        "sh",
+        "/w",
+    ]);
+    if let Err(error) = docker(&args).await {
+        tracing::warn!(
+            "{cache}: could not make {} readable before its harvest: {error:#}",
+            folder.display()
+        );
     }
 }
 
