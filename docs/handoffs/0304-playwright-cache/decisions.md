@@ -49,3 +49,30 @@
   - Read: the brief and the amendment diff (8e0cd05); `runner_cache/mod.rs` (store, fill, harvest, pass, cap, copy, manifest and harvest helpers, `platform`, `shared_folder`); `tree.rs`; `lib.rs`; `package_cache.rs` (lock and image).
   - Also read: `docker.rs` (Prepare, `start_runner`, the runner- and package-cache seams, `remove_runner_folder`, `check_runner_cache`, the Cleanup arm, `parse_shared_folders_leftover_in` and its test wrapper); `main.rs` (module doc, cache wiring, `_MAX_GB` parses, hourly loops); the imports and test index of `tests/runner_cache.rs`.
   - Docs and settings: `docs/fleet-agent.md` "Runner cache" / "Disk use"; `CHANGELOG.md`; the reconciler's Start deadline.
+
+## Phase 4 Tester (T, RED) - 2026-12-10T03:40:06+00:00
+- **Decided:** RED is valid (docs/handoffs/0304-playwright-cache/handoff-T-red.md).
+  - There are 10 tests in one new file, `crates/gridops-host-agent/tests/playwright_cache.rs`, with its own stand-in `docker`. No other test file and no `Cargo.toml` change.
+  - The worktree has a compile RED: 8 errors, all on the contract the brief names (`playwright_cache` module, `with_playwright_cache`, `check_playwright_cache`). The untouched host-agent suites stay green.
+  - Behind that, all 10 fail against a stub of today's behaviour, each on its own feature assertion.
+  - A minimal scratch implementation passes all 10, and 22 plausible wrong implementations are each caught by the test meant for them.
+  - Every store entry comes from a real Start, then the job, then Cleanup; there is no public `harvest`. The tests fix the manifest's location and meaning but not its text.
+- **Assumed:**
+  - A's round-2 warns are rulings. The manifest is `store/<name>.sha256` (finding 1), and no test asserts that Start never waits (finding 4).
+  - "A mismatched or manifest-less entry is evicted from the store and not copied" means Prepare evicts a manifest-less entry. `fill_runner_tools` only skips one, so the AC2 test checks this.
+  - `PlaywrightCache` need not be `Clone`; the tests build a second one over the same state dir.
+- **Hedged:**
+  - The manifest is checked as text only for containing `INSTALLATION_COMPLETE` and not `DEPENDENCIES_VALIDATED` (the brief's "the manifest leaves it out"). The format itself is shared with #299 and is proven by Prepare and the pass accepting it.
+  - Not tested:
+    - the `main.rs` settings parse, the helper-socket off rule and the hourly task (a binary with no tests);
+    - the socket-runner mount (it needs absolute roots);
+    - lock modes and fairness;
+    - log wording (A finding 3);
+    - the remembered image for root-written folders (A finding 5; the tests run as uid 1001).
+  - These are left to S and the diff gate.
+  - The `INSTALLATION_COMPLETE` and `DEPENDENCIES_VALIDATED` names and the `<browser>-<revision>` naming were read in playwright-core 1.63.0's bundle, not run.
+- **Evidence:**
+  - Commands: `cargo test -p gridops-host-agent --test playwright_cache` (8 contract errors) and the untouched suites (lib 32, dispatch 8, docker_gitlab 11, docker_runtime 4, git_cache 9, package_cache 7, runner_cache 17, version 1, all green). Stub v1 failed 10 of 10; stub v2 passed 10 of 10; each of 22 mutations was caught.
+  - Lint: `cargo fmt -p gridops-host-agent --check` is clean. `cargo clippy --test playwright_cache -- -D warnings` is clean in scratch.
+  - Playwright source: `playwright-core` 1.63.0 `lib/coreBundle.js:32532`/`:32710` (`INSTALLATION_COMPLETE`), `:33636` (`DEPENDENCIES_VALIDATED`), `:32704` (`replace(/-/g, "_") + "-" + revision`), and `:33540` (`.links`).
+  - Pre-existing: `cargo clippy -p gridops-host-agent --lib -- -D warnings` fails on clean code at `helper.rs:188` and `native.rs:200`, with `--lib` only.
