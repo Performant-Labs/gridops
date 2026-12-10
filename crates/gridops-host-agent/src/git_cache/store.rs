@@ -44,6 +44,10 @@ use tokio::{
     sync::{OnceCell, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock},
 };
 
+/// A refresh's transfer from the upstream that stays below this rate for the
+/// stall limit is given up (`git`'s `http.lowSpeedLimit`): a slow first fetch
+/// still runs to the end, a stalled one doesn't hold its job.
+pub(super) const STALL_BYTES_PER_SECOND: u32 = 1_000;
 /// The longest a refresh may take: a first fetch over a slow uplink is long.
 const REFRESH_TIMEOUT: Duration = Duration::from_mins(60);
 /// The longest any other short git command may take.
@@ -293,6 +297,8 @@ pub(super) struct Store {
     pub(super) root: PathBuf,
     upstream: String,
     upstream_ca: Option<PathBuf>,
+    /// See [`STALL_BYTES_PER_SECOND`].
+    stall_limit: Duration,
     locks: Mutex<HashMap<PathBuf, Arc<Locks>>>,
     /// When each want ref of each mirror was last served or fetched.
     served: Mutex<HashMap<PathBuf, HashMap<String, Instant>>>,
@@ -309,11 +315,17 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Store {
-    pub(super) fn new(root: PathBuf, upstream: String, upstream_ca: Option<PathBuf>) -> Self {
+    pub(super) fn new(
+        root: PathBuf,
+        upstream: String,
+        upstream_ca: Option<PathBuf>,
+        stall_limit: Duration,
+    ) -> Self {
         Self {
             root,
             upstream,
             upstream_ca,
+            stall_limit,
             locks: Mutex::new(HashMap::new()),
             served: Mutex::new(HashMap::new()),
             refreshed: Mutex::new(HashSet::new()),
@@ -808,6 +820,14 @@ impl Store {
         if let Some(ca) = &self.upstream_ca {
             config.push(("http.sslCAInfo", ca.display().to_string()));
         }
+        // A transfer that stalls is given up, and the fetch waiting on it
+        // passed through, instead of holding the job until the connection
+        // drops.
+        config.push(("http.lowSpeedLimit", STALL_BYTES_PER_SECOND.to_string()));
+        config.push((
+            "http.lowSpeedTime",
+            self.stall_limit.as_secs().max(1).to_string(),
+        ));
         git(&args, &config, None, REFRESH_TIMEOUT).await?;
         Ok(())
     }

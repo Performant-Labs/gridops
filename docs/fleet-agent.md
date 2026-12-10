@@ -526,6 +526,10 @@ reads it (see [Security](#security)):
   depth-1 job whose commit is missing also waits behind a running
   `--unshallow` of the same repository, which over a slow uplink can take
   minutes; a job whose commit is already in the mirror never waits for it.
+  A fetch into the mirror whose transfer stalls (below 1 KB/s for 60 s) is
+  given up and the waiting jobs are passed through to GitHub: a slow transfer
+  that still moves runs to the end, a dead one doesn't hold its jobs until the
+  connection drops.
 - **Pull request refs.** Checkout fetches `refs/pull/<n>/merge` by its commit,
   so the cache fetches that commit into the mirror on the first miss, like any
   other. GitHub recomputes the merge commit when the base moves; the new one is

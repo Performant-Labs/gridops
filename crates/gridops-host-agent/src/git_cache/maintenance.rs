@@ -380,6 +380,7 @@ mod tests {
             root.to_path_buf(),
             "https://github.invalid".to_owned(),
             None,
+            crate::git_cache::DEFAULT_STALL_LIMIT,
         ));
         // Over the limit by one byte: removing either mirror is enough.
         let max_bytes = size(&held) + size(&next) - 1;

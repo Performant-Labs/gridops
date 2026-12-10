@@ -85,6 +85,11 @@ const PACK_MAKING: [&str; 2] = ["upload-pack", "pack-objects"];
 /// How long a test waits for the cache to answer a fetch it must not hold
 /// up, or for something it does in the background.
 const SOON: Duration = Duration::from_secs(20);
+/// How long GitHub holds a stalled fetch: longer than [`SOON`], so a cache
+/// that waits it out fails the test.
+const STALLED: Duration = Duration::from_secs(60);
+/// The stall limit of the cache in [`fixture_with_stall_limit`].
+const STALL_LIMIT: Duration = Duration::from_secs(2);
 
 /// `actions/checkout`'s fetch for `fetch-depth: 0`, after `fetch`.
 const FULL: [&str; 5] = [
@@ -280,6 +285,9 @@ struct GitHub {
     seen: Mutex<Vec<Seen>>,
     /// A commit whose fetches GitHub holds for two seconds.
     slow: Mutex<Option<String>>,
+    /// A commit whose next fetch GitHub holds for [`STALLED`], sending
+    /// nothing: a transfer stalled on a lossy uplink. Only that one fetch.
+    stalled: Mutex<Option<String>>,
 }
 
 impl GitHub {
@@ -321,6 +329,14 @@ impl GitHub {
             .fetches(sha)
         };
         let slow = lock(&self.slow).clone().filter(|sha| wanted(sha));
+        let stalled = {
+            let mut stalled = lock(&self.stalled);
+            if stalled.as_deref().is_some_and(wanted) {
+                stalled.take()
+            } else {
+                None
+            }
+        };
         let index = {
             let mut seen = lock(&self.seen);
             seen.push(Seen {
@@ -360,6 +376,9 @@ impl GitHub {
         }
         if slow.is_some() {
             tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        if stalled.is_some() {
+            tokio::time::sleep(STALLED).await;
         }
 
         let mut command = Command::new(&self.git);
@@ -655,6 +674,15 @@ struct Fixture {
 }
 
 async fn fixture(run: Run) -> Result<Fixture> {
+    fixture_with(run, git_cache::DEFAULT_STALL_LIMIT).await
+}
+
+/// A [`fixture`] whose cache gives a stalled refresh up after [`STALL_LIMIT`].
+async fn fixture_with_stall_limit(run: Run) -> Result<Fixture> {
+    fixture_with(run, STALL_LIMIT).await
+}
+
+async fn fixture_with(run: Run, stall_limit: Duration) -> Result<Fixture> {
     fs::create_dir_all(run.dir.join("home"))?;
     let projects = run.dir.join("github");
     let widgets = repository(&run, &projects, WIDGETS).await?;
@@ -676,6 +704,7 @@ async fn fixture(run: Run) -> Result<Fixture> {
         ]),
         seen: Mutex::new(Vec::new()),
         slow: Mutex::new(None),
+        stalled: Mutex::new(None),
     });
     let (acceptor, github_ca) = tls()?;
     let base = serve(Arc::clone(&github), acceptor).await?;
@@ -689,7 +718,8 @@ async fn fixture(run: Run) -> Result<Fixture> {
     let root = state.join("git-cache");
     let cache = git_cache::start(
         git_cache::Config::new(root.clone(), "127.0.0.1:0".parse()?)
-            .with_upstream(&base, Some(github_ca_file)),
+            .with_upstream(&base, Some(github_ca_file))
+            .with_stall_limit(stall_limit),
     )
     .await?;
     let environment = runner_environment(&cache.runner_args())?;
@@ -1703,6 +1733,42 @@ async fn concurrent_fetches_of_one_missing_commit_share_one_refresh() -> Result<
         reached < JOBS,
         "{reached} upload-pack calls for {sha} reached GitHub for {JOBS} jobs: they were passed through, not served"
     );
+    Ok(())
+}
+
+/// A refresh whose transfer from GitHub stalls (no bytes for the stall
+/// limit) is given up by `git` and the fetch that waited on it is passed
+/// through to GitHub at once, instead of waiting until the connection is
+/// reset: on Io on 2026-12-10 a checkout waited 30 minutes that way. The
+/// cache warns that the refresh failed.
+#[tokio::test]
+async fn a_refresh_that_stalls_is_given_up_and_the_fetch_passed_through() -> Result<()> {
+    let Some(run) = rerun("a_refresh_that_stalls_is_given_up_and_the_fetch_passed_through")? else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture_with_stall_limit(run).await?;
+    let sha = fixture.commits[1].clone();
+    *lock(&fixture.github.stalled) = Some(sha.clone());
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    tokio::time::timeout(SOON, fixture.fetched(&job, &sha, false))
+        .await
+        .context(format!(
+            "the fetch got no answer within {SOON:?} while the refresh's transfer was stalled: the cache waited for it"
+        ))??;
+    fixture
+        .checked_out(&job, &fixture.widgets.bare, &sha)
+        .await?;
+    ensure!(
+        fixture.github.fetches(&sha) >= 2,
+        "GitHub got {} fetch(es) of {sha}: the stalled refresh and then the pass-through were expected",
+        fixture.github.fetches(&sha)
+    );
+    captured
+        .warning("that the stalled refresh failed", |line| {
+            line.contains("refreshing") && line.contains("failed")
+        })
+        .await?;
     Ok(())
 }
 
