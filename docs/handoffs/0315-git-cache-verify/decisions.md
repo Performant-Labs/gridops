@@ -1,0 +1,20 @@
+## A (Phase 3, up-front plan review) — 2026-12-10
+- **Decided:** PASS, 0 block and 15 warn findings (handoff-A.md).
+  - The plan extends `Store::ready`/`refresh`/`create`, `store::upload_pack`/`UPLOAD_PACK_CONFIG`, the `Store` in-memory maps, maintenance's `exclusive`/`mirrors` and `proxy::serve`'s streaming task, all inside `git_cache/`; no parallel path.
+  - Key directions:
+    - serve and check from one config constant through the env seam (`pack.useBitmaps=false` in `UPLOAD_PACK_CONFIG` and in the on-disk mirror config);
+    - build the rebuild in `.creating-<uuid>` staging and swap old→aside and staging→path in one exclusive-lock hold;
+    - start the rebuild only from `Store::ready` with that request's header, never from a `Store` field or the check task;
+    - move `exclusive()` into `Store` (dependency direction);
+    - one `Store` trigger for checks, which also covers restart.
+- **Assumed:**
+  - The brief is the set-aside copy at `refs/aftersight/interrupted/315-A_ARCH-2` (d606cb7). `brief.md` is absent from the worktree, and that copy's spec matches issue #315's body verbatim.
+  - git 2.43 serves no differently from the 2.53 probes. Serving runs on the host's git, so this matters only for client-side checks.
+- **Hedged:**
+  - AC1(b) cannot hold once item 0 works unless the check also fails on a present bitmap. Raised as a warn for T, F and S with a reconciling reading, not a block: it is a spec matter outside A's dimensions, as with #311's AC8 finding.
+  - AC3 most likely cannot fail on ec57fac (probe), so T records why.
+  - The cost of the check after every incremental refresh is left to O.
+- **Evidence:**
+  - Read `brief.md` (from d606cb7), all of `git_cache/{mod,store,proxy,maintenance}.rs`, `tests/git_cache.rs` (harness, fixtures, token test), `docs/fleet-agent.md` § Git cache, `verified_tree.rs` (head), #311's handoff-A, handoff-A-dup and decisions.md.
+  - `gh issue view 315` body diffed against the brief.
+  - Scratch-repo probes (git 2.53): stale bitmap after gc-while-shallow then unshallow reproduces `Could not read <oid>` (bitmap 53 vs 131 objects). `pack.useBitmaps=false` in upload-pack's own env fixes it, but on a local-path `git fetch` it does not reach upload-pack. Deleting the bitmap fixes it. gc with `repack.writeBitmaps=false` drops the old bitmap. Without the gc, unshallow of one want completes every earlier tip.
