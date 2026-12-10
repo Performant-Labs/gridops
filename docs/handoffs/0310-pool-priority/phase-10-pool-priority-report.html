@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>#310 Choose-first and choose-last pools: visual audit (S)</title>
+<style>
+  :root { color-scheme: light; --ok:#0f7b3b; --bad:#b3261e; --delta:#1b5fb5; --line:#d8dce3; --bg:#f6f7f9; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color:#1b1f24; background:var(--bg); }
+  header.banner { background:#0f7b3b; color:#fff; padding:20px 28px; }
+  header.banner h1 { margin:0 0 4px; font-size:34px; letter-spacing:.5px; }
+  header.banner p { margin:2px 0; max-width:960px; }
+  nav { position:sticky; top:0; background:#fff; border-bottom:1px solid var(--line); padding:8px 28px; z-index:5; display:flex; flex-wrap:wrap; gap:6px 18px; font-size:14px; }
+  nav a { color:#1b4fa0; text-decoration:none; } nav a:hover { text-decoration:underline; }
+  main { max-width:1360px; margin:0 auto; padding:8px 28px 60px; }
+  section { margin:28px 0; } h2 { margin:0 0 8px; font-size:22px; border-bottom:2px solid var(--line); padding-bottom:4px; }
+  h3 { margin:24px 0 4px; font-size:18px; } h4 { margin:16px 0 4px; font-size:15px; } h4 small { font-weight:400; color:#555; }
+  table { border-collapse:collapse; width:100%; background:#fff; font-size:14px; } th,td { border:1px solid var(--line); padding:6px 9px; text-align:left; vertical-align:top; } th { background:#eef0f4; }
+  td.ok { color:var(--ok); font-weight:600; } td.delta { color:var(--delta); font-weight:600; } td.bad { color:var(--bad); font-weight:600; }
+  .meta { color:#444; margin:2px 0 8px; } .note { background:#fff8e1; border:1px solid #f0d98a; padding:8px 12px; border-radius:6px; }
+  img.full { max-width:100%; height:auto; border:1px solid var(--line); background:#fff; display:block; }
+  img.thumb { width:300px; max-width:100%; height:auto; border:1px solid var(--line); }
+  .wipe { position:relative; border:1px solid var(--line); background:#fff; } .wipe .stack { position:relative; }
+  .wipe img { display:block; width:100%; height:auto; } .wipe img.top { position:absolute; inset:0; clip-path: inset(0 50% 0 0); }
+  .wipe input[type=range] { display:block; width:100%; margin:0; position:sticky; bottom:0; background:#fff; }
+  .wipe .handle { position:absolute; top:0; bottom:0; width:2px; background:#e0245e; left:50%; pointer-events:none; }
+  ul.plain { margin:6px 0 6px 20px; padding:0; } code { background:#eef0f4; padding:0 4px; border-radius:3px; }
+</style></head>
+<body>
+<header class="banner">
+  <h1>PASS</h1>
+  <p><strong>Issue #310, Choose-first and choose-last pools.</strong> Both pool forms (new pool and pool settings) were rendered before and after the change at 360, 768 and 1280 px. The only visible difference is the two new switch rows in the Autoscaling section. Nothing else moved, apart from the content below them shifting down by the height of those rows.</p>
+  <p>Unexplained differing pixels after alignment: <strong>0</strong> at every viewport on both forms.</p>
+</header>
+<nav aria-label="Report sections">
+  <a href="#differences">What I see different</a>
+  <a href="#v-new-pool-360">New pool 360</a><a href="#v-new-pool-768">768</a><a href="#v-new-pool-1280">1280</a>
+  <a href="#v-pool-settings-360">Settings 360</a><a href="#v-pool-settings-768">768</a><a href="#v-pool-settings-1280">1280</a>
+  <a href="#sections">Per-section table</a><a href="#behaviour">In the browser</a><a href="#tooling">Tools used</a><a href="#followups">Follow-ups</a>
+</nav>
+<main>
+<section id="verdict"><h2>Verdict by viewport</h2>
+<p class="meta">"Whole page" is the plain pixel count (what <code>compare -metric AE</code> reports). It is large only because the two new rows push everything below them down; the aligned columns show nothing else differs.</p>
+<table><thead><tr><th>Form</th><th>Viewport (px)</th><th>Whole-page pixels different</th><th>Whole-page delta</th><th>Pixels in the new rows</th><th>Unexplained pixels after alignment</th></tr></thead><tbody>
+  <tr><td>New runner pool</td><td>360</td><td>108,332</td><td>9.84%</td>
+  <td>79,560 (7.23%)</td><td><strong>0</strong></td></tr>
+  <tr><td>New runner pool</td><td>768</td><td>173,943</td><td>9.55%</td>
+  <td>123,648 (6.79%)</td><td><strong>0</strong></td></tr>
+  <tr><td>New runner pool</td><td>1280</td><td>282,359</td><td>9.23%</td>
+  <td>165,508 (5.41%)</td><td><strong>0</strong></td></tr>
+  <tr><td>Pool settings</td><td>360</td><td>193,808</td><td>11.38%</td>
+  <td>79,560 (4.67%)</td><td><strong>0</strong></td></tr>
+  <tr><td>Pool settings</td><td>768</td><td>271,770</td><td>10.01%</td>
+  <td>123,648 (4.55%)</td><td><strong>0</strong></td></tr>
+  <tr><td>Pool settings</td><td>1280</td><td>380,140</td><td>8.36%</td>
+  <td>165,508 (3.64%)</td><td><strong>0</strong></td></tr></tbody></table>
+<p class="meta">The pixels differing outside the rows (anti-aliasing of text and rounded corners at a different vertical offset) are ignored by a 48/255 per-channel tolerance and a one-row search; the same tolerance is used for every viewport.</p>
+</section>
+
+<section id="differences"><h2>What I see different</h2>
+<ul class="plain">
+  <li>On both forms, the Autoscaling box has two more rows at the bottom: <strong>Choose first</strong> ("Among the pools that can run a job, this one takes it before the others.") and <strong>Choose last</strong> ("Takes only the jobs no other compatible pool has room for. After its idle delay it drops idle runners beyond its own queue, even while one is busy."). Each has its switch on the right, off by default on a new pool.</li>
+  <li>The new rows look like the "Autoscale from queued jobs" row above them: same title weight, same grey description, same divider lines, same small switch.</li>
+  <li>Because of the new rows, everything under the Autoscaling box moves down: by 162 px at 768 and 1280, and by 222 px at 360 (the descriptions wrap onto more lines on a phone: "Choose last" takes four lines).</li>
+  <li>At 360 px nothing scrolls sideways, and the text and the switches stay inside the box.</li>
+  <li>Nothing else differs from the version before the change at any of the three widths: no changed spacing, colours, headings or buttons.</li>
+  <li>The switches are the app's usual 30 by 18 px switch. That size is not new; the project's own phone checks (360 and 390 px, light and dark) pass for both forms.</li>
+</ul></section>
+
+
+  <section class="viewport" id="v-new-pool-360">
+    <h3>New runner pool (/runner-pools/new) at 360 px</h3>
+    <p class="meta">Live is HEAD (cf5bfbc). Reference is the same form before the change (4b0dd31). The page is 2836 px tall before and 3058 px after (222 px added by the two new rows).</p>
+    <h4>Wipe comparator <small>(drag: left of the handle is live, right is the reference)</small></h4>
+    <div class="wipe" data-wipe style="max-width:360px">
+      <div class="stack">
+        <img src="screenshots/cycle-1/t3-new-pool-360-reference-20261210.png" alt="Reference at 360 px, new-pool" loading="lazy">
+        <img class="top" src="screenshots/cycle-1/t3-new-pool-360-live-20261210.png" alt="Live at 360 px, new-pool" loading="lazy">
+      </div>
+      <input type="range" min="0" max="100" value="50" aria-label="Wipe between live and reference, new-pool 360 px">
+    </div>
+    <h4>ImageMagick-style diff, whole page <small>(red = any differing pixel; everything below the new rows is shifted, so it lights up)</small></h4>
+    <p class="meta">108,332 of 1,100,880 pixels differ (9.84%).</p>
+    <img class="full" src="screenshots/cycle-1/t3-new-pool-360-diff-20261210.png" alt="Plain diff, new-pool 360 px" loading="lazy">
+    <h4>Diff after alignment <small>(blue = the two new rows; red = anything unexplained: there is none)</small></h4>
+    <p class="meta">Rows above the new rows are compared with the same rows; rows below are compared with the reference shifted up by 221 px. Unexplained pixels: 0 above, 0 below.</p>
+    <img class="full" src="screenshots/cycle-1/t3-new-pool-360-aligned-diff-20261210.png" alt="Aligned diff, new-pool 360 px" loading="lazy">
+    <h4>Side by side <small>(live on the left, reference on the right)</small></h4>
+    <img class="full" src="screenshots/cycle-1/t3-new-pool-360-composite-20261210.png" alt="Live and reference side by side, new-pool 360 px" loading="lazy">
+  </section>
+
+  <section class="viewport" id="v-new-pool-768">
+    <h3>New runner pool (/runner-pools/new) at 768 px</h3>
+    <p class="meta">Live is HEAD (cf5bfbc). Reference is the same form before the change (4b0dd31). The page is 2210 px tall before and 2372 px after (162 px added by the two new rows).</p>
+    <h4>Wipe comparator <small>(drag: left of the handle is live, right is the reference)</small></h4>
+    <div class="wipe" data-wipe style="max-width:768px">
+      <div class="stack">
+        <img src="screenshots/cycle-1/t3-new-pool-768-reference-20261210.png" alt="Reference at 768 px, new-pool" loading="lazy">
+        <img class="top" src="screenshots/cycle-1/t3-new-pool-768-live-20261210.png" alt="Live at 768 px, new-pool" loading="lazy">
+      </div>
+      <input type="range" min="0" max="100" value="50" aria-label="Wipe between live and reference, new-pool 768 px">
+    </div>
+    <h4>ImageMagick-style diff, whole page <small>(red = any differing pixel; everything below the new rows is shifted, so it lights up)</small></h4>
+    <p class="meta">173,943 of 1,821,696 pixels differ (9.55%).</p>
+    <img class="full" src="screenshots/cycle-1/t3-new-pool-768-diff-20261210.png" alt="Plain diff, new-pool 768 px" loading="lazy">
+    <h4>Diff after alignment <small>(blue = the two new rows; red = anything unexplained: there is none)</small></h4>
+    <p class="meta">Rows above the new rows are compared with the same rows; rows below are compared with the reference shifted up by 161 px. Unexplained pixels: 0 above, 0 below.</p>
+    <img class="full" src="screenshots/cycle-1/t3-new-pool-768-aligned-diff-20261210.png" alt="Aligned diff, new-pool 768 px" loading="lazy">
+    <h4>Side by side <small>(live on the left, reference on the right)</small></h4>
+    <img class="full" src="screenshots/cycle-1/t3-new-pool-768-composite-20261210.png" alt="Live and reference side by side, new-pool 768 px" loading="lazy">
+  </section>
+
+  <section class="viewport" id="v-new-pool-1280">
+    <h3>New runner pool (/runner-pools/new) at 1280 px</h3>
+    <p class="meta">Live is HEAD (cf5bfbc). Reference is the same form before the change (4b0dd31). The page is 2228 px tall before and 2390 px after (162 px added by the two new rows).</p>
+    <h4>Wipe comparator <small>(drag: left of the handle is live, right is the reference)</small></h4>
+    <div class="wipe" data-wipe style="max-width:1280px">
+      <div class="stack">
+        <img src="screenshots/cycle-1/t3-new-pool-1280-reference-20261210.png" alt="Reference at 1280 px, new-pool" loading="lazy">
+        <img class="top" src="screenshots/cycle-1/t3-new-pool-1280-live-20261210.png" alt="Live at 1280 px, new-pool" loading="lazy">
+      </div>
+      <input type="range" min="0" max="100" value="50" aria-label="Wipe between live and reference, new-pool 1280 px">
+    </div>
+    <h4>ImageMagick-style diff, whole page <small>(red = any differing pixel; everything below the new rows is shifted, so it lights up)</small></h4>
+    <p class="meta">282,359 of 3,059,200 pixels differ (9.23%).</p>
+    <img class="full" src="screenshots/cycle-1/t3-new-pool-1280-diff-20261210.png" alt="Plain diff, new-pool 1280 px" loading="lazy">
+    <h4>Diff after alignment <small>(blue = the two new rows; red = anything unexplained: there is none)</small></h4>
+    <p class="meta">Rows above the new rows are compared with the same rows; rows below are compared with the reference shifted up by 161 px. Unexplained pixels: 0 above, 0 below.</p>
+    <img class="full" src="screenshots/cycle-1/t3-new-pool-1280-aligned-diff-20261210.png" alt="Aligned diff, new-pool 1280 px" loading="lazy">
+    <h4>Side by side <small>(live on the left, reference on the right)</small></h4>
+    <img class="full" src="screenshots/cycle-1/t3-new-pool-1280-composite-20261210.png" alt="Live and reference side by side, new-pool 1280 px" loading="lazy">
+  </section>
+
+  <section class="viewport" id="v-pool-settings-360">
+    <h3>Pool settings (/runner-pools/{id}/settings) at 360 px</h3>
+    <p class="meta">Live is HEAD (cf5bfbc). Reference is the same form before the change (4b0dd31). The page is 4509 px tall before and 4731 px after (222 px added by the two new rows).</p>
+    <h4>Wipe comparator <small>(drag: left of the handle is live, right is the reference)</small></h4>
+    <div class="wipe" data-wipe style="max-width:360px">
+      <div class="stack">
+        <img src="screenshots/cycle-1/t3-pool-settings-360-reference-20261210.png" alt="Reference at 360 px, pool-settings" loading="lazy">
+        <img class="top" src="screenshots/cycle-1/t3-pool-settings-360-live-20261210.png" alt="Live at 360 px, pool-settings" loading="lazy">
+      </div>
+      <input type="range" min="0" max="100" value="50" aria-label="Wipe between live and reference, pool-settings 360 px">
+    </div>
+    <h4>ImageMagick-style diff, whole page <small>(red = any differing pixel; everything below the new rows is shifted, so it lights up)</small></h4>
+    <p class="meta">193,808 of 1,703,160 pixels differ (11.38%).</p>
+    <img class="full" src="screenshots/cycle-1/t3-pool-settings-360-diff-20261210.png" alt="Plain diff, pool-settings 360 px" loading="lazy">
+    <h4>Diff after alignment <small>(blue = the two new rows; red = anything unexplained: there is none)</small></h4>
+    <p class="meta">Rows above the new rows are compared with the same rows; rows below are compared with the reference shifted up by 221 px. Unexplained pixels: 0 above, 0 below.</p>
+    <img class="full" src="screenshots/cycle-1/t3-pool-settings-360-aligned-diff-20261210.png" alt="Aligned diff, pool-settings 360 px" loading="lazy">
+    <h4>Side by side <small>(live on the left, reference on the right)</small></h4>
+    <img class="full" src="screenshots/cycle-1/t3-pool-settings-360-composite-20261210.png" alt="Live and reference side by side, pool-settings 360 px" loading="lazy">
+  </section>
+
+  <section class="viewport" id="v-pool-settings-768">
+    <h3>Pool settings (/runner-pools/{id}/settings) at 768 px</h3>
+    <p class="meta">Live is HEAD (cf5bfbc). Reference is the same form before the change (4b0dd31). The page is 3374 px tall before and 3536 px after (162 px added by the two new rows).</p>
+    <h4>Wipe comparator <small>(drag: left of the handle is live, right is the reference)</small></h4>
+    <div class="wipe" data-wipe style="max-width:768px">
+      <div class="stack">
+        <img src="screenshots/cycle-1/t3-pool-settings-768-reference-20261210.png" alt="Reference at 768 px, pool-settings" loading="lazy">
+        <img class="top" src="screenshots/cycle-1/t3-pool-settings-768-live-20261210.png" alt="Live at 768 px, pool-settings" loading="lazy">
+      </div>
+      <input type="range" min="0" max="100" value="50" aria-label="Wipe between live and reference, pool-settings 768 px">
+    </div>
+    <h4>ImageMagick-style diff, whole page <small>(red = any differing pixel; everything below the new rows is shifted, so it lights up)</small></h4>
+    <p class="meta">271,770 of 2,715,648 pixels differ (10.01%).</p>
+    <img class="full" src="screenshots/cycle-1/t3-pool-settings-768-diff-20261210.png" alt="Plain diff, pool-settings 768 px" loading="lazy">
+    <h4>Diff after alignment <small>(blue = the two new rows; red = anything unexplained: there is none)</small></h4>
+    <p class="meta">Rows above the new rows are compared with the same rows; rows below are compared with the reference shifted up by 161 px. Unexplained pixels: 0 above, 0 below.</p>
+    <img class="full" src="screenshots/cycle-1/t3-pool-settings-768-aligned-diff-20261210.png" alt="Aligned diff, pool-settings 768 px" loading="lazy">
+    <h4>Side by side <small>(live on the left, reference on the right)</small></h4>
+    <img class="full" src="screenshots/cycle-1/t3-pool-settings-768-composite-20261210.png" alt="Live and reference side by side, pool-settings 768 px" loading="lazy">
+  </section>
+
+  <section class="viewport" id="v-pool-settings-1280">
+    <h3>Pool settings (/runner-pools/{id}/settings) at 1280 px</h3>
+    <p class="meta">Live is HEAD (cf5bfbc). Reference is the same form before the change (4b0dd31). The page is 3392 px tall before and 3554 px after (162 px added by the two new rows).</p>
+    <h4>Wipe comparator <small>(drag: left of the handle is live, right is the reference)</small></h4>
+    <div class="wipe" data-wipe style="max-width:1280px">
+      <div class="stack">
+        <img src="screenshots/cycle-1/t3-pool-settings-1280-reference-20261210.png" alt="Reference at 1280 px, pool-settings" loading="lazy">
+        <img class="top" src="screenshots/cycle-1/t3-pool-settings-1280-live-20261210.png" alt="Live at 1280 px, pool-settings" loading="lazy">
+      </div>
+      <input type="range" min="0" max="100" value="50" aria-label="Wipe between live and reference, pool-settings 1280 px">
+    </div>
+    <h4>ImageMagick-style diff, whole page <small>(red = any differing pixel; everything below the new rows is shifted, so it lights up)</small></h4>
+    <p class="meta">380,140 of 4,549,120 pixels differ (8.36%).</p>
+    <img class="full" src="screenshots/cycle-1/t3-pool-settings-1280-diff-20261210.png" alt="Plain diff, pool-settings 1280 px" loading="lazy">
+    <h4>Diff after alignment <small>(blue = the two new rows; red = anything unexplained: there is none)</small></h4>
+    <p class="meta">Rows above the new rows are compared with the same rows; rows below are compared with the reference shifted up by 161 px. Unexplained pixels: 0 above, 0 below.</p>
+    <img class="full" src="screenshots/cycle-1/t3-pool-settings-1280-aligned-diff-20261210.png" alt="Aligned diff, pool-settings 1280 px" loading="lazy">
+    <h4>Side by side <small>(live on the left, reference on the right)</small></h4>
+    <img class="full" src="screenshots/cycle-1/t3-pool-settings-1280-composite-20261210.png" alt="Live and reference side by side, pool-settings 1280 px" loading="lazy">
+  </section>
+
+<section id="sections"><h2>Per-section delta table</h2>
+<table><thead><tr><th>Section</th><th>Form and viewport</th><th>Status</th><th>Description</th><th>Crop preview (blue = new rows)</th></tr></thead><tbody>
+<tr><td>Above the new rows (header, targets, runner definition, capacity, first Autoscaling rows)</td><td>new-pool 360</td><td class="ok">MATCH</td><td>Identical to the reference, row for row.</td><td>no difference</td></tr>
+<tr><td>Autoscaling: new "Choose first" and "Choose last" rows</td><td>new-pool 360</td><td class="delta">DELTA (intended)</td><td>Two new rows, 221 px tall together, each with a title, a short description and an off switch on the right, like the row above them.</td><td><a href="screenshots/cycle-1/t3-new-pool-autoscaling-360-crop-20261210.png"><img class="thumb" src="screenshots/cycle-1/t3-new-pool-autoscaling-360-crop-20261210.png" alt="Crop of the aligned diff at the new rows, new-pool 360 px" loading="lazy"></a></td></tr>
+<tr><td>Below the new rows (end of the section, the rest of the form, the action bar)</td><td>new-pool 360</td><td class="ok">MATCH</td><td>Identical to the reference once moved up by the height of the new rows.</td><td>no difference</td></tr>
+<tr><td>Above the new rows (header, targets, runner definition, capacity, first Autoscaling rows)</td><td>new-pool 768</td><td class="ok">MATCH</td><td>Identical to the reference, row for row.</td><td>no difference</td></tr>
+<tr><td>Autoscaling: new "Choose first" and "Choose last" rows</td><td>new-pool 768</td><td class="delta">DELTA (intended)</td><td>Two new rows, 161 px tall together, each with a title, a short description and an off switch on the right, like the row above them.</td><td><a href="screenshots/cycle-1/t3-new-pool-autoscaling-768-crop-20261210.png"><img class="thumb" src="screenshots/cycle-1/t3-new-pool-autoscaling-768-crop-20261210.png" alt="Crop of the aligned diff at the new rows, new-pool 768 px" loading="lazy"></a></td></tr>
+<tr><td>Below the new rows (end of the section, the rest of the form, the action bar)</td><td>new-pool 768</td><td class="ok">MATCH</td><td>Identical to the reference once moved up by the height of the new rows.</td><td>no difference</td></tr>
+<tr><td>Above the new rows (header, targets, runner definition, capacity, first Autoscaling rows)</td><td>new-pool 1280</td><td class="ok">MATCH</td><td>Identical to the reference, row for row.</td><td>no difference</td></tr>
+<tr><td>Autoscaling: new "Choose first" and "Choose last" rows</td><td>new-pool 1280</td><td class="delta">DELTA (intended)</td><td>Two new rows, 161 px tall together, each with a title, a short description and an off switch on the right, like the row above them.</td><td><a href="screenshots/cycle-1/t3-new-pool-autoscaling-1280-crop-20261210.png"><img class="thumb" src="screenshots/cycle-1/t3-new-pool-autoscaling-1280-crop-20261210.png" alt="Crop of the aligned diff at the new rows, new-pool 1280 px" loading="lazy"></a></td></tr>
+<tr><td>Below the new rows (end of the section, the rest of the form, the action bar)</td><td>new-pool 1280</td><td class="ok">MATCH</td><td>Identical to the reference once moved up by the height of the new rows.</td><td>no difference</td></tr>
+<tr><td>Above the new rows (header, targets, runner definition, capacity, first Autoscaling rows)</td><td>pool-settings 360</td><td class="ok">MATCH</td><td>Identical to the reference, row for row.</td><td>no difference</td></tr>
+<tr><td>Autoscaling: new "Choose first" and "Choose last" rows</td><td>pool-settings 360</td><td class="delta">DELTA (intended)</td><td>Two new rows, 221 px tall together, each with a title, a short description and an off switch on the right, like the row above them.</td><td><a href="screenshots/cycle-1/t3-pool-settings-autoscaling-360-crop-20261210.png"><img class="thumb" src="screenshots/cycle-1/t3-pool-settings-autoscaling-360-crop-20261210.png" alt="Crop of the aligned diff at the new rows, pool-settings 360 px" loading="lazy"></a></td></tr>
+<tr><td>Below the new rows (end of the section, the rest of the form, the action bar)</td><td>pool-settings 360</td><td class="ok">MATCH</td><td>Identical to the reference once moved up by the height of the new rows.</td><td>no difference</td></tr>
+<tr><td>Above the new rows (header, targets, runner definition, capacity, first Autoscaling rows)</td><td>pool-settings 768</td><td class="ok">MATCH</td><td>Identical to the reference, row for row.</td><td>no difference</td></tr>
+<tr><td>Autoscaling: new "Choose first" and "Choose last" rows</td><td>pool-settings 768</td><td class="delta">DELTA (intended)</td><td>Two new rows, 161 px tall together, each with a title, a short description and an off switch on the right, like the row above them.</td><td><a href="screenshots/cycle-1/t3-pool-settings-autoscaling-768-crop-20261210.png"><img class="thumb" src="screenshots/cycle-1/t3-pool-settings-autoscaling-768-crop-20261210.png" alt="Crop of the aligned diff at the new rows, pool-settings 768 px" loading="lazy"></a></td></tr>
+<tr><td>Below the new rows (end of the section, the rest of the form, the action bar)</td><td>pool-settings 768</td><td class="ok">MATCH</td><td>Identical to the reference once moved up by the height of the new rows.</td><td>no difference</td></tr>
+<tr><td>Above the new rows (header, targets, runner definition, capacity, first Autoscaling rows)</td><td>pool-settings 1280</td><td class="ok">MATCH</td><td>Identical to the reference, row for row.</td><td>no difference</td></tr>
+<tr><td>Autoscaling: new "Choose first" and "Choose last" rows</td><td>pool-settings 1280</td><td class="delta">DELTA (intended)</td><td>Two new rows, 161 px tall together, each with a title, a short description and an off switch on the right, like the row above them.</td><td><a href="screenshots/cycle-1/t3-pool-settings-autoscaling-1280-crop-20261210.png"><img class="thumb" src="screenshots/cycle-1/t3-pool-settings-autoscaling-1280-crop-20261210.png" alt="Crop of the aligned diff at the new rows, pool-settings 1280 px" loading="lazy"></a></td></tr>
+<tr><td>Below the new rows (end of the section, the rest of the form, the action bar)</td><td>pool-settings 1280</td><td class="ok">MATCH</td><td>Identical to the reference once moved up by the height of the new rows.</td><td>no difference</td></tr>
+</tbody></table></section>
+
+<section id="behaviour"><h2>What the controls do in the browser (live build, 1280 px)</h2>
+<ul class="plain">
+  <li>Both switches have the accessible names "Choose first" and "Choose last", one switch each at every viewport (found by role and name).</li>
+  <li>Keyboard: focusing a switch and pressing Space turns it on (Choose first: true, Choose last: true).</li>
+  <li>Both on, then Save: no request is sent, and the form shows "Could not save A pool can't be both Choose first and Choose last.".</li>
+  <li>Choose first on, Choose last off, then Save: the request carries <code>chooseFirst: true</code> and <code>chooseLast: false</code>.</li>
+  <li>Save without touching either switch: the request is sent with 21 fields and neither <code>chooseFirst</code> nor <code>chooseLast</code>, so the server keeps the stored values.</li>
+  <li>Accessibility scan (axe, WCAG 2.0 to 2.2 A and AA): the same single finding, <code>label-content-name-mismatch</code>, on the form before and after the change; the new switches add none.</li>
+</ul></section>
+
+<section id="tooling"><h2>How this was captured, and what differs from the usual set-up</h2>
+<div class="note">
+<ul class="plain">
+  <li><strong>Reference.</strong> There is no wireframe or preview for #310 (the change adds two controls to existing forms), so the reference is the same two forms built from the commit before the change (4b0dd31).</li>
+  <li><strong>Capture.</strong> Playwright 1.65.1 in headless Chromium at 360 x 800, 768 x 1024 and 1280 x 800 (the page is grown until it no longer scrolls, so one image holds the whole form), light theme, answers for <code>/api/v1</code> taken from each tree's own recorded fixtures (<code>tests/a11y/api-fixtures.json</code>), the page's clock fixed at the recording time.</li>
+  <li><strong>Tools that were not available here.</strong> ImageMagick (<code>compare</code>, <code>convert</code>) is not installed, and the Chrome MCP tools are not in this session. The diff, aligned diff, side-by-side images and crops were produced by a small Node script on the same pixels (pngjs from Playwright's own bundle), and the real-browser render came from Playwright's Chromium. The Playwright library expects Chromium revision 1255; revision 1248 was the newest installed, and it was used by path.</li>
+  <li><strong>Both forms were opened with a full page load.</strong> Arriving through in-app navigation (the path U covers) was not exercised.</li>
+</ul></div></section>
+
+<section id="followups"><h2>Sub-issue recommendations</h2>
+<p>None: the verdict is PASS. The advisory points for the pull request are in <code>handoff-S.md</code>.</p></section>
+</main>
+<script>
+  document.querySelectorAll('[data-wipe]').forEach(function (box) {
+    var range = box.querySelector('input[type=range]'), top = box.querySelector('img.top'), handle = document.createElement('div');
+    handle.className = 'handle'; box.querySelector('.stack').appendChild(handle);
+    function apply() { var v = Number(range.value); top.style.clipPath = 'inset(0 ' + (100 - v) + '% 0 0)'; handle.style.left = v + '%'; }
+    range.addEventListener('input', apply); apply();
+  });
+</script>
+</body></html>

@@ -1,0 +1,25 @@
+{
+  "untouchedSave": {
+    "requests": [
+      {
+        "path": "/api/v1/runner-pools/0f000004-0000-4000-8000-000000000001",
+        "hasChooseFirst": false,
+        "hasChooseLast": false,
+        "keys": 21
+      }
+    ],
+    "error": null
+  },
+  "keyboardTogglesFirst": "true",
+  "keyboardTogglesLast": "true",
+  "bothOn": {
+    "requestsSent": 0,
+    "error": "Could not save\nA pool can't be both Choose first and Choose last."
+  },
+  "firstOnly": [
+    {
+      "chooseFirst": true,
+      "chooseLast": false
+    }
+  ]
+}

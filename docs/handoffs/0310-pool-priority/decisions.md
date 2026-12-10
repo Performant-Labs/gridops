@@ -1,0 +1,117 @@
+## Phase 3 Architecture (A, up-front plan review) - 2026-12-10T15:31:38+00:00
+- **Decided:** PASS, with 0 block and 8 warn findings (docs/handoffs/0310-pool-priority/handoff-A.md). T and F treat the warns as rulings on the brief.
+  - The plan extends existing objects: two `runner_pools` columns; create, PUT, GET and audit as for `run_untagged`; a first sort key in the queries that already choose pools; a rule inside `maybe_scale_down`. It adds no parallel path.
+  - (1) The tier is one `#[macro_export]` SQL macro in `gridops-core/src/autoscaling.rs` that takes the pool alias (precedent: `fleet_machine_now!`). It goes first in the `ORDER BY` of `webhooks.rs:881`, `autoscaling.rs:729` and `:801`, and the reconciler's `load_pools` (`<tier>,p.created_at,p.id`). There is no Rust re-sort.
+  - (2) The webhook changes its `ORDER BY` only and keeps "first compatible candidate, then return". It gets no fall-through at max, because that would be a second ownership rule (desired == max instead of room). AC2's overflow clauses at the webhook are necessary conditions; the positive overflow is tested via AC3 and AC4.
+  - (3) Scale-down, taken under the brief's invitation:
+    - There is no reversed pass: per-pool decisions are independent.
+    - For a last-marked pool only, the desired count drops to `scale_up_target(min_count, busy, owned_queued, factor, max_count)` after its idle timeout, ignoring the busy and queued guards.
+    - There is no overlap check: tiered ownership already gives such a pool only its real overflow.
+    - Unmarked and first-marked pools are unchanged.
+    - Trade-off: a last-marked pool also sheds idle surplus when no first-marked pool overlaps it, or when every first-marked pool is full and nothing is queued.
+  - (4) Keep `idle_period_elapsed`. Its pool-wide clock is reset by the pool's own job churn, so the drain comes at the first quiet period of the idle delay. Document this.
+  - (5) Create uses `#[serde(default)] bool`. PUT uses `Option<bool>`, where a field left out keeps the stored value. The check that both are not on runs on the merged values in `update_runner_pool`, with one message helper in `models.rs`. The flags stay out of `runtime_changed`. Audit metadata, `PoolAccess` and the GET detail carry both.
+  - (6) UI: two `Switch`es in the Autoscaling section of both forms, and one shared zod refinement in `schemas.ts`. T queries role `switch`.
+  - (7) Fleet admission's `turn` is not pool choice; leave it. The other grep hits are display or lookup sorts.
+  - (8) Docs: a section next to "Exclusive pools" in `docs/fleet-api.md`, with no new file.
+- **Assumed:**
+  - The brief text in `refs/aftersight/interrupted/310-A_ARCH-1` is this run's brief. Its spec part is word for word issue #310 (checked with `diff`).
+  - "Two checkboxes" in the issue describes on/off controls, not a native checkbox element.
+  - With no `survey.md`, the brief's "Known sites" and "Notes for the implementor" are the Reuse map.
+- **Hedged:**
+  - Finding 3 departs from the Design's "Unchanged pools" bullet for last-marked pools with no overlapping first-marked pool. The brief delegates the mechanism to A, and no AC changes. If the operator wants the narrower rule, the brief needs a pool-to-pool overlap definition.
+  - Finding 2's reading of AC2 could be read the other way by S. The consistent alternative is to raise the job's owner from `queued_job_ownership`, not a fall-through.
+  - Finding 4's limit under continuous load comes from reading the code, not from a run.
+- **Evidence:**
+  - Read: `autoscaling.rs` (ownership, candidates, assignment, `scale_up_target`, the SQL macros); `webhooks.rs` `scale_for_queued_job` and its test.
+  - Read in the reconciler `main.rs`: `pool_query!`, `load_pools`, the pass loop, `reconcile_pool`, `maybe_scale_up`, `maybe_scale_down`, `idle_period_elapsed` and the test `pool()` helper.
+  - Read: `models.rs` (`CreateRunnerPool`, `UpdateRunnerPool`, validation); `resources.rs` (`update_runner_pool`, `PoolAccess`, the detail JSON, `create_runner_pool` audit); `db.rs` (runner busy updates, the table-count test).
+  - Read: `fleet_health/machines.rs` (exported SQL macros), `fleet/admission.rs`, `fleet/placement.rs`, `fleet/health_live.rs:511`, `webhooks/gitlab.rs:224`.
+  - Read in the UI: `schemas.ts`, `runner-pools.new.tsx`, `runner-pools.$poolId.settings.tsx`, `settings-ui.tsx` `Switch`, `platform-connections/gitlab.tsx` (`runUntagged`).
+  - Read: `docs/fleet-api.md`; migrations 0001, 0016, 0020, 0046, 0047.
+  - Ran the grep for `ORDER BY … created_at` and `sort_by` sites.
+  - Probed a cross-column CHECK added with ADD COLUMN in in-memory SQLite 3.46.1 (python3 `sqlite3`): the column was added and an UPDATE turning both on was refused.
+  - `git show 8e92836` (the set-aside brief), and `gh issue view 310` compared with `diff`.
+  - The brief file is missing from the worktree: the run-state helper's interrupted-attempt reset removed it. It is flagged in handoff-A "Notes for O".
+
+## Phase 4 Test authoring, RED (T) - 2026-12-10
+- **Decided:** valid RED. One test or more per acceptance criterion or ruling (docs/handoffs/0310-pool-priority/handoff-T-red.md): eleven new Rust tests, the existing `fleet_schema` upgrade tests extended, and one web file of five cases. They were written against the amended brief that appeared mid-phase.
+  - AC1:
+    - `models` unit test for the message;
+    - `fleet_http` `pool_choice` tests for create, PUT (merged check, resolved audit), detail and list GET, audit and the CHECK;
+    - a `token_access` test (`pools:manage` PUT, `pools:read` detail and list GET).
+  - AC2: webhook test, written to A finding 2 (order only; no fall-through).
+  - AC3: GitHub ownership tests (tiers with overflow, and tier vs scope); a GitLab ownership test.
+  - AC4: reconciler `load_pools` order plus `maybe_scale_up` passes.
+  - AC5: `maybe_scale_down`, written to A finding 3 (last-marked pool to `scale_up_target(min, busy, owned, factor, max)` after the idle delay; unmarked and first-marked pools unchanged).
+  - AC7: vitest on both forms, with role `switch` named "Choose first" / "Choose last" in the Autoscaling section. Requests are read after the zod parse.
+  - AC8 (OpenAPI part): a spec test that list GET, POST, detail GET and PUT each mention both fields, `$ref`s included.
+  - Storage: `fleet_schema.rs` declares the two `INTEGER NOT NULL DEFAULT 0` columns (existing rows 0) and their exact `ADD COLUMN` clauses.
+  - `tests/a11y/api-fixtures.json`: the recorded pool payloads gain `chooseFirst`/`chooseLast` false.
+- **Assumed:**
+  - A's findings 1-8 are rulings on the brief; the amended brief restates finding 5.
+  - The amended `brief.md` (untracked, 16:19) is this run's spec. I left it for O to commit.
+  - The scale-down test expects 3 (factor applied), not the brief's literal `busy + owned`.
+  - The rest of AC8 (fleet-api.md, fleet-automation.md, tier prose) and AC9's `validate:openapi` are for GREEN and S, with no test.
+- **Hedged:**
+  - The Rust RED in the worktree is a compile error (missing struct fields) or a missing column. Its validity rests on the scratch probe: with only the interface present, every behaviour assertion fails.
+  - The tests added after the amendment (spec test, token test, list GET and resolved audit) were not probed against a throwaway implementation. This avoided a second target-dir contamination. They use only shapes the existing tests already rely on.
+  - The UI section check reads the nearest `section` `h2`, which ties it to `SettingsSection`'s markup.
+  - `ADDED_BY_0050` pins the migration's clause text verbatim, as the test already does for 0050 and 0053. If F words the clause differently for a reason, T adjusts it at GREEN.
+- **Evidence:**
+  - Worktree runs after a clean rebuild:
+    - vitest: 5/5 new cases fail with "No switch named"; the other 759 tests pass.
+    - `cargo test --no-run` errors E0560/E0609 in core, api `control_plane_contracts` and reconciler.
+    - The webhook test fails with "no such column: choose_last".
+    - fleet_http `pool_choice` and `token_access` fail with (Null, Null), and the spec test with "does not describe chooseFirst".
+    - `fleet_schema` fails on "runner_pools: added columns".
+  - Scratch copy with the interface only: every pre-amendment test fails on its assertion (outputs in handoff-T-red).
+  - Same scratch copy with a throwaway implementation following A: the pre-amendment suite and the 17 `fleet_schema` tests pass. Full workspace: 1483 passed; 2 write-lock timing tests failed under load and pass alone.
+  - Mutations in the scratch copy (no CHECK, body-only PUT check, no zod refine) are each caught.
+  - The scratch build shared the run's target dir. Its artifacts counted as fresh for the worktree (cargo hashes members relative to the workspace root). I cleaned all seven workspace members and reran the RED from worktree sources.
+  - Checks on the test code: `cargo fmt --check`, clippy pedantic `-D warnings` on the compilable test targets (and on all of them in the scratch build) and eslint are clean.
+  - The scratch copy (`/tmp/tmp.qdXz3b7EXe`) was removed.
+
+## Phase 6 Implementation (F) - 2026-12-10
+- **Decided:** implemented against T's RED; every authored test is GREEN (docs/handoffs/0310-pool-priority/handoff-F.md).
+  - Migration 0054 adds the two columns with the CHECK, using the clauses `fleet_schema.rs` pins.
+  - Core:
+    - `CreateRunnerPool` takes `#[serde(default)] bool` and `UpdateRunnerPool` takes `Option<bool>`.
+    - One `validate_pool_choice` holds the message.
+    - The exported `pool_choice_tier!` macro is the first pool key in both ownership candidate queries.
+  - API:
+    - The webhook `ORDER BY` puts the tier first; control flow is unchanged (A 2).
+    - Create, detail, list, audit and PUT carry both fields. The PUT merges with the stored values, checks the merged pair (400), and leaves the flags out of `runtime_changed`.
+  - Reconciler:
+    - `load_pools` orders by tier, then `created_at`, then `id`.
+    - A Choose-last pool, after its idle delay, lowers its target to `scale_up_target(min, busy, owned, factor, max)`. It skips the busy and queued guards (A 3). Every other pool is unchanged.
+  - Web:
+    - Two `Switch`es in Autoscaling on both forms, and the zod fields with a shared refinement.
+    - The forms send the pair only once the operator set or changed it (`poolChoicePayload`).
+  - Docs: the OpenAPI descriptions, fleet-api.md (token paragraph and a new section) and fleet-automation.md (how to set the fields).
+- **Assumed:**
+  - A's findings are rulings.
+  - The #145 payload constants in `tests/pool-target-payloads.test.ts` must stay frozen ("not edited to match it"). So the forms leave an untouched pair out rather than always sending it (deviation from A 6, which says "always sends both").
+  - The list TS type does not need the fields: no UI reads them from the list.
+- **Hedged:**
+  - The merged check runs after `assert_pool_admin`, next to the `run_untagged` merge as the brief places it. A non-admin with a both-true body gets 403, not 400.
+  - The reconciler's `Pool.choose_first` is unread in Rust. It carries `#[allow(dead_code, reason)]` because T's `pool()` literal pins it.
+  - The one failure in the full workspace run was the classifier write-lock timing test (57 ms against 50 ms). It passes alone; T reported it as a flake under load.
+- **Evidence:**
+  - `cargo fmt --check` and clippy (`-D warnings -A clippy::unused_async_trait_impl`, 1.98.1) are clean.
+  - The 11 new Rust tests and the 17 `fleet_schema` tests pass.
+  - Workspace: all targets pass except that one flake.
+  - `npm test`: 764 of 764 pass. `npm run lint` is clean.
+  - `validate:openapi` passes with 71 warnings, the same as the base commit.
+  - `tsc` reports 0 errors in a /tmp copy with a generated route tree.
+  - Source facts are in evidence.md.
+
+## T-green (Phase 7)
+
+- **Decided:** GREEN. Repaired the GitLab ownership test (mine): with 5 jobs and equal room the first-vs-plain order was not observable, so a tier mutation passed it; it now starts with 3 jobs, then adds 2.
+- **Assumed:** the classifier write-lock timing test failure in a full parallel run is the known load flake (passes alone, unrelated to pools).
+- **Hedged:** Playwright e2e not run (needs a seeded server); U walks the two forms live.
+- **Evidence:** workspace cargo test (one flake only), 11 authored Rust tests and `fleet_schema` 17 pass, `npm test` 764/764, fmt, clippy, lint, validate:openapi clean; mutation of the tier macro fails 4 tests including the repaired GitLab one.
+
+## A (Phase 7 anti-duplication gate) - 2026-12-10
+Verdict PASS. F extended the existing objects: one `pool_choice_tier!` macro used at all four pool-choice queries, one `validate_pool_choice` helper shared by create and PUT, `maybe_scale_down` changed in place. No parallel path. Two warns, neither a duplication: the `dead_code` allow on `Pool.choose_first`, and the `poolChoicePayload` helper. Written to handoff-A-dup.md.

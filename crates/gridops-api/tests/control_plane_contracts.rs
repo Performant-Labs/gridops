@@ -829,6 +829,8 @@ fn shared_provisioning_contract_keeps_provider_labels_and_scale_targets_consiste
         bitbucket_connection_ids: vec![],
         gitlab_connection_ids: vec![],
         run_untagged: false,
+        choose_first: false,
+        choose_last: false,
         name: "fixture-pool".into(),
         scope: "repository".into(),
         mode: "ephemeral".into(),

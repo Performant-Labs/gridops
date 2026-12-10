@@ -70,6 +70,10 @@ export type RunnerPoolDetail = {
   gitlabConnectionIds?: string[];
   /** Whether a GitLab pool's runners also take jobs with no tags. */
   runUntagged?: boolean;
+  /** "Choose first" (#310): taken before the other pools that can run a job. Absent from a server before #310. */
+  chooseFirst?: boolean;
+  /** "Choose last" (#310): takes only the overflow of the other pools that can run a job. Absent from a server before #310. */
+  chooseLast?: boolean;
   accountLogin: string;
   name: string;
   scope: "repository" | "organization" | "gitlab";

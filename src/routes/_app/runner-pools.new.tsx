@@ -24,7 +24,7 @@ import { HostCapacityWarning } from "~/features/runner-pools/host-capacity-warni
 import { PlatformOptionsSection } from "~/features/runner-pools/platform-options-section";
 import { hostResourceWarning } from "~/features/runner-pools/resource-risk";
 import { poolImages } from "~/features/runner-pools/pool-images";
-import type { CreateRunnerPoolInput } from "~/features/runner-pools/schemas";
+import { type CreateRunnerPoolInput, poolChoicePayload } from "~/features/runner-pools/schemas";
 import { TartBaseVmRow } from "~/features/runner-pools/tart-base-vm-row";
 import {
   anyStandaloneKindAvailable, buildCreatePayload, defaultDockerImage, dockerImageHelp, initialPlatformOptionValues, labelError, labelRules, minMaxCount, prerequisiteEmptyState, requiredProviders,
@@ -157,6 +157,7 @@ function RunnerPoolForm({ options, context }: { options: RunnerPoolFormOptions; 
         minCount: Number(form.get("minCount")),
         maxCount: Number(form.get("maxCount")),
         autoscalingEnabled: form.get("autoscalingEnabled") === "on",
+        ...poolChoicePayload(form),
         queueScaleFactor: Number(form.get("queueScaleFactor")),
         idleTimeoutMinutes: Number(form.get("idleTimeoutMinutes")),
         cpuLimit: Number(form.get("cpuLimit")),
@@ -304,6 +305,12 @@ function RunnerPoolForm({ options, context }: { options: RunnerPoolFormOptions; 
           </SettingsRow>
           <SettingsRow description="Once every runner is idle and nothing is queued for this long, the target returns to the minimum." htmlFor="idle-timeout" label="Idle scale-down delay">
             <UnitField unit="minutes"><Input className="pr-16" defaultValue={options.defaults.idleTimeoutMinutes} id="idle-timeout" max="1440" min="1" name="idleTimeoutMinutes" required type="number" /></UnitField>
+          </SettingsRow>
+          <SettingsRow description="Among the pools that can run a job, this one takes it before the others." inline label="Choose first">
+            <Switch aria-label="Choose first" name="chooseFirst" />
+          </SettingsRow>
+          <SettingsRow description="Takes only the jobs no other compatible pool has room for. After its idle delay it drops idle runners beyond its own queue, even while one is busy." inline label="Choose last">
+            <Switch aria-label="Choose last" name="chooseLast" />
           </SettingsRow>
         </SettingsSection>
 

@@ -61,6 +61,31 @@ function validateCapacity(
   }
 }
 
+/**
+ * "Choose first" and "Choose last" (#310) are exclusive on one pool. The message is the server's
+ * (`validate_pool_choice`) word for word, so the form refuses what the API would.
+ */
+function validateChoice(value: { chooseFirst?: boolean; chooseLast?: boolean }, context: z.RefinementCtx) {
+  if (value.chooseFirst && value.chooseLast) {
+    context.addIssue({ code: "custom", path: ["chooseLast"], message: "A pool can't be both Choose first and Choose last." });
+  }
+}
+
+/**
+ * The "Choose first" / "Choose last" pair (#310) a pool form sends, read from its two switches.
+ * The pair is sent whole once either switch differs from `stored` (the pool's values; off for a
+ * new pool), so the schema refuses both on, and left out otherwise: a new pool then gets the
+ * schema's `false` defaults, and an edit keeps the stored values, as the API keeps a field a PUT
+ * leaves out.
+ */
+export function poolChoicePayload(form: FormData, stored: { chooseFirst?: boolean; chooseLast?: boolean } = {}) {
+  const chooseFirst = form.get("chooseFirst") === "on";
+  const chooseLast = form.get("chooseLast") === "on";
+  return chooseFirst !== (stored.chooseFirst ?? false) || chooseLast !== (stored.chooseLast ?? false)
+    ? { chooseFirst, chooseLast }
+    : {};
+}
+
 function validateProvider(
   value: {
     provider: "docker" | "tart"; providers: Array<"docker" | "tart">; mode: "ephemeral" | "persistent"; cpuLimit: number; memoryLimitMb: number; macosRuntime: "vm" | "native";
@@ -111,9 +136,13 @@ const updateRunnerPoolSchemaFor = (dockerImageOptional: boolean) => z
     // Replaces a GitLab pool's connection set; never sent for another pool.
     gitlabConnectionIds: gitlabConnectionIds.optional(),
     runUntagged: z.boolean().optional(),
+    // "Choose first" / "Choose last" (#310); left out, the pool keeps its setting.
+    chooseFirst: z.boolean().optional(),
+    chooseLast: z.boolean().optional(),
     ...configurationShape,
   })
   .superRefine((value, context) => {
+    validateChoice(value, context);
     if (value.repositoryIds?.length === 0) {
       context.addIssue({
         code: "custom",
@@ -145,10 +174,14 @@ export const createRunnerPoolSchema = z
     gitlabConnectionIds: gitlabConnectionIds.default([]),
     // Whether a GitLab pool's runners also take jobs with no tags.
     runUntagged: z.boolean().default(false),
+    // "Choose first" / "Choose last" (#310): which of the compatible pools takes work first.
+    chooseFirst: z.boolean().default(false),
+    chooseLast: z.boolean().default(false),
     scope: z.enum(["repository", "organization", "gitlab"]),
     ...configurationShape,
   })
   .superRefine((value, context) => {
+    validateChoice(value, context);
     if (value.scope === "repository" && value.repositoryIds.length === 0) {
       context.addIssue({
         code: "custom",

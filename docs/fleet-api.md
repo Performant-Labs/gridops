@@ -417,6 +417,12 @@ refusals (`401 unauthenticated`, `403 forbidden` with or without
 gets the same answers as before. Pool actions (pause, resume, scale, retry,
 reconcile) stay cookie-only.
 
+A `pools:manage` token sets a pool's place in the order among overlapping
+pools with the booleans `chooseFirst` and `chooseLast`, on `POST` or `PUT
+/api/v1/runner-pools`; a `pools:read` token reads them back from the pool and
+from each item of the list. A `PUT` that leaves them out keeps the stored
+values. See [Choose-first and choose-last pools](#choose-first-and-choose-last-pools).
+
 ## Pinning a pool to machines
 
 A pool's fleet execution profile can name the machines the pool may run on.
@@ -768,3 +774,80 @@ the next compatible pool, which scales up for them.
 applies to runners started after the save; a runner already registered keeps
 the labels it has until it is replaced. To use the pool, a workflow asks for
 one of its own labels (the pool's name is always one).
+
+## Choose-first and choose-last pools
+
+When several pools can run the same job (they serve its repository and carry
+its labels), GridOps picks among them in a fixed order. By default the oldest
+pool wins, so a newer pool with the same labels only gets work once the
+older one is at its maximum. Two switches on a pool's form, in its
+Autoscaling section, change that:
+
+- **Choose first** (`chooseFirst`): the pool takes work before every pool
+  that is not marked Choose first.
+- **Choose last** (`chooseLast`): the pool takes only the overflow, the jobs
+  no other compatible pool has room for.
+
+Both default to off, and a pool with both off behaves as before. A pool
+can't be both; several pools may share either one.
+
+On `POST /api/v1/runner-pools` both are optional booleans, `false` when left
+out. On `PUT /api/v1/runner-pools/{pool_id}` they are optional too, and a
+field left out keeps the pool's stored value, so a script written before
+these fields never clears them. Both are checked as they will be stored: a
+body that would leave a pool both Choose first and Choose last, for example
+`{"chooseLast": true}` on a pool that is Choose first, is refused with
+`400 {"error": "A pool can't be both Choose first and Choose last."}` and
+changes nothing. `GET` of a pool and each item of the pool list return
+`chooseFirst` and `chooseLast`. The `runner_pool.created` and
+`runner_pool.updated` audits record the values the pool was left with.
+Changing only these two does not replace the pool's runners
+(`rollingReplacement` is `false` and `configurationVersion` is unchanged).
+
+With a `pools:manage` token, read the pool, change the field and send it
+back (see `docs/fleet-automation.md`, "Manage runner pools"), or send the
+form's body with only the field you mean to change among these two.
+
+### The order
+
+Every place that picks among compatible pools uses three tiers: Choose-first
+pools, then unmarked pools, then Choose-last pools. Within a tier the order
+is as before: a repository pool before an organization pool (in queue
+ownership and the webhook), then the oldest pool. This applies to:
+
+- which pool a queued job counts against (queue ownership, GitHub and
+  GitLab), which decides which pool scales up for it and keeps a pool from
+  scaling down while it owns queued work. A job goes to the first pool in
+  the order with room (`maxCount` less its busy runners), so an unmarked
+  pool gets a job only when every Choose-first pool that could run it is
+  full, and a Choose-last pool only when the unmarked ones are too;
+- which pool a queued-job webhook raises;
+- the order of the reconciler's pass over the pools.
+
+### Choose-last pools drain first
+
+GitHub, not GridOps, decides which online runner takes a job: any idle
+runner with matching labels may take it. Ordering scale-up is therefore not
+enough while a Choose-last pool keeps idle runners online, because GitHub
+would hand them work a Choose-first pool should get. So a Choose-last pool
+scales down differently:
+
+- once its idle delay has passed, it lowers its target to its own demand,
+  the larger of its minimum and its busy runners plus the queued jobs it
+  owns (times its runners per queued job), even while one of its runners is
+  busy or a job is queued for it. Its idle runners beyond that are removed;
+  busy runners are never stopped;
+- the idle delay is measured from the pool's latest runner activity (a
+  runner taking or finishing a job), so a Choose-last pool that keeps taking
+  jobs drains at the first quiet period as long as its idle delay, not in
+  the middle of the load;
+- this happens whether or not a Choose-first pool overlaps it at that
+  moment. When overflow is queued again, it is owned by the Choose-last
+  pool only if no pool above it has room, and the pool scales up for it.
+
+Unmarked and Choose-first pools scale down as before: only when no runner
+is busy and nothing is queued for them.
+
+Fleet admission (which pool's runner starts next on a shared machine) is not
+pool choice and is unchanged: it shares machine capacity among pools that
+already own work, so a Choose-first pool cannot starve the others there.
