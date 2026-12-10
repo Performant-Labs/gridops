@@ -143,3 +143,9 @@ Rigor/arch gate: BLOCKED, overridden by aangel: round-4 architecture review run 
     - the brief, `handoff-A.md`, `handoff-T-red.md`, `decisions.md` and `tests/runner_cache.rs` (whole);
     - `docker.rs` (whole), `package_cache.rs`, `git_cache/mod.rs` and `store.rs` (validator, `git()`), `main.rs`;
     - `gridops-core` `work_folder.rs`, the systemd unit and the CI workflow (toolchain, clippy and test commands).
+
+## T (Phase 7, GREEN + Tier 2)
+- **Decided:** PASS, no production change requested. The 16-test suite is GREEN, fmt and CI's clippy command pass, and three fresh mutations of F's code (hash not compared, verify no-op, loose SHA) are each caught by the intended test.
+- **Assumed:** the two workspace failures (a `gridops-core` and a `gridops-api` timing test) are load-related and not caused by this branch, because those crates are unchanged against `origin/master` and each passes when run alone.
+- **Hedged:** advisory only that `check_archive` fails open on a join error; not a blocker because `hash_file` does not panic.
+- **Evidence:** handoff-T-green.md; `cargo test -p gridops-host-agent` exit 0, runner_cache 16 passed.
