@@ -823,11 +823,7 @@ impl Store {
         // A transfer that stalls is given up, and the fetch waiting on it
         // passed through, instead of holding the job until the connection
         // drops.
-        config.push(("http.lowSpeedLimit", STALL_BYTES_PER_SECOND.to_string()));
-        config.push((
-            "http.lowSpeedTime",
-            self.stall_limit.as_secs().max(1).to_string(),
-        ));
+        config.extend(stall_config(self.stall_limit));
         git(&args, &config, None, REFRESH_TIMEOUT).await?;
         Ok(())
     }
@@ -1272,6 +1268,17 @@ fn command(config: &[(&str, String)]) -> Command {
     command
 }
 
+/// The `git` config that gives up a refresh's transfer once it has run below
+/// [`STALL_BYTES_PER_SECOND`] for `limit` (at least a second). It is passed
+/// to that one `git fetch` through its environment, never written to a
+/// mirror's config.
+fn stall_config(limit: Duration) -> [(&'static str, String); 2] {
+    [
+        ("http.lowSpeedLimit", STALL_BYTES_PER_SECOND.to_string()),
+        ("http.lowSpeedTime", limit.as_secs().max(1).to_string()),
+    ]
+}
+
 /// Runs `git args`, as `docker()` runs `docker`: bounded by `timeout`, killed
 /// if dropped, its stdout on success. The runner cache's archive builder
 /// (#299) uses it too.
@@ -1312,4 +1319,34 @@ pub(crate) async fn git(
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use std::time::Duration;
+
+    use super::stall_config;
+
+    /// The refresh's `git fetch` gives a transfer up below 1 KB/s for the
+    /// default 60 s: a slow first fetch over Io's ~1 MB/s uplink is far above
+    /// the rate, a dead one is far below it.
+    #[test]
+    fn the_default_stall_limit_is_under_1_kb_per_second_for_60_seconds() {
+        assert_eq!(
+            stall_config(crate::git_cache::DEFAULT_STALL_LIMIT),
+            [
+                ("http.lowSpeedLimit", "1000".to_owned()),
+                ("http.lowSpeedTime", "60".to_owned()),
+            ]
+        );
+    }
+
+    /// `git` takes whole seconds, and 0 would turn the guard off.
+    #[test]
+    fn a_stall_limit_under_a_second_is_one_second() {
+        assert_eq!(
+            stall_config(Duration::from_millis(300))[1],
+            ("http.lowSpeedTime", "1".to_owned())
+        );
+    }
 }
