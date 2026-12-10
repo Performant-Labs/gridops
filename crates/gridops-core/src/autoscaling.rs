@@ -86,6 +86,25 @@ macro_rules! pool_room {
     };
 }
 
+/// SQL: the "Choose first" / "Choose last" tier (#310) of `runner_pools` row
+/// `$alias`: 0 for a first-marked pool, 1 for an unmarked one, 2 for a
+/// last-marked one. Every query that picks among compatible pools sorts by it
+/// first, ascending, before its own tie-break (scope, `created_at`, `id`), so
+/// the order is written once. With every pool unmarked it is a constant and
+/// each site keeps today's order. Binds nothing.
+#[macro_export]
+macro_rules! pool_choice_tier {
+    ($alias:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $alias,
+            ".choose_first THEN 0 WHEN ",
+            $alias,
+            ".choose_last THEN 2 ELSE 1 END"
+        )
+    };
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProviderCapacity {
     pub provider: String,
@@ -726,7 +745,9 @@ async fn github_job_candidates(
             )
           WHERE (wj.status='queued' OR (? AND wj.status IN ('waiting','pending','requested')))
             AND wr.status!='completed'
-          ORDER BY wj.created_at,wj.id,
+          ORDER BY wj.created_at,wj.id,"#,
+        pool_choice_tier!("candidate"),
+        r#",
             CASE WHEN candidate.scope='repository' THEN 0 ELSE 1 END,
             candidate.created_at,candidate.id"#
     ))
@@ -798,7 +819,9 @@ async fn gitlab_job_candidates(
                 )
               ) END
           WHERE job.tier=1 OR (? AND job.tier=0)
-          ORDER BY job.queued_at,job.base_url,job.job_id,
+          ORDER BY job.queued_at,job.base_url,job.job_id,"#,
+        pool_choice_tier!("candidate"),
+        r#",
             CASE WHEN candidate.scope='repository' THEN 0 ELSE 1 END,
             candidate.created_at,candidate.id"#
     ))
@@ -1929,6 +1952,83 @@ mod tests {
 
         assert_eq!(owned(&database, "repo").await?, vec![100, 101]);
         assert_eq!(owned(&database, "org").await?, vec![102, 103]);
+
+        database.close().await;
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    /// Marks a pool "Choose first" (#310).
+    fn choose_first(pool: &str) -> String {
+        format!("UPDATE runner_pools SET choose_first=1 WHERE id='{pool}';")
+    }
+
+    /// Marks a pool "Choose last" (#310).
+    fn choose_last(pool: &str) -> String {
+        format!("UPDATE runner_pools SET choose_last=1 WHERE id='{pool}';")
+    }
+
+    #[tokio::test]
+    async fn choose_first_pools_own_jobs_first_and_choose_last_pools_only_the_overflow()
+    -> anyhow::Result<()> {
+        // #310: three overlapping organization pools, created in the reverse
+        // of the order they should be chosen in. 'first' and 'plain' have room
+        // for two jobs each; 'last' has room for the rest.
+        let (directory, database) = ownership_fixture(&format!(
+            "{}{}{}{}{}{}",
+            org_pool("last", 1, 10),
+            org_pool("plain", 2, 2),
+            org_pool("first", 3, 2),
+            choose_last("last"),
+            choose_first("first"),
+            shared_jobs(100..105),
+        ))
+        .await?;
+
+        // The first-marked pool created last wins; the unmarked pool takes
+        // what it has no room for, and the last-marked pool only what is left.
+        assert_eq!(owned(&database, "first").await?, vec![100, 101]);
+        assert_eq!(owned(&database, "plain").await?, vec![102, 103]);
+        assert_eq!(owned(&database, "last").await?, vec![104]);
+
+        // The first-marked pool at its max (two busy runners): its jobs
+        // overflow to the unmarked pool, then to the last-marked one.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(pool_runners(
+            "first", "busy", 2, "busy", true,
+        )))
+        .execute(&database)
+        .await?;
+        assert_eq!(owned(&database, "first").await?, Vec::<i64>::new());
+        assert_eq!(owned(&database, "plain").await?, vec![100, 101]);
+        assert_eq!(owned(&database, "last").await?, vec![102, 103, 104]);
+
+        database.close().await;
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_choose_tier_outranks_scope_and_scope_breaks_ties_within_a_tier()
+    -> anyhow::Result<()> {
+        // #310: a first-marked organization pool outranks an unmarked
+        // repository pool; within one tier, repository pools still go first.
+        let (directory, database) = ownership_fixture(&format!(
+            "{}{}{}{}",
+            org_pool("org", 0, 10),
+            repository_pool("repo", 5, 10),
+            choose_first("org"),
+            shared_jobs(100..102),
+        ))
+        .await?;
+
+        assert_eq!(owned(&database, "org").await?, vec![100, 101]);
+        assert_eq!(owned(&database, "repo").await?, Vec::<i64>::new());
+
+        sqlx::raw_sql(sqlx::AssertSqlSafe(choose_first("repo")))
+            .execute(&database)
+            .await?;
+        assert_eq!(owned(&database, "repo").await?, vec![100, 101]);
+        assert_eq!(owned(&database, "org").await?, Vec::<i64>::new());
 
         database.close().await;
         fs::remove_dir_all(directory)?;

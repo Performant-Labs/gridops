@@ -1,0 +1,236 @@
+[
+  {
+    "page": "new-pool",
+    "width": 360,
+    "referenceHeight": 2836,
+    "liveHeight": 3058,
+    "heightAdded": 222,
+    "newRowsTop": 2639,
+    "newRowsHeight": 221,
+    "mainX": [
+      0,
+      360
+    ],
+    "wholePageAE": 108332,
+    "wholePagePixels": 1100880,
+    "wholePagePercent": 9.84,
+    "alignedUnexplainedAbove": 0,
+    "alignedUnexplainedBelow": 0,
+    "newRowsPixels": 79560,
+    "facts": {
+      "Choose first": {
+        "switches": 1,
+        "checked": "false",
+        "width": 30,
+        "height": 18,
+        "visibleLabels": 1
+      },
+      "Choose last": {
+        "switches": 1,
+        "checked": "false",
+        "width": 30,
+        "height": 18,
+        "visibleLabels": 1
+      }
+    },
+    "overflow": {
+      "scrollWidth": 360,
+      "clientWidth": 360
+    }
+  },
+  {
+    "page": "new-pool",
+    "width": 768,
+    "referenceHeight": 2210,
+    "liveHeight": 2372,
+    "heightAdded": 162,
+    "newRowsTop": 2013,
+    "newRowsHeight": 161,
+    "mainX": [
+      0,
+      768
+    ],
+    "wholePageAE": 173943,
+    "wholePagePixels": 1821696,
+    "wholePagePercent": 9.55,
+    "alignedUnexplainedAbove": 0,
+    "alignedUnexplainedBelow": 0,
+    "newRowsPixels": 123648,
+    "facts": {
+      "Choose first": {
+        "switches": 1,
+        "checked": "false",
+        "width": 30,
+        "height": 18,
+        "visibleLabels": 1
+      },
+      "Choose last": {
+        "switches": 1,
+        "checked": "false",
+        "width": 30,
+        "height": 18,
+        "visibleLabels": 1
+      }
+    },
+    "overflow": {
+      "scrollWidth": 768,
+      "clientWidth": 768
+    }
+  },
+  {
+    "page": "new-pool",
+    "width": 1280,
+    "referenceHeight": 2228,
+    "liveHeight": 2390,
+    "heightAdded": 162,
+    "newRowsTop": 2022,
+    "newRowsHeight": 161,
+    "mainX": [
+      244,
+      1272
+    ],
+    "wholePageAE": 282359,
+    "wholePagePixels": 3059200,
+    "wholePagePercent": 9.23,
+    "alignedUnexplainedAbove": 0,
+    "alignedUnexplainedBelow": 0,
+    "newRowsPixels": 165508,
+    "facts": {
+      "Choose first": {
+        "switches": 1,
+        "checked": "false",
+        "width": 30,
+        "height": 18,
+        "visibleLabels": 1
+      },
+      "Choose last": {
+        "switches": 1,
+        "checked": "false",
+        "width": 30,
+        "height": 18,
+        "visibleLabels": 1
+      }
+    },
+    "overflow": {
+      "scrollWidth": 1280,
+      "clientWidth": 1280
+    }
+  },
+  {
+    "page": "pool-settings",
+    "width": 360,
+    "referenceHeight": 4509,
+    "liveHeight": 4731,
+    "heightAdded": 222,
+    "newRowsTop": 3084,
+    "newRowsHeight": 221,
+    "mainX": [
+      0,
+      360
+    ],
+    "wholePageAE": 193808,
+    "wholePagePixels": 1703160,
+    "wholePagePercent": 11.38,
+    "alignedUnexplainedAbove": 0,
+    "alignedUnexplainedBelow": 0,
+    "newRowsPixels": 79560,
+    "facts": {
+      "Choose first": {
+        "switches": 1,
+        "checked": "false",
+        "width": 30,
+        "height": 18,
+        "visibleLabels": 1
+      },
+      "Choose last": {
+        "switches": 1,
+        "checked": "false",
+        "width": 30,
+        "height": 18,
+        "visibleLabels": 1
+      }
+    },
+    "overflow": {
+      "scrollWidth": 360,
+      "clientWidth": 360
+    }
+  },
+  {
+    "page": "pool-settings",
+    "width": 768,
+    "referenceHeight": 3374,
+    "liveHeight": 3536,
+    "heightAdded": 162,
+    "newRowsTop": 2382,
+    "newRowsHeight": 161,
+    "mainX": [
+      0,
+      768
+    ],
+    "wholePageAE": 271770,
+    "wholePagePixels": 2715648,
+    "wholePagePercent": 10.01,
+    "alignedUnexplainedAbove": 0,
+    "alignedUnexplainedBelow": 0,
+    "newRowsPixels": 123648,
+    "facts": {
+      "Choose first": {
+        "switches": 1,
+        "checked": "false",
+        "width": 30,
+        "height": 18,
+        "visibleLabels": 1
+      },
+      "Choose last": {
+        "switches": 1,
+        "checked": "false",
+        "width": 30,
+        "height": 18,
+        "visibleLabels": 1
+      }
+    },
+    "overflow": {
+      "scrollWidth": 768,
+      "clientWidth": 768
+    }
+  },
+  {
+    "page": "pool-settings",
+    "width": 1280,
+    "referenceHeight": 3392,
+    "liveHeight": 3554,
+    "heightAdded": 162,
+    "newRowsTop": 2391,
+    "newRowsHeight": 161,
+    "mainX": [
+      244,
+      1272
+    ],
+    "wholePageAE": 380140,
+    "wholePagePixels": 4549120,
+    "wholePagePercent": 8.36,
+    "alignedUnexplainedAbove": 0,
+    "alignedUnexplainedBelow": 0,
+    "newRowsPixels": 165508,
+    "facts": {
+      "Choose first": {
+        "switches": 1,
+        "checked": "false",
+        "width": 30,
+        "height": 18,
+        "visibleLabels": 1
+      },
+      "Choose last": {
+        "switches": 1,
+        "checked": "false",
+        "width": 30,
+        "height": 18,
+        "visibleLabels": 1
+      }
+    },
+    "overflow": {
+      "scrollWidth": 1280,
+      "clientWidth": 1280
+    }
+  }
+]
