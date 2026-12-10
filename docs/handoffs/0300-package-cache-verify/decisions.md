@@ -1,0 +1,32 @@
+## Phase 3 Architecture (A, up-front plan review) - 2026-12-10T00:19:08+00:00
+- **Decided:** BLOCK, with 1 block and 7 warn findings (docs/handoffs/0300-package-cache-verify/handoff-A.md).
+  - **Block 1 [completeness]: the brief has no mechanism for "never holds Start past its budget".**
+    - #298's lock is a `tokio::sync::RwLock` with no time limit, and Start waits on it with no timeout (`docker.rs:440`).
+    - Start's budget is 30 s, or 25 s after the 5 s delivery margin.
+    - The supervisor runs commands one at a time, so a blocked Start delays every command behind it.
+    - `npm cache verify` is one process that cannot be split up. On a large cache it runs for minutes.
+    - The plain implementation (hold `checking()` for the whole pass) breaks the brief's own constraint, and no acceptance criterion pins the limit.
+    - Notes for O gives three options for npm verify: (a) a Start interrupts the pass, (b) a fixed time limit inside the container, (c) npm verify runs without the lock, which changes the spec. Each must bound the container itself, not only the `docker()` future.
+  - **Warns:**
+    - (2) Delete through one hardened throwaway container per pass, not `remove_shared_folder`. That function cannot remove a `.crate` file, nor a folder whose parent belongs to root.
+    - (3) Keep #298's split: pure and filesystem parts in `package_cache`, Docker calls in `docker.rs`.
+    - (4) Move the idle half of `should_empty` into its own function.
+    - (5) Treat the Cargo tree as untrusted input: do not follow links, and pass paths as arguments, never through `sh -c`.
+    - (6) Name the entry point `docker::verify_package_cache` and add one call in the hourly loop. Put the Cargo code in `package_cache/cargo.rs`.
+    - (7) Log levels follow `activity.rs`.
+    - (8) Extend the existing stand-in `docker` in `tests/package_cache.rs`.
+- **Assumed:**
+  - With no `survey.md`, the brief's "Notes for the implementor" serves as the Reuse map.
+  - A cacache entry is written atomically, so a verify cut short leaves no damaged entry. This is from cacache's design and was not run here.
+  - `kill_on_drop` sends SIGKILL to the `docker run` client and is not passed on, so the container keeps running after the `docker()` timeout. This is from how the Docker CLI handles signals and was not run here.
+  - `npm cache verify` on a cache of several GB takes longer than 25 s. This is an estimate from how it works (it re-hashes all content), not a measurement.
+- **Hedged:**
+  - Finding 2 is a warn, not a block: the brief offers "or a throwaway container", and the AC1 test would catch the wrong choice.
+  - Which npm option to choose is a product decision for the operator. It is not prescribed here.
+  - The log level of a clean summary line is left to S.
+- **Evidence:**
+  - Read: the brief; `package_cache.rs` (all); `docker.rs` (`:140-250`, `:400-530`, `:880-1010`, `:1246-1300`, `:1510-1545`); `main.rs:380-450`; `git_cache/maintenance.rs` (all); `tests/package_cache.rs` (all); `docs/fleet-agent.md:528-640`; `supervisor.rs:450-520`; `dispatch.rs:75-120`; `provisioning.rs:55-80`; `activity.rs:1-12`; `deploy/systemd/gridops-host-agent.service`.
+  - #298's `handoff-A.md` and `decisions.md`.
+  - Issue #299's body (through `gh api`). Issue #300 has no comments.
+  - Checked a real sparse-index `.cache` file on this host (`~/.cargo/registry/index/index.crates.io-*/.cache/se/rd/serde`, cargo 1.98.1).
+  - Grepped for `START_COMMAND_DEADLINE_MILLIS`, `externals_lock` and the crate's SHA-256 uses.
