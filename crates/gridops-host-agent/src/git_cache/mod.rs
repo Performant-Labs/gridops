@@ -15,15 +15,19 @@
 //!   confirmed that the job's own `Authorization` reads it. A commit the
 //!   mirror lacks is fetched into it once, with that same header, however
 //!   many jobs ask at a time. A mirror is shallow until a fetch needs more
-//!   than depth 1, then whole, and refreshed incrementally from then on.
+//!   than depth 1, then whole, and refreshed incrementally from then on. A
+//!   fetch that needs more than depth 1 is served only from a mirror whose
+//!   history a background check has verified since it last changed; one
+//!   that fails the check is rebuilt (#315). No mirror writes or reads a
+//!   reachability bitmap.
 //! - Everything else, and anything the cache can't answer, goes to GitHub
 //!   unchanged, so a stale or empty cache gives the same result as none.
 //! - The agent stores no GitHub credential: a job's header lives in memory
 //!   for its request, reaches a `git fetch` only through that child's
 //!   environment, and is never logged.
 //!
-//! Mirrors are tidied hourly and evicted, least recently used first, above
-//! the size limit ([`maintenance`]).
+//! Mirrors are configured at start, tidied hourly and evicted, least
+//! recently used first, above the size limit ([`maintenance`]).
 
 mod maintenance;
 mod protocol;
@@ -195,7 +199,9 @@ impl Handle {
 /// address (`0.0.0.0`, `::`), refused before anything is created, or the
 /// root or the CA. A bind that fails is retried in the background for as long
 /// as the agent runs ([`backoff`]); until it succeeds, the handle is not up
-/// ([`Handle::is_up`]). Once started, nothing it meets ends it.
+/// ([`Handle::is_up`]). Before it returns, once the listener is up or being
+/// retried, it configures the mirrors an earlier run left (a few git
+/// commands each, failures logged). Once started, nothing it meets ends it.
 pub async fn start(config: Config) -> Result<Handle> {
     if config.listen.ip().to_canonical().is_unspecified() {
         bail!(
@@ -242,6 +248,7 @@ pub async fn start(config: Config) -> Result<Handle> {
             ));
         }
     }
+    maintenance::configure_all(&store).await;
     tokio::spawn(maintenance::run(store, config.max_bytes));
     Ok(handle)
 }

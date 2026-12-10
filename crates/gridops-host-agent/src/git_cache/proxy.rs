@@ -8,7 +8,9 @@
 //!
 //! Each fetch the mirror answers is logged once, at info, with its shape and
 //! the bytes sent; each fetch passed through is logged once, at info, with
-//! why. Ref listings and other traffic are logged at debug.
+//! why. An upload-pack that fails on a mirror after it started sending is a
+//! warning naming the repository. Ref listings and other traffic are logged
+//! at debug.
 
 use std::{
     collections::HashMap,
@@ -216,6 +218,7 @@ impl Proxy {
         let served = Served {
             mirror: mirror.name(),
             shape: fetch.shape.to_string(),
+            store: Arc::clone(&self.store),
         };
         let response = serve(&mirror.path, request, held, served)
             .await
@@ -397,11 +400,15 @@ struct Served {
     mirror: String,
     /// The fetch's shape ([`protocol::Shape`]).
     shape: String,
+    /// Told when upload-pack fails on the mirror after it started sending.
+    store: Arc<Store>,
 }
 
 /// The mirror's `upload-pack` answer to `request`, streamed, holding the
 /// mirror (`held`) until it is sent, then logged as `served`. `None` when
 /// upload-pack fails before it says anything, so GitHub can answer instead.
+/// When it fails after that, the job's fetch fails: that is a warning, and
+/// the mirror's history is served again only once a check of it passes.
 async fn serve(
     path: &Path,
     request: Vec<u8>,
@@ -450,6 +457,8 @@ async fn serve(
         let _held = held;
         let mut sent: usize = 0;
         let mut whole = true;
+        // The cache stopped upload-pack itself: not upload-pack's failure.
+        let mut stopped = false;
         let mut next = Some(Ok(first));
         while let Some(item) = next.take() {
             let length = item.as_ref().map_or(0, Bytes::len);
@@ -458,6 +467,7 @@ async fn serve(
                 // The runner went away: stop making its pack.
                 let _ = child.start_kill();
                 whole = false;
+                stopped = true;
                 break;
             }
             sent = sent.saturating_add(length);
@@ -467,18 +477,29 @@ async fn serve(
                 Err(error) => Some(Err(error)),
             };
         }
+        let Served {
+            mirror,
+            shape,
+            store,
+        } = served;
         match child.wait().await {
             Ok(status) if status.success() => {}
-            status => {
-                whole = false;
+            status if stopped => {
                 tracing::debug!(
                     "Git cache: upload-pack in {} ended {status:?}: {}",
                     path.display(),
                     complaint.await.unwrap_or_default()
                 );
             }
+            status => {
+                whole = false;
+                store.unverify(&path);
+                tracing::warn!(
+                    "Git cache: upload-pack on the mirror of {mirror} failed after it started sending ({status:?}): {}; its history is checked again before it is served",
+                    complaint.await.unwrap_or_default()
+                );
+            }
         }
-        let Served { mirror, shape } = served;
         let ended = if whole { "" } else { ", cut short" };
         tracing::info!(
             "Git cache: served a {shape} fetch of {mirror} from its mirror: {sent} bytes{ended}"
