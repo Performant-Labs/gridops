@@ -81,3 +81,34 @@
   - Read: the amended brief and its diff against db00e50; `docker.rs` (`start`, the Cleanup arm, the shared-folder helpers, `shared_socket_args`).
   - On the siblings: #298 d2dcf8b `docker.rs` `check_package_cache` and `main.rs`; #297 3f9323b `main.rs`.
   - Upstream: `actions/runner` f9900d8 (`ActionManager.cs` `DownloadRepositoryActionAsync`, `ExecutionContext.cs` `Write`, `JobServerQueue.cs`, `TraceSetting.cs`, `Logging.cs`).
+Rigor/arch gate: BLOCKED, overridden by aangel: round-4 architecture review run manually and PASSed (verdict on #299); cap lifted on operator approval (stop reason: per-gate-consecutive-block; scope review-loop: the brief gate and the arch gate, journaled once for both; A's findings are in handoff-A.md under the run's handoff directory)
+
+## Phase 4 Tester (T, RED) - 2026-12-10T00:36:28+00:00
+- **Decided:** RED is valid; F may implement (docs/handoffs/0299-runner-cache/handoff-T-red.md).
+  - 16 tests in one new file, `crates/gridops-host-agent/tests/runner_cache.rs`, with its own stand-in `docker`. Every AC with a test requirement (AC1-AC10) is covered; AC11 is clippy and docs.
+  - The contract, from the brief's seams:
+    - `runner_cache::{enabled, ActionRef, parse_worker_log, cleanup_sources, CleanupSources, WorkerLog, RunnerCache}`;
+    - `RunnerCache::{new, with_upstream, runner_args, build_archive, harvest, record_worker_logs}`;
+    - `DockerRuntime::with_runner_cache` and `docker::check_runner_cache`.
+  - Compile RED: 12 errors, all contract items. The same against `origin/master` (66e044a), which F rebases onto.
+  - Runtime RED: stub v1 (today's behaviour) fails all 16 on their feature assertions.
+  - Satisfiable: stub v2, a minimal implementation, passes all 16. Each of 20 mutations is caught by its intended test.
+  - Harvest-after-rm is pinned by the stand-in's `rm` writing the job's last file. My first version (an at-rm listing) missed mutation M3, because harvest copies rather than moves; I replaced it.
+- **Assumed:**
+  - A's precondition is met by the operator's round-4 PASS on #299 (run by hand) and the journaled `review-loop` override, not by a pipeline A verdict. The last pipeline A verdict (682a105) is BLOCK.
+  - `.sha256` files hold the hex digest as their first token. Last use is the `.used` mtime, harvest time the manifest's mtime, and a per-runner folder's age its own mtime.
+  - `RunnerCache::new` needs no tokio runtime. The archive URL is `<upstream>/<owner>/<repo>.git`.
+  - The hourly pass lists containers with a `--format` naming the environment label.
+- **Hedged:**
+  - Four tests build their store fixtures through `harvest`, so against stub v1 they stop at "manifest missing" rather than at their own assertion. Stub v2 and the mutations show each then checks its own behaviour.
+  - The stand-in answers `inspect` templates by substring. A template that mixes `.Mounts` with `.Config.WorkingDir` would get only the mounts answer; this is noted for F.
+  - Not tested, as on #297/#298:
+    - the `main.rs` wiring (the `_MAX_GB` parse, off with a helper socket, the interval);
+    - the background builder and requeue;
+    - the socket Start's rename to `<work>/_tool` and `EXDEV` (absolute roots);
+    - root-owned files; the lock; log lines.
+- **Evidence:**
+  - Read: the brief and its uncommitted amendment; `handoff-A.md` (round 3); `decisions.md`; the #299 round-4 comment; `docker.rs` (start, Cleanup, `owned`, the shared-folder helpers, `shared_socket_args`, `link_out_of`, `remove_tree`, `docker()`, `feed_secret`); `helper.rs` `HelperRequest`; `tests/docker_runtime.rs`.
+  - On `origin/master`: `tests/package_cache.rs`, the `docker.rs` and `main.rs` diffs, and `0298-package-cache/handoff-T-red.md`.
+  - Upstream: actions/runner f9900d8, `ActionManager.cs:1225-1300` and `HostTraceListener.cs` `WriteHeader` (`[{0:u} {1} {2}] `).
+  - Runs: under the run's build env and process guard (rustc 1.98.1, git 2.53.0, uid 1001). The scratch copies under /tmp were deleted.
