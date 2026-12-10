@@ -318,6 +318,25 @@ fn the_openapi_spec_describes_both_choices_on_every_pool_operation() -> Result<(
                 "{method} {path} does not describe {field}"
             );
         }
+        // The semantics, not only the names: the default, the refusal of
+        // both (word for word on the writes), and that a PUT keeps what it
+        // leaves out.
+        assert!(
+            described.contains("`false`"),
+            "{method} {path} does not say the choices default to false"
+        );
+        if method != "get" {
+            assert!(
+                described.contains(BOTH),
+                "{method} {path} does not give the both-true 400 message"
+            );
+        }
+        if method == "put" {
+            assert!(
+                described.contains("a field left out keeps the pool's stored value"),
+                "{method} {path} does not say an omitted choice keeps its stored value"
+            );
+        }
     }
     Ok(())
 }
