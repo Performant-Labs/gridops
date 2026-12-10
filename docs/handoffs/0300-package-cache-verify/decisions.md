@@ -1,0 +1,118 @@
+## Phase 3 Architecture (A, up-front plan review) - 2026-12-10T00:19:08+00:00
+- **Decided:** BLOCK, with 1 block and 7 warn findings (docs/handoffs/0300-package-cache-verify/handoff-A.md).
+  - **Block 1 [completeness]: the brief has no mechanism for "never holds Start past its budget".**
+    - #298's lock is a `tokio::sync::RwLock` with no time limit, and Start waits on it with no timeout (`docker.rs:440`).
+    - Start's budget is 30 s, or 25 s after the 5 s delivery margin.
+    - The supervisor runs commands one at a time, so a blocked Start delays every command behind it.
+    - `npm cache verify` is one process that cannot be split up. On a large cache it runs for minutes.
+    - The plain implementation (hold `checking()` for the whole pass) breaks the brief's own constraint, and no acceptance criterion pins the limit.
+    - Notes for O gives three options for npm verify: (a) a Start interrupts the pass, (b) a fixed time limit inside the container, (c) npm verify runs without the lock, which changes the spec. Each must bound the container itself, not only the `docker()` future.
+  - **Warns:**
+    - (2) Delete through one hardened throwaway container per pass, not `remove_shared_folder`. That function cannot remove a `.crate` file, nor a folder whose parent belongs to root.
+    - (3) Keep #298's split: pure and filesystem parts in `package_cache`, Docker calls in `docker.rs`.
+    - (4) Move the idle half of `should_empty` into its own function.
+    - (5) Treat the Cargo tree as untrusted input: do not follow links, and pass paths as arguments, never through `sh -c`.
+    - (6) Name the entry point `docker::verify_package_cache` and add one call in the hourly loop. Put the Cargo code in `package_cache/cargo.rs`.
+    - (7) Log levels follow `activity.rs`.
+    - (8) Extend the existing stand-in `docker` in `tests/package_cache.rs`.
+- **Assumed:**
+  - With no `survey.md`, the brief's "Notes for the implementor" serves as the Reuse map.
+  - A cacache entry is written atomically, so a verify cut short leaves no damaged entry. This is from cacache's design and was not run here.
+  - `kill_on_drop` sends SIGKILL to the `docker run` client and is not passed on, so the container keeps running after the `docker()` timeout. This is from how the Docker CLI handles signals and was not run here.
+  - `npm cache verify` on a cache of several GB takes longer than 25 s. This is an estimate from how it works (it re-hashes all content), not a measurement.
+- **Hedged:**
+  - Finding 2 is a warn, not a block: the brief offers "or a throwaway container", and the AC1 test would catch the wrong choice.
+  - Which npm option to choose is a product decision for the operator. It is not prescribed here.
+  - The log level of a clean summary line is left to S.
+- **Evidence:**
+  - Read: the brief; `package_cache.rs` (all); `docker.rs` (`:140-250`, `:400-530`, `:880-1010`, `:1246-1300`, `:1510-1545`); `main.rs:380-450`; `git_cache/maintenance.rs` (all); `tests/package_cache.rs` (all); `docs/fleet-agent.md:528-640`; `supervisor.rs:450-520`; `dispatch.rs:75-120`; `provisioning.rs:55-80`; `activity.rs:1-12`; `deploy/systemd/gridops-host-agent.service`.
+  - #298's `handoff-A.md` and `decisions.md`.
+  - Issue #299's body (through `gh api`). Issue #300 has no comments.
+  - Checked a real sparse-index `.cache` file on this host (`~/.cargo/registry/index/index.crates.io-*/.cache/se/rd/serde`, cargo 1.98.1).
+  - Grepped for `START_COMMAND_DEADLINE_MILLIS`, `externals_lock` and the crate's SHA-256 uses.
+
+## Phase 3 Architecture (A, up-front plan review, round 2) - 2026-12-10T00:28:38+00:00
+- **Decided:** PASS, with 0 block and 6 warn findings (docs/handoffs/0300-package-cache-verify/handoff-A.md).
+  - **Resolved:** round 1's block (B-1, Start's unbounded wait on the lock). The amended brief resolves it with option (a):
+    - Cargo hashing runs outside the lock.
+    - The Cargo work under `checking()` takes seconds.
+    - `starting()` signals the pass, which then runs `docker rm -f` on the named npm verify container and releases the lock.
+    - AC5 pins the limit at 5 s.
+  - **Round-1 warns 2 to 8:** all folded in.
+  - **New warns:**
+    - (1) The `Notify` semantics. A `notify_one` permit stays stale between passes and cuts every verify short. A `notify_waiters` with the `Notified` made late loses a Start that signals during the listing or the Cargo phase. Fix: enable the `Notified` before `checking().await`, or count the waiting Starts.
+    - (2) The stand-in's `run` does not sleep today and refuses non-`/w` runs, so T extends it.
+    - (3) The npm container needs a deterministic name, `rm -f` before `run`, and `rm -f` on every way the wait ends other than the container's own exit (the externals fill is the precedent).
+    - (4) The deletion order puts `<src>/.cargo-ok` before `<src>`. Set `--workdir` to the mount target.
+    - (5) The hashing walk checks the type on the opened handle and must not block on a FIFO swapped in.
+    - (6) `docker()` gives no exit code. Log its error as `main.rs` does.
+- **Assumed:**
+  - The pipeline gave no labels for the earlier findings ("none could be read"), so B-1 numbers round 1's only block.
+  - `tokio::sync::RwLock` is fair (FIFO), so a Start queued before the pass's write lock goes first. This is from tokio's documentation and was not run here.
+  - `rm` handles its operands in order (POSIX).
+  - Cargo extracts a `src` folder again when its `.cargo-ok` is missing. This is from how Cargo behaves and was not run here.
+- **Hedged:**
+  - Warn 1 is a warn, not a block. The brief's mechanism is sound and names `Notify` only "for example", and this handoff reaches F and T. Blocking would stop the run for a human amendment of a detail of how to build it.
+  - Warn 5's exposure needs a job that is deliberately malicious and well timed.
+- **Evidence:**
+  - Read: `git diff` of the brief (round 1 to round 2); `package_cache.rs` (all); `docker.rs:40-60`, `:195-250`, `:410-660`, `:740-845`, `:945-1000`, `:1340-1400`, `:1505-1545`; `main.rs:380-450`; `tests/package_cache.rs:1-140`; `docs/fleet-agent.md:576-626`; `activity.rs:1-4`; the crate's `Cargo.toml` (no `libc`).
+  - #299's brief on `feat/299-runner-cache` (no `docker run` helper, no change to `remove_shared_folder`).
+
+## Phase 4 Tester (T, RED) - 2026-12-10T00:58:35+00:00
+- **Decided:**
+  - **Where the tests go:** 9 new tests in `crates/gridops-host-agent/tests/package_cache.rs`, extending #298's stand-in `docker` (A warn 2) rather than adding a second one. No other file is changed.
+  - **The contract:**
+    - `package_cache::no_runner_running`;
+    - `package_cache::cargo::{evictions, Eviction{path, reason, bytes}, Reason{HashMismatch, NoChecksum, OrphanSrc}}`, with paths relative to the Cargo home and one entry per path (a `.crate` and its source each);
+    - `PackageCache::npm_verify_args(&self, image)`;
+    - `docker::verify_package_cache(&PackageCache) -> Result<_, _>`.
+  - **What AC1 and AC2 test:** the pure decision, over index `.cache` fixtures in Cargo's real format.
+  - **What AC3, AC4, AC5 and AC6 test:** the stand-in, extended with:
+    - a `ps` call counter, a hook and a hold;
+    - an npm container that runs attached until it ends by itself or `rm` names it;
+    - a deletion container that deletes the paths after the last `--` inside its mount.
+  - **A warn 1 is pinned in both directions.** The AC4 test and the first pass of test (ii) check that a Start that finished before the pass does not cut the verify short. Test (ii) checks that a Start that waits during the pass's last listing before npm gets the lock in less than 5 s.
+  - **A warn 4 is pinned:** each evicted source's `.cargo-ok` comes before the source in the paths after `--`, and each path resolves inside the mount.
+  - **The re-hash under the lock is pinned:** the stand-in's `ps-hook` repairs a crate, which must then be kept.
+  - **A failed npm verify** must be a WARN record with npm's stderr tail, and the pass must answer `Ok`. The pass logs it itself; `main.rs` does not.
+- **Assumed:**
+  - The npm container runs attached (`docker run`, no `--detach`), as `docker()` runs everything. The stand-in has no `docker wait`.
+  - `verify_package_cache` answers `Ok` when no image is known, when a runner is running, and when a Start cut the verify short.
+  - The pass's last `ps` call before npm is made under the lock that npm runs under. The brief says the pass "runs npm cache verify … after checking that no runner is running".
+  - Cargo's sparse-index cache format is version byte 3, index version 2 as a `u32` LE, the etag and a NUL, then version/JSON pairs. This was checked on `~/.cargo/registry/index/index.crates.io-1949cf8c6b5b557f/.cache/se/rd/serde` (cargo 1.98.1).
+- **Hedged:**
+  - **A warn 3 is not pinned** (the name of the npm container, and `rm -f` before `run`). The brief does not require it.
+  - **The time-of-check/time-of-use FIFO race (A warn 5) is not tested.** It cannot be timed. The in-place FIFO and the link to a FIFO cover the "never blocks" half.
+  - **`Eviction` must have exactly three pub fields**, because the test builds expected values with a struct literal. This constrains F slightly. It was chosen over accessor methods to keep the contract small.
+  - **The 5 s bound in AC5 and test (ii) is wall-clock.** On a loaded CI host the Start's own stand-in calls (inspect, create, start) take tens of milliseconds, which leaves a wide margin.
+- **Evidence:**
+  - The brief, `handoff-A.md` (round 2) and `decisions.md`.
+  - `package_cache.rs` (all); `docker.rs:150-260`, `:400-531`, `:940-995`, `:1340-1400`, `:1500-1545`; `main.rs:420-442`; `tests/package_cache.rs` (all); `tests/git_cache.rs:516-527` and `:1060` (the log capture precedent); #298's `handoff-T-red.md`.
+  - A real index `.cache` file, read with `xxd`.
+  - Compile RED in the worktree, stub v1, stub v2 and 16 mutations in a scratch copy of the workspace under `/tmp` (since removed). The results are in `handoff-T-red.md`.
+
+## Phase 6 Feature (F, implementation) - 2026-12-10T01:10:05+00:00
+- **Decided:**
+  - **The Start signal:** a `tokio::sync::Notify` in `PackageCache`. `starting()` calls `notify_waiters()` before it waits for the read lock (no permit, so nothing goes stale). The pass makes and `enable()`s its `Notified` before `checking().await`, checks it without waiting after the listing and after the Cargo deletion, and `select!`s on it during npm, then runs `docker rm -f`.
+  - **A Start that waits after the listing puts off the whole pass,** Cargo deletion included, so the Start waits less.
+  - **The npm container:** named `gridops-npm-verify-<12 hex of SHA-256 of the cache root>` (A warn 3). It gets `rm -f` before `run`, on the signal and on any `run` error. `missing()` and "already in progress" count as done. It gets the shared hardening and `--entrypoint npm`, and mounts only `npm/`, at `/c/npm`.
+  - **The deletion container:** `throwaway_run("rm")`, `--mount type=bind` of `cargo/` at `/c/cargo`, `--workdir /c/cargo`, `-rf --`, then relative paths. Each `.cargo-ok` comes first, and a source that is a link gets none. The list is bounded at 256 KiB of path text; the rest waits for the next pass.
+  - **The walk:** it does not follow links. A `.crate` or source entry that is not a regular file or real folder is evicted. Files are opened with `O_NONBLOCK` (`0o4000`, Linux x86_64/aarch64), and the open handle's type and `(dev, ino)` must match the earlier `lstat`. The index file is read only up to 64 MiB, through real folders. The parser is lenient about the version byte, and the JSON `vers` must equal the key.
+  - **`throwaway_run`:** `remove_shared_folder` now uses it, with the same arguments.
+- **Assumed:**
+  - tokio's documented guarantee that a `Notified` receives `notify_waiters()` from the moment it is made (tokio-1.53.1 `src/sync/notify.rs:530`).
+  - `O_NONBLOCK` is `0o4000` on Linux x86_64 and aarch64, the agent's two architectures.
+  - Real `docker rm -f` on a missing container fails with "No such container" (tolerated).
+- **Hedged:**
+  - The warn for a failed npm verify logs `docker()`'s error (stderr), not an exit code. `docker()`'s shared message was not changed (A warn 6).
+  - Not run against real Docker or the pl-runner image: `--cap-drop ALL` with npm as root, and `rm` with `--workdir`. That is left to Tier 2/3.
+- **Evidence:**
+  - T's 16 tests GREEN; host-agent crate tests all green; workspace clippy (CI's command) and `cargo fmt --all --check` clean.
+  - `docs/handoffs/0300-package-cache-verify/evidence.md`, with four source facts.
+  - Read: the brief, handoff-A.md, handoff-T-red.md, `package_cache.rs` (all), `docker.rs` (`:1-80`, `:400-560`, `:940-1010`, `:1340-1400`, `:1495-1560`), `main.rs:400-450`, `tests/package_cache.rs` (all new parts and the stand-in), and `docs/fleet-agent.md:528-630`.
+
+## T (Phase 7, GREEN + Tier 2)
+- **Decided:** PASS. The suite is GREEN (package_cache 16/16; host-agent all binaries), fmt and clippy are clean, and a two-mutation spot-check turns 4 tests red.
+- **Assumed:** the single `gridops-core` lib failure under the full workspace run is a load flake: it passes 3/3 alone, and `crates/gridops-core` has no diff against 66e044a.
+- **Hedged:** real Docker and the real pl-runner image were not exercised (only the stand-in); recorded as advisory for U/S or a manual host check.
+- **Evidence:** `docs/handoffs/0300-package-cache-verify/handoff-T-green.md`.
