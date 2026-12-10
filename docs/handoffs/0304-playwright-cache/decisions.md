@@ -28,3 +28,24 @@
   - Docs: `docs/fleet-agent.md` "Runner cache" and the settings table; `docs/handoffs/0299-runner-cache/brief.md` and `decisions.md`; `gridops-reconciler/src/fleet.rs` (the Start deadline).
   - Playwright source: in `playwright-core` 1.63.0 (`/home/deploy/Projects/aftersight/node_modules`, `lib/coreBundle.js`): `INSTALLATION_COMPLETE`, the directory naming `replace(/-/g, "_") + "-" + revision`, the `_special` overrides, `DEPENDENCIES_VALIDATED` with its 30-day revalidation, and `_validateInstallationCache` / `PLAYWRIGHT_SKIP_BROWSER_GC`.
   - `docker image inspect pl-runner:1.70.4`: `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright`. A throwaway `docker run --rm --network none` of the image listed `chromium-1228`, `chromium_headless_shell-1228`, `ffmpeg-1011` and `.links` (646 MB).
+
+## Phase 3 Architecture (A, up-front plan review, round 2) - 2026-12-10T03:25:35+00:00
+- **Decided:** PASS, with 0 block and 5 warn findings (docs/handoffs/0304-playwright-cache/handoff-A.md).
+  - Round 1 block 1 is resolved. There is no `.used` file and Prepare records no use. An entry expires 30 days after harvest (manifest mtime), the cap evicts the oldest harvest first down to 90%, and AC5 is rewritten. This is the same rule as #299's tool store.
+  - Round 1 warns 2-8 are now the brief's Engineering rules 1-8.
+  - Warns left:
+    - (1) The Design line says `<browser>-<revision>.manifest` and rule 2 says `.sha256`. Ruled `.sha256`, the codebase's one suffix.
+    - (2) Rule 1's move list leaves out `platform`, `shared_folder`, `PassSummary`, `new_staging` and StoreEntry `bytes`/`remove`. Locks stay in each cache, not passed to shared code. The `DEPENDENCIES_VALIDATED` skip is a `stage_harvest` parameter, empty for `runner_cache`.
+    - (3) `remove_runner_folder` logs "Runner cache:", so let it take the cache name.
+    - (4) Tokio's `RwLock` is write-preferring, so "Start never waits for another runner's copy" is too strong. The bound is one entry's copy. Re-hash under the shared lock, and take the exclusive lock only to evict.
+    - (5) `PlaywrightCache` keeps its own remembered image for removing root-written folders.
+- **Assumed:**
+  - The re-review prompt gave no readable earlier-finding labels. B-1 in the handoff means round 1's finding 1, its only block.
+  - The GitHub issue body was updated to match the brief (checked with `gh issue view 304`), and it still has the `.manifest` line.
+- **Hedged:**
+  - Finding 1 is a warn, not a block. Rule 2 is explicit, later and matches the codebase, so the handoff settles it for T and F without stopping the run for a one-word edit.
+  - Finding 4 rests on Tokio's documented fair (write-preferring) `RwLock` policy. It was not measured on Io's disk.
+- **Evidence:**
+  - Read: the brief and the amendment diff (8e0cd05); `runner_cache/mod.rs` (store, fill, harvest, pass, cap, copy, manifest and harvest helpers, `platform`, `shared_folder`); `tree.rs`; `lib.rs`; `package_cache.rs` (lock and image).
+  - Also read: `docker.rs` (Prepare, `start_runner`, the runner- and package-cache seams, `remove_runner_folder`, `check_runner_cache`, the Cleanup arm, `parse_shared_folders_leftover_in` and its test wrapper); `main.rs` (module doc, cache wiring, `_MAX_GB` parses, hourly loops); the imports and test index of `tests/runner_cache.rs`.
+  - Docs and settings: `docs/fleet-agent.md` "Runner cache" / "Disk use"; `CHANGELOG.md`; the reconciler's Start deadline.
