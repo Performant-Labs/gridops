@@ -5,6 +5,10 @@
 //! Then, while the mirrors together are over the size limit, the least
 //! recently used is removed whole; it fills again on demand. There is no
 //! periodic fetch: the agent holds no credential to fetch with.
+//!
+//! A mirror whose shared lock a runner keeps (one that stopped reading a
+//! pack, say) is skipped for the pass after `LOCK_TIMEOUT`, so it can't stall
+//! the upkeep of the others.
 
 use std::{
     ffi::OsStr,
@@ -13,6 +17,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use tokio::sync::OwnedRwLockWriteGuard;
+
 use super::store::{Store, USED_MARKER, WANT_REFS, git};
 
 const EVERY: Duration = Duration::from_hours(1);
@@ -20,19 +26,46 @@ const EVERY: Duration = Duration::from_hours(1);
 const UNSERVED_FOR: Duration = Duration::from_hours(7 * 24);
 const GC_TIMEOUT: Duration = Duration::from_mins(30);
 const GIT_TIMEOUT: Duration = Duration::from_mins(2);
+/// How long a pass waits for a mirror's exclusive lock before it skips it.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) async fn run(store: Arc<Store>, max_bytes: u64) {
     let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + EVERY, EVERY);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        let mirrors = mirrors(&store.root);
-        for mirror in &mirrors {
-            if let Err(error) = tidy(&store, mirror).await {
-                tracing::warn!("Git cache: tidying {} failed: {error:#}", mirror.display());
-            }
+        pass(&store, max_bytes, LOCK_TIMEOUT).await;
+    }
+}
+
+/// One pass: tidies every mirror, then evicts down to `max_bytes`, waiting at
+/// most `lock_timeout` for each mirror's exclusive lock.
+async fn pass(store: &Store, max_bytes: u64, lock_timeout: Duration) {
+    let mirrors = mirrors(&store.root);
+    for mirror in &mirrors {
+        if let Err(error) = tidy(store, mirror, lock_timeout).await {
+            tracing::warn!("Git cache: tidying {} failed: {error:#}", mirror.display());
         }
-        evict(&store, mirrors, max_bytes).await;
+    }
+    evict(store, mirrors, max_bytes, lock_timeout).await;
+}
+
+/// `mirror`'s exclusive lock, or `None` when a holder of its shared lock
+/// keeps it past `bound`: the pass skips that mirror until the next one.
+async fn exclusive(
+    store: &Store,
+    mirror: &Path,
+    bound: Duration,
+) -> Option<OwnedRwLockWriteGuard<()>> {
+    let access = Arc::clone(&store.locks(mirror).access);
+    if let Ok(exclusive) = tokio::time::timeout(bound, access.write_owned()).await {
+        Some(exclusive)
+    } else {
+        tracing::debug!(
+            "Git cache: {} is still in use after {bound:?}; skipping it until the next pass",
+            mirror.display()
+        );
+        None
     }
 }
 
@@ -66,10 +99,12 @@ fn mirrors(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Drops the mirror's stale want refs, then collects its garbage if anything
-/// changed, while nothing else uses it.
-async fn tidy(store: &Store, mirror: &Path) -> anyhow::Result<()> {
-    let locks = store.locks(mirror);
-    let _exclusive = locks.access.write().await;
+/// changed, while nothing else uses it; nothing, if it stays in use for
+/// `lock_timeout`.
+async fn tidy(store: &Store, mirror: &Path, lock_timeout: Duration) -> anyhow::Result<()> {
+    let Some(_exclusive) = exclusive(store, mirror, lock_timeout).await else {
+        return Ok(());
+    };
     let git_dir = ["--git-dir".as_ref(), mirror.as_os_str()];
     let refs = git(
         &[
@@ -135,8 +170,9 @@ async fn tidy(store: &Store, mirror: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// While the mirrors are over `max_bytes`, removes the least recently used.
-async fn evict(store: &Store, mirrors: Vec<PathBuf>, max_bytes: u64) {
+/// While the mirrors are over `max_bytes`, removes the least recently used,
+/// passing over one that stays in use for `lock_timeout`.
+async fn evict(store: &Store, mirrors: Vec<PathBuf>, max_bytes: u64, lock_timeout: Duration) {
     let Ok(mut measured) = tokio::task::spawn_blocking(move || {
         mirrors
             .into_iter()
@@ -160,8 +196,9 @@ async fn evict(store: &Store, mirrors: Vec<PathBuf>, max_bytes: u64) {
         if total <= max_bytes {
             break;
         }
-        let locks = store.locks(&mirror);
-        let _exclusive = locks.access.write().await;
+        let Some(_exclusive) = exclusive(store, &mirror, lock_timeout).await else {
+            continue;
+        };
         let removing = mirror.clone();
         match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(removing)).await {
             Ok(Ok(())) => {

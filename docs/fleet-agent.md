@@ -501,9 +501,15 @@ sudo systemctl edit gridops-host-agent
 sudo systemctl daemon-reload && sudo systemctl restart gridops-host-agent
 ```
 
-The agent logs `Git cache listening on …` when it starts. If the cache can't
-start (an address it cannot bind, say), the agent logs why and runs without
-it.
+The agent logs `Git cache: listening on …` when it starts. If it cannot bind
+the address yet (`docker0` not up after a reboot, say), it logs
+`Git cache: cannot listen on <address> (<error>); retrying in <n> s` (for each
+of the first five attempts, then at most once a minute) and keeps trying, from
+1 s doubling to every 60 s, for as long as it runs, logging
+`Git cache: listening on …` once it can; runners created meanwhile get no
+cache. An unspecified address (`0.0.0.0` or `::`) is refused, since no runner
+can reach it: the agent logs an error naming the setting and runs without the
+cache, as it does when the cache can't start at all.
 
 - The agent's host needs `git` 2.31 or newer on the agent user's `PATH`.
 - A profile with its own Docker network (or `GRIDOPS_AGENT_DOCKER_NETWORK`)

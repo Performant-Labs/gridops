@@ -33,13 +33,13 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use http_body_util::Full;
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -67,6 +67,14 @@ pub const GIB: u64 = 1 << 30;
 pub const DEFAULT_MAX_BYTES: u64 = 20 * GIB;
 /// How long a runner has to complete the TLS handshake inside its tunnel.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The wait after the first failed bind; it doubles after each one.
+const BIND_FIRST_WAIT: Duration = Duration::from_secs(1);
+/// The longest wait between two attempts to bind.
+const BIND_MAX_WAIT: Duration = Duration::from_mins(1);
+/// Failed binds that are each logged; after them, at most one a minute.
+const BIND_WARNINGS: u32 = 5;
+/// The least time between two warnings after the first `BIND_WARNINGS`.
+const BIND_WARNING_EVERY: Duration = Duration::from_mins(1);
 
 /// Where the cache keeps its files, where it listens and what it talks to.
 pub struct Config {
@@ -75,13 +83,16 @@ pub struct Config {
     max_bytes: u64,
     upstream: String,
     upstream_ca: Option<PathBuf>,
+    /// The wait after the first failed bind, and the longest.
+    bind_backoff: (Duration, Duration),
 }
 
 impl Config {
     /// `root` holds the CA and the mirrors (`<state dir>/git-cache` in
     /// production; created if missing). `listen` must be an address the
-    /// runner containers reach, never `0.0.0.0`; port 0 picks a free port.
-    /// The upstream is GitHub, trusted through the system's roots.
+    /// runner containers reach: [`start`] refuses `0.0.0.0` and `::`. Port 0
+    /// picks a free port. The upstream is GitHub, trusted through the
+    /// system's roots.
     pub fn new(root: PathBuf, listen: SocketAddr) -> Self {
         Self {
             root,
@@ -89,6 +100,7 @@ impl Config {
             max_bytes: DEFAULT_MAX_BYTES,
             upstream: GITHUB.to_owned(),
             upstream_ca: None,
+            bind_backoff: (BIND_FIRST_WAIT, BIND_MAX_WAIT),
         }
     }
 
@@ -113,21 +125,33 @@ impl Config {
         self.max_bytes = max_bytes;
         self
     }
+
+    /// Another wait between attempts to bind than from 1 s, doubling, to
+    /// 60 s: from `first`, doubling, to `cap`. For tests.
+    #[must_use]
+    pub fn with_backoff(mut self, first: Duration, cap: Duration) -> Self {
+        self.bind_backoff = (first, cap);
+        self
+    }
 }
 
 /// A running cache, as the Docker runtime needs it.
 #[derive(Clone, Debug)]
 pub struct Handle {
+    /// The configured address.
     listen: SocketAddr,
+    /// The address the listener is bound to, once it is.
+    bound: Arc<OnceLock<SocketAddr>>,
     ca_file: PathBuf,
-    /// Cleared when the listener stops.
+    /// Set once the listener is bound, cleared when it stops.
     up: Arc<AtomicBool>,
 }
 
 impl Handle {
-    /// The address the listener is bound to.
+    /// The address the listener is bound to, or, until it is, the address
+    /// it keeps trying to bind.
     pub fn listen_addr(&self) -> SocketAddr {
-        self.listen
+        self.bound.get().copied().unwrap_or(self.listen)
     }
 
     /// Whether a runner created now can use the cache: the listener is up
@@ -145,7 +169,7 @@ impl Handle {
         [
             "GIT_CONFIG_COUNT=2".to_owned(),
             "GIT_CONFIG_KEY_0=http.https://github.com/.proxy".to_owned(),
-            format!("GIT_CONFIG_VALUE_0=http://{}", self.listen),
+            format!("GIT_CONFIG_VALUE_0=http://{}", self.listen_addr()),
             "GIT_CONFIG_KEY_1=http.https://github.com/.sslCAInfo".to_owned(),
             format!("GIT_CONFIG_VALUE_1={CONTAINER_CA}"),
         ]
@@ -163,9 +187,18 @@ impl Handle {
 }
 
 /// Starts the cache: its root, its CA, the listener and the hourly
-/// maintenance. Fails only when it cannot start at all (the root, the CA, the
-/// bind); once started, nothing it meets ends it.
+/// maintenance. Fails only when it cannot start at all: an unspecified listen
+/// address (`0.0.0.0`, `::`), refused before anything is created, or the
+/// root or the CA. A bind that fails is retried in the background for as long
+/// as the agent runs ([`backoff`]); until it succeeds, the handle is not up
+/// ([`Handle::is_up`]). Once started, nothing it meets ends it.
 pub async fn start(config: Config) -> Result<Handle> {
+    if config.listen.ip().to_canonical().is_unspecified() {
+        bail!(
+            "the Git cache will not listen on {}: no runner container can reach an unspecified address; set GRIDOPS_AGENT_GIT_CACHE_LISTEN to one they reach, such as 172.17.0.1:7878",
+            config.listen
+        );
+    }
     private_dir(&config.root)?;
     let acceptor = tls::acceptor(&config.root)?;
     let store = Arc::new(store::Store::new(
@@ -178,22 +211,128 @@ pub async fn start(config: Config) -> Result<Handle> {
         config.upstream_ca.as_deref(),
         Arc::clone(&store),
     )?);
-    let listener = TcpListener::bind(config.listen)
-        .await
-        .with_context(|| format!("the Git cache cannot listen on {}", config.listen))?;
-    let listen = listener.local_addr()?;
-    let up = Arc::new(AtomicBool::new(true));
-    tokio::spawn(accept(listener, acceptor, proxy, Up(Arc::clone(&up))));
-    tokio::spawn(maintenance::run(store, config.max_bytes));
-    tracing::info!(
-        "Git cache listening on {listen} for GitHub runners, its mirrors in {}",
-        config.root.display()
-    );
-    Ok(Handle {
-        listen,
+    let handle = Handle {
+        listen: config.listen,
+        bound: Arc::new(OnceLock::new()),
         ca_file: config.root.join(CA_FILE),
-        up,
-    })
+        up: Arc::new(AtomicBool::new(false)),
+    };
+    let serving = Serving {
+        acceptor,
+        proxy,
+        bound: Arc::clone(&handle.bound),
+        up: Arc::clone(&handle.up),
+        root: config.root,
+    };
+    match bind(config.listen).await {
+        Ok((listener, bound)) => serving.begin(listener, bound, 0),
+        Err(error) => {
+            let mut warnings = Warnings::default();
+            let (first, cap) = config.bind_backoff;
+            warnings.failed(config.listen, &error, backoff(0, first, cap));
+            tokio::spawn(keep_binding(
+                config.listen,
+                config.bind_backoff,
+                warnings,
+                serving,
+            ));
+        }
+    }
+    tokio::spawn(maintenance::run(store, config.max_bytes));
+    Ok(handle)
+}
+
+/// One attempt to bind `listen`: the listener and the address it got.
+async fn bind(listen: SocketAddr) -> std::io::Result<(TcpListener, SocketAddr)> {
+    let listener = TcpListener::bind(listen).await?;
+    let bound = listener.local_addr()?;
+    Ok((listener, bound))
+}
+
+/// The wait before the next attempt to bind, after `attempt + 1` failed
+/// ones: from `first`, doubling, then `cap` for ever.
+fn backoff(attempt: u32, first: Duration, cap: Duration) -> Duration {
+    1_u32
+        .checked_shl(attempt)
+        .and_then(|factor| first.checked_mul(factor))
+        .map_or(cap, |wait| wait.min(cap))
+}
+
+/// Binds `listen` once it can, waiting on [`backoff`] between attempts,
+/// for as long as the agent runs; then serves there.
+async fn keep_binding(
+    listen: SocketAddr,
+    (first, cap): (Duration, Duration),
+    mut warnings: Warnings,
+    serving: Serving,
+) {
+    let mut attempt: u32 = 0;
+    loop {
+        tokio::time::sleep(backoff(attempt, first, cap)).await;
+        attempt = attempt.saturating_add(1);
+        match bind(listen).await {
+            Ok((listener, bound)) => {
+                serving.begin(listener, bound, warnings.failures);
+                return;
+            }
+            Err(error) => warnings.failed(listen, &error, backoff(attempt, first, cap)),
+        }
+    }
+}
+
+/// The failed binds so far, and when the last was logged: each of the first
+/// `BIND_WARNINGS`, then at most one every `BIND_WARNING_EVERY`.
+#[derive(Default)]
+struct Warnings {
+    failures: u32,
+    logged: Option<Instant>,
+}
+
+impl Warnings {
+    fn failed(&mut self, listen: SocketAddr, error: &std::io::Error, wait: Duration) {
+        self.failures = self.failures.saturating_add(1);
+        let due = self.failures <= BIND_WARNINGS
+            || self
+                .logged
+                .is_none_or(|logged| logged.elapsed() >= BIND_WARNING_EVERY);
+        if due {
+            self.logged = Some(Instant::now());
+            tracing::warn!(
+                "Git cache: cannot listen on {listen} ({error}); retrying in {} s",
+                wait.as_secs_f64()
+            );
+        }
+    }
+}
+
+/// What the listener serves with, once it is bound.
+struct Serving {
+    acceptor: TlsAcceptor,
+    proxy: Arc<proxy::Proxy>,
+    bound: Arc<OnceLock<SocketAddr>>,
+    up: Arc<AtomicBool>,
+    root: PathBuf,
+}
+
+impl Serving {
+    /// Serves on `listener`, bound to `bound` after `failures` failed
+    /// attempts: the handle reports that address and is up from now on.
+    fn begin(self, listener: TcpListener, bound: SocketAddr, failures: u32) {
+        // Set once, here: the only place the listener is bound.
+        let _ = self.bound.set(bound);
+        self.up.store(true, Ordering::Release);
+        tokio::spawn(accept(listener, self.acceptor, self.proxy, Up(self.up)));
+        let root = self.root.display();
+        if failures == 0 {
+            tracing::info!(
+                "Git cache: listening on {bound} for GitHub runners, its mirrors in {root}"
+            );
+        } else {
+            tracing::info!(
+                "Git cache: listening on {bound} for GitHub runners after {failures} failed attempt(s), its mirrors in {root}"
+            );
+        }
+    }
 }
 
 /// Creates `path` if it is missing, readable by the agent user only.
