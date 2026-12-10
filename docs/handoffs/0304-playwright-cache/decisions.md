@@ -1,0 +1,30 @@
+## Phase 3 Architecture (A, up-front plan review) - 2026-12-10T02:46:57+00:00
+- **Decided:** BLOCK, with 1 block finding and 7 warn findings (docs/handoffs/0304-playwright-cache/handoff-A.md).
+  - The plan's shape is right. It is a separate opt-in cache (its own module, setting, root, cap, lock and hourly task) that reuses #299's verified-tree code, with the Docker side in `docker.rs`.
+  - Block 1 [correctness]: `.used` is touched "when Prepare copies it", and Prepare copies every store entry into every runner. Every Prepare therefore touches every entry, so the LRU order in AC5 never tells used entries from unused ones, and with no expiry the cap is the only way out.
+    - This is #299's round-1 block 2. #299 resolved it for its tool store, the analogous object, with harvest-age expiry and oldest-harvest-first under the cap.
+    - Fix (a), recommended: the same rule here (30 days after harvest, oldest harvest first, no `.used`).
+    - Fix (b): touch `.used` at Cleanup for store entries still present in a runner folder that has Playwright's `.links/`, plus an expiry fallback.
+  - Warns:
+    - (2) Name the seam for the generalised helpers: a crate-private neutral module beside `tree.rs`, not ~300 copied lines.
+    - (3) Naming: `playwright_cache`, the per-runner folder `playwright-cache/runners/<environment>`, and #299's manifest format.
+    - (4) `docker.rs` seams; extract one owned-environment listing; `parse_shared_folders_leftover_in` takes a slice of roots.
+    - (5) Lock order and how long Start waits on a browser copy; #298's `RwLock` shape is an option.
+    - (6) `pl-runner` sets `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright` with preinstalled browsers, which the cache's `-e` hides. Socket runners get the same mount.
+    - (7) Harvest copies into staging and never renames the job's directory; check the marker as a regular file; no `regex` dependency.
+    - (8) One `_MAX_GB` helper, what the cap measures, and the docs list.
+- **Assumed:**
+  - With no `survey.md`, the brief's reuse paragraph and its "Code" bullet are the Reuse map. #299's merged code (0f89215) and its brief, docs and journal are the pattern baseline.
+  - "Prepare copies each verified store entry" means all entries, as in #299's `fill_runner_tools`. Nothing in the brief filters by the job's Playwright version, and the agent cannot know it at Prepare.
+  - The Io runners that motivate the issue use `pl-runner` or an image like it.
+- **Hedged:**
+  - Block 1 could be read as a spec defect rather than architecture. It is a block because it drops the eviction rule #299 settled for the same copy-per-runner mechanism, and AC5 as written cannot work in production. The same hedge was journaled on #299.
+  - Fix (b) relies on Playwright's install-time GC. It was read in playwright-core 1.63.0's bundle, not run, and it is skipped when a job sets `PLAYWRIGHT_SKIP_BROWSER_GC`.
+  - Warn 2 is a warn, not a block: the crate has both precedents (`tree.rs` as a neutral home, and `runner_cache` importing `pub(crate)` items from `git_cache`), so neither dominates.
+  - `DEPENDENCIES_VALIDATED` skipping the host check for copied entries is outside my dimensions. It is noted for O and S, not made a finding.
+- **Evidence:**
+  - Read: the brief; `runner_cache/mod.rs` (whole), `tree.rs`, `lib.rs`, `package_cache.rs`, and `Cargo.toml` (no `regex`) in `crates/gridops-host-agent`.
+  - Also read: `docker.rs` (Prepare, Start, the runner- and package-cache seams, the Cleanup arm, the shared-folder helpers) and `main.rs` (wiring, `runner_cache()`, the hourly loops, the `_MAX_GB` parses); the head of `git_cache/mod.rs` and the function index of `tests/runner_cache.rs`.
+  - Docs: `docs/fleet-agent.md` "Runner cache" and the settings table; `docs/handoffs/0299-runner-cache/brief.md` and `decisions.md`; `gridops-reconciler/src/fleet.rs` (the Start deadline).
+  - Playwright source: in `playwright-core` 1.63.0 (`/home/deploy/Projects/aftersight/node_modules`, `lib/coreBundle.js`): `INSTALLATION_COMPLETE`, the directory naming `replace(/-/g, "_") + "-" + revision`, the `_special` overrides, `DEPENDENCIES_VALIDATED` with its 30-day revalidation, and `_validateInstallationCache` / `PLAYWRIGHT_SKIP_BROWSER_GC`.
+  - `docker image inspect pl-runner:1.70.4`: `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright`. A throwaway `docker run --rm --network none` of the image listed `chromium-1228`, `chromium_headless_shell-1228`, `ffmpeg-1011` and `.links` (646 MB).
