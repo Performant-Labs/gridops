@@ -39,7 +39,7 @@ Part of epic #136. Found by #143's live end-to-end run against gitlab.com. Two o
 
 ## Constraints
 
-- No deploy. Nothing GitLab ships to Mars until epic #136 is closed.
+- No deploy. Nothing GitLab ships to production until epic #136 is closed.
 - Rust builds share this Mac: keep `CARGO_BUILD_JOBS=2` and `RUST_TEST_THREADS=2` (`.claude/settings.local.json`).
 - No migration unless a stored GitLab runner group value truly needs one (it should not).
 - Keep the "GitLab code has one home (#141)" test and `tests/platform-neutral-source.test.ts` passing; extend the latter to cover the files touched here.

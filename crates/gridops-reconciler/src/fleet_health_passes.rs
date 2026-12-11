@@ -50,8 +50,12 @@ mod tests {
             std::env::temp_dir().join(format!("gridops-fh-passes-{}", uuid::Uuid::new_v4()));
         let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let fleet = testdata::seed_fleet(&db).await?;
-        testdata::insert_samples(&db, fleet.host("io")?, &[SampleSeed::at(NOW - 3_600_000)])
-            .await?;
+        testdata::insert_samples(
+            &db,
+            fleet.host("host-i")?,
+            &[SampleSeed::at(NOW - 3_600_000)],
+        )
+        .await?;
         sqlx::query("DROP TABLE fleet_health_recompute")
             .execute(&db)
             .await?;

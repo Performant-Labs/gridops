@@ -245,13 +245,17 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<Option<T>>>,
 {
-    for _ in 0..450 {
+    // A deadline, not a count of tries, so each probe's own time counts too (#337).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    loop {
         if let Some(value) = probe().await? {
             return Ok(value);
         }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("timed out waiting for {what} (45 s)");
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    bail!("timed out waiting for {what}")
 }
 
 async fn has_authority(f: &Fixture, host: &str) -> Result<Option<()>> {
@@ -1108,7 +1112,7 @@ async fn a_start_for_a_replaced_session_fails_as_a_lost_session() -> Result<()> 
     .await
 }
 
-/// The 2026-11-05 Jupiter lockout: the machine rebooted with a start still in
+/// The 2026-11-05 host lockout: the machine rebooted with a start still in
 /// the API's outbox, never delivered, and its placement was already counted
 /// uncertain. An uncertain placement then withheld work authority (it
 /// withholds only new work since #316); without authority the agent never

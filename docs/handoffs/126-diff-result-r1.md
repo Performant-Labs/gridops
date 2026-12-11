@@ -16,7 +16,7 @@
 
 **[NV-5]** crates/gridops-host-agent/src/docker.rs (`create --entrypoint "" <id> true`) — The claim that a fill container can be created this way even for an image with no `Cmd` — evidence: Docker daemon docs/source for entrypoint/cmd defaulting with an empty entrypoint override.
 
-**[NV-6]** docs/fleet-agent.md (measured sizes) — The per-start copy (272 files / ~85 MB) and cache (~9,122 files / ~600 MB) figures come from the upstream release tarball, not the pool image (which could not be pulled); the docs present them as "for runner 2.338.2" without the estimate caveat the brief asks for ("measured from the pool image when the implementer can pull it locally, otherwise estimated, saying which") — evidence: a pull of `harbor.performantlabs.com/performantlabs/pl-runner:1.70.4` with credentials, and `du`/`find` on its `/actions-runner`.
+**[NV-6]** docs/fleet-agent.md (measured sizes) — The per-start copy (272 files / ~85 MB) and cache (~9,122 files / ~600 MB) figures come from the upstream release tarball, not the pool image (which could not be pulled); the docs present them as "for runner 2.338.2" without the estimate caveat the brief asks for ("measured from the pool image when the implementer can pull it locally, otherwise estimated, saying which") — evidence: a pull of `harbor.example/performantlabs/pl-runner:1.70.4` with credentials, and `du`/`find` on its `/actions-runner`.
 
 ### WARN findings
 

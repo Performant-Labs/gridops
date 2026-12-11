@@ -319,7 +319,7 @@ impl RegistryService {
         // on a poll. An agent without work authority never polls, so a start
         // left pending for an earlier session (a reboot) on a placement that
         // already counts as uncertain would otherwise hold the host without
-        // work for good: the 2026-11-05 Jupiter lockout.
+        // work for good: the 2026-11-05 host lockout.
         super::commands::cancel_undeliverable(&mut tx, &session.host_id.to_string(), now).await?;
         // A reconciling session becomes ready, and gets work authority, once
         // its complete inventory is current. An uncertain placement on the

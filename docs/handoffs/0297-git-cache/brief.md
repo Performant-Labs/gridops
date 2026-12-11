@@ -10,7 +10,7 @@ The issue body follows, verbatim; it is the spec. Notes for the implementor are 
 
 Ephemeral Docker runners download the whole checkout from GitHub for every job. On a machine with a slow uplink this stops CI.
 
-Measured on Io on 2026-12-09 at about 2:10 PM MST: 16 `linux-io` runners all sat in `actions/checkout` (`git fetch --no-tags --depth=1 origin <sha>` for the private Performant-Labs/aftersight repo, about 270 MB) for 15+ minutes and timed out. Io's uplink was saturated: 160 ms RTT to 1.1.1.1 against 1.8 ms to the LAN gateway, about 57 KB/s from GitHub, about 4 Mbit/s in total. As a stopgap `linux-io` is capped at 4 runners (it was desired 15 / max 15).
+Measured on the lossy host on 2026-12-09 at about 2:10 PM MST: 16 `linux-host-i` runners all sat in `actions/checkout` (`git fetch --no-tags --depth=1 origin <sha>` for the private Performant-Labs/aftersight repo, about 270 MB) for 15+ minutes and timed out. The lossy host's uplink was saturated: 160 ms RTT to 1.1.1.1 against 1.8 ms to the LAN gateway, about 57 KB/s from GitHub, about 4 Mbit/s in total. As a stopgap `linux-host-i` is capped at 4 runners (it was desired 15 / max 15).
 
 ## Design
 
@@ -18,7 +18,7 @@ A Git cache in `gridops-host-agent`, opt-in per machine, that runners use with *
 
 ### How runners reach it: a git-only HTTPS proxy
 
-- The agent listens on an address the runners can reach (setting `GRIDOPS_AGENT_GIT_CACHE_LISTEN`, for example `172.17.0.1:7878`, the docker0 gateway on Io). Unset means the cache is off and nothing changes.
+- The agent listens on an address the runners can reach (setting `GRIDOPS_AGENT_GIT_CACHE_LISTEN`, for example `172.17.0.1:7878`, the docker0 gateway on the lossy host). Unset means the cache is off and nothing changes.
 - Each GitHub runner container it starts gets git's command-scope configuration through the environment (`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`, git 2.31+; the pl-runner image has git 2.43). The runner passes its environment to job steps, so `actions/checkout`'s git sees it:
   - `http.https://github.com/.proxy = http://<listen address>`
   - `http.https://github.com/.sslCAInfo = /etc/gridops-git-cache/ca.pem`
@@ -73,11 +73,11 @@ A Git cache in `gridops-host-agent`, opt-in per machine, that runners use with *
 7. `cargo clippy --workspace --all-targets -- -D warnings` and the workspace tests pass.
 8. `docs/fleet-agent.md` documents the feature and the setting.
 
-Rollout (not part of the story, needs the operator's OK): deploy the agent build to Io, set `GRIDOPS_AGENT_GIT_CACHE_LISTEN=172.17.0.1:7878` with a drop-in, then measure an aftersight checkout before and after and raise the `linux-io` cap.
+Rollout (not part of the story, needs the operator's OK): deploy the agent build to the lossy host, set `GRIDOPS_AGENT_GIT_CACHE_LISTEN=172.17.0.1:7878` with a drop-in, then measure an aftersight checkout before and after and raise the `linux-host-i` cap.
 
 ## Notes for the implementor (from the design session)
 
-- Prototype evidence (Callisto, git 2.53): a bare mirror with `uploadpack.allowAnySHA1InWant=true`, filled with `git fetch --depth=1 --no-tags <url> +<sha>:refs/gridops/want/<sha>`, serves `git -c protocol.version=2 fetch --no-tags --prune --depth=1 origin +<sha>:refs/remotes/origin/<branch>` (what actions/checkout runs) correctly; the checkout works and `git fsck` is clean.
+- Prototype evidence (a dev host, git 2.53): a bare mirror with `uploadpack.allowAnySHA1InWant=true`, filled with `git fetch --depth=1 --no-tags <url> +<sha>:refs/gridops/want/<sha>`, serves `git -c protocol.version=2 fetch --no-tags --prune --depth=1 origin +<sha>:refs/remotes/origin/<branch>` (what actions/checkout runs) correctly; the checkout works and `git fsck` is clean.
 - In zsh, write `${SHA}` not `$SHA:` in shell snippets (zsh's `:r` modifier eats the colon).
 - Where runner containers are created: `crates/gridops-host-agent/src/docker.rs`, `DockerRuntime::start` (env assembled around the `env.push("RUNNER_ALLOW_RUNASROOT=1")` line; mounts added to `args`) and `create_args`. GitLab runners go through `start_gitlab` and must not get the cache. `DockerRuntime::new(network, socket)` is built in `main.rs`; the state dir comes from `state_dir()` in `main.rs` (systemd `StateDirectory=/var/lib/gridops-agent`, mode 0700; bind mounts from it work because the daemon mounts as root).
 - Every dependency except rcgen is already in `Cargo.lock` (hyper 1.11, hyper-util 0.1.20, http-body-util 0.1.4, rustls 0.23, tokio-rustls 0.26). Use the crypto provider rustls already builds with in this workspace; do not add a second one if avoidable.

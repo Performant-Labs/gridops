@@ -1,5 +1,5 @@
 //! When a prepare pulls its runner image (#318, design item 4). Every prepare
-//! used to run `docker pull` first; over Io's link to Harbor that took 9 to
+//! used to run `docker pull` first; over the lossy host's link to Harbor that took 9 to
 //! 56 s, and the start queued behind it expired. A prepare now pulls only
 //! when the registry has a different image under the tag, and a registry it
 //! can't reach no longer holds it up while the image is here.

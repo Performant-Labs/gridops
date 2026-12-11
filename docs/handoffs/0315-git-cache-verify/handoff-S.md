@@ -27,7 +27,7 @@ I checked the spec before auditing the code. It has one defect that A already na
 
 ## Independent verification I ran
 
-All commands ran through the run's build environment and process guard, on git 2.53.0 (host `callisto`).
+All commands ran through the run's build environment and process guard, on git 2.53.0 (host `host-c`).
 
 | Check | Result |
 |---|---|
@@ -66,7 +66,7 @@ Housekeeping: my base-code comparison reused the run's cargo target directory, s
 | **AC6 class pins** | Config (`every_mirror_new_or_existing_…`), one-time delete of a pack bitmap and a multi-pack-index bitmap (`the_bitmaps_an_existing_mirror_holds_…`), and serve-time (`a_stale_bitmap_in_a_verified_mirror_…`). T repaired the last one by mutation so it pins the serve-time setting on its own. | YES |
 | **7. Docs** | `docs/fleet-agent.md` § Git cache now states that history is served only from a verified mirror (and what the check does), the rebuild, the no-bitmap rule and the index review, the new pass-through reasons, every new log line, the header lifetime, and the disk use of a check or rebuild (with the 6 h leftover removal). | YES |
 | **8. Checks** | fmt, clippy and host-agent tests pass (above). | YES |
-| **9. Before staging (operator's session)** | git 2.43 and a real `fetch-depth: 0` of aftersight against a mirror seeded the way Io's was. No one in the pipeline ran it. | OPEN, by the brief's own words: "done by the operator's session, recorded in the PR" |
+| **9. Before staging (operator's session)** | git 2.43 and a real `fetch-depth: 0` of aftersight against a mirror seeded the way the lossy host's was. No one in the pipeline ran it. | OPEN, by the brief's own words: "done by the operator's session, recorded in the PR" |
 
 ## Quality audit
 
@@ -79,7 +79,7 @@ Housekeeping: my base-code comparison reused the run's cargo target directory, s
 | Architecture gate | PASS | A: PASS on the plan, A-dup: PASS on the diff. I found nothing that conflicts with either. |
 | Code organization | PASS | Everything is in `git_cache/{store,proxy,maintenance,mod}.rs` and the doc section. One fetch builder (`Store::fetch`), one staging (`staging()`), one command seam (`command()` with `UPLOAD_PACK_CONFIG`) shared by serving and the check, one lock helper (`Store::exclusive`). `store` imports neither `maintenance` nor `protocol`. No TODO/FIXME/`dbg!`/`println!`/`#[allow]` in the diff. |
 | Security | PASS | No credential is stored in a `Store` field or used by the check. The rebuild's header lives in a `SecretString` for the rebuild's life, and the docs' Security bullet says so. `no_token_reaches_…` passes (48 stress runs). Git runs through the one `command()` seam, with `GIT_*` stripped and the user's and system's config off. |
-| Performance | PASS, with advisory 2 | Check time measured by F: about 4 s on a 248 MiB bare clone (Io's slower). It runs in the background; no job waits for it. |
+| Performance | PASS, with advisory 2 | Check time measured by F: about 4 s on a 248 MiB bare clone (the lossy host's is slower). It runs in the background; no job waits for it. |
 | Visual regression | N/A | No visual surface. |
 | Naming consistency | PASS | The "Git cache:" log prefix, plain-verb names (`verify`, `rebuild`, `check`), dot-prefixed work directories without `.git` (so `mirrors()` skips them). |
 | Test quality (`testing/test-quality.md` §7) | PASS | See below. |
@@ -103,11 +103,11 @@ PASS. All acceptance criteria that this pipeline can verify (AC1 to AC8, and des
 ## Advisory notes
 Non-blocking.
 
-1. **AC9 is not done and is the real-world proof.** Run the git_cache tests on git 2.43 (the pl-runner client) as well as 2.53, and a real `fetch-depth: 0` of aftersight through the cache against a mirror seeded the way Io's was (depth-1 tips, then gc'd, then made whole). Record it in the PR. One thing to watch on 2.43: `first_missing()` reads git's wording ("Could not read <oid>", "missing <type> <oid>"). If 2.43 words it differently the check still fails the mirror and rebuilds it, but the log line would lose the object id, and AC1(a)'s test asserts that id.
-2. **A history fetch that triggers a refresh always goes to GitHub, by the brief's design.** Every incremental refresh unverifies the mirror, so the job whose new commit caused the refresh waits for it and is then passed through, and history fetches go to GitHub for the length of the check (about 4 s on aftersight, more on Io). A follow-up could scope the check to what a refresh added. This is O's call, as A finding 14 and F say.
+1. **AC9 is not done and is the real-world proof.** Run the git_cache tests on git 2.43 (the pl-runner client) as well as 2.53, and a real `fetch-depth: 0` of aftersight through the cache against a mirror seeded the way the lossy host's was (depth-1 tips, then gc'd, then made whole). Record it in the PR. One thing to watch on 2.43: `first_missing()` reads git's wording ("Could not read <oid>", "missing <type> <oid>"). If 2.43 words it differently the check still fails the mirror and rebuilds it, but the log line would lose the object id, and AC1(a)'s test asserts that id.
+2. **A history fetch that triggers a refresh always goes to GitHub, by the brief's design.** Every incremental refresh unverifies the mirror, so the job whose new commit caused the refresh waits for it and is then passed through, and history fetches go to GitHub for the length of the check (about 4 s on aftersight, more on the lossy host). A follow-up could scope the check to what a refresh added. This is O's call, as A finding 14 and F say.
 3. **AC3's test also cannot tell item 1's code from its absence.** It is green on ec57fac, as the brief allows. By reading, and by A's probe (d) and T's, removing the `shallow_commits` expansion would not fail it either, because every depth-1 tip already has a want ref and the unshallow deepens every `shallow` line. Item 1 stays as defence in depth, and the test guards its outcome. I did not run that mutation myself.
 4. **`no_token_reaches_a_log_line_…` is racy in principle.** It walks every file under the root with `fs::read` while a background check may still be removing its `.verifying-*` scratch directory. It passed 48 of 48 runs here, plus F's and T's. If it ever flakes, the fix is test-only: wait with `until_served` before the walk, or skip a file that is gone.
-5. **Every check failure marks the mirror broken, including a timeout or a full disk.** The next history fetch then downloads the whole history. The 10 min back-off bounds that, and "a broken mirror can cost speed, never a failed job" holds. Worth knowing if Io's disk runs tight, since a rebuild needs a second copy of the mirror (the docs say so).
+5. **Every check failure marks the mirror broken, including a timeout or a full disk.** The next history fetch then downloads the whole history. The 10 min back-off bounds that, and "a broken mirror can cost speed, never a failed job" holds. Worth knowing if the lossy host's disk runs tight, since a rebuild needs a second copy of the mirror (the docs say so).
 6. **The item 4 warning also fires for a shallow mirror** (the spec says "whole mirror"). It is benign over-reporting, and unverifying a shallow mirror has no effect.
 7. **`maintenance::exclusive` remains as a thin logging wrapper over `Store::exclusive`** (A-dup finding 1). A later tidy could fold it into its caller.
 8. **The brief file was never committed to the worktree.** `docs/handoffs/0315-git-cache-verify/brief.md` is absent, and A, T and F each read `refs/aftersight/interrupted/315-A_ARCH-2` instead. For O: the run-state helper set it aside twice. It may be worth a look before the PR, since the PR body is where AC9 is to be recorded.

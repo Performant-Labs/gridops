@@ -185,7 +185,7 @@ This reviewer pass labels its findings B-1, NV-1..6, W-1..3, NIT-1; they are cit
 
 ### Don't touch
 
-Shared contract types beyond D17's addition (`gridops-core/src/gitlab/mod.rs` and `gitlab/fake.rs` except `list_runners`/`RunnerSummary`, `fleet/domain.rs`, the agent protocol types, `provisioning.rs`, migrations), the API (`gridops-api`, #138/#140), the manager and agents (#147/#142), the UI (#141), and #148's `gitlab_poll.rs`. If the contract truly needs a change, stop and report it rather than changing it. Mars production is deployed separately; deploy nothing.
+Shared contract types beyond D17's addition (`gridops-core/src/gitlab/mod.rs` and `gitlab/fake.rs` except `list_runners`/`RunnerSummary`, `fleet/domain.rs`, the agent protocol types, `provisioning.rs`, migrations), the API (`gridops-api`, #138/#140), the manager and agents (#147/#142), the UI (#141), and #148's `gitlab_poll.rs`. If the contract truly needs a change, stop and report it rather than changing it. Production is deployed separately; deploy nothing.
 
 ## Source material read
 

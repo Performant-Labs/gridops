@@ -33,7 +33,7 @@ Part of epic #136. Found by #143's live end-to-end run (check C2c). Two parallel
 
 ## Constraints
 
-- No deploy. Nothing GitLab ships to Mars until epic #136 is done.
+- No deploy. Nothing GitLab ships to production until epic #136 is done.
 - Rust builds share this Mac: keep `CARGO_BUILD_JOBS=2` and `RUST_TEST_THREADS=2` (`.claude/settings.local.json`).
 - Tests never boot a real VM: the scripts are tested with a fake `tart` (`GRIDOPS_TART_BINARY`) that records its calls. Run no more than one real Tart VM at a time anywhere.
 - Work headlessly.

@@ -109,15 +109,15 @@ const KEYS: [(&str, i64); 4] = [
     ("build", 300_000),
 ];
 
-/// `io`, `europa` and `callisto` run every key 6 times at its typical
-/// duration at 2 CPUs; `Jupiter` runs every key 6 times at `factor` × that.
+/// `host-i`, `host-e` and `host-c` run every key 6 times at its typical
+/// duration at 2 CPUs; `Host-J` runs every key 6 times at `factor` × that.
 async fn typical_fleet(harness: &mut Harness, factor: f64) -> Result<()> {
     for (name, duration) in KEYS {
-        for host in ["io", "europa", "callisto"] {
+        for host in ["host-i", "host-e", "host-c"] {
             harness.runs(host, 2_000, name, 6, duration).await?;
         }
         harness
-            .runs("Jupiter", 2_000, name, 6, (duration as f64 * factor) as i64)
+            .runs("Host-J", 2_000, name, 6, (duration as f64 * factor) as i64)
             .await?;
     }
     Ok(())
@@ -152,12 +152,12 @@ async fn a_machine_running_every_key_at_one_and_a_half_times_gets_1_5() -> Resul
     let mut harness = Harness::new().await?;
     typical_fleet(&mut harness, 1.5).await?;
     let results = harness.indexes().await?;
-    let slow = result(&results, &harness.fleet, "Jupiter", 2_000)?;
+    let slow = result(&results, &harness.fleet, "Host-J", 2_000)?;
     let index = slow
         .index
-        .ok_or_else(|| anyhow::anyhow!("Jupiter has no index"))?;
-    assert!((index - 1.5).abs() <= 0.01, "Jupiter's index is {index}");
-    for host in ["io", "europa", "callisto"] {
+        .ok_or_else(|| anyhow::anyhow!("Host-J has no index"))?;
+    assert!((index - 1.5).abs() <= 0.01, "Host-J's index is {index}");
+    for host in ["host-i", "host-e", "host-c"] {
         let typical = result(&results, &harness.fleet, host, 2_000)?
             .index
             .ok_or_else(|| anyhow::anyhow!("{host} has no index"))?;
@@ -169,7 +169,7 @@ async fn a_machine_running_every_key_at_one_and_a_half_times_gets_1_5() -> Resul
         .top_keys
         .iter()
         .find(|key| key.key == speed::job_key("acme/app", "CI", "e2e"))
-        .ok_or_else(|| anyhow::anyhow!("e2e is not among Jupiter's keys"))?;
+        .ok_or_else(|| anyhow::anyhow!("e2e is not among Host-J's keys"))?;
     assert_eq!(e2e.host_median_ms, 900_000);
     assert_eq!(e2e.fleet_median_ms, 600_000);
     assert_eq!(e2e.host_runs, 6);
@@ -181,20 +181,20 @@ async fn a_machine_running_every_key_at_one_and_a_half_times_gets_1_5() -> Resul
 async fn keys_under_the_five_run_minimum_are_ignored() -> Result<()> {
     let mut harness = Harness::new().await?;
     typical_fleet(&mut harness, 1.5).await?;
-    // Four runs of a fifth key at 10x on Jupiter: under the minimum there.
-    for host in ["io", "europa", "callisto"] {
+    // Four runs of a fifth key at 10x on Host-J: under the minimum there.
+    for host in ["host-i", "host-e", "host-c"] {
         harness.runs(host, 2_000, "docs", 6, 30_000).await?;
     }
-    harness.runs("Jupiter", 2_000, "docs", 4, 300_000).await?;
+    harness.runs("Host-J", 2_000, "docs", 4, 300_000).await?;
     // And a key the rest of the fleet ran only 4 times in total.
-    harness.runs("io", 2_000, "rare", 4, 30_000).await?;
-    harness.runs("Jupiter", 2_000, "rare", 6, 300_000).await?;
+    harness.runs("host-i", 2_000, "rare", 4, 30_000).await?;
+    harness.runs("Host-J", 2_000, "rare", 6, 300_000).await?;
     let results = harness.indexes().await?;
-    let slow = result(&results, &harness.fleet, "Jupiter", 2_000)?;
+    let slow = result(&results, &harness.fleet, "Host-J", 2_000)?;
     let index = slow
         .index
-        .ok_or_else(|| anyhow::anyhow!("Jupiter has no index"))?;
-    assert!((index - 1.5).abs() <= 0.01, "Jupiter's index is {index}");
+        .ok_or_else(|| anyhow::anyhow!("Host-J has no index"))?;
+    assert!((index - 1.5).abs() <= 0.01, "Host-J's index is {index}");
     for ignored in ["docs", "rare"] {
         let key = speed::job_key("acme/app", "CI", ignored);
         assert!(
@@ -209,18 +209,18 @@ async fn keys_under_the_five_run_minimum_are_ignored() -> Result<()> {
 async fn fewer_than_three_qualifying_keys_is_not_enough_data() -> Result<()> {
     let mut harness = Harness::new().await?;
     typical_fleet(&mut harness, 1.0).await?;
-    // europa at 4 CPUs ran only two keys enough times.
-    harness.runs("europa", 4_000, "unit", 6, 100_000).await?;
-    harness.runs("europa", 4_000, "lint", 6, 50_000).await?;
-    harness.runs("europa", 4_000, "e2e", 3, 500_000).await?;
+    // host-e at 4 CPUs ran only two keys enough times.
+    harness.runs("host-e", 4_000, "unit", 6, 100_000).await?;
+    harness.runs("host-e", 4_000, "lint", 6, 50_000).await?;
+    harness.runs("host-e", 4_000, "e2e", 3, 500_000).await?;
     let results = harness.indexes().await?;
     assert_eq!(
-        result(&results, &harness.fleet, "europa", 4_000)?.index,
+        result(&results, &harness.fleet, "host-e", 4_000)?.index,
         None,
         "two keys give no index"
     );
     assert!(
-        result(&results, &harness.fleet, "europa", 2_000)?
+        result(&results, &harness.fleet, "host-e", 2_000)?
             .index
             .is_some()
     );
@@ -231,30 +231,30 @@ async fn fewer_than_three_qualifying_keys_is_not_enough_data() -> Result<()> {
 async fn the_same_machine_at_two_runner_sizes_gets_two_indexes() -> Result<()> {
     let mut harness = Harness::new().await?;
     typical_fleet(&mut harness, 1.5).await?;
-    // io also runs every key at 1.5 CPUs, twice as slow as typical.
+    // host-i also runs every key at 1.5 CPUs, twice as slow as typical.
     for (name, duration) in KEYS {
-        harness.runs("io", 1_500, name, 6, duration * 2).await?;
+        harness.runs("host-i", 1_500, name, 6, duration * 2).await?;
     }
     let results = harness.indexes().await?;
-    let io_sizes: Vec<u32> = {
-        let io = &harness.fleet.host("io")?.id;
+    let host_i_sizes: Vec<u32> = {
+        let host_i = &harness.fleet.host("host-i")?.id;
         let mut sizes: Vec<u32> = results
             .iter()
-            .filter(|result| &result.host_id == io)
+            .filter(|result| &result.host_id == host_i)
             .map(|result| result.cpu_millis)
             .collect();
         sizes.sort_unstable();
         sizes
     };
-    assert_eq!(io_sizes, [1_500, 2_000]);
-    let small = result(&results, &harness.fleet, "io", 1_500)?
+    assert_eq!(host_i_sizes, [1_500, 2_000]);
+    let small = result(&results, &harness.fleet, "host-i", 1_500)?
         .index
-        .ok_or_else(|| anyhow::anyhow!("io at 1.5 CPU has no index"))?;
-    let normal = result(&results, &harness.fleet, "io", 2_000)?
+        .ok_or_else(|| anyhow::anyhow!("host-i at 1.5 CPU has no index"))?;
+    let normal = result(&results, &harness.fleet, "host-i", 2_000)?
         .index
-        .ok_or_else(|| anyhow::anyhow!("io at 2 CPU has no index"))?;
-    assert!((small - 2.0).abs() <= 0.01, "io at 1.5 CPU: {small}");
-    assert!((normal - 1.0).abs() <= 0.01, "io at 2 CPU: {normal}");
+        .ok_or_else(|| anyhow::anyhow!("host-i at 2 CPU has no index"))?;
+    assert!((small - 2.0).abs() <= 0.01, "host-i at 1.5 CPU: {small}");
+    assert!((normal - 1.0).abs() <= 0.01, "host-i at 2 CPU: {normal}");
     harness.close().await
 }
 
@@ -262,14 +262,14 @@ async fn the_same_machine_at_two_runner_sizes_gets_two_indexes() -> Result<()> {
 async fn only_successful_runs_inside_the_window_count_and_shards_compare_together() -> Result<()> {
     let mut harness = Harness::new().await?;
     typical_fleet(&mut harness, 1.0).await?;
-    let jupiter = harness.fleet.host("Jupiter")?.id.clone();
+    let host_j = harness.fleet.host("Host-J")?.id.clone();
     let mut extra = Vec::new();
     // Failed runs and runs outside the last day, all very slow: ignored.
     for id in 10_000..10_010 {
         let mut failed = JobSeed::completed(
             id,
             "unit",
-            Some(&jupiter),
+            Some(&host_j),
             NOW - 2 * HOUR,
             NOW - 2 * HOUR,
             NOW - HOUR,
@@ -280,13 +280,13 @@ async fn only_successful_runs_inside_the_window_count_and_shards_compare_togethe
         extra.push(JobSeed::completed(
             id + 100,
             "lint",
-            Some(&jupiter),
+            Some(&host_j),
             old - 9_000_000,
             old - 8_000_000,
             old,
         ));
     }
-    // Sharded runs of "build" on callisto, 2 of each form: one key, 6 runs.
+    // Sharded runs of "build" on host-c, 2 of each form: one key, 6 runs.
     for (offset, name) in ["build (1/3)", "build [2/3]", "build 3/3"]
         .iter()
         .cycle()
@@ -298,7 +298,7 @@ async fn only_successful_runs_inside_the_window_count_and_shards_compare_togethe
         let mut shard = JobSeed::completed(
             20_000 + offset,
             name,
-            Some(&harness.fleet.host("callisto")?.id),
+            Some(&harness.fleet.host("host-c")?.id),
             completed - 400_000,
             completed - 300_000,
             completed,
@@ -307,17 +307,17 @@ async fn only_successful_runs_inside_the_window_count_and_shards_compare_togethe
         extra.push(shard);
     }
     testdata::insert_jobs(&harness.db, &harness.fleet, &extra).await?;
-    harness.runs("callisto", 3_000, "unit", 6, 120_000).await?;
-    harness.runs("callisto", 3_000, "lint", 6, 60_000).await?;
+    harness.runs("host-c", 3_000, "unit", 6, 120_000).await?;
+    harness.runs("host-c", 3_000, "lint", 6, 60_000).await?;
     let results = harness.indexes().await?;
-    let index = result(&results, &harness.fleet, "Jupiter", 2_000)?
+    let index = result(&results, &harness.fleet, "Host-J", 2_000)?
         .index
-        .ok_or_else(|| anyhow::anyhow!("Jupiter has no index"))?;
+        .ok_or_else(|| anyhow::anyhow!("Host-J has no index"))?;
     assert!(
         (index - 1.0).abs() <= 0.01,
         "failed and old runs leaked in: {index}"
     );
-    let shards = result(&results, &harness.fleet, "callisto", 3_000)?;
+    let shards = result(&results, &harness.fleet, "host-c", 3_000)?;
     assert!(
         shards.index.is_some(),
         "three keys at 3 CPUs, one of them from six shard runs"
@@ -330,9 +330,9 @@ async fn only_successful_runs_inside_the_window_count_and_shards_compare_togethe
 ///
 /// The synthetic week is 50,400 successful jobs over the four budgeted
 /// machines, every machine at both runner sizes (2 and 3 CPUs) on all of the
-/// week's keys, with durations within 25% of typical. Jupiter is then made
+/// week's keys, with durations within 25% of typical. Host-J is then made
 /// 1.5 times slower on every job. The index read for the whole week must
-/// finish with no statement over 100 ms, and must tell Jupiter apart.
+/// finish with no statement over 100 ms, and must tell Host-J apart.
 #[tokio::test]
 async fn a_week_of_50000_jobs_finds_the_slow_machine_with_no_statement_over_100_ms() -> Result<()> {
     // Each attempt from a fresh setup and a cold cache: a stall of a
@@ -351,8 +351,8 @@ async fn a_week_of_50000_jobs_finds_the_slow_machine_with_no_statement_over_100_
     let db = crate::connect_database_path(&directory.join("db.sqlite")).await?;
     let week = testdata::build_week(&db, NOW).await?;
     assert!(week.jobs >= 50_000, "{} jobs", week.jobs);
-    let jupiter = week.fleet.host("Jupiter")?.id.clone();
-    // Jupiter's jobs all start 1.5 times as long before they complete.
+    let host_j = week.fleet.host("Host-J")?.id.clone();
+    // Host-J's jobs all start 1.5 times as long before they complete.
     let slowed = sqlx::query(
         "UPDATE workflow_jobs SET started_at = completed_at - (completed_at - started_at) * 3 / 2
          WHERE runner_name IN (
@@ -360,12 +360,12 @@ async fn a_week_of_50000_jobs_finds_the_slow_machine_with_no_statement_over_100_
            JOIN workload_placements p ON p.runner_id = r.id
            WHERE p.host_id = ?)",
     )
-    .bind(&jupiter)
+    .bind(&host_j)
     .execute(&db)
     .await?;
     assert!(
         slowed.rows_affected() > 10_000,
-        "the week gives Jupiter a quarter of its jobs, not {}",
+        "the week gives Host-J a quarter of its jobs, not {}",
         slowed.rows_affected()
     );
 
@@ -373,20 +373,20 @@ async fn a_week_of_50000_jobs_finds_the_slow_machine_with_no_statement_over_100_
         speed_check::check(&db, speed::speed_indexes(&db, HealthWindow::Week, NOW)).await?;
 
     for size in [2_000, 3_000] {
-        let slow = result(&results, &week.fleet, "Jupiter", size)?
+        let slow = result(&results, &week.fleet, "Host-J", size)?
             .index
-            .ok_or_else(|| anyhow::anyhow!("Jupiter at {size} has no index"))?;
+            .ok_or_else(|| anyhow::anyhow!("Host-J at {size} has no index"))?;
         assert!(
             slow > 1.2,
-            "Jupiter at {size} runs 1.5x slower than the rest, its index is {slow}"
+            "Host-J at {size} runs 1.5x slower than the rest, its index is {slow}"
         );
-        for host in ["io", "europa", "callisto"] {
+        for host in ["host-i", "host-e", "host-c"] {
             let typical = result(&results, &week.fleet, host, size)?
                 .index
                 .ok_or_else(|| anyhow::anyhow!("{host} at {size} has no index"))?;
             assert!(
                 typical < 1.1 && typical < slow,
-                "{host} at {size} is not slow: {typical} against Jupiter's {slow}"
+                "{host} at {size} is not slow: {typical} against Host-J's {slow}"
             );
         }
     }

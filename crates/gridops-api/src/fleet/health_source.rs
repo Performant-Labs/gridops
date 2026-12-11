@@ -344,7 +344,7 @@ mod tests {
     }
 
     impl Harness {
-        /// Three machines run the same keys for a day, callisto at twice the
+        /// Three machines run the same keys for a day, host-c at twice the
         /// others' durations, with a sample a minute on every machine.
         async fn new() -> Result<Self> {
             let directory = std::env::temp_dir()
@@ -366,12 +366,12 @@ mod tests {
             Ok(harness)
         }
 
-        /// Six runs of each of three keys on io, europa and callisto, from
-        /// `from` on, callisto taking `slow` times twice as long.
+        /// Six runs of each of three keys on host-i, host-e and host-c, from
+        /// `from` on, host-c taking `slow` times twice as long.
         async fn jobs(&self, first_id: i64, from: i64, slow: i64) -> Result<()> {
             let mut jobs = Vec::new();
             let mut id = first_id;
-            for (host, factor) in [("io", 1), ("europa", 1), ("callisto", 2 * slow)] {
+            for (host, factor) in [("host-i", 1), ("host-e", 1), ("host-c", 2 * slow)] {
                 let host = self.fleet.host(host)?.id.clone();
                 for name in ["unit tests", "lint", "build image"] {
                     for run in 0..6 {
@@ -399,11 +399,11 @@ mod tests {
         }
     }
 
-    fn callisto_index(health: &gridops_core::fleet_health::WindowedHealth) -> Option<f64> {
+    fn host_c_index(health: &gridops_core::fleet_health::WindowedHealth) -> Option<f64> {
         health
             .hosts
             .iter()
-            .find(|host| host.name == "callisto")
+            .find(|host| host.name == "host-c")
             .and_then(|host| host.speed.first())
             .and_then(|speed| speed.index)
     }
@@ -420,8 +420,8 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(ids, sorted, "machines in id order");
         assert_eq!(windowed.hosts.len(), harness.fleet.hosts.len());
-        let index = callisto_index(&windowed).ok_or_else(|| anyhow::anyhow!("no index"))?;
-        assert!(index > 1.3, "callisto is slow: {index}");
+        let index = host_c_index(&windowed).ok_or_else(|| anyhow::anyhow!("no index"))?;
+        assert!(index > 1.3, "host-c is slow: {index}");
         assert!(windowed.fleet.score.is_some());
         let live = source.live(NOW).await?;
         assert_eq!(live.hosts.len(), harness.fleet.hosts.len());
@@ -458,12 +458,12 @@ mod tests {
     async fn the_last_speed_indexes_are_served_whatever_their_age() -> Result<()> {
         let harness = Harness::new().await?;
         let source = DbFleetHealthSource::new(harness.db.clone());
-        let before = callisto_index(&source.windowed(HealthWindow::Day, NOW).await?);
+        let before = host_c_index(&source.windowed(HealthWindow::Day, NOW).await?);
         assert_eq!(source.inline_speed_reads(), 1, "nothing cached: inline");
-        // callisto gets twice as slow again.
+        // host-c gets twice as slow again.
         harness.jobs(1_000, NOW - 2 * HOUR, 2).await?;
 
-        let late = callisto_index(
+        let late = host_c_index(
             &source
                 .windowed(HealthWindow::Day, NOW + 11 * MINUTE)
                 .await?,
@@ -471,14 +471,14 @@ mod tests {
         assert_eq!(late, before, "11 minutes on, still the cached indexes");
         assert_eq!(source.inline_speed_reads(), 1, "no inline read");
         source.speed_refreshed(HealthWindow::Day).await;
-        let refreshed = callisto_index(
+        let refreshed = host_c_index(
             &source
                 .windowed(HealthWindow::Day, NOW + 11 * MINUTE)
                 .await?,
         );
         assert_ne!(refreshed, before, "refreshed behind the call");
 
-        let back = callisto_index(&source.windowed(HealthWindow::Day, NOW - 5 * MINUTE).await?);
+        let back = host_c_index(&source.windowed(HealthWindow::Day, NOW - 5 * MINUTE).await?);
         assert_eq!(
             back, refreshed,
             "a clock moved back is served the cache too"
@@ -505,7 +505,7 @@ mod tests {
                 .all(|window| source.cached_speed_at(*window).is_some())
         })
         .await?;
-        let before = callisto_index(&source.windowed(HealthWindow::Day, NOW).await?);
+        let before = host_c_index(&source.windowed(HealthWindow::Day, NOW).await?);
         harness.jobs(1_000, NOW - 2 * HOUR, 2).await?;
         clock
             .0
@@ -514,7 +514,7 @@ mod tests {
             source.cached_speed_at(HealthWindow::Day) == Some(NOW + 20 * MINUTE)
         })
         .await?;
-        let after = callisto_index(
+        let after = host_c_index(
             &source
                 .windowed(HealthWindow::Day, NOW + 20 * MINUTE)
                 .await?,

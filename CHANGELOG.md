@@ -128,7 +128,7 @@ Known problems in the current release are in the README's
   still add up. (#259)
 - **Runner starts no longer expire behind slow prepares on a fleet
   machine.** The agent runs one command at a time and took the oldest first,
-  so on a machine whose prepares were slow (Io: 9 to 56 s to pull the runner
+  so on a machine whose prepares were slow (the lossy host: 9 to 56 s to pull the runner
   image) a start, allowed 30 s, waited behind the prepares queued before it
   and was cancelled undelivered. Commands now go out earliest deadline
   first; a machine holds at most one runner prepared but not yet started

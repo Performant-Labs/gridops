@@ -229,14 +229,23 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<Option<T>>>,
 {
-    for _ in 0..200 {
+    // A deadline, not a count of tries: each probe's own time counts too. 30 s leaves room for a
+    // runner busy with the whole workspace's tests (#337: a cleanup's answer took longer than the
+    // 10 s that 200 tries of 50 ms gave on a loaded runner), and still fails a real hang promptly.
+    let deadline = tokio::time::Instant::now() + EVENTUALLY;
+    loop {
         if let Some(value) = probe().await? {
             return Ok(value);
         }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("timed out waiting for {what} ({} s)", EVENTUALLY.as_secs());
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    bail!("timed out waiting for {what}")
 }
+
+/// How long [`eventually`] waits.
+const EVENTUALLY: Duration = Duration::from_secs(30);
 
 pub(super) async fn placement_state(f: &Fixture, placement: PlacementId) -> Result<String> {
     Ok(

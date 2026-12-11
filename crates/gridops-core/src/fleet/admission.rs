@@ -45,7 +45,7 @@ use super::{
 /// The agent runs one command at a time, and a runner's start is allowed
 /// 30 s (25 s to be delivered). With a second prepare admitted, the agent
 /// takes it the moment the first one's result is in, before the start can be
-/// issued, and the start waits for the whole of it. On Io a prepare took 9 to
+/// issued, and the start waits for the whole of it. On the lossy host a prepare took 9 to
 /// 56 s, and starts expired undelivered behind them. At one, no prepare is
 /// ever ahead of a start: the next runner is placed once the previous one's
 /// start is issued, and the delivery order (earliest deadline first) hands
@@ -945,6 +945,22 @@ async fn host_selector_matches(
     Ok(matching_tags.count() == usize::try_from(tag_selectors).unwrap_or(usize::MAX))
 }
 
+/// The placements a pool's CI runners still hold. It runs once per candidate machine inside
+/// admission's write transaction, so it must read the pool's intents through
+/// `workload_intents_pool_kind_idx`, not scan every intent ever made: a scan held the write lock
+/// long enough to time out the API's writes (503) on a busy hour.
+pub(crate) const MANAGED_RUNNER_COUNT: &str = "SELECT COUNT(*) FROM workload_placements p
+          JOIN workload_intents i ON i.id=p.intent_id
+         WHERE i.pool_id=? AND i.kind='ci_runner'
+           AND NOT (
+             p.local_absence_proven_at IS NOT NULL
+             AND p.delayed_starts_excluded_at IS NOT NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM capacity_allocations a
+                WHERE a.placement_id=p.id AND a.state != 'released'
+             )
+           )";
+
 async fn pool_has_capacity(
     tx: &mut Transaction<'_, Sqlite>,
     intent: &store::IntentRow,
@@ -969,22 +985,10 @@ async fn pool_has_capacity(
     .bind(&intent.pool_id)
     .fetch_one(&mut **tx)
     .await?;
-    let managed: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM workload_placements p
-          JOIN workload_intents i ON i.id=p.intent_id
-         WHERE i.pool_id=? AND i.kind='ci_runner'
-           AND NOT (
-             p.local_absence_proven_at IS NOT NULL
-             AND p.delayed_starts_excluded_at IS NOT NULL
-             AND NOT EXISTS (
-               SELECT 1 FROM capacity_allocations a
-                WHERE a.placement_id=p.id AND a.state != 'released'
-             )
-           )",
-    )
-    .bind(&intent.pool_id)
-    .fetch_one(&mut **tx)
-    .await?;
+    let managed: i64 = sqlx::query_scalar(MANAGED_RUNNER_COUNT)
+        .bind(&intent.pool_id)
+        .fetch_one(&mut **tx)
+        .await?;
     Ok(legacy
         .checked_add(managed)
         .ok_or(FleetError::Invariant("pool count overflow"))?

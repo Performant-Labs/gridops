@@ -122,7 +122,7 @@ cargo fmt --all -- --check   -> exit 0
   - Total statement time: **123 ms**. Add the 39 × 25 ms pauses and the pass takes about **1.1 s** of wall time, of which about 0.12 s holds the lock.
 - **Steady state** (20,000 rows, 5 eligible): one batch, **1.7 ms**, **62 page-cache misses** (cold connection), **0 fullscan steps**, 0 sort operations. It deleted 5.
 - **Building the 0049 index:** **0.10 s** on the 85 MB, 20k-row seed, and 0.13 s on the second seed.
-- **Extrapolation to prod (Mars):**
+- **Extrapolation to prod:**
   - **First prune.** About 150k to 170k eligible rows at 20,000 per pass gives **about 8 to 9 passes**, roughly 4 to 5 minutes at the 30 s reconcile interval.
   - **Per-batch lock time.** A few ms warm, and plausibly tens of ms on a cold page cache: 500 rows are about 520 pages, versus 5 s of `busy_timeout`.
   - **Steady state.** After the backlog clears, each pass deletes about 7,000 rows a day / 2,880 passes a day ≈ 2 to 3 rows. That is one batch of a few ms, reading only rows older than the cutoff.
@@ -163,7 +163,7 @@ Both findings are in `crates/gridops-core/src/fleet/registry/snapshot_retention_
   - One full API run showed the new settings test with `left: Null`, and `recovery::an_api_restart_leaves_a_running_runner_alone` with "fleet API did not start".
   - `fleet_http` launches `env!("CARGO_BIN_EXE_gridops-api")` from the shared target dir, and another worktree's build replaced that binary mid-run.
   - The rerun after a fresh build is recorded above.
-- **The timing comes from the sqlite3 3.54.0 CLI with a warm OS page cache, not from the app's bundled 3.51.3 or from prod hardware.** The plan is the same on both versions: test 5 pins it on 3.51.3 and passes. Cold-cache per-batch times on Mars will be higher than the local medians.
+- **The timing comes from the sqlite3 3.54.0 CLI with a warm OS page cache, not from the app's bundled 3.51.3 or from prod hardware.** The plan is the same on both versions: test 5 pins it on 3.51.3 and passes. Cold-cache per-batch times in production will be higher than the local medians.
 
 ## Files changed
 - `crates/gridops-core/src/fleet/registry/snapshot_retention.rs` (new)

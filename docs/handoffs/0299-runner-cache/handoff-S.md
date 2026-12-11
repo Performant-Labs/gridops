@@ -71,7 +71,7 @@ per the table above. The spec points this rework touches, re-checked against the
 | Architecture gate | PASS | Plan review PASS on round 4 by the operator's override (see A precondition); A-dup PASS in both rounds. No quality finding below conflicts with an A verdict |
 | Code organization | PASS | The shared-or-not decision is written once. No TODOs, no commented-out code, no `#[allow]`, no new dependency (`HashSet` is std). `MAX_WORKER_LOG_ACTIONS` is the only new `pub` item and is used by the test, which is the reason it is `pub` |
 | Security | PASS | The previous round's unbounded, quadratic read of job-controlled input is bounded in time (linear), files, bytes and distinct actions. Validation, read-only `--mount` archives, no link following and the hardened git helper unchanged |
-| Performance | PASS | Dedupe is O(1) per line; the byte budget is shared across files; the file listing is lazy. Start's full re-hash remains unmeasured on Io (advisory 2) |
+| Performance | PASS | Dedupe is O(1) per line; the byte budget is shared across files; the file listing is lazy. Start's full re-hash remains unmeasured on the lossy host (advisory 2) |
 | Visual regression | N/A | No visual surface |
 | Naming consistency | PASS | `Mount`, `mounts`, `mount_args`, `set_up`, `MAX_WORKER_LOGS`, `MAX_WORKER_LOG_ACTIONS` follow the module's existing naming |
 | Test quality (`testing/test-quality.md` §7) | PASS | 17 tests, one per AC with two tier-distinct pairs; proportionate for a feature story. The new test fails for the right reason (T's mutation), is count-based with no timing, uses the public entry point (`record_worker_logs`) and reads the bound from the constant. The socket test now guards the production decision (mutation-verified). No tautological, assertion-free, duplicate-signal or snapshot test; nothing to delete or merge |
@@ -99,8 +99,8 @@ Non-blocking; none of these is a reason to hold the commit.
 1. **The 16-file bound (`MAX_WORKER_LOGS`) has no test.** It is private and the brief names no file count; the action bound and the byte budget
    dominate for any realistic log set, so T's call to leave it is reasonable. A cheap test (more than 16 one-action logs, answer at most 16)
    would need the number hard-coded or the constant made `pub`. Optional.
-2. **Start's full hash is unmeasured on Io.** The brief allows a size-and-mtime fast path only when a full hash costs more than 1 second per
-   start; the first Io run should time it. Unchanged from the previous round.
+2. **Start's full hash is unmeasured on the lossy host.** The brief allows a size-and-mtime fast path only when a full hash costs more than 1 second per
+   start; the first the lossy host run should time it. Unchanged from the previous round.
 3. **Untested by design, as on #297 and #298:** the `main.rs` wiring (`_MAX_GB` parse, off with a helper socket, the hourly task), the
    background builder and its requeue, a socket Start's rename to `<work>/_tool` and its `EXDEV` fallback, root-owned files, the lock.
    One residue of the seam fix: the test pins `mounts(true)` through `runner_args`, but `start_args` choosing its argument as

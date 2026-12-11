@@ -3,8 +3,10 @@
 //! `--dry-run` in a hardened container of the remembered GitHub runner image) which
 //! `<browser>-<revision>` folders that version pins, and, when the store lacks one of the kinds it
 //! already holds, installs them in the same container into a fresh `playwright-cache/prefetch/`
-//! child, which then goes through the existing harvest and is removed. A check runs at agent start,
-//! then once a day, and at once when a runner's folder shows a revision the store lacks.
+//! child, which then goes through the existing harvest and is removed. A check runs at agent start
+//! (or, while the agent knows no runner image yet, at the first round after a GitHub Prepare or
+//! Start names one), then once a day, and at once when a runner's folder shows a revision the store
+//! lacks.
 //!
 //! The Docker side runs against a stand-in `docker` CLI (its own, so this file merges cleanly with
 //! the other Docker tests): the runner part is `tests/playwright_cache.rs`'s, and its `run` also
@@ -24,8 +26,9 @@
 //!   the daily check's interval, default 24 h).
 //! - `docker::prefetch_playwright_browsers(&Prefetch)`, answering `()`: one round of the prefetch
 //!   loop. It looks for sightings in `runners/*/`, decides whether a check is due (at start, by the
-//!   day, by a new sighting; never while one runs, never in the hour's back-off after a failure),
-//!   and runs the check to its end (harvest and removal included) before it returns.
+//!   day, by a new sighting; never while one runs, never in the hour's back-off after a failure,
+//!   never while no runner image is known, which is a wait and no failure), and runs the check to
+//!   its end (harvest and removal included) before it returns.
 
 use std::{
     collections::BTreeSet,
@@ -42,7 +45,8 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use gridops_core::{
     fleet::{
-        Architecture, CiTarget, ExecutionOs, ExternalId, ResourceRequest, RuntimeKind,
+        Architecture, CiTarget, ExecutionOs, ExternalId, GitlabConnectionId, ResourceRequest,
+        RuntimeKind,
         ids::{BootstrapReference, PreparedEnvironmentId, ProfileId, Revision},
         protocol::{
             agent::{
@@ -66,6 +70,11 @@ use serde_json::json;
 
 /// The runner image every Start here names, so the image the cache remembers.
 const IMAGE: &str = "registry.example/pl-runner:pinned";
+/// Another GitHub runner image, which only a Prepare names: to tell the image a Prepare made known
+/// from the one a Start would.
+const PREPARED_IMAGE: &str = "registry.example/pl-runner:prepared";
+/// The image of a GitLab job, which the Playwright cache never uses.
+const GITLAB_IMAGE: &str = "registry.example/gitlab-job:pinned";
 /// Playwright's own marker of a finished install (playwright-core 1.63.0, `markerFilePath`).
 const COMPLETE: &str = "INSTALLATION_COMPLETE";
 /// The variable that points Playwright at its browsers folder.
@@ -101,12 +110,13 @@ const PINS_1229: [(&str, &str); 3] = [
 /// and `marker` as in `tests/playwright_cache.rs`, `state-dir` (the only tree a `run` may touch),
 /// and for `npx`: `pins` (`<kind> <folder>` per line), `dry-run-output` (when present, printed by
 /// the dry run instead), `dry-run-fails`, `dry-run-block` (the dry run writes `dry-run-started`,
-/// then waits for `release`), `partial` (folders the install leaves without its marker) and
-/// `install-fails`; and `unsupported`.
+/// then waits for `release`), `partial` (folders the install leaves without its marker),
+/// `install-fails` and `image` (the image Playwright runs in, when not [`IMAGE`]); and
+/// `unsupported`.
 const STAND_IN: &str = r#"#!/usr/bin/env bash
 d=$(cd "$(dirname "$0")" && pwd)
 printf '%s\n' "$*" >> "$d/calls"
-image='registry.example/pl-runner:pinned'
+image=$(cat "$d/image" 2>/dev/null || printf '%s' 'registry.example/pl-runner:pinned')
 cmd=$1; shift
 if [ "$cmd" = container ]; then cmd=$1; shift; fi
 field_of() { printf '%s\n' "$2" | tr ',' '\n' | sed -n -e "s/^$1=//p"; }
@@ -462,36 +472,73 @@ fn new_environment() -> Result<PreparedEnvironmentId> {
     Ok(PreparedEnvironmentId::try_new(uuid::Uuid::new_v4())?)
 }
 
-/// An ephemeral GitHub runner that does not share the Docker socket.
-fn github_prepared() -> Result<PrepareEnvironment> {
+/// An ephemeral runner of `target` in `image`, sharing the Docker socket or not.
+fn prepared(target: CiTarget, image: &str, docker_socket: bool) -> Result<PrepareEnvironment> {
     Ok(PrepareEnvironment {
         execution_profile_id: ProfileId::try_new(uuid::Uuid::new_v4())?,
         profile_revision: Revision::new(1)?,
         workload: PreparedWorkload::CiRunner,
-        target: CiTarget::GithubRepository {
-            installation_id: ExternalId::new(1)?,
-            repository_id: ExternalId::new(1)?,
-        },
+        target,
         runtime_kind: RuntimeKind::Docker,
         execution_os: ExecutionOs::Linux,
         architecture: Architecture::X64,
         mode: RunnerMode::Ephemeral,
-        image: ImageReference::try_from(IMAGE.to_owned())?,
+        image: ImageReference::try_from(image.to_owned())?,
         labels: Vec::new(),
-        configuration: ExecutionConfiguration::default(),
+        configuration: ExecutionConfiguration {
+            requires_docker_socket: docker_socket,
+            ..ExecutionConfiguration::default()
+        },
         resource_request: ResourceRequest::new(1_000, 1_024, 0)?,
         allocation_ids: Vec::new(),
     })
 }
 
-fn github_prepare(environment: PreparedEnvironmentId) -> Result<HelperRequest> {
-    Ok(HelperRequest {
+/// An ephemeral GitHub runner in `image` that does not share the Docker socket.
+fn github_prepared_in(image: &str) -> Result<PrepareEnvironment> {
+    prepared(
+        CiTarget::GithubRepository {
+            installation_id: ExternalId::new(1)?,
+            repository_id: ExternalId::new(1)?,
+        },
+        image,
+        false,
+    )
+}
+
+/// An ephemeral GitHub runner in [`IMAGE`] that does not share the Docker socket.
+fn github_prepared() -> Result<PrepareEnvironment> {
+    github_prepared_in(IMAGE)
+}
+
+/// A GitLab runner in [`GITLAB_IMAGE`] (which always shares the socket, or Prepare refuses it).
+fn gitlab_prepared() -> Result<PrepareEnvironment> {
+    prepared(
+        CiTarget::GitlabProject {
+            connection_id: GitlabConnectionId::new("gitlab-connection-1")?,
+            project_id: ExternalId::new(42)?,
+        },
+        GITLAB_IMAGE,
+        true,
+    )
+}
+
+/// The Prepare of `prepared` for `environment`.
+fn prepare_request(
+    environment: PreparedEnvironmentId,
+    prepared: PrepareEnvironment,
+) -> HelperRequest {
+    HelperRequest {
         environment_id: Some(environment),
-        docker_socket: false,
+        docker_socket: prepared.configuration.requires_docker_socket,
         prepared: None,
         bootstrap: None,
-        operation: AgentOperation::PrepareEnvironment(github_prepared()?),
-    })
+        operation: AgentOperation::PrepareEnvironment(prepared),
+    }
+}
+
+fn github_prepare(environment: PreparedEnvironmentId) -> Result<HelperRequest> {
+    Ok(prepare_request(environment, github_prepared()?))
 }
 
 fn github_start(environment: PreparedEnvironmentId) -> Result<HelperRequest> {
@@ -743,11 +790,42 @@ fn is_npx(run: &[String]) -> bool {
 
 /// What follows the image in a `docker run`: the program's arguments.
 fn after_image(run: &[String]) -> Result<&[String]> {
-    let at = run
-        .iter()
-        .position(|arg| arg == IMAGE)
-        .with_context(|| format!("the prefetch container is not of the runner image: {run:?}"))?;
+    after_image_in(run, IMAGE)
+}
+
+/// What follows `image` in a `docker run`; an error when the run is not of `image`.
+fn after_image_in<'a>(run: &'a [String], image: &str) -> Result<&'a [String]> {
+    let at = run.iter().position(|arg| arg == image).with_context(|| {
+        format!("the prefetch container is not of the runner image {image}: {run:?}")
+    })?;
     Ok(&run[at + 1..])
+}
+
+/// Every call of the stand-in `docker` so far, in order.
+fn docker_calls(directory: &Path) -> Result<Vec<String>> {
+    Ok(fs::read_to_string(directory.join("calls"))?
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Whether a `docker` call looks for, pulls or runs an image.
+fn uses_an_image(call: &str) -> bool {
+    let call = call.strip_prefix("container ").unwrap_or(call);
+    ["pull ", "images", "image ", "run "]
+        .iter()
+        .any(|prefix| call.starts_with(prefix))
+}
+
+/// A machine whose store an earlier agent's runners filled (so this agent's cache, fresh, knows no
+/// runner image), with Playwright pinning `pins`.
+async fn machine_with_no_image(directory: &Path, pins: &[(&str, &str)]) -> Result<Machine> {
+    let machine = Machine::new(directory).await?;
+    let earlier = DockerRuntime::new(None, None)
+        .with_playwright_cache(PlaywrightCache::new(machine.state.clone(), PLENTY));
+    machine.harvest_with(&earlier, &STORE_1228).await?;
+    machine.pins(pins)?;
+    Ok(machine)
 }
 
 fn is_dry_run(run: &[String]) -> bool {
@@ -1484,65 +1562,210 @@ async fn a_dry_run_that_fails_or_names_no_folder_installs_nothing_and_backs_off(
     Ok(())
 }
 
-/// Operator ruling "If none is present, log it and skip", review finding 5: right after an agent
-/// start the cache remembers no runner image, so the check starts no container (it never looks
-/// for, or pulls, another image) and backs off: a runner starting just after does not make the
-/// next round check. A later agent, whose cache knows the image, checks at once.
+/// Operator ruling "If none is present, log it and skip", as #335's reopened rule and Acceptance 7
+/// read it: right after an agent start the cache knows no runner image, and the skipped start-time
+/// check runs as soon as the agent learns one, at the first GitHub Prepare naming it. While it
+/// waits, a round starts no container, looks for, pulls or runs no image, reads no registry and
+/// warns nothing, and the rounds between them log the wait once, at info. Then the very next round
+/// of the same prefetch (no new agent, no daily check due sooner, no hour waited) runs the dry run
+/// in exactly the prepared image.
 #[tokio::test]
-async fn with_no_runner_image_yet_the_check_starts_no_container_and_backs_off() -> Result<()> {
-    let Some(directory) =
-        stand_in("with_no_runner_image_yet_the_check_starts_no_container_and_backs_off")?
+async fn with_no_runner_image_yet_the_check_waits_and_runs_at_the_first_prepare_that_names_it()
+-> Result<()> {
+    let Some(directory) = stand_in(
+        "with_no_runner_image_yet_the_check_waits_and_runs_at_the_first_prepare_that_names_it",
+    )?
     else {
         return Ok(());
     };
-    let machine = Machine::new(&directory).await?;
-    // The store comes from an earlier agent's runners: this agent's cache remembers no image.
-    let earlier = DockerRuntime::new(None, None)
-        .with_playwright_cache(PlaywrightCache::new(machine.state.clone(), PLENTY));
-    machine.harvest_with(&earlier, &STORE_1228).await?;
-    machine.pins(&PINS_1229)?;
+    let captured = Captured::start()?;
+    let machine = machine_with_no_image(&directory, &PINS_1229).await?;
     machine.registry.version("1.64.0");
-    let prefetch = machine
-        .prefetch()
-        .with_warm_interval(Duration::from_millis(1));
-    let earlier_calls = fs::read_to_string(directory.join("calls"))?.lines().count();
+    let prefetch = machine.prefetch();
+    let calls_before = docker_calls(&directory)?.len();
+    let logged_before = captured.lines().len();
 
     round(&prefetch).await;
+    round(&prefetch).await;
+    let waiting_log = captured
+        .lines()
+        .get(logged_before..)
+        .unwrap_or_default()
+        .to_owned();
     ensure!(
         machine.npx_runs()?.is_empty(),
         "with no runner image, no prefetch container may start: {:?}",
         machine.npx_runs()?
     );
-    let calls: Vec<String> = fs::read_to_string(directory.join("calls"))?
+    let waiting_calls = docker_calls(&directory)?.split_off(calls_before);
+    ensure!(
+        !waiting_calls.iter().any(|call| uses_an_image(call)),
+        "while no runner image is known, a round must not look for, pull or run an image: {waiting_calls:?}"
+    );
+    ensure!(
+        machine.registry.reads() == 0,
+        "while no runner image is known, a round must not read the registry: {:?}",
+        machine.registry.requests()
+    );
+
+    // The stand-in plays Playwright in the prepared image.
+    fs::write(directory.join("image"), PREPARED_IMAGE)?;
+    let environment = new_environment()?;
+    let prepared = machine
+        .runtime
+        .call(prepare_request(
+            environment,
+            github_prepared_in(PREPARED_IMAGE)?,
+        ))
+        .await;
+    ensure!(is_succeeded(&prepared), "prepare: {prepared:?}");
+    let logged_before_check = captured.lines().len();
+    round(&prefetch).await;
+    let runs = machine.npx_runs()?;
+    ensure!(
+        runs.first()
+            .is_some_and(|run| after_image_in(run, PREPARED_IMAGE)
+                .is_ok_and(|args| args.iter().any(|arg| arg == "--dry-run"))),
+        "the first round after a GitHub Prepare names the runner image must run the owed check's dry run in that image ({PREPARED_IMAGE}): {runs:?}\n{}",
+        captured.lines()
+    );
+    ensure!(
+        runs.iter()
+            .all(|run| after_image_in(run, PREPARED_IMAGE).is_ok()),
+        "every prefetch container of the check must be of the prepared image: {runs:?}"
+    );
+    ensure!(
+        machine.registry.reads() == 1,
+        "the owed check must read the registry once: {:?}",
+        machine.registry.requests()
+    );
+    let check_log = captured
         .lines()
-        .skip(earlier_calls)
-        .map(str::to_owned)
+        .get(logged_before_check..)
+        .unwrap_or_default()
+        .to_owned();
+    ensure!(
+        check_log
+            .lines()
+            .any(|line| line.contains("prefetch check (") && line.contains("image")),
+        "the check must say it runs because the runner image is now known:\n{check_log}"
+    );
+
+    let warned: Vec<&str> = waiting_log
+        .lines()
+        .filter(|line| line.contains(" WARN "))
         .collect();
     ensure!(
-        !calls.iter().any(|call| call.starts_with("pull ")
-            || call.starts_with("images")
-            || call.starts_with("image ls")
-            || call.starts_with("image pull")),
-        "the check must not look for or pull another image: {calls:?}"
+        warned.is_empty(),
+        "waiting for the runner image is no failure, so it warns nothing: {warned:?}"
     );
-    let reads = machine.registry.reads();
+    let told: Vec<&str> = waiting_log
+        .lines()
+        .filter(|line| {
+            line.contains(" INFO ") && line.contains("Playwright cache:") && line.contains("image")
+        })
+        .collect();
+    ensure!(
+        told.len() == 1,
+        "the wait for the runner image must be logged once, as one info line, however many rounds wait: {told:?}\n{waiting_log}"
+    );
+    Ok(())
+}
 
-    let environment = new_environment()?;
-    let started = machine.runtime.call(github_start(environment)?).await;
-    ensure!(is_succeeded(&started), "start: {started:?}");
-    tokio::time::sleep(Duration::from_millis(20)).await;
+/// Rule "a failed check backs off an hour", after the wait for an image: the wait itself sets no
+/// back-off (the first round after the Prepare reads the registry), and a real failure of the owed
+/// check still does. A runner downloading a revision the store lacks, which would start a check at
+/// once outside the back-off, starts none in the hour.
+#[tokio::test]
+async fn after_the_wait_for_an_image_a_failed_check_still_backs_off_an_hour() -> Result<()> {
+    let Some(directory) =
+        stand_in("after_the_wait_for_an_image_a_failed_check_still_backs_off_an_hour")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let machine = machine_with_no_image(&directory, &PINS_1229).await?;
+    machine
+        .registry
+        .answer(500, "registry stand-in: internal error".to_owned());
+    let prefetch = machine.prefetch();
+
     round(&prefetch).await;
     ensure!(
-        machine.registry.reads() == reads && machine.npx_runs()?.is_empty(),
-        "a check skipped for want of an image must back off like any failure"
+        machine.registry.reads() == 0,
+        "while no runner image is known, a round must not read the registry"
     );
-    round(&machine.prefetch()).await;
+    let prepared = machine
+        .runtime
+        .call(github_prepare(new_environment()?)?)
+        .await;
+    ensure!(is_succeeded(&prepared), "prepare: {prepared:?}");
+    round(&prefetch).await;
+    ensure!(
+        machine.registry.reads() == 1,
+        "the first round after a GitHub Prepare names the image must run the owed check: {:?}",
+        machine.registry.requests()
+    );
+    let warnings = captured.warnings();
+    ensure!(
+        warnings.iter().any(|line| line.contains("500")),
+        "the owed check's failed registry read must be logged as a Playwright cache: warning naming the reason (500): {warnings:?}"
+    );
+
+    machine.registry.version("1.64.0");
+    machine.runner_downloading(&["chromium-1228"], "chromium-1229")?;
+    round(&prefetch).await;
+    round(&prefetch).await;
+    ensure!(
+        machine.registry.reads() == 1 && machine.npx_runs()?.is_empty(),
+        "a failure of the check owed since the wait must back off an hour like any other: a sighting in that hour starts no check ({} registry reads, {} prefetch containers)",
+        machine.registry.reads(),
+        machine.npx_runs()?.len()
+    );
+    Ok(())
+}
+
+/// Requirement "GitLab targets: unchanged": a GitLab Prepare (one that succeeds: it shares the
+/// socket) does not make its image the runner image, so no check follows, and the start-time check
+/// stays owed: the first GitHub Prepare after it still makes the next round run it.
+#[tokio::test]
+async fn a_gitlab_prepare_does_not_make_the_runner_image_known() -> Result<()> {
+    let Some(directory) = stand_in("a_gitlab_prepare_does_not_make_the_runner_image_known")? else {
+        return Ok(());
+    };
+    let machine = machine_with_no_image(&directory, &PINS_1228).await?;
+    machine.registry.version("1.63.0");
+    let prefetch = machine.prefetch();
+
+    round(&prefetch).await;
+    let gitlab = machine
+        .runtime
+        .call(prepare_request(new_environment()?, gitlab_prepared()?))
+        .await;
+    ensure!(
+        is_succeeded(&gitlab),
+        "the GitLab Prepare must succeed, or this tests its refusal: {gitlab:?}"
+    );
+    round(&prefetch).await;
+    ensure!(
+        machine.npx_runs()?.is_empty() && machine.registry.reads() == 0,
+        "a GitLab Prepare must not make a runner image known: no check may follow ({} registry reads, prefetch containers {:?})",
+        machine.registry.reads(),
+        machine.npx_runs()?
+    );
+
+    let github = machine
+        .runtime
+        .call(github_prepare(new_environment()?)?)
+        .await;
+    ensure!(is_succeeded(&github), "prepare: {github:?}");
+    round(&prefetch).await;
     ensure!(
         machine
             .npx_runs()?
             .first()
             .is_some_and(|run| is_dry_run(run)),
-        "with the runner image known, the next agent's start-time check must start the dry run: {:?}",
+        "the check stays owed through a GitLab Prepare: the first round after a GitHub Prepare must run its dry run in {IMAGE}: {:?}",
         machine.npx_runs()?
     );
     Ok(())

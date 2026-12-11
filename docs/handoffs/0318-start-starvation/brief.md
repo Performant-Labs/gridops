@@ -8,19 +8,19 @@ The issue body follows, verbatim; it is the spec.
 
 ## Problem
 
-On a host where preparing a runner is slow (Io: 9–56 s per prepare), `start_runner` commands expire before they are ever delivered. The host starts almost nothing, and each retry makes it worse.
+On a host where preparing a runner is slow (the lossy host: 9–56 s per prepare), `start_runner` commands expire before they are ever delivered. The host starts almost nothing, and each retry makes it worse.
 
-From a read-only diagnosis on 2026-12-10, against a copy of Mars's database at decc23d with Io's agent at 4b0dd31:
-- Io shows 39 `start_deadline_expired`.
+From a read-only diagnosis on 2026-12-10, against a copy of the production database at decc23d with the lossy host's agent at 4b0dd31:
+- The lossy host shows 39 `start_deadline_expired`.
 - Starts are cancelled undelivered (`attempt_count=0`). Even in one burst that morning, 7 of 9 starts were lost.
-- Mitigation: linux-io has been capped at max/desired 2 since 1:06 PM MST.
+- Mitigation: linux-host-i has been capped at max/desired 2 since 1:06 PM MST.
 
 **The mechanism:**
 1. **One command per poll, oldest first:**
    - `gridops-core/src/fleet/registry/commands.rs` `NEXT_DELIVERY` orders by `c.cursor LIMIT 1`.
    - The agent long-polls with `limit: 1` (`gridops-host-agent/src/client.rs:166`).
    - The agent runs each command to completion before it polls again (`supervisor.rs`, around lines 432–497).
-2. **Prepares are slow:** every prepare runs an unconditional `docker pull` of the runner image from Harbor (`gridops-host-agent/src/docker.rs`, around line 142, "Pull every time"). Over Io's link that takes 9–56 s.
+2. **Prepares are slow:** every prepare runs an unconditional `docker pull` of the runner image from Harbor (`gridops-host-agent/src/docker.rs`, around line 142, "Pull every time"). Over the lossy host's link that takes 9–56 s.
 3. **Starts are short-lived and late:**
    - `start_runner` has a 30 s deadline (`START_COMMAND_DEADLINE_MILLIS`, `gridops-reconciler/src/fleet.rs:56`), minus the 5 s delivery margin (`DELIVERY_MARGIN_MILLIS`).
    - It is issued only on the next reconciler pass (~30 s) after the prepare's result: `tick` → `register_and_start` → `start_with_material`.
@@ -47,7 +47,7 @@ Each test below must fail without the change.
    - it pulls when the digest differs;
    - with the registry unreachable, the local copy serves within the time limit.
    (host-agent tests with the docker stand-in)
-5. **The Io scenario, end to end:** several placements on one host with prepares that each take longer than the start deadline. Every start is delivered and none expires undelivered (fails on decc23d/4b0dd31).
+5. **The lossy-host scenario, end to end:** several placements on one host with prepares that each take longer than the start deadline. Every start is delivered and none expires undelivered (fails on decc23d/4b0dd31).
 6. **The sweep:** the PR lists every command kind, its deadline and the verdict; each starvable kind has a test.
 7. **Docs:** the fleet docs describe the delivery order, the prepare cap and when the image is pulled.
 8. **Checks:** `cargo fmt`, `cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl`, the workspace tests, `npm run lint` and `npm test` pass.
@@ -61,5 +61,5 @@ Each test below must fail without the change.
 
 - Start from master after #316 (uncertain-placement authority deadlock) has merged; #316 touches `reconciler/src/fleet.rs`, `fleet/admission.rs` and `fleet/placement.rs` too. Keep its behaviour.
 - Delivery query: `crates/gridops-core/src/fleet/registry/commands.rs` (`NEXT_DELIVERY`, `DELIVERY_MARGIN_MILLIS`). Agent poll: `crates/gridops-host-agent/src/client.rs:166`; supervisor loop: `supervisor.rs`. Start issuance: `crates/gridops-reconciler/src/fleet.rs` (`tick`, `register_and_start`, `start_with_material`, `START_COMMAND_DEADLINE_MILLIS`). Prepare pull: `crates/gridops-host-agent/src/docker.rs` around line 142.
-- Host-agent changes ship to every host (Io first, via the operator); server changes deploy on Mars.
+- Host-agent changes ship to every host (the lossy host first, via the operator); server changes deploy in production.
 - The workspace lints forbid unwrap/expect/panic and unsafe; clippy pedantic is on. CI runs clippy 1.98.1 with `-A clippy::unused_async_trait_impl`.

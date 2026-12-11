@@ -393,7 +393,7 @@ impl KeyedJobOwner {
 /// uncertain placement. Otherwise a pool whose only machine takes no work
 /// would look roomy (no busy runners), own every job and scale for none,
 /// while the next pool never scaled for them: on 2026-12-10 one uncertain
-/// placement on Io stalled every `self-hosted-linux` job this way (#316).
+/// placement on the lossy host stalled every `self-hosted-linux` job this way (#316).
 ///
 /// Owners depend only on the queued jobs, the pools, their busy counts and
 /// whether each pool's machines can take new work, and every ordering ends in
@@ -1356,11 +1356,11 @@ mod tests {
     #[test]
     fn a_job_with_nowhere_to_go_uses_up_none_of_its_first_pools_room() {
         let owners = assign_queued_jobs([
-            (github(1), "linux-io".to_owned(), 1, false),
+            (github(1), "linux-host-i".to_owned(), 1, false),
             (github(1), "linux".to_owned(), 0, true),
-            (github(2), "linux-io".to_owned(), 1, false),
+            (github(2), "linux-host-i".to_owned(), 1, false),
             (github(2), "linux".to_owned(), 0, true),
-            (github(3), "linux-io".to_owned(), 1, true),
+            (github(3), "linux-host-i".to_owned(), 1, true),
         ]);
         let got: Vec<_> = owners
             .iter()
@@ -1368,7 +1368,11 @@ mod tests {
             .collect();
         assert_eq!(
             got,
-            [("linux-io", true), ("linux-io", true), ("linux-io", false)]
+            [
+                ("linux-host-i", true),
+                ("linux-host-i", true),
+                ("linux-host-i", false)
+            ]
         );
     }
 

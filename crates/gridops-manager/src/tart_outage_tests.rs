@@ -462,7 +462,7 @@ async fn health_answers_within_the_compose_healthcheck_while_the_tart_agent_hang
 
 /// The fault behind the dashboard's "The Tart agent is unreachable"
 /// (2026-12-09): the agent's health takes longer than the second the
-/// manager's health may wait for it (1–6 s from Mars), so every check
+/// manager's health may wait for it (1–6 s from the control-plane host), so every check
 /// reported a healthy agent as unavailable. Once one answer has come back,
 /// health must report the agent available, from that answer, still within
 /// the compose limit.

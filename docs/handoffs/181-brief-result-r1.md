@@ -21,7 +21,7 @@ None.
 - **[W-4]** No acceptance criterion for the doc-comment updates listed in scope item 1 (queued_job_owners, choose_platform, platform_jobs, module doc). Either add a checklist item or mark them as review-verifiable only; as written they are scope without a check.
 
 ### NIT findings
-- **[NIT-1]** "Deploying to Mars" in Out of scope is noise; trim to the real operational exclusions (prod writes).
+- **[NIT-1]** "Deploying to production" in Out of scope is noise; trim to the real operational exclusions (prod writes).
 - **[NIT-2]** The migration fallback ("next free number after 0047") invites drift if another PR lands a migration first; better phrased as "next free number at implementation time".
 
 ### Verdict

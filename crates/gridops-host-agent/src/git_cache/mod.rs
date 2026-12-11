@@ -109,7 +109,7 @@ const BIND_WARNING_EVERY: Duration = Duration::from_mins(1);
 /// How long a refresh's transfer from GitHub may make no progress before
 /// `git` gives it up and the waiting fetch is passed through: a transfer
 /// stalled on a lossy uplink otherwise holds the job until the connection is
-/// reset, which took 30 minutes on Io on 2026-12-10.
+/// reset, which took 30 minutes on the lossy host on 2026-12-10.
 pub const DEFAULT_STALL_LIMIT: Duration = Duration::from_secs(60);
 
 /// Where the cache keeps its files, where it listens and what it talks to.
@@ -583,11 +583,11 @@ fn refusal(status: StatusCode) -> Response<Full<Bytes>> {
 
 /// The TLS session inside a tunnel, and the requests in it.
 async fn tunnel(
-    io: TokioIo<hyper::upgrade::Upgraded>,
+    host_i: TokioIo<hyper::upgrade::Upgraded>,
     acceptor: TlsAcceptor,
     proxy: Arc<proxy::Proxy>,
 ) {
-    let stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(io)).await {
+    let stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(host_i)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
             tracing::debug!("Git cache: a runner's TLS handshake failed: {error}");

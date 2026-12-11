@@ -258,7 +258,7 @@ None. One narrowing is due: `a_symlinked_externals_is_followed_or_refused_never_
 
 ## Known issues
 - **Copy sizes are a proxy measurement.**
-  - The pool image `harbor.performantlabs.com/performantlabs/pl-runner:1.70.4` could not be pulled ("unauthorized"; no Harbor credentials were provided to this phase).
+  - The pool image `harbor.example/performantlabs/pl-runner:1.70.4` could not be pulled ("unauthorized"; no Harbor credentials were provided to this phase).
   - `ghcr.io/actions/actions-runner:2.338.2` failed mid-pull.
   - So the per-start and cache figures come from the official `actions-runner-linux-x64-2.338.2.tar.gz`, the same runner release the image installs. If the pool image adds files to `/actions-runner` beyond the release, the per-start copy grows by that amount.
 - **Not exercised:**

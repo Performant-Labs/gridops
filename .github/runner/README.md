@@ -10,10 +10,10 @@ Build it on a Docker host of the fleet. This fork publishes to its own Harbor re
 docker buildx build \
   --platform linux/amd64 \
   --file .github/runner/Dockerfile \
-  --tag harbor.performantlabs.com/performantlabs/gridops-ci-runner:node22-rust196 \
+  --tag <registry>/performantlabs/gridops-ci-runner:node22-rust196 \
   --load .github/runner
 
-docker push harbor.performantlabs.com/performantlabs/gridops-ci-runner:node22-rust196
+docker push <registry>/performantlabs/gridops-ci-runner:node22-rust196
 ```
 
 Then set every Linux Docker platform of the build pool to that image and give the pool the `gridops-ci` label.

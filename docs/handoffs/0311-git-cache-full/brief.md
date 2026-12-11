@@ -8,7 +8,7 @@ The issue body follows, verbatim; it is the spec.
 
 ## Problem
 
-The Git cache (#297, #303) answers only a protocol v2 `fetch` at `deepen 1`. Every other fetch shape passes through to GitHub. On a machine with a slow, lossy uplink, those are the slow ones. On Io on 2026-12-10 (8:12–8:13 AM MST), three aftersight jobs on `actions/checkout@v5` with `fetch-depth: 0` each spent 7m44s–7m51s in checkout while running at the same time. Jobs on the same machine whose checkout hits the cache take about 5 s.
+The Git cache (#297, #303) answers only a protocol v2 `fetch` at `deepen 1`. Every other fetch shape passes through to GitHub. On a machine with a slow, lossy uplink, those are the slow ones. On the lossy host on 2026-12-10 (8:12–8:13 AM MST), three aftersight jobs on `actions/checkout@v5` with `fetch-depth: 0` each spent 7m44s–7m51s in checkout while running at the same time. Jobs on the same machine whose checkout hits the cache take about 5 s.
 
 The machine's mirror can't serve them today: `store.rs` keeps one **shallow** bare repository per GitHub repository, fetched `--depth=1`.
 
@@ -72,5 +72,5 @@ End-to-end tests drive real `git` against the cache, with real TLS and `git http
 
 - The Git cache is `crates/gridops-host-agent/src/git_cache/` (`protocol.rs` parses requests and accepts only `deepen 1` today; `store.rs` keeps shallow mirrors and fetches `--depth=1`; `proxy.rs` serves through `git upload-pack`; `maintenance.rs` tidies and evicts). The end-to-end tests in `crates/gridops-host-agent/tests/git_cache.rs` already run real git, real TLS and `git http-backend`; reuse their fixtures.
 - #310 (runner pool choose-first/choose-last) runs in parallel and touches gridops-api, gridops-core, the reconciler, migrations and the web UI; keep this slice inside `git_cache/`, its tests and its doc section.
-- pl-runner image: git 2.43. Io: Ubuntu, git 2.43.
+- pl-runner image: git 2.43. The lossy host: Ubuntu, git 2.43.
 - The workspace lints forbid unwrap/expect/panic and unsafe; clippy pedantic is on. CI runs clippy 1.98.1 with `-A clippy::unused_async_trait_impl`.
