@@ -386,6 +386,43 @@ async fn a_bootstrap_fetch_refused_with_a_4xx_is_not_retried() -> Result<()> {
     Ok(())
 }
 
+/// A `/bootstrap` the API sits on without answering. The client's own
+/// timeout (30 s) is as long as a production start's deadline, so a hung
+/// fetch would otherwise take the whole deadline and end as `deadline`, which
+/// counts against the machine. The agent cuts the fetch 8 s before the
+/// deadline and answers in time, as the control plane's failure.
+#[tokio::test]
+async fn a_bootstrap_fetch_that_hangs_fails_the_start_as_control_plane_before_its_deadline()
+-> Result<()> {
+    let f = Fixture::new().await?;
+    let (proxy, _runtime, machine) = proxied_machine(&f).await?;
+    let workload = Uuid::new_v4();
+    let placement = prepared_placement(&f, &machine, workload).await?;
+
+    proxy.faults.hold_bootstrap.store(true, Ordering::SeqCst);
+    // A production start's deadline.
+    issue_start(&f, placement, workload, 30_000).await?;
+    wait_until_failed(&f, placement).await?;
+    let (state, _deadline) = start_command(&f, placement).await?;
+    proxy.faults.hold_bootstrap.store(false, Ordering::SeqCst);
+
+    assert_eq!(
+        state, "failed",
+        "the start's result arrived before its deadline, not as an uncertain start"
+    );
+    let failure = the_failure(&f, placement).await?;
+    assert_eq!(failure["reason"], "agent_reported", "{failure}");
+    assert_eq!(failure["agent_code"], "control_plane", "{failure}");
+    assert_eq!(failure["retryable"], true, "{failure}");
+
+    let _ = machine.stop.send(());
+    assert_eq!(
+        machine.running.await??,
+        gridops_host_agent::supervisor::Stop::Shutdown
+    );
+    Ok(())
+}
+
 /// Acceptance 6: three starts on one machine fail because `/bootstrap`
 /// answers 503 throughout. The machine's start gate stays open, each start
 /// is retried, and admission places the three replacements on that machine,

@@ -545,7 +545,34 @@ impl<H: RuntimeHelper> Supervisor<H> {
         let mut fetches = 1_u32;
         loop {
             let credential = Arc::clone(&authority.borrow().credential);
-            let error = match self.client.bootstrap(host_id, &credential, reference).await {
+            // A fetch the API sits on is cut [`ROOM_FOR_THE_START`] before the
+            // deadline, so a hung fetch still ends as the control plane's
+            // failure in time instead of taking the whole deadline with it (the
+            // client's own timeout, 30 s, is as long as a start's deadline). A
+            // deadline with less room than that is left to the client's timeout.
+            let cut = deadline
+                .map(|deadline| {
+                    deadline
+                        .millis()
+                        .saturating_sub(gridops_core::now_millis())
+                        .saturating_sub(millis(ROOM_FOR_THE_START))
+                })
+                .filter(|left| *left > 0);
+            let fetch = self.client.bootstrap(host_id, &credential, reference);
+            let fetched = match cut {
+                Some(left) => {
+                    tokio::time::timeout(Duration::from_millis(left.unsigned_abs()), fetch)
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(ClientError::Unavailable(
+                                "no answer before too little of the start's deadline was left"
+                                    .to_owned(),
+                            ))
+                        })
+                }
+                None => fetch.await,
+            };
+            let error = match fetched {
                 Ok(material) => return Registration::Fetched(Bootstrap(material)),
                 Err(ClientError::Unavailable(error)) => error,
                 Err(error) => {

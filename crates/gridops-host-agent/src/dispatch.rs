@@ -341,15 +341,25 @@ impl<H: RuntimeHelper> Dispatcher<H> {
             _ => (None, false),
         };
         // A start whose material GridOps couldn't hand over still goes to the
-        // runtime, which refuses it for the missing material and removes what
-        // Prepare staged for it (Docker's runner-tools and Playwright
-        // folders), through the helper socket too. Its answer is then the
-        // control plane's failure, not the runtime's.
+        // runtime, which refuses it for the missing material (`configuration`)
+        // and removes what Prepare staged for it (Docker's runner-tools and
+        // Playwright folders), through the helper socket too. That refusal is
+        // then the control plane's failure, not the runtime's. Any other
+        // failure (the helper socket unreachable, a machine-side refusal) is
+        // the machine's own and keeps its code, so its start gate still sees it.
         let response = self
             .helper
             .call(self.request(Some(&environment), operation, bootstrap))
             .await;
-        if unavailable && matches!(response, HelperResponse::Failed { .. }) {
+        if unavailable
+            && matches!(
+                response,
+                HelperResponse::Failed {
+                    code: FailureCode::Configuration,
+                    ..
+                }
+            )
+        {
             return Ok(control_plane());
         }
         if let HelperResponse::Succeeded { evidence } = &response {

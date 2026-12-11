@@ -20,7 +20,7 @@ use gridops_core::fleet::{
     },
 };
 use gridops_host_agent::{
-    dispatch::{DispatchError, Dispatcher, Trust},
+    dispatch::{DispatchError, Dispatcher, Registration, Trust},
     helper::{HelperRequest, HelperResponse, RuntimeHelper, StartRemains},
     journal::{Environment, Journal, JournalError},
 };
@@ -759,6 +759,65 @@ async fn a_helper_diagnostic_reaches_the_command_outcome() -> Result<()> {
             diagnostic: Some(diagnostic),
         }
     );
+    Ok(())
+}
+
+/// #339: during a `/bootstrap` outage only the runtime's refusal of the
+/// missing material (`configuration`) becomes the control plane's failure. A
+/// machine-side failure, such as an unreachable helper socket, keeps its own
+/// code, so the machine's start gate still sees it.
+#[tokio::test]
+async fn an_unavailable_fetch_excuses_only_the_missing_material_refusal() -> Result<()> {
+    for (runtime, expected) in [
+        (
+            FailureCode::Configuration,
+            (FailureCode::ControlPlane, true),
+        ),
+        (FailureCode::Dependency, (FailureCode::Dependency, true)),
+        (FailureCode::Runtime, (FailureCode::Runtime, false)),
+    ] {
+        let h = Harness::new(Trust::default()).await?;
+        let CommandOutcome::Succeeded { evidence } = h
+            .send(&sealed(command(1, prepare("ci_runner", false)))?)
+            .await?
+        else {
+            anyhow::bail!("prepare failed");
+        };
+        let SuccessEvidence::PreparedEnvironment {
+            prepared_environment_id,
+        } = *evidence
+        else {
+            anyhow::bail!("unexpected prepare evidence");
+        };
+        let retryable = runtime == FailureCode::Dependency;
+        *h.recorder
+            .start_failure
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))? = Some(HelperResponse::Failed {
+            code: runtime,
+            retryable,
+            diagnostic: None,
+        });
+        let outcome = h
+            .dispatcher
+            .dispatch_with(
+                &sealed(command(2, start(&prepared_environment_id.to_string())))?,
+                &h.session,
+                h.now,
+                Registration::Unavailable,
+            )
+            .await?
+            .outcome;
+        assert_eq!(
+            outcome,
+            CommandOutcome::Failed {
+                code: expected.0,
+                retryable: expected.1,
+                diagnostic: None,
+            },
+            "the runtime answered {runtime:?} during a /bootstrap outage"
+        );
+    }
     Ok(())
 }
 
