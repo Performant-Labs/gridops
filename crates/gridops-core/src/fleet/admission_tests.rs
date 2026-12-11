@@ -3978,7 +3978,7 @@ async fn a_cleanup_by_placement_is_issued_only_to_an_agent_that_declared_it() ->
 /// the index, never by scanning every intent: the scan held the write lock long enough to time out
 /// the API's writes (503).
 #[tokio::test]
-async fn the_capacity_count_reads_the_pools_intents_through_the_index() -> Result<()> {
+async fn the_capacity_count_walks_only_unsettled_placements_and_held_allocations() -> Result<()> {
     let database = Database::ready().await?;
     let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
         "EXPLAIN QUERY PLAN {}",
@@ -3991,14 +3991,127 @@ async fn the_capacity_count_reads_the_pools_intents_through_the_index() -> Resul
     .map(|row| row.get::<String, _>("detail"))
     .collect();
     database.close().await?;
+    for step in &plan {
+        assert!(
+            !step.starts_with("SCAN")
+                || step.contains("workload_placements_unsettled_idx")
+                || step.contains("capacity_allocations_held_idx")
+                || step == "SCAN CONSTANT ROW",
+            "only the partial indexes of unsettled placements and held allocations are walked: {plan:?}"
+        );
+        assert!(
+            !step.contains("workload_intents_pool_kind_idx"),
+            "a pool's intents are never walked, only looked up by key: {plan:?}"
+        );
+    }
     assert!(
-        plan.iter().any(|step| step.starts_with("SEARCH i USING")
-            && step.contains("workload_intents_pool_kind_idx")),
-        "the intents are searched through workload_intents_pool_kind_idx: {plan:?}"
+        plan.iter()
+            .any(|step| step.contains("SCAN p USING INDEX workload_placements_unsettled_idx")),
+        "{plan:?}"
     );
     assert!(
-        !plan.iter().any(|step| step.starts_with("SCAN")),
-        "no table is scanned: {plan:?}"
+        plan.iter()
+            .any(|step| step.contains("SCAN a USING INDEX capacity_allocations_held_idx")),
+        "{plan:?}"
     );
+    Ok(())
+}
+
+/// The count before migration 0059, kept to check the rewrite counts the same placements.
+const MANAGED_RUNNER_COUNT_BEFORE_0059: &str = "SELECT COUNT(*) FROM workload_placements p
+      JOIN workload_intents i ON i.id=p.intent_id
+     WHERE i.pool_id=? AND i.kind='ci_runner'
+       AND NOT (
+         p.local_absence_proven_at IS NOT NULL
+         AND p.delayed_starts_excluded_at IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM capacity_allocations a
+            WHERE a.placement_id=p.id AND a.state != 'released'
+         )
+       )";
+
+#[tokio::test]
+async fn the_capacity_count_counts_what_it_counted_before() -> Result<()> {
+    let database = Database::ready().await?;
+    let mut conn = database.pool.acquire().await?;
+    // Bare rows, without the hosts, targets and profiles they reference.
+    sqlx::query("PRAGMA foreign_keys=OFF")
+        .execute(&mut *conn)
+        .await?;
+    // (pool, kind, absence proven, delayed starts excluded, allocation states)
+    let placements: [(&str, &str, bool, bool, &[&str]); 9] = [
+        ("p", "ci_runner", false, false, &["committed"]), // live: counts
+        ("p", "ci_runner", false, false, &[]),            // live, no allocation yet: counts
+        ("p", "ci_runner", true, false, &["committed"]),  // half proven: counts
+        ("p", "ci_runner", false, true, &[]),             // half proven: counts
+        ("p", "ci_runner", true, true, &["releasing", "released"]), // still held: counts once
+        ("p", "ci_runner", true, true, &["released", "released"]), // settled: not counted
+        ("p", "ci_runner", true, true, &[]),              // settled: not counted
+        ("q", "ci_runner", false, false, &["committed"]), // another pool
+        ("p", "fix_sandbox", false, false, &["committed"]), // not a CI runner
+    ];
+    for (n, (pool, kind, proven, excluded, allocations)) in placements.iter().enumerate() {
+        let intent = format!("intent-{n}");
+        let placement = format!("placement-{n}");
+        sqlx::query(
+            "INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,
+               target_id,expected_profile_revision,agent_run_id,created_at,updated_at)
+             VALUES (?,?,1,?,?,'profile','target',1,?,1,1)",
+        )
+        .bind(&intent)
+        .bind(format!("workload-{n}"))
+        .bind(kind)
+        .bind(pool)
+        .bind((*kind == "fix_sandbox").then_some("run"))
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO workload_placements (id,intent_id,workload_id,generation,host_id,
+               backend_id,host_epoch,profile_revision,target_id,config_snapshot_json,cpu_millis,
+               memory_mib,disk_bytes,state,local_absence_proven_at,delayed_starts_excluded_at,
+               agent_run_id,created_at,updated_at)
+             VALUES (?,?,?,1,'host','backend',1,1,'target','{}',1000,512,0,'running',?,?,?,1,1)",
+        )
+        .bind(&placement)
+        .bind(&intent)
+        .bind(format!("workload-{n}"))
+        .bind(proven.then_some(2_i64))
+        .bind(excluded.then_some(2_i64))
+        .bind((*kind == "fix_sandbox").then_some("run"))
+        .execute(&mut *conn)
+        .await?;
+        for (m, state) in allocations.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO capacity_allocations (id,placement_id,host_id,backend_id,host_epoch,
+                   domain_id,policy_revision,cpu_millis,memory_mib,disk_bytes,state,released_at,
+                   created_at,updated_at)
+                 VALUES (?,?,'host','backend',1,?,1,1000,512,0,?,?,1,1)",
+            )
+            .bind(format!("allocation-{n}-{m}"))
+            .bind(&placement)
+            .bind(format!("domain-{m}"))
+            .bind(state)
+            .bind((*state == "released").then_some(3_i64))
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    for (pool, expected) in [("p", 5_i64), ("q", 1), ("none", 0)] {
+        let now: i64 = sqlx::query_scalar(super::MANAGED_RUNNER_COUNT)
+            .bind(pool)
+            .fetch_one(&mut *conn)
+            .await?;
+        let before: i64 = sqlx::query_scalar(MANAGED_RUNNER_COUNT_BEFORE_0059)
+            .bind(pool)
+            .fetch_one(&mut *conn)
+            .await?;
+        assert_eq!(before, expected, "the old count of pool {pool}");
+        assert_eq!(
+            now, before,
+            "the count of pool {pool} is what it was before 0059"
+        );
+    }
+    drop(conn);
+    database.close().await?;
     Ok(())
 }
