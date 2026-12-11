@@ -440,6 +440,13 @@ pub(super) async fn admitted_placement(
     )
     .execute(&f.database)
     .await?;
+    // These tests place several runners on one machine in a row and do not
+    // test the cap on runners preparing at once (#318: `start_starvation`
+    // does), so the machine is given room for as many as they place.
+    sqlx::query("UPDATE fleet_hosts SET max_pending_prepares=64 WHERE id=?")
+        .bind(machine.host.to_string())
+        .execute(&f.database)
+        .await?;
     let profile_id = machine.profile_id.as_str();
     // A pool set to "machines first" would place its next runner here.
     assert!(

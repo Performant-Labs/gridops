@@ -51,8 +51,10 @@ async fn a_prepared_runner_is_started_without_waiting_for_the_next_pass() -> Res
     fleet.prepared(placement).await?;
     let prepared = Instant::now();
     let mut started = None;
+    // The start command is written before the placement moves to `starting`,
+    // so wait for the move: the start is done only when both have happened.
     while prepared.elapsed() < START_LATENCY {
-        if fleet.commands(placement, "start_runner").await? > 0 {
+        if placement_state(&fleet, &placement.to_string()).await? == "starting" {
             started = Some(prepared.elapsed());
             break;
         }

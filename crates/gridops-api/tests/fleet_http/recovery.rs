@@ -569,7 +569,9 @@ async fn host_recovers_when_a_delivered_command_never_reaches_it() -> Result<()>
 /// took no work until its agent restarted. Commands now leave one at a time,
 /// so a start that waits too long expires in the API's outbox instead: it's
 /// cancelled, its capacity released, and the machine keeps working. This
-/// holds for agents that predate the fix.
+/// holds for agents that predate the fix. Commands leave earliest deadline
+/// first (#318), so the start that runs first is the one with the earlier
+/// deadline, and the one behind it has the later.
 #[tokio::test]
 async fn a_start_queued_behind_a_slow_one_expires_before_reaching_the_machine() -> Result<()> {
     let f = Fixture::new().await?;
@@ -593,8 +595,8 @@ async fn a_start_queued_behind_a_slow_one_expires_before_reaching_the_machine() 
     let session = agent_session(&f, &host).await?;
 
     runtime.start_millis.store(6_500, Ordering::SeqCst);
-    issue_start(&f, slow, first, 30_000).await?;
-    issue_start(&f, queued, second, 6_000).await?;
+    issue_start(&f, slow, first, 9_000).await?;
+    issue_start(&f, queued, second, 9_500).await?;
     within("the slow start", || async {
         Ok((placement_state(&f, slow).await? == "running").then_some(()))
     })
@@ -610,7 +612,7 @@ async fn a_start_queued_behind_a_slow_one_expires_before_reaching_the_machine() 
     assert_eq!(starts(&runtime)?, 1);
     let failure = the_failure(&f, queued, "start_deadline_expired").await?;
     assert_eq!(failure["command_kind"], "start_runner");
-    assert_eq!(failure["allowed_ms"], 6_000);
+    assert_eq!(failure["allowed_ms"], 9_500);
     assert_eq!(failure["delivered"], false);
     assert!(failure["elapsed_ms"].as_i64().is_some_and(|ms| ms > 0));
     assert!(failure_events(&f, slow).await?.is_empty());
