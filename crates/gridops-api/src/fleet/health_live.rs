@@ -832,8 +832,14 @@ mod tests {
     /// open-jobs index, which scanned every job ever recorded) multiplies
     /// them.
     #[tokio::test]
-    async fn the_live_path_passes_the_speed_check_however_long_the_placement_history() -> Result<()>
-    {
+    async fn the_live_path_passes_the_speed_check_however_long_the_placement_history() -> Result<()> {
+        // Each attempt from a fresh setup and a cold cache: a stall of a
+        // loaded runner fails one, work too slow fails all
+        // (`speed_check::confirmed`).
+        speed_check::confirmed(the_live_path_passes_the_speed_check_however_long_the_placement_history_attempt).await
+    }
+
+    async fn the_live_path_passes_the_speed_check_however_long_the_placement_history_attempt() -> Result<()> {
         let directory =
             std::env::temp_dir().join(format!("gridops-live-history-{}", uuid::Uuid::new_v4()));
         let path = directory.join("db.sqlite");
@@ -876,11 +882,8 @@ mod tests {
             );
         }
 
-        // Reads only, so a rerun is on the same database.
-        let reads = speed_check::confirmed(|| {
-            speed_check::check(&db, async {
-                host_live_reads(&db, NOW).await.map_err(anyhow::Error::from)
-            })
+        let reads = speed_check::check(&db, async {
+            host_live_reads(&db, NOW).await.map_err(anyhow::Error::from)
         })
         .await?;
         let io_read = reads
@@ -889,8 +892,7 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("io was not read"))?;
         assert_eq!(io_read.counts.running_ci_placement_count.get(), 0);
         assert_eq!(io_read.counts.uncertain_placement_count.get(), 0);
-        let (fleet, _, _) =
-            speed_check::confirmed(|| speed_check::check(&db, collect_live(&db, NOW))).await?;
+        let (fleet, _, _) = speed_check::check(&db, collect_live(&db, NOW)).await?;
         assert_eq!(
             fleet.running_total, 0,
             "every job of the history is finished"

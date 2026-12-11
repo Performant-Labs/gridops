@@ -335,6 +335,13 @@ async fn only_successful_runs_inside_the_window_count_and_shards_compare_togethe
 /// finish with no statement over 100 ms, and must tell Jupiter apart.
 #[tokio::test]
 async fn a_week_of_50000_jobs_finds_the_slow_machine_with_no_statement_over_100_ms() -> Result<()> {
+    // Each attempt from a fresh setup and a cold cache: a stall of a
+    // loaded runner fails one, work too slow fails all
+    // (`speed_check::confirmed`).
+    speed_check::confirmed(a_week_of_50000_jobs_finds_the_slow_machine_with_no_statement_over_100_ms_attempt).await
+}
+
+async fn a_week_of_50000_jobs_finds_the_slow_machine_with_no_statement_over_100_ms_attempt() -> Result<()> {
     let directory =
         std::env::temp_dir().join(format!("gridops-speed-week-{}", uuid::Uuid::new_v4()));
     let db = crate::connect_database_path(&directory.join("db.sqlite")).await?;
@@ -358,10 +365,8 @@ async fn a_week_of_50000_jobs_finds_the_slow_machine_with_no_statement_over_100_
         slowed.rows_affected()
     );
 
-    let results = speed_check::confirmed(|| {
-        speed_check::check(&db, speed::speed_indexes(&db, HealthWindow::Week, NOW))
-    })
-    .await?;
+    let results =
+        speed_check::check(&db, speed::speed_indexes(&db, HealthWindow::Week, NOW)).await?;
 
     for size in [2_000, 3_000] {
         let slow = result(&results, &week.fleet, "Jupiter", size)?

@@ -212,6 +212,7 @@ fn work_slowed_by_a_busy_cpu_passes_and_real_work_still_fails() -> Result<()> {
 mod busy_cpu {
     use std::{
         future::Future,
+        io::Write as _,
         process::Command,
         sync::{
             Arc,
@@ -290,7 +291,9 @@ mod busy_cpu {
             );
             if output.status.success() && printed.contains("1 passed") {
                 if !failures.is_empty() {
-                    eprintln!(
+                    // Past libtest's capture, as `speed_check::confirmed` does.
+                    let _ = writeln!(
+                        std::io::stderr(),
                         "the pinned child passed after {} failed run(s):\n{}",
                         failures.len(),
                         failures.join("\n")

@@ -70,6 +70,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    io::Write as _,
     collections::HashMap,
     fmt::{self, Debug},
     future::Future,
@@ -694,7 +695,8 @@ pub const CONFIRM_ATTEMPTS: usize = 3;
 /// Runs `attempt` (a fresh run of a test's timed work, each from its own
 /// setup) until it passes, and fails only when the speed check fails on
 /// every one of [`CONFIRM_ATTEMPTS`] attempts. Any other error is returned at
-/// once, unretried.
+/// once, unretried. A pass after attempts that were too slow writes them to
+/// the process's stderr, past libtest's capture.
 ///
 /// The timers take off what they can see of a busy machine (a wait for a
 /// CPU, a write's disk stall), but not all of it: memory reclaim or a stall
@@ -715,7 +717,11 @@ where
         match attempt().await {
             Ok(value) => {
                 if !failures.is_empty() {
-                    eprintln!(
+                    // Straight to the stderr handle, which libtest does not
+                    // capture (it captures `eprintln!`), so a pass that
+                    // needed another attempt still shows in a CI log.
+                    let _ = writeln!(
+                        std::io::stderr(),
                         "speed_check: passed after {} attempt(s) that were too slow:\n{}",
                         failures.len(),
                         failures.join("\n")
