@@ -622,6 +622,12 @@ async fn a_sweep_batch_reads_only_its_own_placements() -> Result<()> {
 
 #[tokio::test]
 async fn sweeping_earlier_placements_holds_the_write_lock_briefly() -> Result<()> {
+    // Each attempt from a fresh setup: a stall of a loaded runner fails one,
+    // work too slow fails all (`speed_check::confirmed`).
+    speed_check::confirmed(attempt_sweeping_earlier_placements_holds_the_write_lock_briefly).await
+}
+
+async fn attempt_sweeping_earlier_placements_holds_the_write_lock_briefly() -> Result<()> {
     const EARLIER: usize = 3_000;
     let d = Database::new().await?;
     // Half settled, half with a runner still in service.

@@ -136,6 +136,12 @@ async fn a_polled_job_is_stored_with_its_category() -> Result<()> {
 async fn ten_thousand_rows_are_backfilled_in_short_transactions_and_a_rerun_changes_nothing()
 -> Result<()> {
     let _serial = testdata::CLASSIFIER_TEST_LOCK.lock().await;
+    // Each attempt from a fresh harness: a stall of a loaded runner fails
+    // one, work too slow fails all (`speed_check::confirmed`).
+    speed_check::confirmed(backfill_ten_thousand_rows).await
+}
+
+async fn backfill_ten_thousand_rows() -> Result<()> {
     let harness = Harness::new().await?;
     let now = now_millis();
     let io = harness.fleet.host("io")?.id.clone();

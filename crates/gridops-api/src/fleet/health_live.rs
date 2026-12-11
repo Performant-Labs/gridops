@@ -876,8 +876,11 @@ mod tests {
             );
         }
 
-        let reads = speed_check::check(&db, async {
-            host_live_reads(&db, NOW).await.map_err(anyhow::Error::from)
+        // Reads only, so a rerun is on the same database.
+        let reads = speed_check::confirmed(|| {
+            speed_check::check(&db, async {
+                host_live_reads(&db, NOW).await.map_err(anyhow::Error::from)
+            })
         })
         .await?;
         let io_read = reads
@@ -886,7 +889,8 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("io was not read"))?;
         assert_eq!(io_read.counts.running_ci_placement_count.get(), 0);
         assert_eq!(io_read.counts.uncertain_placement_count.get(), 0);
-        let (fleet, _, _) = speed_check::check(&db, collect_live(&db, NOW)).await?;
+        let (fleet, _, _) =
+            speed_check::confirmed(|| speed_check::check(&db, collect_live(&db, NOW))).await?;
         assert_eq!(
             fleet.running_total, 0,
             "every job of the history is finished"

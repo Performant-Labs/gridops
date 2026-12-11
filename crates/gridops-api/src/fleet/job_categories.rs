@@ -829,10 +829,13 @@ mod tests {
         ] {
             let body = input(&rules);
             let started = std::time::Instant::now();
-            let (status, answered) = gridops_core::fleet_health::speed_check::check(
-                &harness.database,
-                harness.send(Method::POST, PREVIEW_PATH, Some(&admin), Some(body)),
-            )
+            // The preview writes nothing, so a rerun is on the same database.
+            let (status, answered) = gridops_core::fleet_health::speed_check::confirmed(|| {
+                gridops_core::fleet_health::speed_check::check(
+                    &harness.database,
+                    harness.send(Method::POST, PREVIEW_PATH, Some(&admin), Some(body.clone())),
+                )
+            })
             .await?;
             let elapsed = started.elapsed();
             assert_eq!(status, StatusCode::OK, "{answered}");

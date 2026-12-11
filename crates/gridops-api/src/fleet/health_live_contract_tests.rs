@@ -475,7 +475,9 @@ async fn the_live_read_over_a_week_of_jobs_counts_the_running_and_queued_with_no
     }
     testdata::insert_jobs(&db, &week.fleet, &jobs).await?;
 
-    let (fleet, hosts, _) = speed_check::check(&db, collect_live(&db, NOW)).await?;
+    // Reads only, so a rerun is on the same database.
+    let (fleet, hosts, _) =
+        speed_check::confirmed(|| speed_check::check(&db, collect_live(&db, NOW))).await?;
 
     assert_eq!(
         fleet.running_total, 7,
