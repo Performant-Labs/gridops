@@ -126,3 +126,9 @@
 - **Assumed:** a real 15.5 s sleep is acceptable for the second test, since the HTTP and sqlx stand-ins do not run on a paused tokio clock and the test runs in parallel with the suite.
 - **Hedged:** the first test asserts `asked <= first + 5`, not equality, because `RefusedStarts::keep_only` prunes a process-wide map by one database's read, so another test's step can wipe a note in the shared test binary (one flake seen). Production has one database, so I treated this as a test-isolation matter, not a blocker, and noted it as advisory for F.
 - **Evidence:** `cargo test -p gridops-reconciler --locked` 178/178 twice after the fix, clippy and fmt clean, mutation check (wait disabled) failed both new tests, production file restored.
+
+## A (Phase 7, anti-duplication gate, S rework round)
+
+- **Verdict:** PASS. The rework extends the one start step (`start_prepared` now wraps `start_registering`, which `tick` also calls) and adds `RefusedStarts` beside `StartClaim`; no parallel path.
+- **Warns, no action required:** `REFUSED` is a second keyed process-wide static beside `STARTING` (different lifetime, same accepted pattern; DB-backed retry timers elsewhere are for restart-surviving work); the shared-process prune effect is test-only; one test doc comment is badly wrapped.
+- **Handoff:** `handoff-A-dup.md`.
