@@ -427,14 +427,16 @@ async fn the_running_counts_by_category_add_up_to_the_runners_running_now() -> R
 /// queued; the live read must count exactly those, by category, and finish
 /// with no statement over 100 ms, with all the finished jobs behind it.
 #[tokio::test]
-async fn the_live_read_over_a_week_of_jobs_counts_the_running_and_queued_with_no_slow_statement() -> Result<()> {
+async fn the_live_read_over_a_week_of_jobs_counts_the_running_and_queued_with_no_slow_statement()
+-> Result<()> {
     // Each attempt from a fresh setup and a cold cache: a stall of a
     // loaded runner fails one, work too slow fails all
     // (`speed_check::confirmed`).
     speed_check::confirmed(the_live_read_over_a_week_of_jobs_counts_the_running_and_queued_with_no_slow_statement_attempt).await
 }
 
-async fn the_live_read_over_a_week_of_jobs_counts_the_running_and_queued_with_no_slow_statement_attempt() -> Result<()> {
+async fn the_live_read_over_a_week_of_jobs_counts_the_running_and_queued_with_no_slow_statement_attempt()
+-> Result<()> {
     let directory =
         std::env::temp_dir().join(format!("gridops-live-week-{}", uuid::Uuid::new_v4()));
     let db = gridops_core::connect_database_path(&directory.join("db.sqlite")).await?;

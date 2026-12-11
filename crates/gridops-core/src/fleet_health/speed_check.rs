@@ -70,10 +70,10 @@
 
 use std::{
     cell::{Cell, RefCell},
-    io::Write as _,
     collections::HashMap,
     fmt::{self, Debug},
     future::Future,
+    io::Write as _,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, PoisonError,

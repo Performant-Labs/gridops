@@ -338,10 +338,14 @@ async fn a_week_of_50000_jobs_finds_the_slow_machine_with_no_statement_over_100_
     // Each attempt from a fresh setup and a cold cache: a stall of a
     // loaded runner fails one, work too slow fails all
     // (`speed_check::confirmed`).
-    speed_check::confirmed(a_week_of_50000_jobs_finds_the_slow_machine_with_no_statement_over_100_ms_attempt).await
+    speed_check::confirmed(
+        a_week_of_50000_jobs_finds_the_slow_machine_with_no_statement_over_100_ms_attempt,
+    )
+    .await
 }
 
-async fn a_week_of_50000_jobs_finds_the_slow_machine_with_no_statement_over_100_ms_attempt() -> Result<()> {
+async fn a_week_of_50000_jobs_finds_the_slow_machine_with_no_statement_over_100_ms_attempt()
+-> Result<()> {
     let directory =
         std::env::temp_dir().join(format!("gridops-speed-week-{}", uuid::Uuid::new_v4()));
     let db = crate::connect_database_path(&directory.join("db.sqlite")).await?;
