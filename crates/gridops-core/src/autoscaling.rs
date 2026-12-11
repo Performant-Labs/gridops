@@ -395,12 +395,15 @@ impl KeyedJobOwner {
 /// while the next pool never scaled for them: on 2026-12-10 one uncertain
 /// placement on Io stalled every `self-hosted-linux` job this way (#316).
 ///
-/// Owners depend only on the queued jobs, the pools and their busy counts,
-/// and every ordering ends in an id, so the same state always gives the same
-/// owners. Since older jobs claim room first, a newly queued job never moves
-/// an older one; a pool near its limit only gains or loses jobs when its own
-/// busy count, the queue or a pool's settings change, so ownership can't
-/// alternate between ticks on its own.
+/// Owners depend only on the queued jobs, the pools, their busy counts and
+/// whether each pool's machines can take new work, and every ordering ends in
+/// an id, so the same state always gives the same owners. Since older jobs
+/// claim room first, a newly queued job never moves an older one; a pool near
+/// its limit only gains or loses jobs when its own busy count, the queue, a
+/// pool's settings or its machines' eligibility change. A machine that goes
+/// offline, loses its authority or gets an uncertain placement moves the jobs
+/// only its pool could take to the next pool, and they come back when it can
+/// take new work again.
 ///
 /// Pending GitLab jobs are owned by the same rule, in the same ordered list
 /// (see [`queued_job_candidates`]), so they take room in a pool they share
@@ -986,7 +989,11 @@ fn assign_queued_jobs(
             let owner = with_room
                 .or_else(|| pools.first().map(|(pool, _)| pool))?
                 .clone();
-            if let Some(room) = room.get_mut(&owner) {
+            // Only a job the pool can take uses up its room. One left with
+            // the first pool because nowhere has room takes none: that pool
+            // may be ineligible with room to spare, and its room is kept for
+            // the jobs it can run (#316).
+            if !over_capacity && let Some(room) = room.get_mut(&owner) {
                 *room -= 1;
             }
             Some(KeyedJobOwner {
@@ -1338,6 +1345,32 @@ mod tests {
     use super::*;
     use crate::connect_database_path;
     use std::fs;
+
+    fn github(id: i64) -> QueuedJobKey {
+        QueuedJobKey::Github(id)
+    }
+
+    /// A job no pool has room for stays with its first pool, as
+    /// `over_capacity`, and takes none of that pool's room: an ineligible
+    /// pool with room to spare keeps it for the jobs it can run (#316).
+    #[test]
+    fn a_job_with_nowhere_to_go_uses_up_none_of_its_first_pools_room() {
+        let owners = assign_queued_jobs([
+            (github(1), "linux-io".to_owned(), 1, false),
+            (github(1), "linux".to_owned(), 0, true),
+            (github(2), "linux-io".to_owned(), 1, false),
+            (github(2), "linux".to_owned(), 0, true),
+            (github(3), "linux-io".to_owned(), 1, true),
+        ]);
+        let got: Vec<_> = owners
+            .iter()
+            .map(|owner| (owner.pool_id.as_str(), owner.over_capacity))
+            .collect();
+        assert_eq!(
+            got,
+            [("linux-io", true), ("linux-io", true), ("linux-io", false)]
+        );
+    }
 
     #[test]
     fn effective_labels_include_supported_runner_system_labels() {

@@ -316,12 +316,14 @@ pub(crate) async fn collect_live(
                 ),
                 detail: format!(
                     "{} on {name} {} uncertain: GridOps can't tell whether {} runner {} running. \
-                     {name} takes no new work until the agent's cleanup proves {} gone: {}.",
+                     {name} takes no new work until {} settled: by the agent's cleanup \
+                     proving the runner gone or, for a placement whose start was never \
+                     confirmed, by a repair on the machine page: {}.",
                     plural("1 placement", "{n} placements"),
                     plural("is", "are"),
                     plural("its", "their"),
                     plural("is", "are"),
-                    plural("it", "them"),
+                    plural("it is", "each is"),
                     read.uncertain_placements.join(", "),
                 ),
                 subject: ConcernSubject::Host(id.clone()),
