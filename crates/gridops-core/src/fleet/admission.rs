@@ -986,9 +986,9 @@ async fn pool_has_capacity(
     .fetch_one(&mut **tx)
     .await?;
     let managed: i64 = sqlx::query_scalar(MANAGED_RUNNER_COUNT)
-    .bind(&intent.pool_id)
-    .fetch_one(&mut **tx)
-    .await?;
+        .bind(&intent.pool_id)
+        .fetch_one(&mut **tx)
+        .await?;
     Ok(legacy
         .checked_add(managed)
         .ok_or(FleetError::Invariant("pool count overflow"))?

@@ -3992,8 +3992,8 @@ async fn the_capacity_count_reads_the_pools_intents_through_the_index() -> Resul
     .collect();
     database.close().await?;
     assert!(
-        plan.iter()
-            .any(|step| step.starts_with("SEARCH i USING") && step.contains("workload_intents_pool_kind_idx")),
+        plan.iter().any(|step| step.starts_with("SEARCH i USING")
+            && step.contains("workload_intents_pool_kind_idx")),
         "the intents are searched through workload_intents_pool_kind_idx: {plan:?}"
     );
     assert!(
