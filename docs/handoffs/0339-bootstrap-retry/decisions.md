@@ -66,3 +66,10 @@
 - **Assumed:** the `concurrent_misses_on_every_window_share_one_live_reading` failure in the loaded workspace run is a pre-existing timing flake; it passed 3 of 3 alone and touches no changed code.
 - **Hedged:** none beyond F's flagged follow-ups.
 - **Evidence:** fmt and clippy (`-D warnings`) clean; workspace 1592 passed, 1 flake; mutation (drop `CONTROL_PLANE` from the gate exclusion) failed two authored tests, then reverted.
+
+## A (Phase 7, anti-duplication gate)
+
+- **Decided:** PASS. F extended the supervisor's fetch, `start_health.rs` and the client's `send` (through `exchange`) in place. The only new loop, a fixed 1/2/4/4 s back-off, differs from `resend_while_leased` (jitter, 30 s cap, lease deadline) and F justified it.
+- **Assumed:** the brief's "Where" section serves as the Reuse map; no separate survey map was provided.
+- **Hedged:** three `warn` findings (the second back-off loop, the separate `CONTROL_PLANE` constant and predicate, the `Rejected` variant). Each is a deliberate, documented divergence.
+- **Evidence:** diff 3d7cca4..42c1952 of core and host-agent sources; grep of every `is_start_failure` caller and every code list; handoff-F reuse section and sweep.
