@@ -36,7 +36,7 @@ use uuid::Uuid;
 use crate::{
     activity,
     client::{Client, ClientError},
-    dispatch::{Dispatcher, Trust},
+    dispatch::{Dispatcher, Registration, Trust},
     helper::{Bootstrap, NoRuntime, RuntimeHelper},
     journal::{Identity, Journal},
     logs::LogBuffer,
@@ -53,6 +53,14 @@ const RESULT_REDELIVERY_WINDOW: Duration = Duration::from_hours(24);
 const LOG_UPLOAD_INTERVAL: Duration = Duration::from_secs(5);
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// The wait before a start's registration material is fetched again after
+/// `GridOps` couldn't hand it over. It doubles after each fetch, up to
+/// [`MATERIAL_MAX_BACKOFF`] (#339).
+const MATERIAL_FIRST_BACKOFF: Duration = Duration::from_secs(1);
+const MATERIAL_MAX_BACKOFF: Duration = Duration::from_secs(4);
+/// No fetch of the material begins with less than this left before the
+/// start's deadline, so the start itself still has room to run.
+const ROOM_FOR_THE_START: Duration = Duration::from_secs(8);
 
 /// Why the supervisor stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,17 +483,15 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
             };
             for command in commands {
                 let body = serde_json::to_vec(&command).map_err(internal)?;
-                let bootstrap = match command["operation"]["bootstrap_reference"].as_str() {
-                    Some(reference) => self
-                        .client
-                        .bootstrap(context.host_id, &current.credential, reference)
-                        .await
-                        .map(Bootstrap)
-                        .map_err(
-                            |error| tracing::warn!(%error, "registration material unavailable"),
-                        )
-                        .ok(),
-                    None => None,
+                let registration = match command["operation"]["bootstrap_reference"].as_str() {
+                    Some(reference) => {
+                        let deadline =
+                            serde_json::from_value::<WireTimestamp>(command["deadline_at"].clone())
+                                .ok();
+                        self.registration(context.host_id, &authority, reference, deadline)
+                            .await
+                    }
+                    None => Registration::Absent,
                 };
                 // The command runs to the end even if this session drops
                 // meanwhile, so its result reaches the journal and the next
@@ -496,7 +502,7 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
                 let dispatched = tokio::spawn(async move {
                     let _in_flight = in_flight;
                     dispatcher
-                        .dispatch_with(&body, &session, now, bootstrap)
+                        .dispatch_with(&body, &session, now, registration)
                         .await
                 })
                 .await
@@ -515,6 +521,93 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
                     Err(error) => tracing::warn!(%error, "refused a fleet command"),
                 }
             }
+        }
+    }
+}
+
+impl<H: RuntimeHelper> Supervisor<H> {
+    /// The registration material a start references. A fetch `GridOps`'s own
+    /// API can't answer (a 5xx or 429, a timeout or a connection error) is
+    /// made again after 1 s, then 2 s, then every 4 s, while the next fetch
+    /// would still begin at least [`ROOM_FOR_THE_START`] before the start's
+    /// `deadline`; after that the start fails as the control plane's failure
+    /// (#339). A 4xx is final at once and the start goes without material, as
+    /// does one whose material is never fetched. Each fetch uses the
+    /// credential the session holds then, in case it was rotated meanwhile.
+    async fn registration(
+        &self,
+        host_id: HostId,
+        authority: &watch::Receiver<Authority>,
+        reference: &str,
+        deadline: Option<WireTimestamp>,
+    ) -> Registration {
+        let mut delay = MATERIAL_FIRST_BACKOFF;
+        let mut fetches = 1_u32;
+        loop {
+            let credential = Arc::clone(&authority.borrow().credential);
+            // A fetch the API sits on is cut [`ROOM_FOR_THE_START`] before the
+            // deadline, so a hung fetch still ends as the control plane's
+            // failure in time instead of taking the whole deadline with it (the
+            // client's own timeout, 30 s, is as long as a start's deadline). A
+            // deadline with less room than that is left to the client's timeout.
+            let cut = deadline
+                .map(|deadline| {
+                    deadline
+                        .millis()
+                        .saturating_sub(gridops_core::now_millis())
+                        .saturating_sub(millis(ROOM_FOR_THE_START))
+                })
+                .filter(|left| *left > 0);
+            let fetch = self.client.bootstrap(host_id, &credential, reference);
+            let fetched = match cut {
+                Some(left) => {
+                    tokio::time::timeout(Duration::from_millis(left.unsigned_abs()), fetch)
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(ClientError::Unavailable(
+                                "no answer before too little of the start's deadline was left"
+                                    .to_owned(),
+                            ))
+                        })
+                }
+                None => fetch.await,
+            };
+            let error = match fetched {
+                Ok(material) => return Registration::Fetched(Bootstrap(material)),
+                Err(ClientError::Unavailable(error)) => error,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "GridOps refused the start's registration material; the start can't run"
+                    );
+                    return Registration::Absent;
+                }
+            };
+            // What would be left of the deadline when the next fetch began.
+            let room = deadline.map_or(i64::MIN, |deadline| {
+                deadline
+                    .millis()
+                    .saturating_sub(gridops_core::now_millis())
+                    .saturating_sub(millis(delay))
+            });
+            if room < millis(ROOM_FOR_THE_START) {
+                tracing::warn!(
+                    %error,
+                    fetches,
+                    "GridOps couldn't hand over the start's registration material in time; \
+                     failing the start as GridOps's own failure, which it retries"
+                );
+                return Registration::Unavailable;
+            }
+            tracing::info!(
+                %error,
+                ?delay,
+                fetches,
+                "GridOps couldn't hand over the start's registration material; fetching it again"
+            );
+            tokio::time::sleep(delay).await;
+            delay = delay.saturating_mul(2).min(MATERIAL_MAX_BACKOFF);
+            fetches = fetches.saturating_add(1);
         }
     }
 }
@@ -665,6 +758,10 @@ fn text(value: &str) -> Result<UpstreamText, ClientError> {
 
 fn now() -> Result<WireTimestamp, ClientError> {
     WireTimestamp::from_millis(gridops_core::now_millis()).map_err(internal)
+}
+
+fn millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
 fn internal(error: impl std::fmt::Display) -> ClientError {

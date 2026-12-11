@@ -31,6 +31,13 @@ pub enum ClientError {
     Refused(ErrorCode),
     #[error("the server is unavailable: {0}")]
     Unavailable(String),
+    /// The server answered, and sending the request again can't change the
+    /// answer: a 4xx with no fleet error body (a proxy's 403, for example),
+    /// or a success whose body can't be read. Only the registration-material
+    /// fetch ([`Client::bootstrap`]) tells these apart; every other route
+    /// reads them as [`Self::Unavailable`] and sends again, as it always has.
+    #[error("the server refused the request: {0}")]
+    Rejected(String),
 }
 
 #[derive(Serialize)]
@@ -174,7 +181,11 @@ impl Client {
         Ok(send::<Poll>(request).await?.commands)
     }
 
-    /// One-time registration material for a start command.
+    /// One-time registration material for a start command. Only
+    /// [`ClientError::Unavailable`] (a 5xx or 429, a timeout or a connection
+    /// error) may pass if fetched again: any other 4xx is final, with a fleet
+    /// error body ([`ClientError::Refused`], [`ClientError::Unauthenticated`])
+    /// or without one ([`ClientError::Rejected`]).
     pub async fn bootstrap(
         &self,
         host: HostId,
@@ -186,8 +197,12 @@ impl Client {
             material: String,
         }
         let body = serde_json::json!({ "reference": reference });
-        Ok(self
-            .agent::<_, Material>(host, credential, "bootstrap", &body)
+        let request = self
+            .http
+            .post(self.url(&format!("agent/hosts/{host}/bootstrap"))?)
+            .bearer_auth(credential.expose_secret())
+            .json(&body);
+        Ok(exchange::<Material>(request, ClientError::Rejected)
             .await?
             .material)
     }
@@ -250,6 +265,17 @@ impl Client {
 }
 
 async fn send<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T, ClientError> {
+    exchange(request, ClientError::Unavailable).await
+}
+
+/// Sends `request` and reads its answer. `settled` makes the error for an
+/// answer that sending again can't change but that carries no fleet error
+/// code: a 4xx other than 401 and 429 with no fleet error body, or a success
+/// whose body doesn't parse.
+async fn exchange<T: DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    settled: fn(String) -> ClientError,
+) -> Result<T, ClientError> {
     let response = request
         .send()
         .await
@@ -263,16 +289,15 @@ async fn send<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T
         // A reply with no body (204) is read as null. Treating it as a
         // failure made the agent resend every log batch it had delivered.
         let body = if body.is_empty() { &b"null"[..] } else { &body };
-        return serde_json::from_slice(body)
-            .map_err(|error| ClientError::Unavailable(error.to_string()));
+        return serde_json::from_slice(body).map_err(|error| settled(error.to_string()));
     }
     if status == StatusCode::UNAUTHORIZED {
         return Err(ClientError::Unauthenticated);
     }
+    let transient = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
     match response.json::<FleetErrorResponse>().await {
-        Ok(error) if !status.is_server_error() && status != StatusCode::TOO_MANY_REQUESTS => {
-            Err(ClientError::Refused(error.code))
-        }
+        Ok(error) if !transient => Err(ClientError::Refused(error.code)),
+        _ if !transient && status.is_client_error() => Err(settled(status.to_string())),
         _ => Err(ClientError::Unavailable(status.to_string())),
     }
 }

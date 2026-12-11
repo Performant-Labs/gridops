@@ -52,6 +52,12 @@ pub enum DiagnosticCode {
 pub enum FailureCode {
     Cancelled,
     Configuration,
+    /// `GridOps`'s own API failed the command: the agent could not fetch a
+    /// start's registration material (a 5xx, a timeout or a connection
+    /// error) while the start's deadline left room to run it. Sent with
+    /// `retryable: true`; the server retries the start and never counts it
+    /// against the machine (#339). A GitLab or GitHub outage is not this.
+    ControlPlane,
     Dependency,
     Deadline,
     Permission,
