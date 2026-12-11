@@ -3658,3 +3658,221 @@ async fn a_retired_gitlab_target_is_not_valid_for_its_pool_and_is_never_linked()
     assert_eq!(links, 0, "a retired target is never linked to a platform");
     database.close().await
 }
+
+// ---------------------------------------------------------------------------
+// #316: a machine holds work authority while a placement on it is uncertain,
+// so the commands that settle the placement reach it, but it takes no new
+// work until the placement settles.
+// ---------------------------------------------------------------------------
+
+/// The fixture's placement on `HOST`, holding half its Docker VM.
+const FIXTURE_PLACEMENT: &str = "60000000-0000-4000-8000-000000000001";
+
+/// The default machine, with work authority and a complete inventory, and
+/// the fixture's placement on it uncertain: the 2B state of #316's brief.
+async fn machine_with_uncertain_placement(database: &Database) -> Result<()> {
+    configure_default(database).await?;
+    sqlx::query("UPDATE runner_pools SET max_count=5 WHERE id='legacy-pool'")
+        .execute(&database.pool)
+        .await?;
+    sqlx::query("UPDATE workload_placements SET state='uncertain' WHERE id=?")
+        .bind(FIXTURE_PLACEMENT)
+        .execute(&database.pool)
+        .await?;
+    Ok(())
+}
+
+/// What the agent's `Cleaned` answer does to the fixture's placement
+/// (`commands::release`): absence proven, capacity released, cleaned.
+async fn settle_fixture_placement(database: &Database) -> Result<()> {
+    let now = now_millis();
+    sqlx::query(
+        "UPDATE workload_placements
+            SET local_absence_proven_at=?,delayed_starts_excluded_at=?,state='cleaned',updated_at=?
+          WHERE id=?",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .bind(FIXTURE_PLACEMENT)
+    .execute(&database.pool)
+    .await?;
+    sqlx::query(
+        "UPDATE capacity_allocations SET state='released',released_at=?,updated_at=?
+          WHERE placement_id=?",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(FIXTURE_PLACEMENT)
+    .execute(&database.pool)
+    .await?;
+    Ok(())
+}
+
+/// Brief AC3 (admission and the scaler's machine checks) and AC4: a machine
+/// that holds work authority while a placement on it is uncertain is no
+/// machine for new work. Admission places nothing on it and says why; the
+/// scaler sees no machine ready or available. The moment the placement
+/// settles, with no heartbeat or other wait in between, it is all three.
+#[tokio::test]
+async fn a_machine_with_an_uncertain_placement_takes_no_new_work_until_it_settles() -> Result<()> {
+    let database = Database::ready().await?;
+    machine_with_uncertain_placement(&database).await?;
+    let authority: Option<i64> =
+        sqlx::query_scalar("SELECT authority_expires_at FROM fleet_hosts WHERE id=?")
+            .bind(HOST)
+            .fetch_one(&database.pool)
+            .await?;
+    assert!(authority.is_some_and(|expires| expires > now_millis()));
+
+    assert!(
+        !crate::fleet::targets::machine_available(&database.pool, PROFILE).await?,
+        "no machine is available for new runners"
+    );
+    assert!(
+        !crate::fleet::targets::machine_ready(&database.pool, "legacy-pool", PROFILE).await?,
+        "no machine is ready for the pool's next runner"
+    );
+    let service = FleetService::new(database.pool.clone());
+    let submitted = service
+        .submit_intent(
+            &principal(),
+            request("uncertain-held", "52000000-0000-4000-8000-000000000316")?,
+        )
+        .await?;
+    assert_eq!(
+        service
+            .run_scheduling_slice(&Principal::Reconciler, ScanLimit::new(10)?)
+            .await?
+            .admitted,
+        0
+    );
+    let reason: Option<String> =
+        sqlx::query_scalar("SELECT reason_code FROM workload_intents WHERE id=?")
+            .bind(submitted.operation_id.to_string())
+            .fetch_one(&database.pool)
+            .await?;
+    assert_eq!(
+        reason.as_deref(),
+        Some("uncertain_placements"),
+        "an operator reads that uncertain placements hold the machine, not that it is offline"
+    );
+
+    settle_fixture_placement(&database).await?;
+    assert!(crate::fleet::targets::machine_available(&database.pool, PROFILE).await?);
+    assert_eq!(
+        service
+            .run_scheduling_slice(&Principal::Reconciler, ScanLimit::new(10)?)
+            .await?
+            .admitted,
+        1
+    );
+    database.close().await
+}
+
+/// Brief AC3 (the start issue; handoff-A ruling 14): a placement admitted
+/// before another on its machine became uncertain gets no start, neither
+/// through the reconciler's pre-check nor through `issue_command` itself,
+/// which a start racing the placement going uncertain would reach. The
+/// uncertain placement's own cleanup is still issued: the authority is
+/// there to settle it.
+#[tokio::test]
+async fn no_start_is_issued_to_a_machine_with_an_uncertain_placement() -> Result<()> {
+    use crate::fleet::{
+        ids::{BootstrapReference, PlacementId, PreparedEnvironmentId, UpstreamText},
+        placement,
+        protocol::agent::{LocalResourceIdentity, StartRunner},
+    };
+
+    let database = Database::ready().await?;
+    configure_default(&database).await?;
+    sqlx::query("UPDATE runner_pools SET max_count=5 WHERE id='legacy-pool'")
+        .execute(&database.pool)
+        .await?;
+    let service = FleetService::new(database.pool.clone());
+    let submitted = service
+        .submit_intent(
+            &principal(),
+            request("uncertain-start", "52000000-0000-4000-8000-000000000317")?,
+        )
+        .await?;
+    assert_eq!(
+        service
+            .run_scheduling_slice(&Principal::Reconciler, ScanLimit::new(10)?)
+            .await?
+            .admitted,
+        1
+    );
+    let admitted: PlacementId =
+        sqlx::query_scalar::<_, String>("SELECT id FROM workload_placements WHERE intent_id=?")
+            .bind(submitted.operation_id.to_string())
+            .fetch_one(&database.pool)
+            .await?
+            .parse()?;
+    sqlx::query("UPDATE workload_placements SET state='uncertain' WHERE id=?")
+        .bind(FIXTURE_PLACEMENT)
+        .execute(&database.pool)
+        .await?;
+
+    assert!(
+        !placement::host_has_authority(&database.pool, admitted).await?,
+        "the reconciler's pre-check stops the start before it registers a runner"
+    );
+    let prepare = placement::prepared_with(&database.pool, admitted)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the admitted placement's prepare"))?;
+    let start = AgentOperation::StartRunner(StartRunner {
+        prepared_environment_id: PreparedEnvironmentId::try_new(Uuid::new_v4())?,
+        execution_profile_id: prepare.execution_profile_id,
+        profile_revision: prepare.profile_revision,
+        bootstrap_reference: BootstrapReference::try_new(Uuid::new_v4())?,
+        bootstrap_expires_at: WireTimestamp::from_millis(now_millis() + 60_000)?,
+        resource_request: prepare.resource_request,
+        allocation_ids: prepare.allocation_ids,
+    });
+    // The answer's type changes in #316; what was inserted is what counts.
+    let _ = placement::issue_command(
+        &database.pool,
+        admitted,
+        start,
+        &format!("start:{admitted}"),
+        60_000,
+    )
+    .await?;
+    let commands = |placement: String, kind: &'static str| {
+        let pool = database.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM host_commands WHERE placement_id=? AND kind=?",
+            )
+            .bind(placement)
+            .bind(kind)
+            .fetch_one(&pool)
+            .await
+        }
+    };
+    assert_eq!(
+        commands(admitted.to_string(), "start_runner").await?,
+        0,
+        "no start is issued while a placement on the machine is uncertain"
+    );
+
+    let _ = placement::issue_command(
+        &database.pool,
+        FIXTURE_PLACEMENT.parse()?,
+        AgentOperation::Cleanup {
+            expected_resource: LocalResourceIdentity::Docker {
+                object_id: UpstreamText::new("fixture-container")?,
+            },
+        },
+        "cleanup:fixture",
+        55_000,
+    )
+    .await?;
+    assert_eq!(
+        commands(FIXTURE_PLACEMENT.to_owned(), "cleanup").await?,
+        1,
+        "the uncertain placement's cleanup is issued"
+    );
+    database.close().await
+}

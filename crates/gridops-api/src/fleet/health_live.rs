@@ -6,7 +6,7 @@
 //! Everything a principal would gate is read through #197's fleet-wide reads
 //! with none: `gridops_core::fleet::registry::host_live_reads` (per-machine
 //! counts, root budget and allocation, latest root measurement, placement
-//! failures, start gate; live placements only, #240),
+//! failures, start gate, uncertain placements; live placements only, #240),
 //! `crate::resources::fleet_queue_breakdown` (the Overview's queue split over
 //! every installation, with the queued jobs by category) and
 //! `crate::resources::fleet_root_disks` (the Overview's disk alarm read: the
@@ -331,7 +331,10 @@ pub(crate) async fn collect_live(
             });
         }
 
-        // `uncertain`: the machine has placements in state `uncertain`.
+        // `uncertain`: the machine has placements in state `uncertain`. It
+        // keeps its work authority, so the reconciler's cleanup reaches the
+        // agent, but takes no new work until the agent's proof settles them
+        // (#316). The detail names them, for the repair on the machine page.
         let uncertain = u32::try_from(read.counts.uncertain_placement_count.get())?;
         if uncertain > 0 {
             let plural = |one: &str, many: &str| {
@@ -349,11 +352,16 @@ pub(crate) async fn collect_live(
                     plural("an uncertain placement", "{n} uncertain placements")
                 ),
                 detail: format!(
-                    "{} on {name} {} uncertain: GridOps can't tell whether {} runner {} running.",
+                    "{} on {name} {} uncertain: GridOps can't tell whether {} runner {} running. \
+                     {name} takes no new work until {} settled: by the agent's cleanup \
+                     proving the runner gone or, for a placement whose start was never \
+                     confirmed, by a repair on the machine page: {}.",
                     plural("1 placement", "{n} placements"),
                     plural("is", "are"),
                     plural("its", "their"),
                     plural("is", "are"),
+                    plural("it is", "each is"),
+                    read.uncertain_placements.join(", "),
                 ),
                 subject: ConcernSubject::Host(id.clone()),
                 link: Some(machine),

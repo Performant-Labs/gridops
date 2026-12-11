@@ -49,19 +49,25 @@ macro_rules! prioritised_job {
     };
 }
 
-/// The platforms a pool's runners run on, one `os,arch` row each:
+/// The platforms a pool's runners run on, one `os,arch,eligible` row each:
 /// the built-in host's (Docker is Linux on the host's architecture, Tart is
 /// macOS on arm64) unless the pool runs on machines only, then each enabled
-/// fleet platform. Correlated on the pool as `candidate`; binds the built-in
-/// host's architecture label ([`runner_arch_label`]). Queue ownership and
-/// [`pool_platform_labels`] both read this, so a label counts as offered
-/// exactly when some pool could run it.
+/// fleet platform. `eligible` says whether the platform can take new work
+/// now: the built-in host's always can; a fleet platform can when a machine
+/// its profile selects could take its next runner
+/// ([`crate::fleet_platform_eligible!`], #316). Correlated on the pool as
+/// `candidate`; binds the built-in host's architecture label
+/// ([`runner_arch_label`]), then [`platform_eligibility`]'s heartbeat cutoff
+/// and now. Queue ownership and [`pool_platform_labels`] both read this, so a
+/// label counts as offered exactly when some pool could run it.
 macro_rules! pool_platforms {
     () => {
-        "
+        concat!(
+            "
                 -- The built-in host's runners, unless the pool runs on machines only.
                 SELECT CASE lower(CAST(provider.value AS TEXT)) WHEN 'tart' THEN 'macos' ELSE 'linux' END AS os,
-                  CASE lower(CAST(provider.value AS TEXT)) WHEN 'tart' THEN 'arm64' ELSE lower(?) END AS arch
+                  CASE lower(CAST(provider.value AS TEXT)) WHEN 'tart' THEN 'arm64' ELSE lower(?) END AS arch,
+                  1 AS eligible
                 FROM json_each(candidate.providers) provider
                 WHERE lower(CAST(provider.value AS TEXT)) IN ('docker','tart')
                   AND NOT EXISTS (SELECT 1 FROM pool_execution_profiles machines_only
@@ -69,9 +75,43 @@ macro_rules! pool_platforms {
                       AND machines_only.archived_at IS NULL AND machines_only.placement='machines')
                 UNION ALL
                 -- Each fleet platform the pool runs on.
-                SELECT profile.execution_os,profile.architecture FROM pool_execution_profiles profile
+                SELECT profile.execution_os,profile.architecture,",
+            crate::fleet_platform_eligible!("profile.id"),
+            " FROM pool_execution_profiles profile
                 WHERE profile.pool_id=candidate.id AND profile.enabled=1 AND profile.archived_at IS NULL
               "
+        )
+    };
+}
+
+/// The binds of [`pool_platforms!`] after the architecture label: the
+/// heartbeat cutoff and now, as `fleet::targets` binds them for its machine
+/// checks.
+fn platform_eligibility() -> (i64, i64) {
+    let now = crate::now_millis();
+    (now - 45_000, now)
+}
+
+/// Whether the `platform` row of [`pool_platforms!`] runs GitHub job `wj`'s
+/// labels in pool `candidate`. Binds nothing.
+macro_rules! github_platform_runs_job {
+    () => {
+        r#"NOT EXISTS (
+                SELECT 1 FROM json_each(wj.labels) requested
+                WHERE NOT (
+                  lower(CAST(requested.value AS TEXT))='self-hosted' OR
+                  (lower(CAST(requested.value AS TEXT)) NOT IN ('linux','macos','windows','x64','arm64','arm','x86')
+                    AND NOT (EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=candidate.id) AND lower(CAST(requested.value AS TEXT)) IN ('self-hosted-linux','self-hosted-macos')) AND EXISTS (
+                    SELECT 1 FROM json_each(candidate.labels) assigned
+                    WHERE lower(CAST(assigned.value AS TEXT))=lower(CAST(requested.value AS TEXT))
+                  )) OR
+                  lower(CAST(requested.value AS TEXT)) IN (platform.os,platform.arch) OR
+                  -- Every Linux and macOS runner takes its platform label, configured or not,
+                  -- unless its pool is exclusive (#134).
+                  (NOT EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=candidate.id) AND lower(CAST(requested.value AS TEXT))='self-hosted-linux' AND platform.os='linux') OR
+                  (NOT EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=candidate.id) AND lower(CAST(requested.value AS TEXT))='self-hosted-macos' AND platform.os='macos')
+                )
+              )"#
     };
 }
 
@@ -347,12 +387,23 @@ impl KeyedJobOwner {
 /// every candidate is full the job stays with the first one, as it did before
 /// room was considered, so a queue with nowhere to go looks the same.
 ///
-/// Owners depend only on the queued jobs, the pools and their busy counts,
-/// and every ordering ends in an id, so the same state always gives the same
-/// owners. Since older jobs claim room first, a newly queued job never moves
-/// an older one; a pool near its limit only gains or loses jobs when its own
-/// busy count, the queue or a pool's settings change, so ownership can't
-/// alternate between ticks on its own.
+/// A pool has room for a job only if some platform of it that runs the job
+/// can take new work ([`pool_platforms!`]'s `eligible`): its built-in host,
+/// or a machine its profile selects that is online, authorized and holds no
+/// uncertain placement. Otherwise a pool whose only machine takes no work
+/// would look roomy (no busy runners), own every job and scale for none,
+/// while the next pool never scaled for them: on 2026-12-10 one uncertain
+/// placement on Io stalled every `self-hosted-linux` job this way (#316).
+///
+/// Owners depend only on the queued jobs, the pools, their busy counts and
+/// whether each pool's machines can take new work, and every ordering ends in
+/// an id, so the same state always gives the same owners. Since older jobs
+/// claim room first, a newly queued job never moves an older one; a pool near
+/// its limit only gains or loses jobs when its own busy count, the queue, a
+/// pool's settings or its machines' eligibility change. A machine that goes
+/// offline, loses its authority or gets an uncertain placement moves the jobs
+/// only its pool could take to the next pool, and they come back when it can
+/// take new work again.
 ///
 /// Pending GitLab jobs are owned by the same rule, in the same ordered list
 /// (see [`queued_job_candidates`]), so they take room in a pool they share
@@ -365,7 +416,14 @@ async fn queued_job_owners(database: &SqlitePool) -> Result<Vec<KeyedJobOwner>, 
         candidates
             .into_iter()
             .filter(|candidate| candidate.standing.scaler_counts())
-            .map(|candidate| (candidate.job, candidate.pool, candidate.room)),
+            .map(|candidate| {
+                (
+                    candidate.job,
+                    candidate.pool,
+                    candidate.room,
+                    candidate.eligible,
+                )
+            }),
     ))
 }
 
@@ -575,6 +633,7 @@ async fn waiting_owners(
                     candidate.job.clone(),
                     candidate.pool.clone(),
                     candidate.room,
+                    candidate.eligible,
                 )
             }),
     )
@@ -656,6 +715,9 @@ struct QueuedJobCandidate {
     queued_at: i64,
     pool: String,
     room: i64,
+    /// Some platform of the pool that runs the job can take new work now
+    /// (see [`pool_platforms!`]). A pool with none has no room for the job.
+    eligible: bool,
     standing: PoolStanding,
 }
 
@@ -666,6 +728,7 @@ impl QueuedJobCandidate {
             queued_at: row.get::<i64, _>("queued_at"),
             pool: row.get::<String, _>("pool_id"),
             room: row.get::<i64, _>("room"),
+            eligible: row.get::<bool, _>("eligible"),
             standing: PoolStanding::of(
                 row.get::<bool, _>("paused"),
                 row.get::<bool, _>("autoscaling_enabled"),
@@ -708,12 +771,18 @@ async fn github_job_candidates(
     database: &SqlitePool,
     every_waiting_status: bool,
 ) -> Result<Vec<QueuedJobCandidate>, sqlx::Error> {
+    let (cutoff, now) = platform_eligibility();
     let rows = sqlx::query(concat!(
         r#"SELECT wj.id AS job_id,wj.created_at AS queued_at,candidate.id AS pool_id,candidate.provision_circuit_open AS circuit_open,
           candidate.paused,candidate.autoscaling_enabled,
           "#,
         pool_room!(),
-        r#" AS room
+        r#" AS room,
+          EXISTS (SELECT 1 FROM ("#,
+        pool_platforms!(),
+        r#") platform WHERE platform.eligible AND "#,
+        github_platform_runs_job!(),
+        r#") AS eligible
           FROM workflow_jobs wj
           JOIN workflow_runs wr ON wr.id=wj.run_id
           JOIN repositories repo ON repo.id=wr.repository_id
@@ -726,22 +795,9 @@ async fn github_job_candidates(
               SELECT 1 FROM ("#,
         pool_platforms!(),
         r#") platform
-              WHERE NOT EXISTS (
-                SELECT 1 FROM json_each(wj.labels) requested
-                WHERE NOT (
-                  lower(CAST(requested.value AS TEXT))='self-hosted' OR
-                  (lower(CAST(requested.value AS TEXT)) NOT IN ('linux','macos','windows','x64','arm64','arm','x86')
-                    AND NOT (EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=candidate.id) AND lower(CAST(requested.value AS TEXT)) IN ('self-hosted-linux','self-hosted-macos')) AND EXISTS (
-                    SELECT 1 FROM json_each(candidate.labels) assigned
-                    WHERE lower(CAST(assigned.value AS TEXT))=lower(CAST(requested.value AS TEXT))
-                  )) OR
-                  lower(CAST(requested.value AS TEXT)) IN (platform.os,platform.arch) OR
-                  -- Every Linux and macOS runner takes its platform label, configured or not,
-                  -- unless its pool is exclusive (#134).
-                  (NOT EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=candidate.id) AND lower(CAST(requested.value AS TEXT))='self-hosted-linux' AND platform.os='linux') OR
-                  (NOT EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=candidate.id) AND lower(CAST(requested.value AS TEXT))='self-hosted-macos' AND platform.os='macos')
-                )
-              )
+              WHERE "#,
+        github_platform_runs_job!(),
+        r#"
             )
           WHERE (wj.status='queued' OR (? AND wj.status IN ('waiting','pending','requested')))
             AND wr.status!='completed'
@@ -752,6 +808,11 @@ async fn github_job_candidates(
             candidate.created_at,candidate.id"#
     ))
     .bind(runner_arch_label())
+    .bind(cutoff)
+    .bind(now)
+    .bind(runner_arch_label())
+    .bind(cutoff)
+    .bind(now)
     .bind(every_waiting_status)
     .fetch_all(database)
     .await?;
@@ -786,6 +847,7 @@ async fn gitlab_job_candidates(
     database: &SqlitePool,
     every_waiting_status: bool,
 ) -> Result<Vec<QueuedJobCandidate>, sqlx::Error> {
+    let (cutoff, now) = platform_eligibility();
     let rows = sqlx::query(concat!(
         r#"WITH job AS (
             SELECT connection.base_url,gj.job_id,MIN(gj.created_at) AS queued_at,
@@ -801,7 +863,10 @@ async fn gitlab_job_candidates(
           candidate.paused,candidate.autoscaling_enabled,
           "#,
         pool_room!(),
-        r#" AS room
+        r#" AS room,
+          EXISTS (SELECT 1 FROM ("#,
+        pool_platforms!(),
+        r#") platform WHERE platform.eligible) AS eligible
           FROM job
           JOIN runner_pools candidate ON EXISTS (
               SELECT 1 FROM runner_pool_gitlab_connections link
@@ -826,6 +891,11 @@ async fn gitlab_job_candidates(
             candidate.created_at,candidate.id"#
     ))
     .bind(runner_arch_label())
+    .bind(cutoff)
+    .bind(now)
+    .bind(runner_arch_label())
+    .bind(cutoff)
+    .bind(now)
     .bind(every_waiting_status)
     .fetch_all(database)
     .await?;
@@ -852,6 +922,7 @@ async fn gitlab_job_candidates(
 pub async fn pool_platform_labels(
     database: &SqlitePool,
 ) -> Result<std::collections::HashMap<String, Vec<String>>, sqlx::Error> {
+    let (cutoff, now) = platform_eligibility();
     let rows = sqlx::query(concat!(
         r#"SELECT candidate.id AS pool_id,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=candidate.id) AS exclusive,
           (SELECT json_group_array(json_array(platform.os,platform.arch)) FROM ("#,
@@ -860,6 +931,8 @@ pub async fn pool_platform_labels(
           FROM runner_pools candidate"#
     ))
     .bind(runner_arch_label())
+    .bind(cutoff)
+    .bind(now)
     .fetch_all(database)
     .await?;
     Ok(rows
@@ -890,28 +963,37 @@ pub async fn pool_platform_labels(
 }
 
 /// Gives each job to its first candidate with room; see [`queued_job_owners`].
-/// `candidates` holds `(job, pool, room)` with each job's rows together, jobs
-/// oldest first and each job's pools in order.
+/// `candidates` holds `(job, pool, room, eligible)` with each job's rows
+/// together, jobs oldest first and each job's pools in order. A pool that is
+/// not eligible for the job (no platform of it that runs the job can take
+/// new work) has no room for it, whatever its room for other jobs.
 fn assign_queued_jobs(
-    candidates: impl IntoIterator<Item = (QueuedJobKey, String, i64)>,
+    candidates: impl IntoIterator<Item = (QueuedJobKey, String, i64, bool)>,
 ) -> Vec<KeyedJobOwner> {
     let mut room = std::collections::HashMap::<String, i64>::new();
-    let mut jobs = Vec::<(QueuedJobKey, Vec<String>)>::new();
-    for (job, pool, pool_room) in candidates {
+    let mut jobs = Vec::<(QueuedJobKey, Vec<(String, bool)>)>::new();
+    for (job, pool, pool_room, eligible) in candidates {
         room.entry(pool.clone()).or_insert(pool_room);
         match jobs.last_mut() {
-            Some((last, pools)) if *last == job => pools.push(pool),
-            _ => jobs.push((job, vec![pool])),
+            Some((last, pools)) if *last == job => pools.push((pool, eligible)),
+            _ => jobs.push((job, vec![(pool, eligible)])),
         }
     }
     jobs.into_iter()
         .filter_map(|(job, pools)| {
             let with_room = pools
                 .iter()
-                .find(|pool| room.get(*pool).is_some_and(|room| *room > 0));
+                .find(|(pool, eligible)| *eligible && room.get(pool).is_some_and(|room| *room > 0))
+                .map(|(pool, _)| pool);
             let over_capacity = with_room.is_none();
-            let owner = with_room.or_else(|| pools.first())?.clone();
-            if let Some(room) = room.get_mut(&owner) {
+            let owner = with_room
+                .or_else(|| pools.first().map(|(pool, _)| pool))?
+                .clone();
+            // Only a job the pool can take uses up its room. One left with
+            // the first pool because nowhere has room takes none: that pool
+            // may be ineligible with room to spare, and its room is kept for
+            // the jobs it can run (#316).
+            if !over_capacity && let Some(room) = room.get_mut(&owner) {
                 *room -= 1;
             }
             Some(KeyedJobOwner {
@@ -1263,6 +1345,32 @@ mod tests {
     use super::*;
     use crate::connect_database_path;
     use std::fs;
+
+    fn github(id: i64) -> QueuedJobKey {
+        QueuedJobKey::Github(id)
+    }
+
+    /// A job no pool has room for stays with its first pool, as
+    /// `over_capacity`, and takes none of that pool's room: an ineligible
+    /// pool with room to spare keeps it for the jobs it can run (#316).
+    #[test]
+    fn a_job_with_nowhere_to_go_uses_up_none_of_its_first_pools_room() {
+        let owners = assign_queued_jobs([
+            (github(1), "linux-io".to_owned(), 1, false),
+            (github(1), "linux".to_owned(), 0, true),
+            (github(2), "linux-io".to_owned(), 1, false),
+            (github(2), "linux".to_owned(), 0, true),
+            (github(3), "linux-io".to_owned(), 1, true),
+        ]);
+        let got: Vec<_> = owners
+            .iter()
+            .map(|owner| (owner.pool_id.as_str(), owner.over_capacity))
+            .collect();
+        assert_eq!(
+            got,
+            [("linux-io", true), ("linux-io", true), ("linux-io", false)]
+        );
+    }
 
     #[test]
     fn effective_labels_include_supported_runner_system_labels() {

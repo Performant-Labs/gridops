@@ -2,10 +2,12 @@
 //!
 //! A placement is `uncertain` when a command that could have changed its
 //! workload went unanswered: its deadline passed, or the agent stopped part
-//! way through it. Until it settles the host gets no work authority. Agents
-//! settle most of these themselves when they reconnect (see
-//! `settle_unreceived`); what's left needs a decision, which this repair
-//! records. It takes the same transitions as that automatic settlement:
+//! way through it. Until it settles the host takes no new work, though it
+//! keeps its work authority so the reconciler's cleanup reaches the agent,
+//! whose `Cleaned` proof settles it (#316). Agents settle most of these
+//! themselves when they reconnect (see `settle_unreceived`); what's left
+//! needs a decision, which this repair records. It takes the same
+//! transitions as that automatic settlement:
 //! a placement whose runner the agent confirmed goes back to `running` so the
 //! reconciler inspects it and cleans it up with the agent's proof; one whose
 //! start was never confirmed releases its capacity and fails, on the
@@ -13,7 +15,7 @@
 
 use serde::Serialize;
 use serde_json::json;
-use sqlx::Row as _;
+use sqlx::{Row as _, SqliteConnection};
 
 use super::{
     RegistryError, RegistryService, audit_and_event,
@@ -62,6 +64,59 @@ pub struct UnconfirmedPlacement {
     pub repair: Repair,
 }
 
+/// The host's unconfirmed placements, oldest first, read without a principal:
+/// [`RegistryService::unconfirmed_placements`] reads them after its
+/// administrator check, and fleet health's live view
+/// ([`super::host_live_reads`]) as the system-wide read it is.
+pub(super) async fn host_unconfirmed(
+    connection: &mut SqliteConnection,
+    host_id: &str,
+) -> Result<Vec<UnconfirmedPlacement>, sqlx::Error> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT p.id,p.updated_at,p.runner_id,r.name AS runner_name,i.pool_id,pool.name AS pool_name,
+                {STARTED} AS started,
+                c.kind,c.issued_at,
+                EXISTS (SELECT 1 FROM host_command_results res
+                         WHERE res.command_id=c.id AND res.disposition='applied') AS interrupted
+           FROM workload_placements p
+           JOIN fleet_hosts h ON h.id=p.host_id
+           JOIN workload_intents i ON i.id=p.intent_id
+           LEFT JOIN runners r ON r.id=p.runner_id
+           LEFT JOIN runner_pools pool ON pool.id=i.pool_id
+           LEFT JOIN host_commands c ON c.id=(
+             SELECT u.id FROM host_commands u WHERE u.placement_id=p.id
+                AND u.state='uncertain' AND u.kind!='inspect' ORDER BY u.cursor DESC LIMIT 1)
+          WHERE p.host_id=? AND p.state='uncertain'
+          ORDER BY p.updated_at,p.id"
+    )))
+    .bind(host_id)
+    .fetch_all(connection)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| UnconfirmedPlacement {
+            placement_id: row.get("id"),
+            runner_id: row.get("runner_id"),
+            runner_name: row.get("runner_name"),
+            pool_id: row.get("pool_id"),
+            pool_name: row.get("pool_name"),
+            since: row.get("updated_at"),
+            command: row
+                .get::<Option<String>, _>("kind")
+                .map(|kind| UnansweredCommand {
+                    kind,
+                    issued_at: row.get("issued_at"),
+                    interrupted: row.get("interrupted"),
+                }),
+            repair: if row.get("started") {
+                Repair::Reinspect
+            } else {
+                Repair::Release
+            },
+        })
+        .collect())
+}
+
 /// The agent confirmed this placement's runner started, in the host's current
 /// epoch, so a later command can still reach it.
 const STARTED: &str = "p.host_epoch=h.epoch AND EXISTS (SELECT 1 FROM host_commands s
@@ -86,50 +141,9 @@ impl RegistryService {
         if !exists {
             return Err(RegistryError::NotFound);
         }
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT p.id,p.updated_at,p.runner_id,r.name AS runner_name,i.pool_id,pool.name AS pool_name,
-                    {STARTED} AS started,
-                    c.kind,c.issued_at,
-                    EXISTS (SELECT 1 FROM host_command_results res
-                             WHERE res.command_id=c.id AND res.disposition='applied') AS interrupted
-               FROM workload_placements p
-               JOIN fleet_hosts h ON h.id=p.host_id
-               JOIN workload_intents i ON i.id=p.intent_id
-               LEFT JOIN runners r ON r.id=p.runner_id
-               LEFT JOIN runner_pools pool ON pool.id=i.pool_id
-               LEFT JOIN host_commands c ON c.id=(
-                 SELECT u.id FROM host_commands u WHERE u.placement_id=p.id
-                    AND u.state='uncertain' AND u.kind!='inspect' ORDER BY u.cursor DESC LIMIT 1)
-              WHERE p.host_id=? AND p.state='uncertain'
-              ORDER BY p.updated_at,p.id"
-        )))
-        .bind(host_id.to_string())
-        .fetch_all(&mut *tx)
-        .await?;
+        let placements = host_unconfirmed(&mut tx, &host_id.to_string()).await?;
         tx.commit().await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| UnconfirmedPlacement {
-                placement_id: row.get("id"),
-                runner_id: row.get("runner_id"),
-                runner_name: row.get("runner_name"),
-                pool_id: row.get("pool_id"),
-                pool_name: row.get("pool_name"),
-                since: row.get("updated_at"),
-                command: row
-                    .get::<Option<String>, _>("kind")
-                    .map(|kind| UnansweredCommand {
-                        kind,
-                        issued_at: row.get("issued_at"),
-                        interrupted: row.get("interrupted"),
-                    }),
-                repair: if row.get("started") {
-                    Repair::Reinspect
-                } else {
-                    Repair::Release
-                },
-            })
-            .collect())
+        Ok(placements)
     }
 
     /// Settles the host's unconfirmed placements in `placements` and returns

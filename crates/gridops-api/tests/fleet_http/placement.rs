@@ -51,6 +51,9 @@ pub(super) struct FakeDocker {
     /// Starts fail, as they do on a machine that can't reach the network,
     /// while this is set.
     pub(super) fail_starts: AtomicBool,
+    /// Cleanups fail, as they do when the runtime can't be reached, while
+    /// this is set: the agent answers without proving anything gone.
+    pub(super) fail_cleanups: AtomicBool,
     /// The started container's console, written by the test.
     console: Mutex<Option<tokio::io::DuplexStream>>,
 }
@@ -71,6 +74,15 @@ impl RuntimeHelper for FakeDocker {
                     diagnostic: None,
                 };
             }
+        }
+        if matches!(request.operation, AgentOperation::Cleanup { .. })
+            && self.fail_cleanups.load(Ordering::SeqCst)
+        {
+            return HelperResponse::Failed {
+                code: FailureCode::Dependency,
+                retryable: true,
+                diagnostic: None,
+            };
         }
         if matches!(request.operation, AgentOperation::PrepareEnvironment(_)) {
             let millis = self.prepare_millis.load(Ordering::SeqCst);
@@ -518,17 +530,50 @@ pub(super) async fn issue_start(
         allocation_ids: prepare.allocation_ids,
     });
     placement::mark_starting(&f.database, placement_id, &workload.to_string()).await?;
-    placement::issue_command(
-        &f.database,
+    issue(
+        f,
         placement_id,
         start,
         &format!("start:{placement_id}"),
         ttl_ms,
     )
-    .await?
-    .context("start command")?;
+    .await?;
 
     Ok(())
+}
+
+/// Issues a command for the placement, as the reconciler does, and answers
+/// the id of the command it inserted. Fails when none was inserted (the host
+/// was refused, or the key was already used).
+///
+/// It reads the inserted row instead of `issue_command`'s answer, so these
+/// tests hold whatever that answer's type is (#316 changes it from an
+/// `Option` to an outcome that tells a refusal from a duplicate).
+pub(super) async fn issue(
+    f: &Fixture,
+    placement_id: PlacementId,
+    operation: AgentOperation,
+    idempotency_key: &str,
+    ttl_ms: i64,
+) -> Result<String> {
+    let kind = operation.database_kind();
+    let _ = placement::issue_command(
+        &f.database,
+        placement_id,
+        operation,
+        idempotency_key,
+        ttl_ms,
+    )
+    .await?;
+    sqlx::query_scalar::<_, String>(
+        "SELECT id FROM host_commands WHERE placement_id=? AND idempotency_key=? AND kind=?",
+    )
+    .bind(placement_id.to_string())
+    .bind(idempotency_key)
+    .bind(kind)
+    .fetch_optional(&f.database)
+    .await?
+    .with_context(|| format!("no {kind} command was issued for placement {placement_id}"))
 }
 
 #[tokio::test]
@@ -702,8 +747,8 @@ async fn admitted_runner_is_prepared_started_streamed_and_cleaned_on_its_host() 
     let container = LocalResourceIdentity::Docker {
         object_id: gridops_core::fleet::ids::UpstreamText::new("fake-container")?,
     };
-    placement::issue_command(
-        &f.database,
+    issue(
+        &f,
         placement_id,
         AgentOperation::Inspect {
             expected_resource: container.clone(),
@@ -711,8 +756,7 @@ async fn admitted_runner_is_prepared_started_streamed_and_cleaned_on_its_host() 
         "inspect:test",
         25_000,
     )
-    .await?
-    .context("inspect command")?;
+    .await?;
     eventually("exit observed", || async {
         Ok(
             placement::reported_gone(&f.database, placement_id, "inspect")
@@ -721,8 +765,8 @@ async fn admitted_runner_is_prepared_started_streamed_and_cleaned_on_its_host() 
         )
     })
     .await?;
-    placement::issue_command(
-        &f.database,
+    issue(
+        &f,
         placement_id,
         AgentOperation::Cleanup {
             expected_resource: container,
@@ -730,8 +774,7 @@ async fn admitted_runner_is_prepared_started_streamed_and_cleaned_on_its_host() 
         "cleanup:test",
         55_000,
     )
-    .await?
-    .context("cleanup command")?;
+    .await?;
     eventually("cleaned placement", || async {
         Ok((placement_state(&f, placement_id).await? == "cleaned").then_some(()))
     })

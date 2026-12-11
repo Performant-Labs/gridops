@@ -758,6 +758,9 @@ async fn start_with_material(
         resource_request: prepare.resource_request,
         allocation_ids: prepare.allocation_ids,
     });
+    // A refused start (the machine lost its authority, or a placement on it
+    // went uncertain since the pre-check) is logged and counted inside; the
+    // placement stays `registering` and the next pass tries again.
     if placement::issue_command(
         &app.database,
         placement.id,
@@ -766,6 +769,7 @@ async fn start_with_material(
         START_COMMAND_DEADLINE_MILLIS,
     )
     .await?
+    .issued()
     .is_some()
     {
         placement::mark_starting(&app.database, placement.id, &placement.workload_id).await?;
@@ -835,7 +839,9 @@ async fn follow(app: &Reconciler, placement: &Placement) -> Result<()> {
                 gitlab_lifecycle::fleet_runner_exited(app, placement, exited).await?;
             }
         }
-        placement::issue_command(
+        // Issued, a duplicate of this minute's, or refused (logged and
+        // counted inside); the next pass issues it again either way.
+        let _ = placement::issue_command(
             &app.database,
             placement.id,
             AgentOperation::Cleanup {
@@ -848,7 +854,7 @@ async fn follow(app: &Reconciler, placement: &Placement) -> Result<()> {
         return Ok(());
     }
     let bucket = now_millis() / INSPECT_INTERVAL_MILLIS;
-    placement::issue_command(
+    let _ = placement::issue_command(
         &app.database,
         placement.id,
         AgentOperation::Inspect {
@@ -865,8 +871,13 @@ async fn follow(app: &Reconciler, placement: &Placement) -> Result<()> {
 /// A runner whose start failed on its machine is first replaced by one placed
 /// on another machine where possible (see [`retry::retry_failed_start`]).
 /// An uncertain placement whose runtime object is known is cleaned up, which
-/// proves it gone and frees its capacity. Returns whether a failed start was
-/// retried.
+/// proves it gone and frees its capacity. The machine keeps its work
+/// authority while the placement is uncertain, so the cleanup reaches the
+/// agent, even for a placement from before the machine was recovered (#316).
+/// An uncertain placement with no confirmed start has no runtime object the
+/// server knows: the agent cleans only what its journal bound to the
+/// placement, which the server never learned, so it waits for the
+/// administrator's repair. Returns whether a failed start was retried.
 async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
     let mut retried = false;
     if placement.state == "failed" {
@@ -896,7 +907,7 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
         && let Some(SuccessEvidence::RunnerStarted { local_identity, .. }) =
             placement::succeeded_evidence(&app.database, placement.id, "start_runner").await?
     {
-        placement::issue_command(
+        let _ = placement::issue_command(
             &app.database,
             placement.id,
             AgentOperation::Cleanup {

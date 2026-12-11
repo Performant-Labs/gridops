@@ -69,6 +69,8 @@ mod start_starvation;
 mod tart_outage;
 #[path = "fleet_http/token_access.rs"]
 mod token_access;
+#[path = "fleet_http/uncertain.rs"]
+mod uncertain;
 
 struct Fixture {
     process: ApiProcess,

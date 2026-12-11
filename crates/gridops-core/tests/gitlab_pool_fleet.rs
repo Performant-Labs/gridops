@@ -463,6 +463,12 @@ async fn a_pool_with_github_and_gitlab_jobs_counts_both_and_lists_only_github_jo
         r#"
         UPDATE runner_pools SET min_count=0,max_count=4,autoscaling_enabled=1,labels='["docker"]' WHERE id='gh-pool';
         INSERT INTO runner_pool_gitlab_connections (pool_id,connection_id,created_at) VALUES ('gh-pool','conn-project',3);
+        -- #316: `gh-pool` has no machine here, and a pool with no eligible
+        -- host passes its jobs on. `gl-pool`, still linked to the same
+        -- connection, would take the GitLab job, so it is unlinked from it:
+        -- these tests count a pool's own GitHub and GitLab jobs, not the
+        -- fall-through (`fleet_queue_eligibility.rs` covers that).
+        DELETE FROM runner_pool_gitlab_connections WHERE pool_id='gl-pool' AND connection_id='conn-project';
         INSERT INTO repositories (id,installation_id,owner,name,full_name,private,default_branch,html_url,last_synced_at,created_at,updated_at)
           VALUES (10,1,'octo-org','gridops','octo-org/gridops',0,'master','https://github.com/octo-org/gridops',1,1,1);
         INSERT INTO workflow_runs (id,repository_id,workflow_name,run_number,event,status,head_sha,html_url,github_created_at,github_updated_at,created_at,updated_at)
@@ -541,6 +547,12 @@ async fn a_spare_runner_registered_to_a_github_repository_does_not_cover_a_gitla
         r#"
         UPDATE runner_pools SET min_count=0,max_count=4,autoscaling_enabled=1,labels='["docker"]' WHERE id='gh-pool';
         INSERT INTO runner_pool_gitlab_connections (pool_id,connection_id,created_at) VALUES ('gh-pool','conn-project',3);
+        -- #316: `gh-pool` has no machine here, and a pool with no eligible
+        -- host passes its jobs on. `gl-pool`, still linked to the same
+        -- connection, would take the GitLab job, so it is unlinked from it:
+        -- these tests count a pool's own GitHub and GitLab jobs, not the
+        -- fall-through (`fleet_queue_eligibility.rs` covers that).
+        DELETE FROM runner_pool_gitlab_connections WHERE pool_id='gl-pool' AND connection_id='conn-project';
         INSERT INTO repositories (id,installation_id,owner,name,full_name,private,default_branch,html_url,last_synced_at,created_at,updated_at)
           VALUES (10,1,'octo-org','gridops','octo-org/gridops',0,'master','https://github.com/octo-org/gridops',1,1,1);
         INSERT INTO workflow_runs (id,repository_id,workflow_name,run_number,event,status,head_sha,html_url,github_created_at,github_updated_at,created_at,updated_at)

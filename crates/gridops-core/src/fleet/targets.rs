@@ -1263,22 +1263,105 @@ pub async fn pool_blocked_hosts(
         .collect())
 }
 
-/// Each backend, with its host and resource domain, that an active, online
-/// machine offers for a platform, with the right grants, no pressure and live
-/// work authority. Binds the profile, the heartbeat cutoff and now.
-macro_rules! authorized_backends {
-    () => {
-        "SELECT b.host_id,b.domain_id FROM pool_execution_profiles p
+/// SQL: `fleet_hosts` row `$alias` may take new work (#316): no placement on
+/// it, of any epoch, is `uncertain`. A machine keeps its work authority while
+/// a placement on it is uncertain, so the cleanup that settles the placement
+/// reaches its agent. Until the agent's proof settles it, the machine takes
+/// no new runner. Every check that means "may take new work" applies this
+/// one rule: admission, the scaler's machine checks, the start issue and
+/// queue eligibility. The checks that only let a command resolve something
+/// (delivery, output upload) use the authority alone. Binds nothing.
+#[macro_export]
+macro_rules! fleet_host_takes_new_work {
+    ($alias:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM workload_placements uncertain_placement
+              WHERE uncertain_placement.host_id=",
+            $alias,
+            ".id AND uncertain_placement.state='uncertain')"
+        )
+    };
+}
+
+/// SQL: `pool_execution_profiles` row `$profile` may run on the machine of
+/// `host_backends` row `$backend`, by the profile's machine pin and tag
+/// selectors. A profile with neither runs on no machine unless it is set to
+/// run on every authorized one. Binds nothing.
+#[macro_export]
+macro_rules! fleet_profile_selects_host {
+    ($profile:literal, $backend:literal) => {
+        concat!(
+            "((EXISTS (SELECT 1 FROM profile_host_selectors any_selector WHERE any_selector.profile_id=",
+            $profile,
+            ".id) OR ",
+            $profile,
+            ".all_authorized_hosts=1) AND (NOT EXISTS (SELECT 1 FROM profile_host_selectors hs WHERE hs.profile_id=",
+            $profile,
+            ".id AND hs.kind='host') OR EXISTS (SELECT 1 FROM profile_host_selectors hs WHERE hs.profile_id=",
+            $profile,
+            ".id AND hs.kind='host' AND hs.host_id=",
+            $backend,
+            ".host_id)) AND NOT EXISTS (SELECT 1 FROM profile_host_selectors ts WHERE ts.profile_id=",
+            $profile,
+            ".id AND ts.kind='tag' AND NOT EXISTS (SELECT 1 FROM json_each((SELECT tags_json FROM fleet_hosts WHERE id=",
+            $backend,
+            ".host_id)) WHERE json_each.key=ts.tag_key AND json_each.value=ts.tag_value)))"
+        )
+    };
+}
+
+/// SQL: each backend, with its host and resource domain, that an active,
+/// online machine offers for the platform whose id is `$profile`, with the
+/// right grants, no pressure, live work authority and nothing uncertain on it
+/// ([`fleet_host_takes_new_work!`]). `$profile` is a bind (`"?"`) or an outer
+/// query's profile id column. Binds what `$profile` binds, then the heartbeat
+/// cutoff and now.
+#[macro_export]
+macro_rules! fleet_authorized_backends {
+    ($profile:literal) => {
+        concat!(
+            "SELECT b.host_id,b.domain_id FROM pool_execution_profiles p
             JOIN host_backends b ON b.runtime_kind=p.runtime_kind AND b.execution_os=p.execution_os
                                 AND b.architecture=p.architecture AND b.enabled=1 AND b.readiness='ready'
             JOIN fleet_hosts h ON h.id=b.host_id
             JOIN profile_ci_targets pt ON pt.profile_id=p.id AND pt.enabled=1 AND pt.revoked_at IS NULL
             JOIN host_target_grants g ON g.host_id=h.id AND g.target_id=pt.target_id
                                      AND g.allow_schedule=1 AND g.revoked_at IS NULL
-           WHERE p.id=? AND h.enrollment_state='approved' AND h.lifecycle_state='active'
+           WHERE p.id=",
+            $profile,
+            " AND h.enrollment_state='approved' AND h.lifecycle_state='active'
              AND h.integrity_state='verified' AND h.pressure_state='normal'
-             AND h.last_heartbeat_at>? AND h.authority_expires_at>?
-             AND (p.runtime_kind!='native_process' OR g.allow_native=1)"
+             AND h.last_heartbeat_at>? AND h.authority_expires_at>? AND ",
+            $crate::fleet_host_takes_new_work!("h"),
+            " AND (p.runtime_kind!='native_process' OR g.allow_native=1)"
+        )
+    };
+}
+
+/// SQL: the fleet platform whose id is `$profile` (an outer query's profile
+/// id column) can take new work now: some machine its profile selects
+/// ([`fleet_profile_selects_host!`]) offers it a
+/// [`fleet_authorized_backends!`] backend. Queue ownership splices this in,
+/// so a pool none of whose machines can take a job passes the job on (#316).
+/// Binds the heartbeat cutoff and now.
+#[macro_export]
+macro_rules! fleet_platform_eligible {
+    ($profile:literal) => {
+        concat!(
+            "EXISTS (",
+            $crate::fleet_authorized_backends!($profile),
+            " AND ",
+            $crate::fleet_profile_selects_host!("p", "b"),
+            ")"
+        )
+    };
+}
+
+/// [`fleet_authorized_backends!`] for a profile bound first: binds the
+/// profile, the heartbeat cutoff and now.
+macro_rules! authorized_backends {
+    () => {
+        crate::fleet_authorized_backends!("?")
     };
 }
 

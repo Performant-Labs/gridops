@@ -31,7 +31,7 @@ use secrecy::ExposeSecret as _;
 
 use super::{
     placement::{
-        FakeDocker, active_machine, active_machine_on, admitted_placement, issue_start,
+        FakeDocker, active_machine, active_machine_on, admitted_placement, issue, issue_start,
         placement_state, prepared_placement, run, seed_pool, supervisor,
     },
     *,
@@ -41,7 +41,7 @@ use super::{
 #[derive(Default)]
 pub(super) struct Faults {
     /// Result posts fail before they reach the API.
-    refuse_results: AtomicBool,
+    pub(super) refuse_results: AtomicBool,
     /// The next poll reply carrying a command reaches the API, which records
     /// the command as delivered, but never the agent.
     swallow_command: AtomicBool,
@@ -365,7 +365,7 @@ async fn host_recovers_when_a_started_runner_result_is_lost_past_its_deadline() 
     .await?;
     tokio::time::sleep(Duration::from_secs(7)).await;
     // Any poll for the host now finds the start past its deadline without
-    // an answer: the placement is uncertain, which withholds work authority.
+    // an answer: the placement is uncertain, which withholds new work.
     let identity = machine.journal.identity().await?.context("identity")?;
     let poll = inventory::agent_post(
         &f,
@@ -747,8 +747,8 @@ async fn an_api_restart_leaves_a_running_runner_alone() -> Result<()> {
     let before = session().await?.context("agent session")?;
 
     proxy.faults.refuse_results.store(true, Ordering::SeqCst);
-    let inspect = placement::issue_command(
-        &f.database,
+    let inspect = issue(
+        &f,
         placement_id,
         AgentOperation::Inspect {
             expected_resource: LocalResourceIdentity::Docker {
@@ -758,9 +758,7 @@ async fn an_api_restart_leaves_a_running_runner_alone() -> Result<()> {
         "inspect:before-restart",
         25_000,
     )
-    .await?
-    .context("inspect command")?
-    .to_string();
+    .await?;
     let inspected = || async {
         Ok::<_, anyhow::Error>(
             sqlx::query_scalar::<_, String>(
@@ -1112,11 +1110,11 @@ async fn a_start_for_a_replaced_session_fails_as_a_lost_session() -> Result<()> 
 
 /// The 2026-11-05 Jupiter lockout: the machine rebooted with a start still in
 /// the API's outbox, never delivered, and its placement was already counted
-/// uncertain. An uncertain placement withholds work authority; without
-/// authority the agent never polls; and only a poll swept commands that can't
-/// be delivered, so the start stayed pending and the machine took no work for
-/// twelve days. Heartbeats now sweep them too, so the machine recovers by
-/// itself.
+/// uncertain. An uncertain placement then withheld work authority (it
+/// withholds only new work since #316); without authority the agent never
+/// polled; and only a poll swept commands that can't be delivered, so the
+/// start stayed pending and the machine took no work for twelve days.
+/// Heartbeats now sweep them too, so the machine recovers by itself.
 #[tokio::test]
 async fn a_machine_back_with_an_undelivered_start_on_an_uncertain_placement_works_again()
 -> Result<()> {

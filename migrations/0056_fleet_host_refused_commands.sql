@@ -1,0 +1,11 @@
+-- How many commands for a machine's placements GridOps refused to issue
+-- (#316).
+--
+-- A command is refused when the machine holds no work authority for it (it
+-- went offline, or its session ended), when the placement is on a machine
+-- epoch the command can't reach, or when it is new work for a machine that
+-- takes none while a placement on it is uncertain. Each refusal used to be
+-- silent; it is now logged and counted here, in the same transaction that
+-- refused it, so fleet health can read it. A command whose idempotency key
+-- was already used is a duplicate, not a refusal, and isn't counted.
+ALTER TABLE fleet_hosts ADD COLUMN refused_command_count INTEGER NOT NULL DEFAULT 0;

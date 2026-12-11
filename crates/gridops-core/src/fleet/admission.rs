@@ -336,33 +336,38 @@ async fn pool_refusal(
 }
 
 /// Names the first requirement no machine meets, so an operator can tell why
-/// work is waiting: none approved and active, none online, none granted the
-/// repository, no backend of the right kind, backend switched off, native
-/// trust missing, or every candidate under pressure.
+/// work is waiting: none approved and active, none online, every online one
+/// holding an uncertain placement, none granted the repository, no backend of
+/// the right kind, backend switched off, native trust missing, or every
+/// candidate under pressure.
 async fn diagnose(
     tx: &mut Transaction<'_, Sqlite>,
     intent: &store::IntentRow,
     now: i64,
 ) -> Result<&'static str, FleetError> {
-    let Some(row) = sqlx::query(
+    let Some(row) = sqlx::query(concat!(
         "WITH p AS (SELECT runtime_kind,execution_os,architecture FROM pool_execution_profiles WHERE id=?),
               active AS (SELECT * FROM fleet_hosts WHERE enrollment_state='approved' AND lifecycle_state='active'),
               online AS (SELECT * FROM active WHERE last_heartbeat_at>? AND authority_expires_at>?),
-              granted AS (SELECT o.* FROM online o JOIN host_target_grants g ON g.host_id=o.id
+              settled AS (SELECT o.* FROM online o WHERE ",
+        crate::fleet_host_takes_new_work!("o"),
+        "),
+              granted AS (SELECT o.* FROM settled o JOIN host_target_grants g ON g.host_id=o.id
                            WHERE g.target_id=? AND g.allow_schedule=1 AND g.revoked_at IS NULL),
               matching AS (SELECT b.*,h.pressure_state FROM granted h JOIN host_backends b ON b.host_id=h.id, p
                            WHERE b.runtime_kind=p.runtime_kind AND b.execution_os=p.execution_os
                              AND b.architecture=p.architecture)
          SELECT (SELECT COUNT(*) FROM active) AS active,
                 (SELECT COUNT(*) FROM online) AS online,
+                (SELECT COUNT(*) FROM settled) AS settled,
                 (SELECT COUNT(*) FROM granted) AS granted,
                 (SELECT COUNT(*) FROM matching) AS matching,
                 (SELECT COUNT(*) FROM matching WHERE enabled=1 AND readiness='ready') AS enabled,
                 (SELECT COUNT(*) FROM matching m WHERE m.enabled=1 AND m.pressure_state='normal') AS calm,
                 (SELECT runtime_kind FROM p) AS runtime,
                 (SELECT COUNT(*) FROM matching m JOIN host_target_grants g ON g.host_id=m.host_id
-                  WHERE g.target_id=? AND g.allow_native=1 AND g.revoked_at IS NULL) AS native",
-    )
+                  WHERE g.target_id=? AND g.allow_native=1 AND g.revoked_at IS NULL) AS native"
+    ))
     .bind(&intent.profile_id)
     .bind(now - 45_000)
     .bind(now)
@@ -378,6 +383,10 @@ async fn diagnose(
         "no_active_machine"
     } else if count("online") == 0 {
         "machines_offline"
+    } else if count("settled") == 0 {
+        // Online and holding work authority, so the cleanup that settles the
+        // placement reaches them, but taking no new work until it does (#316).
+        "uncertain_placements"
     } else if count("granted") == 0 {
         "target_not_granted"
     } else if count("matching") == 0 {
@@ -608,6 +617,7 @@ async fn candidates(
     now: i64,
 ) -> Result<(Vec<Candidate>, bool), FleetError> {
     let rows = sqlx::query(
+        concat!(
         "SELECT h.id AS host_id,b.id AS backend_id,b.domain_id,h.epoch,
                 h.agent_session_id,h.boot_id,h.authority_incarnation,h.authority_expires_at,
                 p.revision AS profile_revision,p.cpu_millis,p.memory_mib,p.disk_bytes,
@@ -742,10 +752,14 @@ async fn candidates(
             )
             AND (p.runtime_kind != 'native_process' OR g.allow_native=1)
             AND (p.requires_docker_socket=0 OR g.allow_docker_socket=1)
+            AND ",
+        // No new work while a placement on the machine is uncertain (#316).
+        crate::fleet_host_takes_new_work!("h"),
+        "
           -- A machine other platforms also run on goes last, so it stays free
           -- for work that may have nowhere else to go; then the roomiest.
-          ORDER BY other_platforms,free_cpu_millis DESC,h.id,b.id",
-    )
+          ORDER BY other_platforms,free_cpu_millis DESC,h.id,b.id"
+    ))
     .bind(&intent.id)
     .bind(now.saturating_sub(45_000))
     .bind(now)
