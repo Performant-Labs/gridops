@@ -55,6 +55,10 @@ use tokio::{
     sync::{OnceCell, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock},
 };
 
+/// A refresh's transfer from the upstream that stays below this rate for the
+/// stall limit is given up (`git`'s `http.lowSpeedLimit`): a slow first fetch
+/// still runs to the end, a stalled one doesn't hold its job.
+pub(super) const STALL_BYTES_PER_SECOND: u32 = 1_000;
 /// The longest a refresh may take: a first fetch over a slow uplink is long.
 /// A job's fetch waits for one at most the request limit
 /// ([`Store::with_request_limit`]), which is never longer; past it the
@@ -385,6 +389,8 @@ pub(super) struct Store {
     pub(super) root: PathBuf,
     upstream: String,
     upstream_ca: Option<PathBuf>,
+    /// See [`STALL_BYTES_PER_SECOND`].
+    stall_limit: Duration,
     /// The longest a job's fetch waits on a mirror (#323).
     request_limit: Duration,
     /// The warm-up's window when it runs: how long a job's use of a mirror
@@ -410,11 +416,17 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Store {
-    pub(super) fn new(root: PathBuf, upstream: String, upstream_ca: Option<PathBuf>) -> Self {
+    pub(super) fn new(
+        root: PathBuf,
+        upstream: String,
+        upstream_ca: Option<PathBuf>,
+        stall_limit: Duration,
+    ) -> Self {
         Self {
             root,
             upstream,
             upstream_ca,
+            stall_limit,
             request_limit: super::DEFAULT_REQUEST_REFRESH_LIMIT,
             warm_window: None,
             jobs: Mutex::new(HashMap::new()),
@@ -1137,6 +1149,10 @@ impl Store {
         if let Some(ca) = &self.upstream_ca {
             config.push(("http.sslCAInfo", ca.display().to_string()));
         }
+        // A transfer that stalls is given up, and the fetch waiting on it
+        // passed through, instead of holding the job until the connection
+        // drops.
+        config.extend(stall_config(self.stall_limit));
         git(&args, &config, None, REFRESH_TIMEOUT).await?;
         Ok(())
     }
@@ -1586,6 +1602,17 @@ fn command(config: &[(&str, String)]) -> Command {
     command
 }
 
+/// The `git` config that gives up a refresh's transfer once it has run below
+/// [`STALL_BYTES_PER_SECOND`] for `limit` (at least a second). It is passed
+/// to that one `git fetch` through its environment, never written to a
+/// mirror's config.
+fn stall_config(limit: Duration) -> [(&'static str, String); 2] {
+    [
+        ("http.lowSpeedLimit", STALL_BYTES_PER_SECOND.to_string()),
+        ("http.lowSpeedTime", limit.as_secs().max(1).to_string()),
+    ]
+}
+
 /// Runs `git args`, as `docker()` runs `docker`: bounded by `timeout`, killed
 /// if dropped, its stdout on success. The runner cache's archive builder
 /// (#299) uses it too.
@@ -1626,4 +1653,34 @@ pub(crate) async fn git(
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use std::time::Duration;
+
+    use super::stall_config;
+
+    /// The refresh's `git fetch` gives a transfer up below 1 KB/s for the
+    /// default 60 s: a slow first fetch over Io's ~1 MB/s uplink is far above
+    /// the rate, a dead one is far below it.
+    #[test]
+    fn the_default_stall_limit_is_under_1_kb_per_second_for_60_seconds() {
+        assert_eq!(
+            stall_config(crate::git_cache::DEFAULT_STALL_LIMIT),
+            [
+                ("http.lowSpeedLimit", "1000".to_owned()),
+                ("http.lowSpeedTime", "60".to_owned()),
+            ]
+        );
+    }
+
+    /// `git` takes whole seconds, and 0 would turn the guard off.
+    #[test]
+    fn a_stall_limit_under_a_second_is_one_second() {
+        assert_eq!(
+            stall_config(Duration::from_millis(300))[1],
+            ("http.lowSpeedTime", "1".to_owned())
+        );
+    }
 }

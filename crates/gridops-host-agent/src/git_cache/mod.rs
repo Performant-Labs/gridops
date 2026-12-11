@@ -98,6 +98,12 @@ const BIND_WARNINGS: u32 = 5;
 /// The least time between two warnings after the first `BIND_WARNINGS`.
 const BIND_WARNING_EVERY: Duration = Duration::from_mins(1);
 
+/// How long a refresh's transfer from GitHub may make no progress before
+/// `git` gives it up and the waiting fetch is passed through: a transfer
+/// stalled on a lossy uplink otherwise holds the job until the connection is
+/// reset, which took 30 minutes on Io on 2026-12-10.
+pub const DEFAULT_STALL_LIMIT: Duration = Duration::from_secs(60);
+
 /// Where the cache keeps its files, where it listens and what it talks to.
 pub struct Config {
     root: PathBuf,
@@ -107,6 +113,9 @@ pub struct Config {
     upstream_ca: Option<PathBuf>,
     /// The wait after the first failed bind, and the longest.
     bind_backoff: (Duration, Duration),
+    /// How long a refresh's transfer from the upstream may make no progress
+    /// before `git` gives it up.
+    stall_limit: Duration,
     request_refresh_limit: Duration,
     warm_interval: Duration,
     warm_window: Duration,
@@ -126,6 +135,7 @@ impl Config {
             upstream: GITHUB.to_owned(),
             upstream_ca: None,
             bind_backoff: (BIND_FIRST_WAIT, BIND_MAX_WAIT),
+            stall_limit: DEFAULT_STALL_LIMIT,
             request_refresh_limit: DEFAULT_REQUEST_REFRESH_LIMIT,
             warm_interval: DEFAULT_WARM_INTERVAL,
             warm_window: DEFAULT_WARM_WINDOW,
@@ -151,6 +161,15 @@ impl Config {
     #[must_use]
     pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
         self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Another stall limit than [`DEFAULT_STALL_LIMIT`]: how long a
+    /// refresh's transfer from the upstream may run below
+    /// [`store::STALL_BYTES_PER_SECOND`] before `git` gives it up. For tests.
+    #[must_use]
+    pub fn with_stall_limit(mut self, limit: Duration) -> Self {
+        self.stall_limit = limit;
         self
     }
 
@@ -284,6 +303,7 @@ pub async fn start(config: Config) -> Result<Handle> {
         config.root.clone(),
         config.upstream.clone(),
         config.upstream_ca.clone(),
+        config.stall_limit,
     )
     .with_request_limit(config.request_refresh_limit);
     if warming {

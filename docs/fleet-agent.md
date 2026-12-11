@@ -540,6 +540,10 @@ reads it (see [Security](#security)):
   part of a fetch from the mirror and the rest from GitHub: a fetch is one
   request with one answer, so a job past the limit gets all of it from
   GitHub.
+  A fetch into the mirror whose transfer stalls (below 1 KB/s for 60 s) is
+  given up, as a failed fetch is: the jobs waiting on it go to GitHub at
+  once, and a dead connection doesn't hold the repository's fetch for the
+  hour a slow but moving one may take.
 - **Busy mirrors are kept warm.** Every
   `GRIDOPS_AGENT_GIT_CACHE_WARM_INTERVAL_SECS` (default 180, plus up to a
   quarter more at random), the cache warms each mirror a job used within
@@ -557,7 +561,9 @@ reads it (see [Security](#security)):
   mirror, for the window or for eviction. **It uses no credential** (see
   [Security](#security)), so it warms only repositories GitHub serves without
   one: a private repository is listed once, refused, logged once and not
-  warmed again until the agent restarts. Its jobs still get the limit.
+  warmed again until the agent restarts (a 401 or 404; a 403, which GitHub
+  also gives a request over its rate limit, backs off like any failure). Its
+  jobs still get the limit.
 - **Pull request refs.** Checkout fetches `refs/pull/<n>/merge` by its commit,
   so the cache fetches that commit into the mirror on the first miss, like any
   other. GitHub recomputes the merge commit when the base moves; the new one is

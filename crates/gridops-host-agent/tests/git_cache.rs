@@ -125,6 +125,9 @@ const WINDOW: Duration = Duration::from_secs(3);
 /// Requests of the cache's own that come within this of the one before are
 /// one warm-up run.
 const ONE_RUN: Duration = Duration::from_millis(150);
+/// The stall limit the stall test sets (`Config::with_stall_limit`): far
+/// below [`SOON`], while the request-path limit stays at its 60 s default.
+const STALL_LIMIT: Duration = Duration::from_secs(2);
 
 /// `actions/checkout`'s fetch for `fetch-depth: 0`, after `fetch`.
 const FULL: [&str; 5] = [
@@ -2083,6 +2086,60 @@ async fn concurrent_fetches_of_one_missing_commit_share_one_refresh() -> Result<
     ensure!(
         reached < JOBS,
         "{reached} upload-pack calls for {sha} reached GitHub for {JOBS} jobs: they were passed through, not served"
+    );
+    Ok(())
+}
+
+/// A refresh whose transfer from GitHub stalls (no bytes for the stall
+/// limit) is given up by `git` and the fetch that waited on it is passed
+/// through to GitHub at once, instead of waiting until the connection is
+/// reset: on Io on 2026-12-10 a checkout waited 30 minutes that way. The
+/// cache warns that the refresh failed.
+#[tokio::test]
+async fn a_refresh_that_stalls_is_given_up_and_the_fetch_passed_through() -> Result<()> {
+    let Some(run) = rerun("a_refresh_that_stalls_is_given_up_and_the_fetch_passed_through")? else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture_with(run, |config| config.with_stall_limit(STALL_LIMIT)).await?;
+    let sha = fixture.commits[1].clone();
+    // GitHub holds the cache's refresh and sends nothing, and the test never
+    // lets it go: only the stall limit can end it within `SOON`, since the
+    // request-path limit is its 60 s default.
+    *lock(&fixture.github.stall) = Some(Stall {
+        sha: sha.clone(),
+        plan: vec![Treatment::Hold],
+        taken: 0,
+    });
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    tokio::time::timeout(SOON, fixture.fetched(&job, &sha, false))
+        .await
+        .context(format!(
+            "the fetch got no answer within {SOON:?} while the refresh's transfer was stalled: the cache waited for it"
+        ))??;
+    fixture
+        .checked_out(&job, &fixture.widgets.bare, &sha)
+        .await?;
+    ensure!(
+        fixture.github.fetches(&sha) >= 2,
+        "GitHub got {} fetch(es) of {sha}: the stalled refresh and then the pass-through were expected",
+        fixture.github.fetches(&sha)
+    );
+    captured
+        .warning("that the stalled refresh failed", |line| {
+            line.contains("refreshing") && line.contains("failed")
+        })
+        .await?;
+    // The stall limit is set on the refresh's `git fetch` only (its
+    // environment), never in the mirror's config, where serving would read it.
+    let mirror = git_cache::mirror_path(&fixture.root, OWNER, WIDGETS)
+        .context("acme/widgets has no mirror path")?;
+    let mut config_list = git(&fixture.run, &mirror);
+    config_list.args(["config", "--local", "--list"]);
+    let config = succeed(config_list).await?.to_lowercase();
+    ensure!(
+        !config.contains("lowspeed"),
+        "the stall limit was written into the mirror's config:\n{config}"
     );
     Ok(())
 }
