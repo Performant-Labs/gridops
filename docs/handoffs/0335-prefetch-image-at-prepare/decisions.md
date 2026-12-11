@@ -76,3 +76,13 @@
   - Workspace clippy (as CI runs it) is clean.
   - `cargo test --workspace --locked` exited 0.
   - `playwright_prefetch` passed 14/14, including the 3 new tests.
+
+## Phase 7 Verify GREEN + Tier 2 (T) - 2026-12-11
+- **Decided:** PASS. The suite is GREEN and Tier 2 has no blocking issue (docs/handoffs/0335-prefetch-image-at-prepare/handoff-T-green.md). No test needed repair; F flagged none.
+- **Assumed:** a headless stand-in-docker integration run is the right check here. There is no HTTP, UI or schema surface, so there is no smoke test, E2E or migration check to run.
+- **Hedged:** the log wording is pinned only loosely by the tests. Docs and the comment sweep are not test-pinned; S checks them.
+- **Evidence:**
+  - fmt and clippy (as CI) are clean.
+  - `cargo test --workspace --locked` exited 0 with no FAILED.
+  - `playwright_prefetch` 14/14.
+  - Mutation probe in a `/tmp` copy: removing `remember_image` in `prepare` fails exactly the 3 new tests.
