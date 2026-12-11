@@ -122,7 +122,8 @@ async fn fast_work_passes_and_its_value_and_errors_come_through() -> Result<()> 
 async fn the_synthetic_week_has_the_fixture_machines_at_realistic_volume() -> Result<()> {
     // Each attempt from a fresh setup: a stall of a loaded runner fails one,
     // work too slow fails all (`speed_check::confirmed`).
-    speed_check::confirmed(attempt_the_synthetic_week_has_the_fixture_machines_at_realistic_volume).await
+    speed_check::confirmed(attempt_the_synthetic_week_has_the_fixture_machines_at_realistic_volume)
+        .await
 }
 
 async fn attempt_the_synthetic_week_has_the_fixture_machines_at_realistic_volume() -> Result<()> {

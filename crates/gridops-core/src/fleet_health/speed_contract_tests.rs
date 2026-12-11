@@ -358,11 +358,10 @@ async fn a_week_of_50000_jobs_finds_the_slow_machine_with_no_statement_over_100_
         slowed.rows_affected()
     );
 
-    let results =
-        speed_check::confirmed(|| {
-            speed_check::check(&db, speed::speed_indexes(&db, HealthWindow::Week, NOW))
-        })
-        .await?;
+    let results = speed_check::confirmed(|| {
+        speed_check::check(&db, speed::speed_indexes(&db, HealthWindow::Week, NOW))
+    })
+    .await?;
 
     for size in [2_000, 3_000] {
         let slow = result(&results, &week.fleet, "Jupiter", size)?
