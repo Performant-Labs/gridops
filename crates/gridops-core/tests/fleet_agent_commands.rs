@@ -380,3 +380,45 @@ fn execution_configuration_has_exactly_its_four_fields() -> Result<()> {
     }
     Ok(())
 }
+
+/// #331 (handoff-A ruling 1): a cleanup addressed by placement names no
+/// runtime object, because the server never learned one: the start was never
+/// confirmed. Its wire form is exactly `{"kind":"cleanup_placement"}`, it
+/// reaches a placement and never the host, and it is stored as a `cleanup`,
+/// which is the kind whose `Cleaned` answer settles a placement. The cleanup
+/// of a confirmed start keeps its wire form byte for byte, so its sealed hash
+/// does not change.
+#[test]
+fn a_cleanup_by_placement_names_no_resource_and_is_stored_as_a_cleanup() -> Result<()> {
+    let mut value = fixture();
+    value["operation"] = json!({"kind":"cleanup_placement"});
+    let parsed = command(value.clone())?;
+    assert!(
+        parsed
+            .validate_against(&session(&parsed)?, parsed.issued_at)
+            .is_ok()
+    );
+    assert_eq!(parsed.operation.database_kind(), "cleanup");
+    assert_eq!(
+        serde_json::to_string(&parsed.operation)?,
+        r#"{"kind":"cleanup_placement"}"#
+    );
+
+    value["scope"] = json!({"kind":"host"});
+    assert_eq!(
+        serde_json::from_value::<AgentCommandEnvelope>(value)?
+            .seal_hash()
+            .err(),
+        Some(CommandError::Scope),
+        "a cleanup by placement has a placement to clean"
+    );
+
+    let confirmed: AgentOperation = serde_json::from_value(
+        json!({"kind":"cleanup","expected_resource":{"kind":"docker","object_id":"owned-container"}}),
+    )?;
+    assert_eq!(
+        serde_json::to_string(&confirmed)?,
+        r#"{"kind":"cleanup","expected_resource":{"kind":"docker","object_id":"owned-container"}}"#
+    );
+    Ok(())
+}

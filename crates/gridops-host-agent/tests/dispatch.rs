@@ -79,6 +79,8 @@ struct Recorder {
     rebooted: Mutex<Vec<bool>>,
     /// What a start answers instead of starting a runner, when set.
     start_failure: Mutex<Option<HelperResponse>>,
+    /// What a cleanup answers instead of removing its runner, when set.
+    cleanup_failure: Mutex<Option<HelperResponse>>,
 }
 
 impl Recorder {
@@ -112,6 +114,30 @@ impl RuntimeHelper for Recorder {
             {
                 return failure;
             }
+        }
+        if let AgentOperation::Cleanup { expected_resource } = &request.operation {
+            if let Some(failure) = self
+                .cleanup_failure
+                .lock()
+                .ok()
+                .and_then(|failure| failure.clone())
+            {
+                return failure;
+            }
+            // Removed. Through the wire form, so it holds whether `Cleaned`
+            // requires its identity or not (#331).
+            let claim = |at: &str| {
+                json!({"resource":expected_resource, at:"2026-10-09T12:00:30.000Z",
+                    "evidence":{"id":uuid::Uuid::new_v4(),"code":"runtime"}})
+            };
+            return HelperResponse::Succeeded {
+                evidence: serde_json::from_value(json!({
+                    "kind":"cleaned","local_identity":expected_resource,
+                    "local_absence":claim("observed_at"),
+                    "delayed_start_exclusion":claim("excluded_at"),
+                }))
+                .unwrap_or_else(|_| unreachable!()),
+            };
         }
         let evidence = match (&request.operation, request.environment_id) {
             (AgentOperation::PrepareEnvironment(_), Some(prepared_environment_id)) => {
@@ -236,6 +262,82 @@ impl Harness {
             "{outcome:?}"
         );
         Ok(environment)
+    }
+}
+
+impl Harness {
+    /// Prepares one environment and starts nothing, returning its ID.
+    async fn prepared(&self) -> Result<String> {
+        let CommandOutcome::Succeeded { evidence } = self
+            .send(&sealed(command(1, prepare("ci_runner", false)))?)
+            .await?
+        else {
+            anyhow::bail!("prepare failed");
+        };
+        let SuccessEvidence::PreparedEnvironment {
+            prepared_environment_id,
+        } = *evidence
+        else {
+            anyhow::bail!("unexpected prepare evidence");
+        };
+        Ok(prepared_environment_id.to_string())
+    }
+
+    /// The runner the journal binds to the fixture's placement.
+    async fn bound(&self) -> Result<Option<LocalResourceIdentity>> {
+        Ok(self
+            .journal
+            .placement_environment(id(6).parse()?, Generation::new(1)?)
+            .await?
+            .and_then(|environment| environment.local_identity))
+    }
+
+    /// The runners the helper was asked to clean up, by object ID.
+    fn cleanups(&self) -> Result<Vec<String>> {
+        let requests = self
+            .recorder
+            .requests
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?;
+        requests
+            .iter()
+            .filter_map(|request| match &request.operation {
+                AgentOperation::Cleanup { expected_resource } => Some(expected_resource),
+                _ => None,
+            })
+            .map(|resource| {
+                serde_json::to_value(resource)?["object_id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .context("a Docker object")
+            })
+            .collect()
+    }
+
+    /// Each lookup of a runner by its environment, as whether it was told
+    /// the host rebooted since the start was received.
+    fn lookups(&self) -> Result<Vec<bool>> {
+        Ok(self
+            .recorder
+            .rebooted
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .clone())
+    }
+
+    /// Records the received command `body` as received in an earlier boot.
+    async fn received_before_a_reboot(&self, body: &[u8]) -> Result<()> {
+        let journal = sqlx::SqlitePool::connect(&format!(
+            "sqlite://{}",
+            self.dir.0.join("journal.sqlite").display()
+        ))
+        .await?;
+        sqlx::query("UPDATE commands SET boot_id='an-earlier-boot' WHERE command_id=?")
+            .bind(id_of(body)?)
+            .execute(&journal)
+            .await?;
+        journal.close().await;
+        Ok(())
     }
 }
 
@@ -640,5 +742,312 @@ async fn a_helper_diagnostic_reaches_the_command_outcome() -> Result<()> {
             diagnostic: Some(diagnostic),
         }
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// #331: a cleanup addressed by placement. The server never learned the
+// runtime object of a start that was never confirmed, so it asks the agent to
+// clean whatever its journal binds to the placement.
+// ---------------------------------------------------------------------------
+
+fn cleanup_by_placement() -> Value {
+    json!({"kind":"cleanup_placement"})
+}
+
+fn docker(object_id: &str) -> Result<LocalResourceIdentity> {
+    Ok(serde_json::from_value(
+        json!({"kind":"docker","object_id":object_id}),
+    )?)
+}
+
+/// The object ID the agent answered cleaned, or `None` when it named none.
+/// `Cleaned` and both its claims must name the same object, or none.
+fn cleaned_object(outcome: &CommandOutcome) -> Result<Option<String>> {
+    let CommandOutcome::Succeeded { evidence } = outcome else {
+        anyhow::bail!("not cleaned: {outcome:?}");
+    };
+    let evidence = serde_json::to_value(evidence)?;
+    anyhow::ensure!(evidence["kind"] == "cleaned", "not cleaned: {evidence}");
+    let named = [
+        &evidence["local_identity"],
+        &evidence["local_absence"]["resource"],
+        &evidence["delayed_start_exclusion"]["resource"],
+    ]
+    .map(|resource| resource["object_id"].as_str().map(str::to_owned));
+    anyhow::ensure!(
+        named.iter().all(|object| *object == named[0]),
+        "the claims name different objects: {evidence}"
+    );
+    Ok(named[0].clone())
+}
+
+/// Brief AC1, design 2 (#331): a cleanup by placement cleans what the
+/// agent's journal binds to the placement. A runner its start bound is
+/// cleaned exactly as a cleanup naming it would be, with no lookup. With no
+/// runner bound (the start was never confirmed), the agent looks the runner
+/// up by its environment, binds what it finds and cleans that. No start was
+/// received, so the lookup is not told of a reboot since one.
+#[tokio::test]
+async fn a_cleanup_by_placement_cleans_the_runner_bound_to_the_placement_or_the_one_found()
+-> Result<()> {
+    let h = Harness::new(Trust::default()).await?;
+    h.started("ci_runner").await?;
+    let outcome = h.send(&sealed(command(3, cleanup_by_placement()))?).await?;
+    assert_eq!(
+        cleaned_object(&outcome)?.as_deref(),
+        Some("owned-container")
+    );
+    assert_eq!(h.cleanups()?, ["owned-container"]);
+    assert!(h.lookups()?.is_empty(), "a bound runner needs no lookup");
+
+    let h = Harness::new(Trust::default()).await?;
+    h.prepared().await?;
+    *h.recorder
+        .remains
+        .lock()
+        .map_err(|_| anyhow::anyhow!("poisoned"))? =
+        Some(StartRemains::Runner(docker("found-container")?));
+    let outcome = h.send(&sealed(command(3, cleanup_by_placement()))?).await?;
+    assert_eq!(
+        cleaned_object(&outcome)?.as_deref(),
+        Some("found-container")
+    );
+    assert_eq!(h.cleanups()?, ["found-container"]);
+    assert_eq!(
+        h.bound().await?,
+        Some(docker("found-container")?),
+        "the runner found is bound to the placement"
+    );
+    assert_eq!(h.lookups()?, [false]);
+    Ok(())
+}
+
+/// Brief AC2 and AC3 (#331): nothing of the placement exists, so the cleanup
+/// by placement answers `Cleaned` naming no runtime object, and the runtime
+/// is never asked to remove anything. Either the lookup by environment finds
+/// no runner (the start never made one, or it is gone already), or no
+/// environment was journaled for the placement: a prepare journals its
+/// environment before anything runs, so nothing of it ever ran, and the
+/// runtime is not even asked.
+#[tokio::test]
+async fn a_cleanup_by_placement_answers_absence_when_nothing_of_the_placement_exists() -> Result<()>
+{
+    let h = Harness::new(Trust::default()).await?;
+    h.prepared().await?;
+    *h.recorder
+        .remains
+        .lock()
+        .map_err(|_| anyhow::anyhow!("poisoned"))? = Some(StartRemains::Nothing);
+    let outcome = h.send(&sealed(command(3, cleanup_by_placement()))?).await?;
+    assert_eq!(cleaned_object(&outcome)?, None);
+    assert!(h.cleanups()?.is_empty());
+    assert_eq!(h.lookups()?, [false]);
+    assert_eq!(h.bound().await?, None);
+
+    let h = Harness::new(Trust::default()).await?;
+    let outcome = h.send(&sealed(command(3, cleanup_by_placement()))?).await?;
+    assert_eq!(cleaned_object(&outcome)?, None);
+    assert_eq!(h.recorder.calls(), 0);
+    assert!(h.lookups()?.is_empty());
+    Ok(())
+}
+
+/// Brief AC4, design 2 (#331): the lookup runs again each time. The recovery
+/// of an interrupted start journaled `unknown` (the runtime could not tell
+/// then), and that answer sticks to the start. The cleanup by placement does
+/// not trust it: it asks the runtime again, told the host rebooted since the
+/// start was received, and uses what the runtime answers now.
+#[tokio::test]
+async fn a_cleanup_by_placement_looks_again_rather_than_trust_an_earlier_unknown() -> Result<()> {
+    let h = Harness::new(Trust::default()).await?;
+    let environment = h.prepared().await?;
+    let body = sealed(command(2, start(&environment)))?;
+    h.journal.receive(&serde_json::from_slice(&body)?).await?;
+    h.received_before_a_reboot(&body).await?;
+    assert_eq!(
+        h.send(&body).await?,
+        CommandOutcome::Uncertain {
+            code: UncertainCode::LocalStateUnknown,
+            diagnostic: None
+        },
+        "the recovery could not tell what the start left"
+    );
+
+    // The runtime answers now.
+    *h.recorder
+        .remains
+        .lock()
+        .map_err(|_| anyhow::anyhow!("poisoned"))? =
+        Some(StartRemains::Runner(docker("launched-container")?));
+    let outcome = h.send(&sealed(command(3, cleanup_by_placement()))?).await?;
+    assert_eq!(
+        cleaned_object(&outcome)?.as_deref(),
+        Some("launched-container")
+    );
+    assert_eq!(h.cleanups()?, ["launched-container"]);
+    assert_eq!(h.bound().await?, Some(docker("launched-container")?));
+    assert_eq!(h.lookups()?, [true, true]);
+    Ok(())
+}
+
+/// Brief AC5, design 3 (#331): `Cleaned` only once the runner is gone or is
+/// proven never to have existed. A lookup that can't tell answers unknown,
+/// binds nothing and removes nothing. A runtime that fails the removal
+/// answers its failure.
+#[tokio::test]
+async fn a_cleanup_by_placement_claims_nothing_it_cannot_prove() -> Result<()> {
+    let h = Harness::new(Trust::default()).await?;
+    h.prepared().await?;
+    let outcome = h.send(&sealed(command(3, cleanup_by_placement()))?).await?;
+    assert_eq!(
+        outcome,
+        CommandOutcome::Uncertain {
+            code: UncertainCode::LocalStateUnknown,
+            diagnostic: None
+        }
+    );
+    assert!(h.cleanups()?.is_empty());
+    assert_eq!(h.bound().await?, None);
+    assert_eq!(h.lookups()?, [false]);
+
+    let h = Harness::new(Trust::default()).await?;
+    h.started("ci_runner").await?;
+    *h.recorder
+        .cleanup_failure
+        .lock()
+        .map_err(|_| anyhow::anyhow!("poisoned"))? = Some(HelperResponse::Failed {
+        code: FailureCode::Runtime,
+        retryable: true,
+        diagnostic: None,
+    });
+    let outcome = h.send(&sealed(command(3, cleanup_by_placement()))?).await?;
+    assert_eq!(
+        outcome,
+        CommandOutcome::Failed {
+            code: FailureCode::Runtime,
+            retryable: true,
+            diagnostic: None,
+        }
+    );
+    assert_eq!(h.cleanups()?, ["owned-container"]);
+    Ok(())
+}
+
+/// Answers every `docker` call as Docker would in the state named by the
+/// `state` file beside it, and appends the call's arguments to `calls`.
+#[cfg(unix)]
+const LOOKUP_STAND_IN: &str = r#"#!/bin/sh
+echo "$@" >> "$(dirname "$0")/calls"
+case "$(cat "$(dirname "$0")/state")" in
+  gone) echo 'Error: No such object: runner' >&2; exit 1 ;;
+  *) echo 'Cannot connect to the Docker daemon. Is the docker daemon running?' >&2; exit 1 ;;
+esac
+"#;
+
+/// Design 6 and handoff-A finding 4 (#331), on the Docker runtime: a cleanup
+/// by placement looks the runner up by its environment's name,
+/// `gridops-<environment>`. With no such container it answers `Cleaned`
+/// naming none. While Docker can't be reached it answers unknown, and soon:
+/// the agent runs one command at a time, so a cleanup that waited out
+/// Docker's start after a reboot (a minute) would hold every other command
+/// behind it, past its own 55 s deadline.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_docker_cleanup_by_placement_finds_the_runner_by_its_environment_and_answers_soon()
+-> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let name = "a_docker_cleanup_by_placement_finds_the_runner_by_its_environment_and_answers_soon";
+    let Some(stand_in) = std::env::var_os("STAND_IN_DOCKER") else {
+        // The runtime runs `docker` from PATH, which a test can't change for
+        // its own process, so it reruns itself with the stand-in first.
+        let directory =
+            std::env::temp_dir().join(format!("gridops-docker-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory)?;
+        let _cleanup = TempDir(directory.clone());
+        let script = directory.join("docker");
+        std::fs::write(&script, LOOKUP_STAND_IN)?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", name])
+            .env(
+                "PATH",
+                format!("{}:{}", directory.display(), std::env::var("PATH")?),
+            )
+            .env("STAND_IN_DOCKER", &directory)
+            .status()?;
+        anyhow::ensure!(status.success(), "the run with the stand-in Docker failed");
+        return Ok(());
+    };
+    let stand_in = std::path::PathBuf::from(stand_in);
+    let h = Harness::new(Trust::default()).await?;
+    let envelope: AgentCommandEnvelope =
+        serde_json::from_value(command(1, prepare("ci_runner", false)))?;
+    let (
+        AgentOperation::PrepareEnvironment(prepared),
+        CommandScope::Placement {
+            placement_id,
+            generation,
+            ..
+        },
+    ) = (&envelope.operation, &envelope.scope)
+    else {
+        anyhow::bail!("not a placement prepare");
+    };
+    let environment = PreparedEnvironmentId::try_new(uuid::Uuid::new_v4())?;
+    h.journal
+        .record_environment(&Environment {
+            id: environment,
+            placement_id: *placement_id,
+            generation: *generation,
+            workload: prepared.workload,
+            runtime_kind: prepared.runtime_kind,
+            execution_os: prepared.execution_os,
+            docker_socket: false,
+            prepare: prepared.clone(),
+            local_identity: None,
+        })
+        .await?;
+    let dispatcher = Dispatcher::new(
+        h.journal.clone(),
+        gridops_host_agent::docker::DockerRuntime::new(None, None),
+        Trust::default(),
+    );
+
+    for (n, state) in [(2, "gone"), (3, "unreachable")] {
+        std::fs::write(stand_in.join("state"), state)?;
+        let _ = std::fs::remove_file(stand_in.join("calls"));
+        let started = std::time::Instant::now();
+        let outcome = dispatcher
+            .dispatch(
+                &sealed(command(n, cleanup_by_placement()))?,
+                &h.session,
+                h.now,
+            )
+            .await?
+            .outcome;
+        let waited = started.elapsed();
+        match state {
+            "gone" => assert_eq!(cleaned_object(&outcome)?, None, "{state}"),
+            _ => assert_eq!(
+                outcome,
+                CommandOutcome::Uncertain {
+                    code: UncertainCode::LocalStateUnknown,
+                    diagnostic: None
+                },
+                "{state}"
+            ),
+        }
+        assert!(
+            waited < std::time::Duration::from_secs(30),
+            "{state}: answered after {waited:?}"
+        );
+        let calls = std::fs::read_to_string(stand_in.join("calls")).unwrap_or_default();
+        assert!(
+            calls.contains(&format!("gridops-{environment}")),
+            "{state}: Docker was asked about {calls:?}"
+        );
+    }
     Ok(())
 }

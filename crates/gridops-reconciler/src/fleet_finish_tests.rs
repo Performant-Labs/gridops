@@ -187,7 +187,11 @@ async fn a_pass_finishes_each_ended_placement_once() -> Result<()> {
 mod uncertain {
     use super::*;
     use crate::gitlab_lifecycle_tests::{Fleet, HOST, Logs};
-    use gridops_core::fleet::ids::PlacementId;
+    use gridops_core::fleet::{
+        ids::PlacementId,
+        protocol::{outcomes::CommandOutcome, primitives::WireTimestamp},
+    };
+    use serde_json::{Value, json};
 
     async fn set_state(fleet: &Fleet, placement: PlacementId, state: &str) -> Result<()> {
         sqlx::query("UPDATE workload_placements SET state=? WHERE id=?")
@@ -350,6 +354,111 @@ mod uncertain {
         assert_eq!(placement_state(&fleet, first).await?, "cleaned");
         fleet.pass().await?;
         assert_eq!(fleet.commands(second, "start_runner").await?, 1);
+        fleet.finish().await
+    }
+
+    // -----------------------------------------------------------------------
+    // #331: an uncertain placement whose start was never confirmed is cleaned
+    // by placement, on a machine whose agent declared that it can.
+    // -----------------------------------------------------------------------
+
+    /// Whether the machine's agent declared, in its handshake, that it
+    /// cleans by placement.
+    async fn cleans_by_placement(fleet: &Fleet, declared: bool) -> Result<()> {
+        sqlx::query("UPDATE fleet_hosts SET cleans_by_placement=? WHERE id=?")
+            .bind(declared)
+            .bind(HOST)
+            .execute(&fleet.setup.app.database)
+            .await?;
+        Ok(())
+    }
+
+    /// The wire form of the placement's newest cleanup.
+    async fn cleanup_operation(fleet: &Fleet, placement: PlacementId) -> Result<Value> {
+        Ok(serde_json::to_value(
+            fleet.command(placement, "cleanup").await?.operation,
+        )?)
+    }
+
+    /// Brief AC1 to AC3 and AC6 (#331): an uncertain placement whose start
+    /// was never confirmed has no runtime object the server knows. On a
+    /// machine whose agent does not clean by placement, `finish` issues
+    /// nothing for it, and neither logs nor counts a refusal: the older agent
+    /// behaves as it does today. Once the agent declares it, `finish` issues
+    /// a cleanup by placement, and the agent's `Cleaned` answer, here naming
+    /// no runtime object because none existed, settles the placement and
+    /// frees its capacity, and the machine takes new work again.
+    #[tokio::test]
+    async fn an_unconfirmed_start_is_cleaned_by_placement_where_the_agent_can() -> Result<()> {
+        let fleet = Fleet::github().await?;
+        let (_, placement) = fleet.registered().await?;
+        assert_eq!(fleet.commands(placement, "start_runner").await?, 1);
+        // The start's answer is lost; the placement went uncertain.
+        set_state(&fleet, placement, "uncertain").await?;
+        let (logs, _guard) = Logs::capture();
+
+        fleet::tick(&fleet.setup.app).await?;
+        assert_eq!(fleet.commands(placement, "cleanup").await?, 0);
+        assert_eq!(
+            cleanup_warnings(&logs, placement),
+            0,
+            "nothing is refused for an older agent: {}",
+            logs.text()
+        );
+        assert_eq!(refused(&fleet).await?, 0);
+
+        cleans_by_placement(&fleet, true).await?;
+        fleet::tick(&fleet.setup.app).await?;
+        assert_eq!(fleet.commands(placement, "cleanup").await?, 1);
+        assert_eq!(
+            cleanup_operation(&fleet, placement).await?,
+            json!({"kind":"cleanup_placement"})
+        );
+
+        let now = WireTimestamp::from_millis(now_millis())?;
+        let nothing_existed: CommandOutcome = serde_json::from_value(json!({
+            "kind":"succeeded","evidence":{"kind":"cleaned",
+            "local_absence":{"observed_at":now,"evidence":{"id":uuid::Uuid::new_v4(),"code":"runtime"}},
+            "delayed_start_exclusion":{"excluded_at":now,"evidence":{"id":uuid::Uuid::new_v4(),"code":"runtime"}}}
+        }))?;
+        fleet.answer(placement, "cleanup", nothing_existed).await?;
+        assert_eq!(placement_state(&fleet, placement).await?, "cleaned");
+        let held: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT state FROM capacity_allocations WHERE placement_id=?",
+        )
+        .bind(placement.to_string())
+        .fetch_all(&fleet.setup.app.database)
+        .await?;
+        assert_eq!(held, ["released"]);
+
+        let mut replaced = false;
+        for _ in 0..3 {
+            fleet.pass().await?;
+            if fleet.newest().await?.1 != placement {
+                replaced = true;
+                break;
+            }
+        }
+        assert!(replaced, "the machine takes a new runner");
+        fleet.finish().await
+    }
+
+    /// Out of scope for #331, and kept: an uncertain placement whose start
+    /// was confirmed is still cleaned by the runtime object its start
+    /// reported, even where the agent could clean by placement.
+    #[tokio::test]
+    async fn a_confirmed_start_is_still_cleaned_by_its_runtime_object() -> Result<()> {
+        let fleet = Fleet::github().await?;
+        let (_, placement) = fleet.running().await?;
+        cleans_by_placement(&fleet, true).await?;
+        set_state(&fleet, placement, "uncertain").await?;
+
+        fleet::tick(&fleet.setup.app).await?;
+        assert_eq!(fleet.commands(placement, "cleanup").await?, 1);
+        assert_eq!(
+            cleanup_operation(&fleet, placement).await?,
+            json!({"kind":"cleanup","expected_resource":{"kind":"docker","object_id":"gitlab-runner-container"}})
+        );
         fleet.finish().await
     }
 }

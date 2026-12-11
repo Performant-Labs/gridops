@@ -167,14 +167,17 @@ fn placement_command(operation: AgentOperation) -> AgentCommandEnvelope {
     reason = "constant valid protocol fixture construction"
 )]
 fn claim(resource: LocalResourceIdentity, diagnostic_id: &str) -> LocalAbsenceClaim {
-    LocalAbsenceClaim {
-        resource,
-        observed_at: WireTimestamp::from_millis(1_700_000_002_000).unwrap(),
-        evidence: DiagnosticReference {
+    // Through the wire form, so the fixture holds whether the claim's
+    // resource is required or optional (#331).
+    serde_json::from_value(json!({
+        "resource": serde_json::to_value(resource).unwrap(),
+        "observed_at": WireTimestamp::from_millis(1_700_000_002_000).unwrap(),
+        "evidence": DiagnosticReference {
             id: id(diagnostic_id),
             code: DiagnosticCode::Runtime,
         },
-    }
+    }))
+    .unwrap()
 }
 
 #[expect(
@@ -182,14 +185,35 @@ fn claim(resource: LocalResourceIdentity, diagnostic_id: &str) -> LocalAbsenceCl
     reason = "constant valid protocol fixture construction"
 )]
 fn exclusion(resource: LocalResourceIdentity, diagnostic_id: &str) -> DelayedStartExclusionClaim {
-    DelayedStartExclusionClaim {
-        resource,
-        excluded_at: WireTimestamp::from_millis(1_700_000_003_000).unwrap(),
-        evidence: DiagnosticReference {
+    serde_json::from_value(json!({
+        "resource": serde_json::to_value(resource).unwrap(),
+        "excluded_at": WireTimestamp::from_millis(1_700_000_003_000).unwrap(),
+        "evidence": DiagnosticReference {
             id: id(diagnostic_id),
             code: DiagnosticCode::Runtime,
         },
-    }
+    }))
+    .unwrap()
+}
+
+/// `Cleaned` naming `identity`, through the wire form, so the fixture holds
+/// whether the identity is required or optional (#331).
+#[expect(
+    clippy::unwrap_used,
+    reason = "constant valid protocol fixture construction"
+)]
+fn cleaned(
+    identity: &LocalResourceIdentity,
+    local_absence: LocalAbsenceClaim,
+    delayed_start_exclusion: DelayedStartExclusionClaim,
+) -> SuccessEvidence {
+    serde_json::from_value(json!({
+        "kind": "cleaned",
+        "local_identity": identity,
+        "local_absence": serde_json::to_value(local_absence).unwrap(),
+        "delayed_start_exclusion": serde_json::to_value(delayed_start_exclusion).unwrap(),
+    }))
+    .unwrap()
 }
 
 #[test]
@@ -329,14 +353,11 @@ fn every_success_evidence_variant_is_bound_to_command_state() -> anyhow::Result<
     });
     assert_success(
         cleanup,
-        SuccessEvidence::Cleaned {
-            local_identity: expected.clone(),
-            local_absence: claim(expected.clone(), "75000000-0000-4000-8000-000000000001"),
-            delayed_start_exclusion: exclusion(
-                expected.clone(),
-                "76000000-0000-4000-8000-000000000001",
-            ),
-        },
+        cleaned(
+            &expected,
+            claim(expected.clone(), "75000000-0000-4000-8000-000000000001"),
+            exclusion(expected.clone(), "76000000-0000-4000-8000-000000000001"),
+        ),
     );
     let upgrade = host_command(operation(json!({
         "kind":"upgrade_agent",
@@ -538,16 +559,16 @@ fn success_evidence_rejects_rebound_identity_and_start_profile() -> anyhow::Resu
     });
     let mut cleanup_result = result_for(&cleanup);
     cleanup_result.outcome = CommandOutcome::Succeeded {
-        evidence: Box::new(SuccessEvidence::Cleaned {
-            local_identity: expected.clone(),
-            local_absence: claim(
+        evidence: Box::new(cleaned(
+            &expected,
+            claim(
                 LocalResourceIdentity::Docker {
                     object_id: UpstreamText::new("different-container")?,
                 },
                 "75000000-0000-4000-8000-000000000001",
             ),
-            delayed_start_exclusion: exclusion(expected, "76000000-0000-4000-8000-000000000001"),
-        }),
+            exclusion(expected.clone(), "76000000-0000-4000-8000-000000000001"),
+        )),
     };
     assert_eq!(
         cleanup_result.validate_against(&cleanup),
@@ -809,5 +830,112 @@ fn gitlab_runner_endings_round_trip_as_failure_diagnostics() -> anyhow::Result<(
         assert_eq!(decoded_code, diagnostic_code);
         assert!(!retryable);
     }
+    Ok(())
+}
+
+/// #331 (handoff-A ruling 2): a cleanup by placement is answered `Cleaned`
+/// with the runtime object it removed, or with none when nothing of the
+/// placement existed. No identity is made up for that case: `Cleaned` and
+/// both its claims leave the resource out. The three must agree, all the same
+/// object or all absent, and the result's scope binds them to the placement.
+/// A cleanup of a confirmed start still needs its own object in all three,
+/// and a `Cleaned` that names an object keeps its wire form byte for byte.
+#[test]
+fn a_cleanup_by_placement_is_cleaned_with_its_object_or_with_none_never_a_mixed_one()
+-> anyhow::Result<()> {
+    let by_placement =
+        placement_command(serde_json::from_value(json!({"kind":"cleanup_placement"}))?);
+    let answered = |command: &AgentCommandEnvelope, evidence: serde_json::Value| {
+        let mut result = result_for(command);
+        result.outcome = CommandOutcome::Succeeded {
+            evidence: Box::new(serde_json::from_value(evidence)?),
+        };
+        anyhow::Ok(result.validate_against(command).map(|_| ()))
+    };
+    let resource = json!({"kind":"docker","object_id":"fixture-container"});
+    let other = json!({"kind":"docker","object_id":"different-container"});
+    let absence_claim = |resource: Option<&serde_json::Value>| {
+        let mut claim = json!({"observed_at":"2026-10-09T12:00:02.000Z",
+            "evidence":{"id":"75000000-0000-4000-8000-000000000001","code":"runtime"}});
+        if let Some(resource) = resource {
+            claim["resource"] = resource.clone();
+        }
+        claim
+    };
+    let exclusion_claim = |resource: Option<&serde_json::Value>| {
+        let mut claim = json!({"excluded_at":"2026-10-09T12:00:03.000Z",
+            "evidence":{"id":"76000000-0000-4000-8000-000000000001","code":"runtime"}});
+        if let Some(resource) = resource {
+            claim["resource"] = resource.clone();
+        }
+        claim
+    };
+    let cleaned_with = |identity: Option<&serde_json::Value>,
+                        absent: Option<&serde_json::Value>,
+                        excluded: Option<&serde_json::Value>| {
+        let mut evidence = json!({"kind":"cleaned","local_absence":absence_claim(absent),
+            "delayed_start_exclusion":exclusion_claim(excluded)});
+        if let Some(identity) = identity {
+            evidence["local_identity"] = identity.clone();
+        }
+        evidence
+    };
+
+    // The object the agent removed, or nothing of the placement existed.
+    assert_eq!(
+        answered(
+            &by_placement,
+            cleaned_with(Some(&resource), Some(&resource), Some(&resource))
+        )?,
+        Ok(())
+    );
+    let nothing = cleaned_with(None, None, None);
+    assert_eq!(answered(&by_placement, nothing.clone())?, Ok(()));
+    let decoded: SuccessEvidence = serde_json::from_value(nothing.clone())?;
+    assert_eq!(
+        serde_json::to_value(&decoded)?,
+        nothing,
+        "no identity is written for a placement that had no runtime object"
+    );
+
+    // Never a mix of the two, nor two objects.
+    for mixed in [
+        cleaned_with(Some(&resource), None, None),
+        cleaned_with(None, Some(&resource), None),
+        cleaned_with(None, None, Some(&resource)),
+        cleaned_with(Some(&resource), Some(&resource), None),
+        cleaned_with(Some(&resource), Some(&other), Some(&resource)),
+        cleaned_with(Some(&resource), Some(&resource), Some(&other)),
+    ] {
+        assert_eq!(
+            answered(&by_placement, mixed.clone())?,
+            Err(OutcomeError::Evidence),
+            "{mixed}"
+        );
+    }
+
+    // A confirmed start's cleanup needs its own object in all three.
+    let confirmed = placement_command(AgentOperation::Cleanup {
+        expected_resource: docker_identity(),
+    });
+    assert_eq!(
+        answered(&confirmed, cleaned_with(None, None, None))?,
+        Err(OutcomeError::Evidence)
+    );
+    let named = cleaned(
+        &docker_identity(),
+        claim(docker_identity(), "75000000-0000-4000-8000-000000000001"),
+        exclusion(docker_identity(), "76000000-0000-4000-8000-000000000001"),
+    );
+    assert_eq!(
+        serde_json::to_string(&named)?,
+        concat!(
+            r#"{"kind":"cleaned","local_identity":{"kind":"docker","object_id":"fixture-container"},"#,
+            r#""local_absence":{"resource":{"kind":"docker","object_id":"fixture-container"},"#,
+            r#""observed_at":"2023-11-14T22:13:22.000Z","evidence":{"id":"75000000-0000-4000-8000-000000000001","code":"runtime"}},"#,
+            r#""delayed_start_exclusion":{"resource":{"kind":"docker","object_id":"fixture-container"},"#,
+            r#""excluded_at":"2023-11-14T22:13:23.000Z","evidence":{"id":"76000000-0000-4000-8000-000000000001","code":"runtime"}}}"#
+        )
+    );
     Ok(())
 }

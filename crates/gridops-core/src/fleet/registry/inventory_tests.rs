@@ -482,6 +482,84 @@ mod tests {
         fixture.close().await
     }
 
+    /// #331 (handoff-A ruling 3): each new session records whether its
+    /// agent declared, in its handshake, that it cleans by placement. An
+    /// agent replaced by an older one (a new session that leaves it out)
+    /// loses it at once. The older agent's handshake has no such field, and
+    /// the agent keeps working as before: its handshake, inventory and
+    /// heartbeat are all accepted.
+    #[tokio::test]
+    async fn each_session_records_whether_its_agent_cleans_by_placement() -> Result<()> {
+        let fixture = Fixture::new().await?;
+        let (authenticated, _) = fixture.host().await?;
+        let incarnation = fixture.incarnation().await?;
+        let host = authenticated.host_id().to_string();
+        let boot_id = text("inventory-boot")?;
+        let handshake = |session| -> Result<HandshakeRequest> {
+            Ok(HandshakeRequest::new(
+                request_id()?,
+                session,
+                boot_id.clone(),
+                ProtocolRange::new(1, 1)?,
+                text("agent")?,
+                Some(HostEpoch::new(1)?),
+            ))
+        };
+        let declared = || {
+            sqlx::query_scalar::<_, bool>("SELECT cleans_by_placement FROM fleet_hosts WHERE id=?")
+                .bind(&host)
+                .fetch_one(&fixture.pool)
+        };
+
+        let newer = AuthoritySessionId::try_new(uuid::Uuid::new_v4())?;
+        let mut wire = serde_json::to_value(handshake(newer)?)?;
+        wire["cleans_by_placement"] = serde_json::json!(true);
+        let request: HandshakeRequest = serde_json::from_value(wire)?;
+        assert!(serde_json::to_string(&request)?.contains(r#""cleans_by_placement":true"#));
+        fixture.service.handshake(&authenticated, request).await?;
+        assert!(declared().await?, "the newer agent cleans by placement");
+
+        let older = AuthoritySessionId::try_new(uuid::Uuid::new_v4())?;
+        let request = handshake(older)?;
+        assert!(
+            !serde_json::to_string(&request)?.contains("cleans_by_placement"),
+            "an agent that does not declare it sends what an older agent sends"
+        );
+        fixture.service.handshake(&authenticated, request).await?;
+        assert!(!declared().await?, "the older agent does not");
+
+        let mut inventory = report()?;
+        inventory.control_plane_incarnation = incarnation;
+        inventory.authority_session_id = older;
+        inventory.boot_id = boot_id.clone();
+        fixture
+            .service
+            .submit_inventory(
+                &authenticated,
+                InventoryRequest::new(request_id()?, inventory)?,
+            )
+            .await?;
+        let heartbeat = HeartbeatRequest::new(
+            request_id()?,
+            authenticated.epoch(),
+            incarnation,
+            older,
+            boot_id.clone(),
+            BrowserCounter::new(1)?,
+            WireTimestamp::from_millis(2_000)?,
+            vec![inventory_sample("root")?],
+        )?;
+        fixture.service.heartbeat(&authenticated, heartbeat).await?;
+        let (complete, last_heartbeat): (i64, i64) = sqlx::query_as(
+            "SELECT inventory_complete,last_heartbeat_at FROM fleet_hosts WHERE id=?",
+        )
+        .bind(&host)
+        .fetch_one(&fixture.pool)
+        .await?;
+        assert_eq!((complete, last_heartbeat), (1, fixture.clock.now_millis()));
+        fixture.close().await
+    }
+
     fn inventory_sample(domain: &str) -> Result<ObservedSample> {
         Ok(ObservedSample {
             domain_local_key: text(domain)?,

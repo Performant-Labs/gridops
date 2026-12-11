@@ -21,3 +21,28 @@
   - Read in other crates: `gridops-host-agent` `dispatch.rs`, `journal.rs`, `helper.rs`, `runtime.rs`, `supervisor.rs` (the command loop), `docker.rs` (prepare, start, cleanup, `interrupted_start`, `cleaned`), `native.rs` (cleanup, `interrupted_start`) and `main.rs` (helper modes, enroll); `gridops-reconciler/src/fleet.rs` (`tick`, `follow`, `finish`); `gridops-tart-agent` (crate shape).
   - Searched for: every `AgentOperation::Cleanup` and `"cleanup"` kind reader; the `host_commands.kind` CHECK in `migrations/0022`; `Cleaned`/`LocalAbsenceClaim` users; user-facing "never confirmed"/"repair" text.
   - Read: the #316 `handoff-A.md` and `decisions.md`, the #328 PR body, and `docs/fleet-agent.md` "Uncertain placements".
+
+## Phase 4 Tests RED (T) - 2026-12-11T07:30:00+00:00
+- **Decided:**
+  - RED is valid: 13 tests plus the schema test's column lists (docs/handoffs/0331-cleanup-by-placement/handoff-T-red.md).
+    - Protocol: the wire form, and `Cleaned` with or without an object.
+    - Core: the `issue_command` capability gate with the stale-epoch exemption, and the per-session handshake write.
+    - Reconciler: `finish` issues a cleanup by placement and stays silent for an older agent, and the confirmed-start guard.
+    - Agent dispatch: AC1 to AC5, plus Docker's lookup by name within 30 s.
+    - e2e: AC1 with AC4, and AC5.
+  - The names T pinned: `{"kind":"cleanup_placement"}`, the handshake field `cleans_by_placement`, and the column `fleet_hosts.cleans_by_placement INTEGER NOT NULL DEFAULT 0`. The agent's lookup goes through `RuntimeHelper::interrupted_start`.
+  - Tests build the new command and the `Cleaned` evidence with no object from JSON. Every binary therefore compiles on today's code.
+  - The existing `Cleaned` fixtures were rebuilt through the wire form, so ruling 2's `Option` change needs no test edit by F.
+- **Assumed:**
+  - The handshake field and the column take A's example name, `cleans_by_placement`.
+  - The refusal reason's name is left to F: the tests only require `Refused(_)` and the count.
+  - Docker's "soon" means under 30 s, about half the 55 s deadline. A gave no number.
+- **Hedged:**
+  - The e2e tests #12 and #13 were not probed past their setup, because they need the agent side. The setup itself runs on today's code. Their later assertions follow #316's proven pattern.
+  - On the scratch copy, #3 to #5 were shown to pass with minimal stubs. #5's answer named an object there, because the stub kept the identity required.
+  - The core timing check `classifying_inside_a_gitlab_write_transaction_holds_the_lock_briefly` failed under load and passes alone. This is the known flake.
+- **Evidence:**
+  - Base 4fd6f4b with the tests: fmt is clean and clippy `-D warnings` exits 0.
+  - Results: core commands 9/1, outcomes 8/1, schema 15/2, lib 445/3, reconciler 180/2, host-agent dispatch 8/5 (other binaries green), fleet_http 168/2.
+  - Today's failures: `unknown variant cleanup_placement` and `unknown field cleans_by_placement`. Interface-only stub (`/tmp`, removed): each test fails on its behavioural assertion, listed in the handoff.
+  - Mutation: removing `CleanupPlacement` from the stale-epoch exemption fails #3 with `Refused(StaleEpoch)`.

@@ -3876,3 +3876,100 @@ async fn no_start_is_issued_to_a_machine_with_an_uncertain_placement() -> Result
     );
     database.close().await
 }
+
+/// #331 (handoff-A rulings 1 and 3): a cleanup by placement reaches only an
+/// agent whose handshake declared that it cleans by placement. An older
+/// agent's protocol types refuse unknown fields, so it must never receive
+/// one: `issue_command` refuses it in its own transaction, which a newer
+/// agent replaced by an older one between the reconciler's check and the
+/// seal can't race, and counts the refusal like any other. To an agent that
+/// declared it, the cleanup is issued, stored as a `cleanup`, and it reaches
+/// a placement on an earlier epoch of its machine, as a cleanup does.
+#[tokio::test]
+async fn a_cleanup_by_placement_is_issued_only_to_an_agent_that_declared_it() -> Result<()> {
+    use crate::fleet::{
+        ids::PlacementId,
+        placement::{self, IssuedCommand},
+    };
+
+    let database = Database::ready().await?;
+    machine_with_uncertain_placement(&database).await?;
+    let placement: PlacementId = FIXTURE_PLACEMENT.parse()?;
+    let by_placement = || {
+        serde_json::from_value::<AgentOperation>(serde_json::json!({"kind":"cleanup_placement"}))
+    };
+    let cleanups = || {
+        let pool = database.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT json_extract(payload_json,'$.operation') FROM host_commands
+                  WHERE placement_id=? AND kind='cleanup' ORDER BY cursor",
+            )
+            .bind(FIXTURE_PLACEMENT)
+            .fetch_all(&pool)
+            .await
+        }
+    };
+    let refused = || {
+        let pool = database.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT refused_command_count FROM fleet_hosts WHERE id=?")
+                .bind(HOST)
+                .fetch_one(&pool)
+                .await
+        }
+    };
+
+    // The machine's agent did not declare it.
+    let answer = placement::issue_command(
+        &database.pool,
+        placement,
+        by_placement()?,
+        "cleanup:older-agent",
+        55_000,
+    )
+    .await?;
+    assert!(
+        matches!(answer, IssuedCommand::Refused(_)),
+        "an older agent is never sent a cleanup by placement: {answer:?}"
+    );
+    assert!(cleanups().await?.is_empty());
+    assert_eq!(refused().await?, 1, "the refusal is counted");
+
+    // Its agent declared it.
+    sqlx::query("UPDATE fleet_hosts SET cleans_by_placement=1 WHERE id=?")
+        .bind(HOST)
+        .execute(&database.pool)
+        .await?;
+    let answer = placement::issue_command(
+        &database.pool,
+        placement,
+        by_placement()?,
+        "cleanup:by-placement",
+        55_000,
+    )
+    .await?;
+    assert!(answer.issued().is_some(), "{answer:?}");
+    assert_eq!(cleanups().await?, [r#"{"kind":"cleanup_placement"}"#]);
+
+    // The machine was recovered since: the placement is on its old epoch.
+    sqlx::query("UPDATE fleet_hosts SET epoch=epoch+1 WHERE id=?")
+        .bind(HOST)
+        .execute(&database.pool)
+        .await?;
+    let answer = placement::issue_command(
+        &database.pool,
+        placement,
+        by_placement()?,
+        "cleanup:old-epoch",
+        55_000,
+    )
+    .await?;
+    assert!(
+        answer.issued().is_some(),
+        "a cleanup by placement reaches a placement on an earlier epoch: {answer:?}"
+    );
+    assert_eq!(cleanups().await?.len(), 2);
+    assert_eq!(refused().await?, 1);
+    database.close().await
+}

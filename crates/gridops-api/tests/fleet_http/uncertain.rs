@@ -9,6 +9,10 @@
 //! gone (`Cleaned`) settles the placement. Until then the machine takes no
 //! new work, and fleet health names the placement.
 //!
+//! #331: a placement whose start was never confirmed has no runtime object
+//! the server knows, so its cleanup is addressed by placement, and the agent
+//! finds what its journal binds to the placement.
+//!
 //! The agent and the API are real; only the container runtime is a stand-in.
 
 use std::sync::{Arc, atomic::Ordering};
@@ -20,7 +24,7 @@ use gridops_core::fleet::{
     retry::{self, RetryOutcome},
     targets,
 };
-use gridops_host_agent::supervisor::Stop;
+use gridops_host_agent::{helper::StartRemains, supervisor::Stop};
 use secrecy::ExposeSecret as _;
 
 use super::{
@@ -584,5 +588,170 @@ async fn an_uncertain_placement_from_before_a_recovery_is_settled_and_the_machin
 
     let _ = stop.send(());
     assert_eq!(running.await??, Stop::Shutdown);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// #331: an uncertain placement whose start was never confirmed. The server
+// never learned its runtime object, so it asks the agent to clean whatever
+// its journal binds to the placement: a cleanup by placement.
+// ---------------------------------------------------------------------------
+
+fn cleanup_by_placement() -> Result<AgentOperation> {
+    Ok(serde_json::from_value(json!({"kind":"cleanup_placement"}))?)
+}
+
+/// The agent restarts part way through the placement's start, and its
+/// recovery can't tell what the start left (Docker is not answering yet), so
+/// the start's journaled answer is `unknown`: the placement is `uncertain`
+/// with no confirmed start. Answers the restarted machine, its runtime (whose
+/// lookup still can't tell) and the placement.
+async fn unconfirmed_start(
+    f: &Fixture,
+    machine: Machine,
+    runtime: &Arc<FakeDocker>,
+) -> Result<(Machine, Arc<FakeDocker>, PlacementId)> {
+    runtime.start_millis.store(60_000, Ordering::SeqCst);
+    let workload = Uuid::new_v4();
+    let placement_id = prepared_placement(f, &machine, workload).await?;
+    issue_start(f, placement_id, workload, 30_000).await?;
+    within("the start to begin", || async {
+        Ok((ran(runtime, "start_runner")? == 1).then_some(()))
+    })
+    .await?;
+    machine.running.abort();
+    let restarted = Arc::new(FakeDocker::default());
+    let (stop, running) = run(supervisor(
+        &f.origin,
+        machine.journal.clone(),
+        Arc::clone(&restarted),
+    )?);
+    within("the start's unknown answer", || async {
+        Ok((placement_state(f, placement_id).await? == "uncertain").then_some(()))
+    })
+    .await?;
+    assert_eq!(
+        restarted.lookups.load(Ordering::SeqCst),
+        1,
+        "the recovery looked for the runner once and could not tell"
+    );
+    assert!(
+        gridops_core::fleet::placement::succeeded_evidence(
+            &f.database,
+            placement_id,
+            "start_runner"
+        )
+        .await?
+        .is_none(),
+        "the start was never confirmed"
+    );
+    Ok((
+        Machine {
+            stop,
+            running,
+            ..machine
+        },
+        restarted,
+        placement_id,
+    ))
+}
+
+/// Brief AC1 and AC4 (#331): an uncertain placement whose start was never
+/// confirmed, and whose container is still there. The cleanup by placement
+/// is delivered to the agent, which looks the container up by its
+/// environment again rather than trust the `unknown` its recovery journaled,
+/// finds it and removes it. Its `Cleaned` answer settles the placement, and
+/// the machine takes new work at once.
+#[tokio::test]
+async fn an_unconfirmed_start_is_cleaned_by_placement_and_the_machine_works_again() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_pool(&f).await?;
+    let runtime = Arc::new(FakeDocker::default());
+    let machine = active_machine(&f, &f.origin, Arc::clone(&runtime)).await?;
+    let host = machine.host.to_string();
+    let (machine, runtime, placement_id) = unconfirmed_start(&f, machine, &runtime).await?;
+    authority_while_uncertain(&f, &host).await?;
+    assert!(!targets::machine_ready(&f.database, "fleet-pool", &machine.profile_id).await?);
+
+    // Docker answers now: the start's container is there.
+    *runtime
+        .runner_left
+        .lock()
+        .map_err(|_| anyhow::anyhow!("poisoned"))? = Some(StartRemains::Runner(container()?));
+    let cleanup_id = issue(
+        &f,
+        placement_id,
+        cleanup_by_placement()?,
+        "cleanup:331",
+        55_000,
+    )
+    .await?;
+    eventually("the cleaned placement", || async {
+        Ok((placement_state(&f, placement_id).await? == "cleaned").then_some(()))
+    })
+    .await?;
+    let (state, delivered) = command(&f, &cleanup_id).await?;
+    assert_eq!(state, "succeeded");
+    assert!(delivered >= 1, "the cleanup was delivered: {delivered}");
+    assert_eq!(
+        runtime.lookups.load(Ordering::SeqCst),
+        2,
+        "the cleanup looked for the runner again"
+    );
+    assert_eq!(ran(&runtime, "cleanup")?, 1, "the container was removed");
+    let absence: Option<i64> =
+        sqlx::query_scalar("SELECT local_absence_proven_at FROM workload_placements WHERE id=?")
+            .bind(placement_id.to_string())
+            .fetch_one(&f.database)
+            .await?;
+    assert!(absence.is_some(), "the agent's proof is recorded");
+    assert_eq!(allocation_states(&f, placement_id).await?, ["released"]);
+
+    assert!(targets::machine_ready(&f.database, "fleet-pool", &machine.profile_id).await?);
+    prepared_placement(&f, &machine, Uuid::new_v4()).await?;
+
+    let _ = machine.stop.send(());
+    assert_eq!(machine.running.await??, Stop::Shutdown);
+    Ok(())
+}
+
+/// Brief AC5 (#331): the same, but the runtime still can't tell whether the
+/// container is there. The agent claims nothing it can't prove: no
+/// `Cleaned`, nothing is released, the placement stays uncertain, and fleet
+/// health names it.
+#[tokio::test]
+async fn a_cleanup_by_placement_the_runtime_cannot_answer_settles_nothing() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_pool(&f).await?;
+    let runtime = Arc::new(FakeDocker::default());
+    let machine = active_machine(&f, &f.origin, Arc::clone(&runtime)).await?;
+    let host = machine.host.to_string();
+    let (machine, runtime, placement_id) = unconfirmed_start(&f, machine, &runtime).await?;
+    authority_while_uncertain(&f, &host).await?;
+
+    let cleanup_id = issue(
+        &f,
+        placement_id,
+        cleanup_by_placement()?,
+        "cleanup:331-unknown",
+        55_000,
+    )
+    .await?;
+    eventually("the cleanup's answer", || async {
+        let (state, _) = command(&f, &cleanup_id).await?;
+        Ok((!matches!(state.as_str(), "pending" | "delivered")).then_some(state))
+    })
+    .await?;
+    assert_eq!(
+        runtime.lookups.load(Ordering::SeqCst),
+        2,
+        "the cleanup looked for the runner again"
+    );
+    assert_eq!(ran(&runtime, "cleanup")?, 0, "nothing was removed");
+    assert_unsettled(&f, placement_id).await?;
+    assert_named_in_fleet_health(&f, &host, placement_id).await?;
+
+    let _ = machine.stop.send(());
+    assert_eq!(machine.running.await??, Stop::Shutdown);
     Ok(())
 }
