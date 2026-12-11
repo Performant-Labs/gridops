@@ -119,3 +119,10 @@
   - Only an `Err` from `register_and_start` starts the wait. An `Ok` with no start (no work authority) made no upstream call. GitLab's failed registration abandons the placement, so it is never retried here.
 - **Hedged:** the test S asked for (bounded call count while refused, start once cleared, in `start_latency_tests.rs`) is T's to write; F writes no tests.
 - **Evidence:** reconciler suite 176/176 passing; clippy (CI flags) and `cargo fmt --check` clean. Source facts in evidence.md.
+
+## T (Phase 7, S rework round)
+
+- **Decided:** wrote the test S's finding 1 asked for: two tests in `start_latency_tests.rs` (bounded asks while GitHub refuses and the pass still starts at once when it clears; the worker's step retries after `START_RETRY_INTERVAL`). Both fail with the wait disabled.
+- **Assumed:** a real 15.5 s sleep is acceptable for the second test, since the HTTP and sqlx stand-ins do not run on a paused tokio clock and the test runs in parallel with the suite.
+- **Hedged:** the first test asserts `asked <= first + 5`, not equality, because `RefusedStarts::keep_only` prunes a process-wide map by one database's read, so another test's step can wipe a note in the shared test binary (one flake seen). Production has one database, so I treated this as a test-isolation matter, not a blocker, and noted it as advisory for F.
+- **Evidence:** `cargo test -p gridops-reconciler --locked` 178/178 twice after the fix, clippy and fmt clean, mutation check (wait disabled) failed both new tests, production file restored.

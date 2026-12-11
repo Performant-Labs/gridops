@@ -1,59 +1,62 @@
-# Handoff-T-green: Phase 7 - Start commands starve behind slow prepares (#318)
+# Handoff-T-green: Phase 7 (S rework round) - Start commands starve behind slow prepares (#318)
 
 **Date:** 2026-12-11
-**Branch:** fix/318-start-starvation
+**Branch:** fix/318-start-starvation (on 2767687)
 **Issue:** #318
-**Handoff-F reviewed:** docs/handoffs/0318-start-starvation/handoff-F.md
+**Handoff-F reviewed:** docs/handoffs/0318-start-starvation/handoff-F.md (S-rework round)
 **Handoff-T-red:** docs/handoffs/0318-start-starvation/handoff-T-red.md
+**Handoff-S reviewed:** docs/handoffs/0318-start-starvation/handoff-S.md (REWORK, required changes 1 and 2)
+
+This round covers only S's two required changes. The previous round's GREEN confirmation (12 RED tests, ten repaired existing tests, full workspace, vitest) stands; this round touches no crate but `gridops-reconciler` and docs.
 
 ## GREEN confirmation
 
-All 12 Phase-4 tests are GREEN (core `query_plan_tests`, api `health_live::tests`, reconciler `start_latency_tests`, host-agent `docker_pull`, api `fleet_http start_starvation`, web `machine-budget.test.ts`). The full workspace now passes after the test repairs below (`cargo test --workspace --locked --no-fail-fast`, plus the repaired targets re-run: `fleet_http` 162 passed, `fleet_schema` 17 passed, core admission tests 48 passed, reconciler 176 passed). `npm test`: 74 files, 765 tests passed.
+The test S's finding 1 asked for is T's to write (F writes no tests). Two tests added in `crates/gridops-reconciler/src/start_latency_tests.rs`, on the `GitHubRegistrations` harness (`conflict`, `asked`), staged by path:
 
-Mutation spot-check: changing `NEXT_DELIVERY` back to `ORDER BY c.cursor` makes `a_short_deadline_command_goes_out_before_older_long_deadline_prepares` FAIL; the production file was restored (`git checkout`) and is unchanged.
+- `a_refused_registration_is_not_asked_again_within_the_retry_interval`: GitHub refuses; the first `fleet::start_prepared` asks at once (AC2 intact); thirty further steps (thirty seconds of the worker) leave `asked` bounded; the refusal clears; `fleet::tick` (the pass, no wait) starts the runner at once, one `start_runner` command.
+- `the_start_step_tries_a_refused_registration_again_after_the_interval`: after a refusal that has since cleared, the worker's step starts the runner once `START_RETRY_INTERVAL` has passed (real 15.5 s sleep), so the wait ends and is not a permanent hold.
 
-## Test repairs made by T this phase (tests only, no production code)
+Run (through the build-env/process-guard wrapper):
 
-F flagged 10 existing tests broken by the default cap of 1 / the new column / the new order. None was a production bug. Repaired:
+```
+cargo test -p gridops-reconciler --locked -- start_latency_tests
+    test result: ok. 4 passed; 0 failed   (the two earlier tests plus these two)
+cargo test -p gridops-reconciler --locked        (twice)
+    test result: ok. 178 passed; 0 failed; 0 ignored   (79 s and 85 s)
+```
 
-- `crates/gridops-api/tests/fleet_http/placement.rs`: the shared helper `admitted_placement` sets `fleet_hosts.max_pending_prepares=64` for the machine it places on (those tests place several runners in a row and do not test the cap; `start_starvation.rs` tests it and does not use this helper). Fixes `budget::a_lowered_budget_stops_new_placements_but_not_running_ones`, `placement::a_pool_pinned_to_a_machine_runs_only_there_and_keeps_the_pin`, `placement::abandoning_an_unstarted_placement_records_why_once`, `placement::placement_prefers_the_least_needed_machine_then_the_roomiest`, `start_retry::a_machine_set_aside_is_reconsidered_after_a_success_or_the_cool_down`.
-- `crates/gridops-core/src/fleet/admission_tests.rs`: `configure_host` sets `max_pending_prepares=64`. Fixes `native_and_socket_feature_grants_are_independent` and `terminal_and_cancelled_fix_history_remains_readable_but_new_work_is_rejected`.
-- `crates/gridops-core/tests/fleet_schema.rs`: 0055's column added to `ADDED_BY_0050` (so the byte-for-byte definition check strips it) and to the 0048 test's and `FLEET_ADDED_COLUMNS`' added-column lists. It is not added to the 0046 `LEGACY` list: `fleet_hosts` does not exist at 0046.
-- `crates/gridops-api/tests/fleet_http/recovery.rs`: `a_start_queued_behind_a_slow_one_expires_before_reaching_the_machine` pinned the old oldest-first order. It now gives the running start the earlier deadline (9 s) and the waiting start the later one (9.5 s), so the first is delivered first, the second waits past the 5 s margin behind a command already running, and is cancelled undelivered. Same assertions otherwise (`allowed_ms` is 9_500).
-- `crates/gridops-reconciler/src/start_latency_tests.rs` (my own Phase-4 test): flaky, about 1 in 4 runs under load. It saw the `start_runner` command, then read the placement state before `mark_starting` ran. It now waits for the placement to reach `starting` (the start is done only when both have happened), then asserts one command. 6/6 repeat runs pass.
-- Observed once: `fleet_health::classifier_cache_contract_tests::classifying_inside_a_gitlab_write_transaction_holds_the_lock_briefly` failed under full-workspace load and passed alone and in the later full run. It is a timing test on code this story does not touch; advisory.
+**Mutation check (production restored after, `git checkout -- crates/gridops-reconciler/src/fleet.rs`; working tree shows only the test file):** disabling the wait (`if false && after_refusal == AfterRefusal::Wait && RefusedStarts::waiting(...)`) made the first new test FAIL (`GitHub was asked again within the retry interval of a refusal`), so S's "fails on the previous round's code" holds. The second test as first written also failed under this mutation, through a mid-interval assertion I later removed (see the flake below); as it stands it guards the opposite regression (a wait that never ends) and passes with the wait disabled, by design. A mutation that holds a refused placement forever would fail it (not run).
+
+### One flake found and fixed in the test (not a production blocker)
+
+On the first full run the first new test failed once (passed in isolation and on two later full runs). Cause: `REFUSED` is one process-wide map, and `RefusedStarts::keep_only` prunes every note whose placement is not in the calling step's own `registering` read. In production there is one database, so that is correct. In the test binary, 178 tests each run `tick` against their own database, so another test's step can wipe this placement's note and buy one early retry (which writes the note back). F's claim "placement ids are unique, so parallel tests do not share entries" holds for the entries but not for the pruning.
+
+I fixed the test, not production: the first test now asserts `asked <= first + 5` over thirty steps (the regression gives thirty-one asks), with a comment saying why, and the second test no longer asserts the mid-interval "still registering" state (the first test owns the wait). Two further full runs were green.
 
 ## Tier 1 results
 
 | Check | Result |
 |---|---|
-| `cargo fmt --all -- --check` | PASS |
-| `cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl` | PASS |
-| `cargo build` (via test/clippy compile) | PASS |
-| `cargo test --workspace --locked --no-fail-fast` | PASS after repairs (only failure in the last full run was the flaky test above, fixed and repeated 6/6) |
-| `npm test` / `npx tsc --noEmit` / `npm run lint` | PASS / PASS / PASS |
-| F's reported commands re-run | Match F, except F reported 2 core-lib failures and a clean reconciler; I saw the reconciler race (test-side) and one load flake. |
-| Playwright | Not run: this story adds no e2e spec; U covers the new UI field. |
+| `cargo fmt --all --check` | PASS |
+| `cargo clippy -p gridops-reconciler --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl` | PASS (no warnings) |
+| `cargo test -p gridops-reconciler --locked` (F's command; F reported 176 passed) | PASS: 178 passed (176 + my 2); matches F |
+| Docs diff of F's round | read: the `fleet-api.md` sentence, the CHANGELOG entry and the `fleet-health.md` row say what the code does (first attempt within about 1 s, 15 s wait after a failure, pass about every 30 s; concern `undelivered-commands:<host>`) |
+
+Not re-run this round: the other crates, `npm test`, `npm run lint` (nothing outside `gridops-reconciler/src/fleet.rs` and docs changed since the previous GREEN).
 
 ## Tier 2 results
 
-- Coverage per criterion: PASS (see below).
-- Test quality: PASS. Each new test names one behavior; the two reconciler tests and the two `start_starvation` tests are distinct (latency vs claim; cap vs end-to-end default). No redundant test found. The repaired existing tests do not duplicate the cap test.
-- Types: no `any` or unwrap-style casts found in the changed files; `max_pending_prepares` validated 1..=64 in core and a DB `CHECK >= 1`.
-- Error paths: cap of 0 gets 400 (test 6); undelivered expiry is audited and warned.
-- Data integrity: migration 0055 is an additive nullable column with a CHECK; `fleet_schema` upgrade tests pin it. Not reversible by SQL down-migration, consistent with the repo's forward-only migrations.
-- Concurrency: the start step and a pass share one in-process claim (test 5).
-- Security: the budget endpoint keeps its existing admin auth; no new input path besides a bounded integer.
+- **Coverage:** S's required change 1 now has its test; required change 2 is docs (checked by reading). PASS.
+- **Test quality:** each new test names one behaviour, fails in isolation for the right reason (mutation above), sits at the reconciler level on the existing harness, and does not duplicate another. The 15.5 s real sleep is the cost of pinning "the wait ends" without a paused clock (the sqlx and HTTP stand-ins do not run on tokio's paused time); it runs in parallel with the rest, so the suite grew by nothing measurable. PASS.
+- **Error handling:** the refusal path (`Err` from `register_and_start`) is now tested, including recovery. PASS.
+- **Data integrity / security / migration / API contract:** no change this round. N/A.
+- **Type safety:** no `any`-style casts; clippy pedantic clean.
+- **Playwright:** not used by this change.
+- **Evidence appendix:** the new tests rely on nothing in unchanged code beyond what `evidence.md` already lists (the pass interval, GitLab's abandon-on-failure); the 409-is-an-`Err` fact is in the diffed harness (`start_tests.rs`, `GitHubRegistrations::conflict`) and was exercised by the passing run.
 
 ## Acceptance criteria status
 
-- AC1 (short-deadline commands before long prepares): PASS, core `a_short_deadline_command_goes_out_before_older_long_deadline_prepares` (mutation-checked).
-- AC2 (start under 5 s with no pass): PASS, reconciler `a_prepared_runner_is_started_without_waiting_for_the_next_pass`.
-- AC3 (cap on in-flight prepares): PASS, `a_machine_takes_no_more_unstarted_prepares_than_its_cap_and_the_next_runner_waits`.
-- AC4 (skip needless pulls): PASS, host-agent `docker_pull` (4 tests).
-- AC5 (Io scenario end to end): PASS, `on_a_machine_whose_prepares_outlast_a_start_every_start_is_delivered`.
-- AC6 (per-kind sweep and visibility): PASS, core test 2 and api `health_live` concern test.
-- AC7 (docs): present (`docs/fleet-agent.md`, `fleet-api.md`, `fleet-automation.md`, OpenAPI, CHANGELOG); not test-backed.
+Unchanged from the previous GREEN: all eight PASS. S's required change 1: PASS (two tests above). Required change 2: PASS (row present).
 
 ## Blocking issues
 
@@ -61,5 +64,6 @@ None.
 
 ## Advisory notes
 
-- The default cap of 1 lowers a fast machine's prepare parallelism until an operator raises `maxPendingPrepares`; the CHANGELOG Upgrading entry says so. Worth a line in the PR text.
-- Item 4's saving is unmeasured (F's known issue). The new UI field has no wireframe, so U should walk "Runners preparing at once" on a machine's Budget section.
+- **Test isolation hazard in production code (non-blocking).** `RefusedStarts::keep_only` prunes a process-wide map by one database's read, so two reconcilers over different databases in one process would drop each other's notes. Only a test binary does this (production has one database), and I made the test tolerant. If F ever touches this again, keying the map by database (or pruning only notes written by the same `Reconciler`) would remove the hazard and let the test assert `asked == first` exactly.
+- Carried unchanged from S's list: default cap slows fast machines by about 2-3 s per runner in a burst; AC1 tested at `RegistryService::poll_commands`, no raw HTTP poll test; `pendingPreparesRequest` has no unit test and no U walk exists for the new form; Io saving unmeasured; a capped runner can still hit the 10 min queue timeout.
+- The plan test S noted for the worker's `registering` read was not added (S verified the plan by hand); advisory only.

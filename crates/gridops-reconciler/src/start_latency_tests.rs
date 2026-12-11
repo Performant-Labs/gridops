@@ -117,3 +117,84 @@ async fn the_start_step_and_a_pass_register_a_prepared_runner_once() -> Result<(
     );
     fleet.finish().await
 }
+
+/// A prepared placement with its prepare's result in and GitHub refusing every
+/// registration, with the start step's first attempt already made.
+async fn refused_placement(fleet: &Fleet) -> Result<(gridops_core::fleet::PlacementId, u64)> {
+    let github = Arc::clone(&fleet.setup.github_registrations);
+    github.conflict.store(true, Ordering::SeqCst);
+    fleet.pass().await?;
+    let (_, placement) = fleet.newest().await?;
+    fleet.prepared(placement).await?;
+    fleet::start_prepared(&fleet.setup.app).await?;
+    let first = github.asked.load(Ordering::SeqCst);
+    assert!(first >= 1, "the first attempt is made at once");
+    assert_eq!(
+        placement_state(fleet, &placement.to_string()).await?,
+        "registering",
+        "a refused registration leaves the runner waiting"
+    );
+    Ok((placement, first))
+}
+
+/// Handoff-S finding 1: the start worker runs every second, and a registration
+/// GitHub keeps refusing (a missing App permission, a secondary rate limit, a
+/// held name, #130) would be asked again on every step for the whole
+/// registration window. Within [`fleet::START_RETRY_INTERVAL`] of a refusal
+/// the worker's step does not ask again, and the pass, which keeps retrying as
+/// before, starts the runner at once when the refusal clears.
+#[tokio::test]
+async fn a_refused_registration_is_not_asked_again_within_the_retry_interval() -> Result<()> {
+    let fleet = Fleet::github().await?;
+    let github = Arc::clone(&fleet.setup.github_registrations);
+    let (placement, first) = refused_placement(&fleet).await?;
+
+    // Thirty steps stand for thirty seconds of the worker. Without the wait
+    // each of them asks GitHub again.
+    for _ in 0..30 {
+        fleet::start_prepared(&fleet.setup.app).await?;
+    }
+    // The record of refusals is one process-wide map, and every other test in
+    // this process runs the step against its own database, which forgets the
+    // placements that database does not hold. So a step of another test can
+    // wipe this placement's note and buy it one early retry, which writes the
+    // note back. A few of those are noise; thirty are the missing wait.
+    let asked = github.asked.load(Ordering::SeqCst);
+    assert!(
+        asked <= first + 5,
+        "GitHub was asked {asked} times in thirty steps after {first} at first: \
+         the refusal is asked again within the retry interval"
+    );
+
+    github.conflict.store(false, Ordering::SeqCst);
+    fleet::tick(&fleet.setup.app).await?;
+    assert_eq!(
+        placement_state(&fleet, &placement.to_string()).await?,
+        "starting",
+        "the pass retries without the worker's wait"
+    );
+    assert_eq!(fleet.commands(placement, "start_runner").await?, 1);
+    fleet.finish().await
+}
+
+/// The wait ends (the wait itself is the test above, which a step of another
+/// test in this process can disturb, so it is not asserted here): once [`fleet::START_RETRY_INTERVAL`] has passed and the
+/// refusal has cleared, the worker's own step starts the runner, without a
+/// pass.
+#[tokio::test]
+async fn the_start_step_tries_a_refused_registration_again_after_the_interval() -> Result<()> {
+    let fleet = Fleet::github().await?;
+    let github = Arc::clone(&fleet.setup.github_registrations);
+    let (placement, _) = refused_placement(&fleet).await?;
+
+    github.conflict.store(false, Ordering::SeqCst);
+    tokio::time::sleep(fleet::START_RETRY_INTERVAL + Duration::from_millis(500)).await;
+    fleet::start_prepared(&fleet.setup.app).await?;
+    assert_eq!(
+        placement_state(&fleet, &placement.to_string()).await?,
+        "starting",
+        "the step asked again once the interval had passed"
+    );
+    assert_eq!(fleet.commands(placement, "start_runner").await?, 1);
+    fleet.finish().await
+}
