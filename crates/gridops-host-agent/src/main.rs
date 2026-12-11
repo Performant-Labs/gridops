@@ -622,9 +622,9 @@ async fn check_playwright_cache_hourly(cache: PlaywrightCache) {
 
 /// The Playwright cache's prefetch (#335), when
 /// `GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH=on`: its loop is started on `cache`, the
-/// runtime's (so it shares the image the runtime's Starts remember). It needs
-/// the Playwright cache: with the cache off, including off because of
-/// `GRIDOPS_AGENT_HELPER_SOCKET`, it is logged and stays off.
+/// runtime's (so it shares the image the runtime's Prepares and Starts
+/// remember). It needs the Playwright cache: with the cache off, including off
+/// because of `GRIDOPS_AGENT_HELPER_SOCKET`, it is logged and stays off.
 fn start_playwright_prefetch(cache: Option<&PlaywrightCache>) {
     if !playwright_cache::prefetch_enabled(
         env::var("GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH")
@@ -640,7 +640,7 @@ fn start_playwright_prefetch(cache: Option<&PlaywrightCache>) {
         return;
     };
     tracing::info!(
-        "Playwright cache: prefetch on: the latest Playwright release is checked now, daily, and when a runner downloads a browser the cache lacks"
+        "Playwright cache: prefetch on: the latest Playwright release is checked once a GitHub runner's image is known, then daily, and when a runner downloads a browser the cache lacks"
     );
     tokio::spawn(prefetch_playwright_browsers(Prefetch::new(cache.clone())));
 }

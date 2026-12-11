@@ -4,13 +4,16 @@
 //! A check asks the npm registry for the latest `playwright-core` version (the version only), then
 //! asks Playwright itself which `<browser>-<revision>` folders that version pins: a
 //! `npx --yes playwright@<version> install --dry-run <kinds>` in a hardened container of the
-//! remembered GitHub runner image. When the store lacks one, the same image installs `<kinds>` into
-//! a fresh `prefetch/` child, which the harvest stores (the only code that writes the store) and
-//! which is then removed. `<kinds>` are only those the store already holds.
+//! remembered GitHub runner image (the last one a GitHub Prepare or Start named). When the store
+//! lacks one, the same image installs `<kinds>` into a fresh `prefetch/` child, which the harvest
+//! stores (the only code that writes the store) and which is then removed. `<kinds>` are only those
+//! the store already holds.
 //!
 //! A check runs at agent start, then once a day, and at once when a runner's own folder shows a
 //! `<browser>-<revision>` folder the store lacks (a job downloading a revision), each new revision
-//! once. One runs at a time; a failed one is retried no sooner than an hour later.
+//! once. No check runs while no runner image is known: right after an agent start the start-time
+//! check waits, with no back-off, and runs at the first round after a GitHub Prepare or Start names
+//! the image. One runs at a time; a failed one is retried no sooner than an hour later.
 //!
 //! This module needs no Docker: the decision, the registry read, the kinds, the containers'
 //! arguments and the dry run's parser. The Docker side, running the containers, making the install
@@ -81,6 +84,9 @@ struct State {
     running: bool,
     /// When the next check is due by time; `None` until the first, the start-time check.
     due: Option<Instant>,
+    /// A round found no runner image to run a check in, and said so once: the start-time check
+    /// waits for the image, without a back-off, and then names it as its reason.
+    awaiting_image: bool,
     /// No check of any kind before this: the back-off after a failure.
     not_before: Option<Instant>,
     /// The `<browser>-<revision>` folders seen in runners' folders that the store lacked, each of
@@ -90,7 +96,8 @@ struct State {
 
 impl Prefetch {
     /// The prefetch into `cache`: a clone of the runtime's, so it shares the image the runtime's
-    /// GitHub Starts remember. Nothing runs until a round ([`crate::docker::prefetch_playwright_browsers`]).
+    /// GitHub Prepares and Starts remember. Nothing runs until a round
+    /// ([`crate::docker::prefetch_playwright_browsers`]).
     pub fn new(cache: PlaywrightCache) -> Self {
         Self {
             cache,
@@ -124,11 +131,14 @@ impl Prefetch {
 
     /// One round's decision. Looks in every runner's own folder for `<browser>-<revision>` folders
     /// the store lacks, complete or not, and answers a check to run when one is due: the first
-    /// round (at agent start), the daily check, or a revision sighted for the first time. Never
-    /// while a check runs (of any clone), and never during the back-off. Never waits.
+    /// round with a runner image known (at agent start, or once a GitHub Prepare or Start names
+    /// the image), the daily check, or a revision sighted for the first time. Never while a check
+    /// runs (of any clone), never during the back-off, and never while no runner image is known:
+    /// that is no failure, so it sets no back-off, and it is logged once. Never waits.
     pub(crate) fn begin(&self) -> Option<Check> {
         let held = self.cache.store_names();
         let seen = self.cache.runner_revisions();
+        let image_known = self.cache.image().is_some();
         let now = Instant::now();
         let mut state = self.state();
         state.sighted.retain(|name| !held.contains(name));
@@ -141,7 +151,18 @@ impl Prefetch {
         if state.running || state.not_before.is_some_and(|not_before| now < not_before) {
             return None;
         }
+        if !image_known {
+            if !state.awaiting_image {
+                state.awaiting_image = true;
+                drop(state);
+                tracing::info!(
+                    "Playwright cache: no runner image yet, so the prefetch check waits until a GitHub runner is prepared or started"
+                );
+            }
+            return None;
+        }
         let why = match state.due {
+            None if state.awaiting_image => "the runner image is now known".to_owned(),
             None => "at agent start".to_owned(),
             Some(due) if now >= due => "daily".to_owned(),
             _ if !new.is_empty() => format!(
@@ -169,8 +190,8 @@ impl Check {
         &self.prefetch.cache
     }
 
-    /// The image to run the prefetch in: the image of the last GitHub runner started with the
-    /// cache. Never another one, never pulled.
+    /// The image to run the prefetch in: the image the last GitHub Prepare or Start with the cache
+    /// named. Never another one, never pulled.
     pub(crate) fn image(&self) -> Option<String> {
         self.cache().image()
     }

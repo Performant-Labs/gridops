@@ -174,6 +174,9 @@ impl DockerRuntime {
             .as_ref()
             .filter(|_| !prepare.target.is_gitlab())
         {
+            // The image is here now (`ensure_image`), so the prefetch may run in it (#335): an
+            // agent that just started learns it at its first Prepare, not only at a Start.
+            cache.remember_image(&image);
             cache.fill_runner_folder(prepared_environment_id).await;
         }
         succeeded(SuccessEvidence::PreparedEnvironment {
@@ -1071,8 +1074,9 @@ async fn owned_environments() -> anyhow::Result<std::collections::HashSet<String
 impl DockerRuntime {
     /// GitHub runner containers get `cache` (see [`PlaywrightCache::runner_args`]): Prepare fills
     /// each runner's own folder with verified copies, Start mounts it, and Cleanup harvests the
-    /// complete installs in it. GitLab runners never get it. A cache error never fails a runner: it
-    /// is logged, and the runner goes on without cached browsers.
+    /// complete installs in it; Prepare and Start remember the runner's image in it. GitLab runners
+    /// never get it. A cache error never fails a runner: it is logged, and the runner goes on
+    /// without cached browsers.
     #[must_use]
     pub fn with_playwright_cache(mut self, cache: PlaywrightCache) -> Self {
         self.playwright_cache = Some(cache);
@@ -1194,12 +1198,12 @@ const PREFETCH_FALLBACK_USER: &str = "65534:65534";
 
 /// One round of the Playwright cache's prefetch (#335), which `main.rs` runs every
 /// [`playwright::SIGHTING_INTERVAL`] with `GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH=on`. When
-/// [`Prefetch`] decides a check is due (at agent start, daily, or on a runner downloading a
-/// revision the store lacks; never while one runs, never in the back-off), it runs the check to
-/// its end:
+/// [`Prefetch`] decides a check is due (at agent start once a runner image is known, daily, or on
+/// a runner downloading a revision the store lacks; never while one runs, never in the back-off,
+/// never while no runner image is known), it runs the check to its end:
 /// - removes leftover `prefetch/` children of a check an agent stopped in;
-/// - takes the image of the last GitHub runner started with the cache (none: the check fails), and
-///   the kinds the store holds (none: nothing runs);
+/// - takes the image the last GitHub Prepare or Start with the cache named, and the kinds the
+///   store holds (none: nothing runs);
 /// - reads the latest `playwright-core` version from the npm registry;
 /// - in a fresh `prefetch/` child, runs Playwright's `install --dry-run` of that version in a
 ///   hardened container of that image, and when the store lacks a folder it names, the install;
@@ -1227,7 +1231,7 @@ async fn prefetch_check(check: &playwright::Check) -> anyhow::Result<()> {
         remove_runner_folder(&leftover, image.as_deref(), "Playwright cache").await;
     }
     let image = image.context(
-        "no GitHub runner has started with the Playwright cache since the agent started, so there is no runner image to run the prefetch in",
+        "no GitHub runner has been prepared or started with the Playwright cache since the agent started, so there is no runner image to run the prefetch in",
     )?;
     let kinds = check.kinds();
     if kinds.is_empty() {

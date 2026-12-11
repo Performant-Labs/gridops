@@ -54,3 +54,25 @@
   - RED run: `cargo test -p gridops-host-agent --test playwright_prefetch` → 11 passed, 3 failed, each at its post-Prepare assertion.
   - `cargo fmt --check` clean; `cargo clippy -p gridops-host-agent --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl` exit 0.
   - Probe in a throwaway `/tmp` copy: A's minimal change turns all 14 green. Three mutations (wait logged at warn, no `not_before` on failure, remember on a GitLab Prepare) each fail their own test.
+
+## Phase 6 Implement (F) - 2026-12-11T17:40:00+00:00
+- **Decided:** Implemented A's rulings 1-3 (docs/handoffs/0335-prefetch-image-at-prepare/handoff-F.md).
+  - `State.awaiting_image` and an image gate in `Prefetch::begin()`, placed after the running and back-off gates:
+    - the first waiting round logs one `info` line and returns `None`, and later waiting rounds stay silent;
+    - `due` and `not_before` are untouched;
+    - the first round once an image is known starts the check with the reason `the runner image is now known`.
+  - `Check::finish(bool)` is unchanged.
+  - `cache.remember_image(&image)` sits in the existing GitHub-only Playwright block of `DockerRuntime::prepare`, after `ensure_image`.
+  - The comment and log sweep covers `prefetch.rs`, `docker.rs`, `playwright_cache.rs` and `main.rs`; the startup line no longer says "checked now".
+  - `docs/fleet-agent.md` is updated in the five spots A listed.
+- **Assumed:**
+  - The image is never cleared, so `awaiting_image` needs no reset: it is read only while `due == None`.
+  - The image is read before the state lock is taken, so the prefetch never holds the two mutexes together.
+- **Hedged:**
+  - Sightings made while waiting are consumed and do not re-trigger later. The check that runs once the image is known covers them, as A noted.
+  - The waiting line's exact wording is not pinned beyond `Playwright cache:` plus "image".
+- **Evidence:**
+  - `cargo fmt --check` is clean.
+  - Workspace clippy (as CI runs it) is clean.
+  - `cargo test --workspace --locked` exited 0.
+  - `playwright_prefetch` passed 14/14, including the 3 new tests.
