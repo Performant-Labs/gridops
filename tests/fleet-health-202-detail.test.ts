@@ -39,28 +39,28 @@ describe("machine summary rows", () => {
   it("labels each machine's band and live status", async () => {
     const data = fixture();
     await render(table(data));
-    expect(one(`#machine-${hostByName(data, "io").id}`).textContent).toContain("Good");
-    expect(one(`#machine-${hostByName(data, "Jupiter").id}`).textContent).toContain("Poor");
-    expect(one(`#machine-${hostByName(data, "callisto").id}`).textContent).toContain("Fair");
+    expect(one(`#machine-${hostByName(data, "host-i").id}`).textContent).toContain("Good");
+    expect(one(`#machine-${hostByName(data, "Host-J").id}`).textContent).toContain("Poor");
+    expect(one(`#machine-${hostByName(data, "host-c").id}`).textContent).toContain("Fair");
     expect(one(`#machine-${hostByName(data, "MacBookPro").id}`).textContent).toContain("No score");
-    expect(one(`#machine-${hostByName(data, "io").id}`).textContent).toContain("Online");
-    expect(one(`#machine-${hostByName(data, "europa").id}`).textContent).toContain("Offline");
+    expect(one(`#machine-${hostByName(data, "host-i").id}`).textContent).toContain("Online");
+    expect(one(`#machine-${hostByName(data, "host-e").id}`).textContent).toContain("Offline");
   });
 
   it("writes one speed-index line per runner size", async () => {
     const data = fixture();
-    const io = hostByName(data, "io");
+    const hostI = hostByName(data, "host-i");
     await render(table(data));
-    expect(one('[data-speed-cpu="1500"]', one(`#machine-${io.id}`)).textContent).toContain("Not enough data at 1.5 CPU");
-    expect(one('[data-speed-cpu="2000"]', one(`#machine-${io.id}`)).textContent).toContain("1.01× fleet median at 2 CPU");
-    expect(one('[data-speed-cpu="2000"]', one(`#machine-${hostByName(data, "callisto").id}`)).textContent).toContain("1.42× fleet median at 2 CPU");
+    expect(one('[data-speed-cpu="1500"]', one(`#machine-${hostI.id}`)).textContent).toContain("Not enough data at 1.5 CPU");
+    expect(one('[data-speed-cpu="2000"]', one(`#machine-${hostI.id}`)).textContent).toContain("1.01× fleet median at 2 CPU");
+    expect(one('[data-speed-cpu="2000"]', one(`#machine-${hostByName(data, "host-c").id}`)).textContent).toContain("1.42× fleet median at 2 CPU");
   });
 });
 
 describe("machine detail — now", () => {
   it("shows CPU and memory reserved and used against the budget, and disk free", async () => {
     const data = fixture();
-    const detail = await openDetail(data, hostByName(data, "io").id);
+    const detail = await openDetail(data, hostByName(data, "host-i").id);
     expect(detail.textContent).toContain("9 cores reserved · 7.4 cores used of 22.8 cores");
     expect(detail.textContent).toContain("18 GB reserved · 20.5 GB used of 64 GB");
     expect(detail.textContent).toContain("Disk free: 300 GB of 500 GB");
@@ -68,18 +68,18 @@ describe("machine detail — now", () => {
 
   it("reports start failures and the runners running by category", async () => {
     const data = fixture();
-    const detail = await openDetail(data, hostByName(data, "io").id);
+    const detail = await openDetail(data, hostByName(data, "host-i").id);
     expect(detail.textContent).toContain("No start failures in the last hour.");
     expect(detail.textContent).toContain("Fix agent · 1");
-    const jupiter = await openDetail(data, hostByName(data, "Jupiter").id);
-    expect(jupiter.textContent).toContain("3 start failures in the last hour.");
+    const hostJ = await openDetail(data, hostByName(data, "Host-J").id);
+    expect(hostJ.textContent).toContain("3 start failures in the last hour.");
   });
 });
 
 describe("machine detail — in the window", () => {
   it("matches the per-category table to the fixture", async () => {
     const data = fixture();
-    const detail = await openDetail(data, hostByName(data, "io").id);
+    const detail = await openDetail(data, hostByName(data, "host-i").id);
     const rows = all("[data-category]", detail);
     expect(rows.map((row) => row.getAttribute("data-category"))).toEqual(["test", "build", "check", "other"]);
     const [test, build] = rows;
@@ -92,20 +92,20 @@ describe("machine detail — in the window", () => {
 
   it("caps the slowest job keys at five, the ones pushing the index up most first", () => {
     const data = fixture();
-    const callisto = slowestKeys(hostByName(data, "callisto"));
-    expect(callisto.map((entry) => entry.key)).toEqual(["acme/app / CI / e2e", "acme/app / CI / build", "acme/app / CI / unit"]);
-    expect(callisto[0]).toMatchObject({ cpuMillis: 2000, hostMedianMs: 870000, fleetMedianMs: 600000, hostRuns: 14, fleetRuns: 98 });
-    const io = slowestKeys(hostByName(data, "io"));
-    expect(io).toHaveLength(4);
-    expect(io[0]).toMatchObject({ key: "acme/app / CI / lint", cpuMillis: 1500 });
+    const hostC = slowestKeys(hostByName(data, "host-c"));
+    expect(hostC.map((entry) => entry.key)).toEqual(["acme/app / CI / e2e", "acme/app / CI / build", "acme/app / CI / unit"]);
+    expect(hostC[0]).toMatchObject({ cpuMillis: 2000, hostMedianMs: 870000, fleetMedianMs: 600000, hostRuns: 14, fleetRuns: 98 });
+    const hostI = slowestKeys(hostByName(data, "host-i"));
+    expect(hostI).toHaveLength(4);
+    expect(hostI[0]).toMatchObject({ key: "acme/app / CI / lint", cpuMillis: 1500 });
   });
 
   it("maps the hourly usage onto one point per hour per category", () => {
     const data = fixture();
-    const io = usagePoints(hostByName(data, "io"));
-    expect(io.categories).toEqual(["test", "build", "check", "other"]);
-    expect(io.points).toHaveLength(24);
-    expect(io.points[0]).toEqual({ build: 0.63, check: 0.52, hour: 1795129200000, other: 0.84, test: 1.57 });
+    const hostI = usagePoints(hostByName(data, "host-i"));
+    expect(hostI.categories).toEqual(["test", "build", "check", "other"]);
+    expect(hostI.points).toHaveLength(24);
+    expect(hostI.points[0]).toEqual({ build: 0.63, check: 0.52, hour: 1795129200000, other: 0.84, test: 1.57 });
     const macBook = usagePoints(hostByName(data, "MacBookPro"));
     expect(macBook.categories).toEqual([]);
     expect(macBook.points).toHaveLength(24);
@@ -128,19 +128,19 @@ describe("machine detail slot", () => {
   // #241 item 6: the slot names the machine expanded in the table, and prompts when none is.
   it("explains itself when no machine is expanded, and names the machine once one is", async () => {
     const data = fixture();
-    const callisto = hostByName(data, "callisto");
+    const hostC = hostByName(data, "host-c");
     await renderHealthPageAt("/fleet/health", data);
     expect(slot().textContent).toContain(PROMPT);
 
-    await click(toggle(callisto.id));
-    expect(slot().textContent).toContain(callisto.name);
+    await click(toggle(hostC.id));
+    expect(slot().textContent).toContain(hostC.name);
     expect(slot().textContent).not.toContain(PROMPT);
     // The full detail stays in the row: the slot names the machine, it does not repeat it.
-    expect(all("[data-machine-detail]").map((detail) => detail.getAttribute("data-machine-detail"))).toEqual([callisto.id]);
+    expect(all("[data-machine-detail]").map((detail) => detail.getAttribute("data-machine-detail"))).toEqual([hostC.id]);
 
-    await click(toggle(callisto.id));
+    await click(toggle(hostC.id));
     expect(slot().textContent).toContain(PROMPT);
-    expect(slot().textContent).not.toContain(callisto.name);
+    expect(slot().textContent).not.toContain(hostC.name);
   });
 });
 
@@ -158,17 +158,17 @@ describe("deep links", () => {
   // nothing again: a second `render()` or a `router.navigate` would hide the bug.
   it("opens the machine when an in-page concern link is clicked", async () => {
     const data = fixture();
-    const callisto = hostByName(data, "callisto");
+    const hostC = hostByName(data, "host-c");
     await renderHealthPageAt("/fleet/health", data);
-    expect(toggle(callisto.id).getAttribute("aria-expanded")).toBe("false");
+    expect(toggle(hostC.id).getAttribute("aria-expanded")).toBe("false");
 
     // The fixture's in-page machine links are past the first five concerns.
     await click(button(`Show all ${data.concerns.length}`));
-    await click(one(`a[href="/fleet/health#machine-${callisto.id}"]`));
+    await click(one(`a[href="/fleet/health#machine-${hostC.id}"]`));
     await settle();
 
-    expect(window.location.hash, "the navigation happened").toBe(`#machine-${callisto.id}`);
-    expect(toggle(callisto.id).getAttribute("aria-expanded")).toBe("true");
-    expect(all("[data-machine-detail]").map((detail) => detail.getAttribute("data-machine-detail"))).toEqual([callisto.id]);
+    expect(window.location.hash, "the navigation happened").toBe(`#machine-${hostC.id}`);
+    expect(toggle(hostC.id).getAttribute("aria-expanded")).toBe("true");
+    expect(all("[data-machine-detail]").map((detail) => detail.getAttribute("data-machine-detail"))).toEqual([hostC.id]);
   });
 });

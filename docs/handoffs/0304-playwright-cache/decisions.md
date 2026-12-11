@@ -16,7 +16,7 @@
 - **Assumed:**
   - With no `survey.md`, the brief's reuse paragraph and its "Code" bullet are the Reuse map. #299's merged code (0f89215) and its brief, docs and journal are the pattern baseline.
   - "Prepare copies each verified store entry" means all entries, as in #299's `fill_runner_tools`. Nothing in the brief filters by the job's Playwright version, and the agent cannot know it at Prepare.
-  - The Io runners that motivate the issue use `pl-runner` or an image like it.
+  - The lossy-host runners that motivate the issue use `pl-runner` or an image like it.
 - **Hedged:**
   - Block 1 could be read as a spec defect rather than architecture. It is a block because it drops the eviction rule #299 settled for the same copy-per-runner mechanism, and AC5 as written cannot work in production. The same hedge was journaled on #299.
   - Fix (b) relies on Playwright's install-time GC. It was read in playwright-core 1.63.0's bundle, not run, and it is skipped when a job sets `PLAYWRIGHT_SKIP_BROWSER_GC`.
@@ -44,7 +44,7 @@
   - The GitHub issue body was updated to match the brief (checked with `gh issue view 304`), and it still has the `.manifest` line.
 - **Hedged:**
   - Finding 1 is a warn, not a block. Rule 2 is explicit, later and matches the codebase, so the handoff settles it for T and F without stopping the run for a one-word edit.
-  - Finding 4 rests on Tokio's documented fair (write-preferring) `RwLock` policy. It was not measured on Io's disk.
+  - Finding 4 rests on Tokio's documented fair (write-preferring) `RwLock` policy. It was not measured on the lossy host's disk.
 - **Evidence:**
   - Read: the brief and the amendment diff (8e0cd05); `runner_cache/mod.rs` (store, fill, harvest, pass, cap, copy, manifest and harvest helpers, `platform`, `shared_folder`); `tree.rs`; `lib.rs`; `package_cache.rs` (lock and image).
   - Also read: `docker.rs` (Prepare, `start_runner`, the runner- and package-cache seams, `remove_runner_folder`, `check_runner_cache`, the Cleanup arm, `parse_shared_folders_leftover_in` and its test wrapper); `main.rs` (module doc, cache wiring, `_MAX_GB` parses, hourly loops); the imports and test index of `tests/runner_cache.rs`.

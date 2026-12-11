@@ -9,7 +9,7 @@ All nine items are done. Every fix in #244 has a test that fails when that fix a
 Two defects found, both fixed in this PR:
 
 1. **The live path still read the whole job history** (item 4's class). `collect_live` calls `fleet_queue_breakdown`, whose queued-jobs clause (`fleet_queued_jobs!`, `crates/gridops-api/src/resources.rs` :92-99) filtered `wj.status IN ('queued','waiting','pending','requested')`. SQLite cannot prove that implies the partial index's `status<>'completed'`, so it planned `SCAN wj`: every `workflow_jobs` row ever recorded, on every health computation. On the synthetic week that was 355,489 of `collect_live`'s 357,807 SQLite VM steps, and 280,000 more with 40,000 more finished jobs. Fix: add `wj.status<>'completed'` (no change to the result) so it reads `workflow_jobs_open_created_idx`. `collect_live` drops to 4,999 VM steps, flat with history.
-2. **No deterministic test of item 4.** The speed test now also counts SQLite VM steps (a progress handler on a one-connection pool) for `host_live_reads` and `collect_live` before and after adding io's 40,000 finished placements, and fails if either grows over 5 %. Unlike the 100 ms limit, the count depends only on data and plans, so it fails the same way on a fast or a loaded machine.
+2. **No deterministic test of item 4.** The speed test now also counts SQLite VM steps (a progress handler on a one-connection pool) for `host_live_reads` and `collect_live` before and after adding host-i's 40,000 finished placements, and fails if either grows over 5 %. Unlike the 100 ms limit, the count depends only on data and plans, so it fails the same way on a fast or a loaded machine.
 
 Also added: a test that a miss on one window does not wait on another window's computation (item 1 for misses; before it, a single compute lock shared by all windows was only caught indirectly by item 3's live-call count), and a test that `live_counts` gives exactly `counts`' figures except the runner count (#244 claims this; nothing tested it).
 
@@ -35,7 +35,7 @@ Notes, not defects:
 - Item 3: a computation that joins a live reading already in flight gets the live part read at the first computation's `now`, at most 2 s earlier.
 - Item 6: Bitbucket runners still never count as running. Not a defect of #244, and no follow-up filed: GridOps records no busy signal for a Bitbucket runner at all ("Bitbucket does not publish a per-step busy signal to GridOps", `crates/gridops-reconciler/src/main.rs` :1579), so there is nothing for the live read to count. Counting them needs a new data source, which is a product decision, not a fix.
 - Item 7: the 25 MB body limit still applies before `parse_rules` runs; the limits bound the compile and the write, which is what #240 asked.
-- The Overview's own queue read (`visible_queued_jobs!`, `resources.rs` :80-88) walks every run of the user's repositories in the covering index `workflow_runs_repository_status_idx (repository_id=?)`. Adding the same `status<>'completed'` term does not change its plan. Not a #244 defect (it is the Overview's read, untouched by #240), and no follow-up filed: on a copy of the synthetic week (90,400 runs, one user seeing the repository) its `COUNT(*)` takes about 4 ms (SQLite CLI, three runs: 5.6, 4.7, 4.0 ms), reading index entries only. It grows linearly with runs, so it is worth a look when #204 times the Mars copy, not before.
+- The Overview's own queue read (`visible_queued_jobs!`, `resources.rs` :80-88) walks every run of the user's repositories in the covering index `workflow_runs_repository_status_idx (repository_id=?)`. Adding the same `status<>'completed'` term does not change its plan. Not a #244 defect (it is the Overview's read, untouched by #240), and no follow-up filed: on a copy of the synthetic week (90,400 runs, one user seeing the repository) its `COUNT(*)` takes about 4 ms (SQLite CLI, three runs: 5.6, 4.7, 4.0 ms), reading index entries only. It grows linearly with runs, so it is worth a look when #204 times the production copy, not before.
 
 ## Revert tests
 
@@ -49,9 +49,9 @@ Method: with this PR's tests in place, each fix alone was reverted (a scripted t
 | H2b: failure not remembered | `a_failing_source_is_not_called_again_for_30_seconds`, `a_hanging_source_times_out_…`, `the_30_seconds_count_from_the_failure_not_the_start` |
 | H2c: failure time = computation start | `the_30_seconds_count_from_the_failure_not_the_start` |
 | H3: live part read per window | `concurrent_misses_on_every_window_share_one_live_reading` |
-| L4a: `host_live_reads` calls `counts` again | `the_live_path_passes_the_speed_check_however_long_the_placement_history` (strengthened): "host_live_reads: 3330223 VM steps on the week, 5970223 with io's 52600 placements" (4,396 with the fix). All four `live_plan_tests` pass. #244's original version of the test, run three times here at load average ~13, failed on the 100 ms limit (134-373 ms); #244 reported it passing, so as a detector it depended on the machine. |
+| L4a: `host_live_reads` calls `counts` again | `the_live_path_passes_the_speed_check_however_long_the_placement_history` (strengthened): "host_live_reads: 3330223 VM steps on the week, 5970223 with host-i's 52600 placements" (4,396 with the fix). All four `live_plan_tests` pass. #244's original version of the test, run three times here at load average ~13, failed on the 100 ms limit (134-373 ms); #244 reported it passing, so as a detector it depended on the machine. |
 | L4b: allocation read back to `state!='released'` | `the_root_allocation_read_seeks_the_unreleased_states` |
-| L4c: queued-jobs clause without `status<>'completed'` (this PR's fix) | the strengthened speed test: "collect_live: 357807 VM steps on the week, 637807 with io's 52600 placements". #244's original test passes with it. |
+| L4c: queued-jobs clause without `status<>'completed'` (this PR's fix) | the strengthened speed test: "collect_live: 357807 VM steps on the week, 637807 with host-i's 52600 placements". #244's original test passes with it. |
 | Q4a: `live_counts` without its allocation branch | `the_live_counts_read_only_live_placements`, `the_live_counts_equal_the_full_counts_but_for_the_runners` (new) |
 | Q4b: `retryable` dropped from the unfinished states | `the_spelled_out_states_are_the_schemas_less_the_finished_ones` |
 | L5a: disk alarm from the admin budget and the latest measurement | `the_disk_alarm_uses_the_observed_disk_not_the_admin_budget`, `a_machine_with_an_old_heartbeat_raises_no_disk_alarm` |
@@ -94,7 +94,7 @@ But the process was not followed: PR-Agent marked the edit BLOCKING and asked fo
 
 ## Speed check on the synthetic week
 
-Measured with `live_path_timings_on_the_synthetic_week` (added here, `#[ignore]`d: a measurement, not a check), release build like #234's numbers, on Jupiter on 2026-11-24 around 12:10 PST. `build_week`: five machines, 50,400 jobs, a sample every 30 s for 7 days. 21 runs each after one warm-up. Jupiter was heavily loaded (load average 30 to 49, other sessions building), so the times are noisy; the VM-step counts below are exact.
+Measured with `live_path_timings_on_the_synthetic_week` (added here, `#[ignore]`d: a measurement, not a check), release build like #234's numbers, on Host-J on 2026-11-24 around 12:10 PST. `build_week`: five machines, 50,400 jobs, a sample every 30 s for 7 days. 21 runs each after one warm-up. Host-J was heavily loaded (load average 30 to 49, other sessions building), so the times are noisy; the VM-step counts below are exact.
 
 | Read | Before #240 (`counts`, full queued-jobs scan) | Master as merged (#244) | This PR |
 |---|---|---|---|
@@ -108,7 +108,7 @@ Before #240, #234 measured `host_live_reads` at about 98-124 ms and `collect_liv
 
 The whole endpoint: `GET /api/v1/fleet/health` still serves the fake source (#204 plugs in the database), so its time is the HTTP, admin check and cache overhead alone: cold (a miss every request, the clock moved 31 s) median 0.39 ms, p95 0.72 ms; cached median 0.35 ms, p95 2.5 ms. With #204's source the cold time will be that plus the windowed read plus `collect_live`. #204's targets (p95 under 300 ms cold, 20 ms cached) cannot be measured until then; the live half leaves almost all of the 300 ms to the windowed read.
 
-The speed check itself (`speed_check::check`, no statement over 100 ms, no write lock over 50 ms) passes for `host_live_reads` and `collect_live` on the week plus io's 40,000 extra finished placements, in the debug test build.
+The speed check itself (`speed_check::check`, no statement over 100 ms, no write lock over 50 ms) passes for `host_live_reads` and `collect_live` on the week plus host-i's 40,000 extra finished placements, in the debug test build.
 
 ## PR-Agent findings dismissed on #244, and "ACTIVE after dismissal"
 
@@ -118,4 +118,4 @@ The speed check itself (`speed_check::check`, no statement over 100 ms, no write
 
 ## Checks run for this review
 
-On Jupiter, 2026-11-24 (Pacific), with `CARGO_BUILD_JOBS=2` and `RUST_TEST_THREADS=2`: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl` (clean); `cargo test --no-fail-fast -p gridops-core -p gridops-api -p gridops-reconciler --locked` (1,053 passed, 0 failed, 2 ignored, one of them the timing measurement); `npm run lint` (clean); `npm test` (707 passed). No API change, so no OpenAPI change.
+On Host-J, 2026-11-24 (Pacific), with `CARGO_BUILD_JOBS=2` and `RUST_TEST_THREADS=2`: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl` (clean); `cargo test --no-fail-fast -p gridops-core -p gridops-api -p gridops-reconciler --locked` (1,053 passed, 0 failed, 2 ignored, one of them the timing measurement); `npm run lint` (clean); `npm test` (707 passed). No API change, so no OpenAPI change.

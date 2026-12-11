@@ -147,7 +147,7 @@ async fn the_preview_counts_each_rule_and_lists_the_commonest_names_left_in_othe
     let harness = Harness::new().await?;
     let admin = harness.admin.clone();
     let fleet = testdata::seed_fleet(&harness.database).await?;
-    let io = fleet.host("io")?.id.clone();
+    let host_i = fleet.host("host-i")?.id.clone();
     let now = gridops_core::now_millis();
     let mut jobs = Vec::new();
     let mut id = 1;
@@ -156,7 +156,7 @@ async fn the_preview_counts_each_rule_and_lists_the_commonest_names_left_in_othe
         JobSeed::completed(
             id,
             name,
-            Some(&io),
+            Some(&host_i),
             completed - 60_000,
             completed - 50_000,
             completed,

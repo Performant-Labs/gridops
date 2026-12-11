@@ -36,7 +36,7 @@ A `scope: "gitlab"` pool still stores an installation id (#138 requires one on e
 
 ## Constraints
 
-- No deploy. Nothing GitLab ships to Mars until epic #136 is done.
+- No deploy. Nothing GitLab ships to production until epic #136 is done.
 - Rust builds share this Mac with other sessions: keep `CARGO_BUILD_JOBS=2` and `RUST_TEST_THREADS=2` (set in `.claude/settings.local.json`).
 - Do not change the pool forms, the Targets picker, or `readOnlySummary`'s existing behaviour (callers elsewhere may rely on it).
 

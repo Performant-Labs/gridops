@@ -162,7 +162,7 @@
   - The health endpoint reads the 24 h window until a wave adds window selection.
 - **Hedged:**
   - Some test-side fixes are T's (`handoff-F.md`, "Tests that look wrong"): items 1 and 2 stop the core, api and reconciler test targets from compiling. I verified GREEN with local copies of those fixes, now reverted and never staged.
-  - The guard's live sample PRs and the Mars database timing are left to O, because they need a push or PR, and production ssh.
+  - The guard's live sample PRs and the production database timing are left to O, because they need a push or PR, and production ssh.
 - **Evidence:**
   - Tier 1 on 2026-11-22:
     - `cargo fmt --check` and the 1.98.1 clippy run on production targets are clean.
@@ -235,7 +235,7 @@
   - The `gridops-manager` SUN_LEN failures are environmental, as in T-green.
 - **Hedged:**
   - The 403 page test passes before F's change, because that state was already built in round 1. It is a regression guard, not RED. The failure test, which says no "Administrators only" on a 500, keeps it discriminating.
-  - The Mars timing (W-2) is left to O. So are the guard's sample PRs (W-1), which must now be cut after this round's contract-test edit.
+  - The production timing (W-2) is left to O. So are the guard's sample PRs (W-1), which must now be cut after this round's contract-test edit.
 - **Evidence:**
   - **Marker-removal proof:** run on the scratch branch `scratch/197-markers-removed`, which was removed afterwards. The workspace gave 1138 passed and 61 failed. The 61 are 47 of 47 Rust contract tests (core 17, api 19, reconciler 11) and 14 manager SUN_LEN failures. Vitest: all 18 contract tests and the 3 page slot tests fail.
   - **Round 1 and T-green counts:** "57/22" from `grep -c` counted doc comments. The real counts are 47 and 18.
@@ -294,7 +294,7 @@
 - **Decided:**
   - Authored the three tests S's REWORK and F's handoff left to T: a jsdom render of the real `AppShell` (`tests/app-shell-nav.test.ts`), and the #193 and #201 realistic-volume contract tests (marked, over `build_week`, under `speed_check::check`).
   - Each Rust test has a positive assertion, so it fails against its stub once unmarked.
-  - #193's index thresholds are loose (Jupiter above 1.2, the rest below 1.1) so both reasonable median definitions pass.
+  - #193's index thresholds are loose (Host-J above 1.2, the rest below 1.1) so both reasonable median definitions pass.
 - **Assumed:**
   - The 14 `gridops-manager` `SUN_LEN` failures are environmental: the branch does not touch that crate.
 - **Hedged:**

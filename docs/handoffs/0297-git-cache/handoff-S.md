@@ -85,7 +85,7 @@ I read every module of `git_cache/` (`mod`, `tls`, `protocol`, `proxy`, `store`,
 | 7. clippy `-D warnings` and workspace tests pass | MET | CI's exact clippy command and `cargo test --workspace --locked` ran clean for F and for T. The one flaky `gridops-api` timing test is in an untouched crate (see the T precondition). |
 | 8. `docs/fleet-agent.md` documents the feature and the setting | MET | See the work-list row. |
 
-**On the "observed" authorization check (F's deviation).** The brief has the proxy make a `GET info/refs?service=git-upload-pack` with the request's `Authorization` before serving. F also treats GitHub's 2xx to git's own passed-through `info/refs` call, which carries the same header for the same repository, as that positive answer. That is the same question asked of GitHub with the same credential, so it saves a round trip (about 160 ms on Io) and does not weaken the guarantee:
+**On the "observed" authorization check (F's deviation).** The brief has the proxy make a `GET info/refs?service=git-upload-pack` with the request's `Authorization` before serving. F also treats GitHub's 2xx to git's own passed-through `info/refs` call, which carries the same header for the same repository, as that positive answer. That is the same question asked of GitHub with the same credential, so it saves a round trip (about 160 ms on the lossy host) and does not weaken the guarantee:
 - the answer is keyed by header and repository, so one repository's yes never covers another or another header;
 - an explicit check is still made whenever no fresh yes is on record, which the direct-POST test exercises;
 - the check still runs before any refresh;
@@ -126,7 +126,7 @@ I accept it as compliant.
 ## Scope check
 F delivered the brief's Work list and AC1-AC8 and nothing beyond it.
 - **Over-delivery:** none material. `flate2` is the one dependency beyond the brief's list, justified and already in the lock. `host_runtime_with` and `Config::with_max_bytes` are needed seams.
-- **Under-delivery:** none. The rollout step (deploy to Io, set the drop-in, measure) is explicitly outside the story and needs the operator's OK. F did not do it, and rightly.
+- **Under-delivery:** none. The rollout step (deploy to the lossy host, set the drop-in, measure) is explicitly outside the story and needs the operator's OK. F did not do it, and rightly.
 - **Lockfile:** F's own lock change is one line (`flate2` in the agent's dependency list). The 13 new packages in the branch's lock diff (`rcgen` and its `x509-parser` / `asn1-rs` / `der-parser` / `nom` tree, `yasna`) entered with T-red's test dependencies and are rcgen's own tree, which the brief anticipated. No existing version moved. aws-lc-rs is not bumped, because `rcgen` is pinned at 0.14.9 on purpose. I did not build the musl release target here, and the build is inferred from the same aws-lc-rs that reqwest already builds.
 
 ## Verdict
@@ -141,6 +141,6 @@ None blocks the commit. They are for the diff gate and for follow-up issues if t
 4. **No connection cap and no idle timeout inside a tunnel.** The listener is meant to be bound to a bridge address, so this is local-only. Worth hardening if the address is ever shared more widely.
 5. **A staging directory from a crash is never swept.** `.creating-<uuid>` directories (the atomic mirror creation) left by a crash are not counted by `size()` or removed.
 6. **The 7-day clock restarts with the agent.** Last-served times are in memory, so a want ref with no record counts as served at agent start. The size limit still bounds disk use, and LRU uses the on-disk marker's mtime, which survives restarts.
-7. **The 60-minute refresh timeout** can still be hit by a first fetch of a very large repository over a saturated uplink (the Io case: about 270 MB at about 57 KB/s). Those jobs pass through as today and the mirror fills when the uplink is quieter. Worth measuring in the rollout.
-8. **Rollout reminder.** Measure an aftersight checkout before and after, and confirm that `linux-io` runners (and any profile with its own Docker network) can reach the listen address, before raising the cap.
+7. **The 60-minute refresh timeout** can still be hit by a first fetch of a very large repository over a saturated uplink (the lossy-host case: about 270 MB at about 57 KB/s). Those jobs pass through as today and the mirror fills when the uplink is quieter. Worth measuring in the rollout.
+8. **Rollout reminder.** Measure an aftersight checkout before and after, and confirm that `linux-host-i` runners (and any profile with its own Docker network) can reach the listen address, before raising the cap.
 9. **Flaky unrelated test.** `gridops-api` `concurrent_misses_on_every_window_share_one_live_reading` failed once under full-workspace load and passes alone. It is not caused by this change, and an issue is worth filing if it recurs in CI.

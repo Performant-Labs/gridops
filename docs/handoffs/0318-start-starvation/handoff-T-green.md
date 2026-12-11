@@ -65,5 +65,5 @@ None.
 ## Advisory notes
 
 - **Test isolation hazard in production code (non-blocking).** `RefusedStarts::keep_only` prunes a process-wide map by one database's read, so two reconcilers over different databases in one process would drop each other's notes. Only a test binary does this (production has one database), and I made the test tolerant. If F ever touches this again, keying the map by database (or pruning only notes written by the same `Reconciler`) would remove the hazard and let the test assert `asked == first` exactly.
-- Carried unchanged from S's list: default cap slows fast machines by about 2-3 s per runner in a burst; AC1 tested at `RegistryService::poll_commands`, no raw HTTP poll test; `pendingPreparesRequest` has no unit test and no U walk exists for the new form; Io saving unmeasured; a capped runner can still hit the 10 min queue timeout.
+- Carried unchanged from S's list: default cap slows fast machines by about 2-3 s per runner in a burst; AC1 tested at `RegistryService::poll_commands`, no raw HTTP poll test; `pendingPreparesRequest` has no unit test and no U walk exists for the new form; the lossy host saving unmeasured; a capped runner can still hit the 10 min queue timeout.
 - The plan test S noted for the worker's `registering` read was not added (S verified the plan by hand); advisory only.

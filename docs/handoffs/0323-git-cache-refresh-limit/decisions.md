@@ -13,7 +13,7 @@
 - **Assumed:**
   - The brief's "Notes for the implementor" stands in for the missing `survey.md`.
   - The agent has no GitHub App installation token: grep shows `installation_id` only in the externals test fixtures, and the module and doc headers say the cache holds no credential.
-  - The aftersight repository is private, from the project's CLAUDE.md. I did not check the visibility of every repository Io's cache serves.
+  - The aftersight repository is private, from the project's CLAUDE.md. I did not check the visibility of every repository the lossy host's cache serves.
   - tokio's `RwLock` is write-preferring, as documented.
 - **Hedged:**
   - Item 4 can warm public repositories only, which I raised to O; the incident's repository would not be warmed.
@@ -47,7 +47,7 @@
 - **Evidence:**
   - On the committed tree, `cargo test --no-run` fails with 15 errors, all naming the #323 API.
   - On a scratch copy of af093b1 with no-op API stubs, the suite gave 25 passed, 10 failed: every feature test on its own assertion. Clippy `--all-targets -D warnings` was clean and `cargo fmt --check` was clean.
-  - The first RED run showed that curl resends a request once when a reused connection closes before any reply. So the stand-in's "reset" cuts the answer mid-body, as Io's `curl 56` was cut.
+  - The first RED run showed that curl resends a request once when a reused connection closes before any reply. So the stand-in's "reset" cuts the answer mid-body, as the lossy host's `curl 56` was cut.
   - A throwaway probe confirmed the stand-in's public read, outage, hold and release.
 
 ## F (Phase 6, implementation) — 2026-12-10
@@ -57,7 +57,7 @@
   - **Item 4.** A new sibling `git_cache/warm.rs` with no locks of its own. It warms `HEAD` plus the branches whose tip a job asked for within the window, through `Store::warm` → `refresh(…, None, By::Warm)`. Backoff is `super::backoff`; jitter is at most a quarter of the wait.
   - **Listing.** A credential-less protocol v2 `ls-refs` (`ref-prefix HEAD`, `refs/heads/`) through the proxy's upstream client, not `git ls-remote`.
   - **What 0 means:** a limit of 0 means never wait; an interval or window of 0 turns the warm-up off.
-  - **Items 3 and 5.** No code: item 3 needs a measurement on Io, and item 5 is a table in handoff-F.
+  - **Items 3 and 5.** No code: item 3 needs a measurement on the lossy host, and item 5 is a table in handoff-F.
 - **Assumed:**
   - GitHub answers a credential-less `GET info/refs` and an `ls-refs` POST with `ref-prefix` as git-http-backend does. The stand-in GitHub is git-http-backend.
   - A 401, 403 or 404 to that request means the repository is private or gone, so it is not retried until restart.

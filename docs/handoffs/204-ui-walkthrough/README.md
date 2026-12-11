@@ -11,7 +11,7 @@
 |---|---|
 | Build | GridOps API + SPA, **debug** build (`target/debug/gridops-api`) serving the worktree's `dist/` at `http://127.0.0.1:18204` (version bar: `v0.2.0 · build 476 · f5ec6b1`) |
 | Commit | `f5ec6b1` (`git rev-parse --short HEAD` in the `fh-204` worktree, branch `claude/fh-204`) |
-| Database | Seeded scratch SQLite (`/tmp/fh204-walk/gridops.sqlite`). 5 machines: io, Jupiter, callisto, europa (offline), MacBookPro (CPU budget 0, so it has no score). 24 h fleet score 53, 14 concerns (9 critical). 1 h: 8 concerns and no trend. 7 d score 64. 2 queued jobs (1 unmatched), 2 running. GitHub is not connected (the Overview shows "Finish connecting GridOps"). |
+| Database | Seeded scratch SQLite (`/tmp/fh204-walk/gridops.sqlite`). 5 machines: host-i, Host-J, host-c, host-e (offline), MacBookPro (CPU budget 0, so it has no score). 24 h fleet score 53, 14 concerns (9 critical). 1 h: 8 concerns and no trend. 7 d score 64. 2 queued jobs (1 unmatched), 2 running. GitHub is not connected (the Overview shows "Finish connecting GridOps"). |
 | Auth | Session cookie `gridops_session` for an administrator and for a member (values not recorded) |
 | Browser | Playwright 1.62.1, headless Chromium, `timezoneId` America/Los_Angeles, `reducedMotion: reduce`. Viewports 1280×900 and 360×780. |
 | Theme | Set with `localStorage['gridops-theme']` = `light`/`dark` (`src/lib/theme.ts`) plus `colorScheme` emulation. `<html data-theme>` was checked on every run. |
@@ -50,37 +50,37 @@ Each row is one check, run in every listed combination (width-theme; "member" = 
 | Invalid stored window ("30d") falls back to 24h | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - |  |
 | "Show all 14" button present | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - |  |
 | Show all expands to every concern; button disappears | 1280-dark, 1280-light, 360-dark, 360-light | PASS | concerns-show-all-1280-light.png, concerns-show-all-1280-dark.png | rows=14 |
-| Severity glyph aria-hidden + sr-only text matches severity (#241) | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | 14 rows checked; e.g. link text "Criticaleuropa is offlinesince Nov 22, 10:00 AMeuropa has sent no sample for 439" |
+| Severity glyph aria-hidden + sr-only text matches severity (#241) | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | 14 rows checked; e.g. link text "Criticalhost-e is offlinesince Nov 22, 10:00 AMhost-e has sent no sample for 439" |
 | Every concern link href matches API link | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | 14 links |
 | Live strip totals + category chips | 1280-dark, 1280-light, 360-dark, 360-light | PASS | live-strip-1280-light.png, live-strip-1280-dark.png | queued=2 running=2 q=build,test r=other,test; "Right now Oldest job waited 1 h 7 min · acme/app · unit tests Queued 2 1 Test 1 Build Running |
 | Live strip oldest wait text + link to /queued-jobs | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - |  |
 | Category legend: 6 categories + Settings link | 1280-dark, 1280-light, 360-dark, 360-light | PASS | category-legend-1280-light.png, category-legend-1280-dark.png | items=6 |
-| Machine table: worst score first, unscored last (fixed sort; no sort control exists) | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | europa > Jupiter > callisto > io > MacBookPro |
-| Row expand: aria-expanded=true, detail rendered, detail slot names machine | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | slot="Machine detail Showing io: what it is doing now and what it ran in the window ar" |
+| Machine table: worst score first, unscored last (fixed sort; no sort control exists) | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | host-e > Host-J > host-c > host-i > MacBookPro |
+| Row expand: aria-expanded=true, detail rendered, detail slot names machine | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | slot="Machine detail Showing host-i: what it is doing now and what it ran in the window ar" |
 | Detail: Now section (online, runners, start failures) + CPU/Memory stacked bars | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | bars=["CPU: 0 cores reserved · 6.2 cores used of 22.8 cores","Memory: 0 MB reserved · 19.5 GB used of 64 GB"] shapes=10 |
-| Detail: usage chart (stacked areas by category) | 1280-dark, 1280-light, 360-dark, 360-light | PASS | usage-chart-io-24h-1280-light.png, machine-expanded-io-1280-dark.png | areas=4, usage rows=23 |
+| Detail: usage chart (stacked areas by category) | 1280-dark, 1280-light, 360-dark, 360-light | PASS | usage-chart-host-i-24h-1280-light.png, machine-expanded-host-i-1280-dark.png | areas=4, usage rows=23 |
 | Detail: per-category table | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | rows=4 expected 4 |
-| Detail: slowest job keys + speed lines | 1280-dark, 1280-light, 360-dark, 360-light | PASS | machine-expanded-io-1280-light.png, machine-expanded-io-1280-dark.png, machine-expanded-io-360-light.png, machine-expanded-io-360-dark.png | keys=0 expected 0; speed lines=2 |
+| Detail: slowest job keys + speed lines | 1280-dark, 1280-light, 360-dark, 360-light | PASS | machine-expanded-host-i-1280-light.png, machine-expanded-host-i-1280-dark.png, machine-expanded-host-i-360-light.png, machine-expanded-host-i-360-dark.png | keys=0 expected 0; speed lines=2 |
 | Expanding another machine collapses the first (one open) | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | open=1 |
 | Collapse: no row open, detail slot asks to expand | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - |  |
 | Row toggles by keyboard (Enter/Space) | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - |  |
 | Unscored machine (MacBookPro): "No score", empty-state texts | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | — MacBookPro No score Online Not enough data NOW Online Runners running: none No start failures in the last hour. CPU 0 cores reserved · 0.5 |
-| Offline machine (europa) shows "Offline · last seen" | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | 0 europa Poor Offline · last seen 3d ago Not enough data |
-| Concern link #machine-<europa> on same page expands + scrolls to it | 1280-dark, 1280-light, 360-dark, 360-light | PASS | concern-link-opens-europa-1280-light.png | url=/fleet/health#machine-0f000001-0000-4000-8000-000000000004 inView=true |
-| Concern link host-slow:callisto opens callisto | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - |  |
+| Offline machine (host-e) shows "Offline · last seen" | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | 0 host-e Poor Offline · last seen 3d ago Not enough data |
+| Concern link #machine-<host-e> on same page expands + scrolls to it | 1280-dark, 1280-light, 360-dark, 360-light | PASS | concern-link-opens-host-e-1280-light.png | url=/fleet/health#machine-0f000001-0000-4000-8000-000000000004 inView=true |
+| Concern link host-slow:host-c opens host-c | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - |  |
 | Concern link fleet-component (/fleet/health) stays on page without error | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | url=/fleet/health; expanded after=1 |
 | Concern link /queued-jobs navigates | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - |  |
-| Concern link /fleet/machines/<europa> opens the machine page | 1280-dark, 1280-light, 360-dark, 360-light | PASS | machine-page-europa-from-concern-1280-dark.png | h1=["europa"] |
+| Concern link /fleet/machines/<host-e> opens the machine page | 1280-dark, 1280-light, 360-dark, 360-light | PASS | machine-page-host-e-from-concern-1280-dark.png | h1=["host-e"] |
 | Machine page "Health" button -> /fleet/health#machine-<id> opens that machine | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - |  |
 | Every distinct concern link target serves (SPA 200) | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | 9 distinct: /fleet/machines/…04, /queued-jobs, /fleet/health, /fleet/health#machine-…04, /fleet/machines/…03, /fleet/health#machine-…02, /fl |
-| Deep link #machine-0f000001-0000-4000-8000-000000000003 | 1280-dark, 1280-light, 360-dark, 360-light | PASS | deeplink-valid-1280-light.png, deeplink-valid-360-dark.png | page rendered=true open=1 slot="Machine detail Showing callisto: what it is doing now and what it ran " consoleErrs=0 url=/fleet/health#mach |
+| Deep link #machine-0f000001-0000-4000-8000-000000000003 | 1280-dark, 1280-light, 360-dark, 360-light | PASS | deeplink-valid-1280-light.png, deeplink-valid-360-dark.png | page rendered=true open=1 slot="Machine detail Showing host-c: what it is doing now and what it ran " consoleErrs=0 url=/fleet/health#mach |
 | Deep link #machine-00000000-0000-4000-8000-000000000999 | 1280-dark, 1280-light, 360-dark, 360-light | PASS | deeplink-missing-1280-light.png | page rendered=true open=0 slot="Machine detail Expand a machine above to see what it is doing now and " consoleErrs=0 url=/fleet/health#mach |
 | Deep link #machine- (empty) | 1280-dark, 1280-light, 360-dark, 360-light | PASS | same render as deeplink-pct-1280-light.png | page rendered=true open=0 slot="Machine detail Expand a machine above to see what it is doing now and " consoleErrs=0 url=/fleet/health#mach |
 | Deep link #machine-%%% | 1280-dark, 1280-light, 360-dark, 360-light | PASS | deeplink-pct-1280-light.png | page rendered=true open=0 slot="Machine detail Expand a machine above to see what it is doing now and " consoleErrs=0 url=/fleet/health#mach |
 | Deep link #machine-../x | 1280-dark, 1280-light, 360-dark, 360-light | PASS | same render as deeplink-pct-1280-light.png | page rendered=true open=0 slot="Machine detail Expand a machine above to see what it is doing now and " consoleErrs=0 url=/fleet/health#mach |
-| Hash change on page (location.hash = machine-<Jupiter>) opens it | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - |  |
-| Second hash change switches to callisto | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - |  |
-| Browser Back to previous hash re-opens Jupiter | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | url=/fleet/health#machine-0f000001-0000-4000-8000-000000000002 |
+| Hash change on page (location.hash = machine-<Host-J>) opens it | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - |  |
+| Second hash change switches to host-c | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - |  |
+| Browser Back to previous hash re-opens Host-J | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | url=/fleet/health#machine-0f000001-0000-4000-8000-000000000002 |
 | Legend "Edit job categories" -> /settings/general with the section | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - |  |
 | Sidebar Settings reaches General with Job categories | 1280-dark, 1280-light, 360-dark, 360-light | PASS | - | /settings/general |
 | Job categories: Add rule appends a row; preview counts it | 1280-light, 360-dark | PASS | settings-jobcats-added-1280-light.png, settings-jobcats-added-360-dark.png | rows 6->7; preview requests=1; row text="test build check deploy other job_name workflow_name repository labels 0" |
@@ -103,8 +103,8 @@ Each row is one check, run in every listed combination (width-theme; "member" = 
 | Member /fleet/health shows "Administrators only", no sections | 1280-light member, 360-dark member | PASS | member-admin-only-1280-light.png, member-admin-only-360-dark.png | sidebar Health link present=1 |
 
 Notes on the checks:
-- **Machine table sort:** the table has no sort control. Per the design doc it sorts worst score first with unscored machines last; that order was verified (europa 0 > Jupiter 59 > callisto 63 > io 90 > MacBookPro —).
-- **Slowest job keys:** in the 24 h data only callisto has top keys. io, which was expanded, correctly shows "Not enough data: fewer than 3 job keys qualify." because its `topKeys` are empty.
+- **Machine table sort:** the table has no sort control. Per the design doc it sorts worst score first with unscored machines last; that order was verified (host-e 0 > Host-J 59 > host-c 63 > host-i 90 > MacBookPro —).
+- **Slowest job keys:** in the 24 h data only host-c has top keys. host-i, which was expanded, correctly shows "Not enough data: fewer than 3 job keys qualify." because its `topKeys` are empty.
 - **Overview "Queued jobs" 0 vs live strip 2:** this is expected with this seed. The Overview counts queued jobs per user (`visible_queued_jobs!`, through `user_installations`) and health counts them fleet-wide (`fleet_queued_jobs!`). The seeded admin has no installation rows, so this is not a defect.
 - **Horizontal overflow at 360 px:** none (`scrollWidth == innerWidth`), including with a machine expanded.
 
@@ -179,7 +179,7 @@ The job-categories section itself had no violations of its own: its settings-pag
 5. **Long durations in concern text are not rolled up into hours or days.** Severity minor (cosmetic).
    - Where: Areas of concern.
    - Expected: "3 d 1 h" / "1 h 8 min", matching the live strip ("Oldest job waited 1 h 8 min").
-   - Actual: "europa has sent no sample for 4391 min 27 s" and "A job has waited 68 min 27 s".
+   - Actual: "host-e has sent no sample for 4391 min 27 s" and "A job has waited 68 min 27 s".
    - File: `crates/gridops-api/src/fleet/health_live.rs` (`span_text`, line ~404: minutes and seconds only).
 6. **The Overview requests fleet health for members.** Severity minor.
    - Where: Overview as a member.
@@ -192,7 +192,7 @@ The job-categories section itself had no violations of its own: its settings-pag
    - Expected: no `aria-current`. Ideally the link points somewhere that explains the concern (e.g. the score card), or the row is not a link.
    - Files: `src/features/fleet-health/areas-of-concern.tsx` (`ConcernRow` Link); the link value comes from the concern builder (`concerns.rs`).
 8. **The usage chart's last x-axis tick is clipped.** Severity cosmetic.
-   - Where: machine detail usage chart, right edge ("09:00 AM" cut off; `usage-chart-io-24h-1280-light.png`).
+   - Where: machine detail usage chart, right edge ("09:00 AM" cut off; `usage-chart-host-i-24h-1280-light.png`).
    - File: `src/features/fleet-health/machine-detail-window.tsx` (`AreaChart` margin right 8 / `XAxis` padding).
 9. **Job-category row buttons all have the same name.** Severity minor (a11y).
    - Every row has "Move up", "Move down" and "Delete rule", while the selects and input are numbered ("Pattern of rule 3").
@@ -206,8 +206,8 @@ All are PNG viewport or element captures, each under 150 KB, in this directory:
 - **Overview tile:** `overview-tile-{1280,360}-{light,dark}`
 - **Health page per window:** `health-{1h,24h,7d}-1280-{light,dark}`, `health-24h-360-{light,dark}`
 - **Sections:** `concerns-show-all-1280-{light,dark}`, `live-strip-1280-{light,dark}`, `category-legend-1280-{light,dark}`
-- **Machine detail:** `machine-expanded-io-{1280,360}-{light,dark}`, `usage-chart-io-24h-1280-light`
-- **Links:** `concern-link-opens-europa-1280-light`, `machine-page-europa-from-concern-1280-dark`
+- **Machine detail:** `machine-expanded-host-i-{1280,360}-{light,dark}`, `usage-chart-host-i-24h-1280-light`
+- **Links:** `concern-link-opens-host-e-1280-light`, `machine-page-host-e-from-concern-1280-dark`
 - **Deep links:** `deeplink-{valid,missing,pct}-1280-light`, `deeplink-valid-360-dark`
 - **Job categories:** `settings-jobcats-{added,invalid-regex,preview-unavailable,200-limit,201-refused}-{1280-light,360-dark}`
 - **Member:** `member-admin-only-1280-light`, `member-admin-only-360-dark`

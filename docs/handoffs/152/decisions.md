@@ -18,7 +18,7 @@
     - (5) the timing estimate also measures a steady-state call and the one-time index build, and the PR body states the deploy-time index build.
 - **Assumed:**
   - Prod's 7-day steady state is about 49k rows of about 3.9 KB, derived from the brief's 711 MB / 181,546 rows and 7,000 rows a day.
-  - The reconcile interval is the 30 s default on Mars.
+  - The reconcile interval is the 30 s default in production.
   - The crate's bundled SQLite (libsqlite3-sys) plans these statements the same way as the sqlite3 3.54 CLI I used.
 - **Hedged:**
   - The steady-state lock time (about 70 to 290 ms warm) is an extrapolation from a 10k-row local seed, not a prod measurement.
@@ -125,7 +125,7 @@
   - The local sqlite3 3.54.0 CLI timings carry over to the bundled 3.51.3. Plan test 5 confirms the plan on 3.51.3.
   - Prod's ~170k eligible rows drain at 20,000 a pass, because `cleanup_retention` runs every reconcile pass (main.rs:640 and :697).
 - **Hedged:**
-  - The timings use a warm OS page cache. Mars's cold-cache per-batch hold will be higher; I estimate tens of ms at most, against a 5 s `busy_timeout`.
+  - The timings use a warm OS page cache. Production's cold-cache per-batch hold will be higher; I estimate tens of ms at most, against a 5 s `busy_timeout`.
   - The index-build estimate for prod (1 to 3 s) is extrapolated from 0.10 s on an 85 MB seed.
   - `release_preflight::..._without_a_macos_arm64_machine` fails on this Mac whether or not my changes are present. I left it alone: it is outside scope and depends on the environment.
 - **Evidence:**

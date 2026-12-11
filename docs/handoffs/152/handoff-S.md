@@ -105,9 +105,9 @@ PASS — all acceptance criteria are met, the implementation is spec-compliant, 
 ## Advisory notes
 - **Notes for O (PR body, per the brief and F's handoff):**
   - Migration 0049 builds the `received_at` index once, under the write lock, when the services start on the new version. F's estimate is about 1 to 3 s for the 711 MB table (extrapolated from 0.10 s on an 85 MB seed with a warm cache). A cold cache has to read the whole table, so say "seconds", not a guarantee. The CHANGELOG already says "a second or two".
-  - The first prune on Mars (about 150k to 170k eligible rows) drains over about 8 to 9 reconcile passes at 20,000 rows a pass, roughly 4 to 5 minutes at the 30 s interval.
+  - The first prune in production (about 150k to 170k eligible rows) drains over about 8 to 9 reconcile passes at 20,000 rows a pass, roughly 4 to 5 minutes at the 30 s interval.
   - The database file stops growing but does not shrink. The code never runs `VACUUM`; to reclaim space, run it while GridOps is stopped.
-  - Timing came from the sqlite3 3.54.0 CLI on a warm page cache, not the app's bundled 3.51.3 or Mars hardware. Cold-cache per-batch times on Mars will be higher than the local medians (still far below the 5 s `busy_timeout`).
+  - Timing came from the sqlite3 3.54.0 CLI on a warm page cache, not the app's bundled 3.51.3 or production hardware. Cold-cache per-batch times in production will be higher than the local medians (still far below the 5 s `busy_timeout`).
   - `release_preflight::the_release_preflight_fails_early_without_a_macos_arm64_machine` fails on a macOS dev host with or without this change; it should pass on Linux CI.
 - No test covers the `info` log of rows deleted or lock release under a concurrent writer (timing-dependent). Accepted by T; covered by code review (one `execute` per batch, no `begin()`) and F's timings.
 - A-dup warn 2: the reconciler wrapper `prune_inventory_snapshots` shares its name with the core fn it calls (aliased as `retention`). An optional rename such as `prune_snapshots_step` would help grep.

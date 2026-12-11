@@ -18,7 +18,7 @@
     - **The PR description** uses no closing keyword before a wave-1 issue number.
 - **Assumed:**
   - #204 is still unwritten, so the grace-hour contract can be set now without rework anywhere.
-  - Deployed databases have `0050` applied, so its file is checksum-frozen. I didn't check Mars. The rule holds for any database that has it.
+  - Deployed databases have `0050` applied, so its file is checksum-frozen. I didn't check production. The rule holds for any database that has it.
   - `workload_placements` can hold more than one row per `runner_id`. That rests on #191 ordering by `generation` and on the non-unique `workload_placements_runner_idx`. I didn't confirm it with a query on real data.
 - **Hedged:**
   - Choosing how #204 detects an un-rolled hour, by time or by the rollups' markers, is a design call for the brief author. I recommended one but didn't make the choice.
@@ -58,7 +58,7 @@
     - Rule (d) states item 6's interim double count for #204's oracle.
   - **Carried over from round 1:** item 6's read-phase lookup and insert placement; both of item 11's subqueries; where the tests go; the #240 design-doc rebase.
 - **Assumed:**
-  - Agents sample about every 30 s, taken from the synthetic week (`fleet-health.md:402`). I didn't measure it on Mars.
+  - Agents sample about every 30 s, taken from the synthetic week (`fleet-health.md:402`). I didn't measure it in production.
   - #204's live hour counts minutes the way the machine rollup's bitmask does.
 - **Hedged:**
   - A minimum covered span for time shares (busy-share noise at the top of each hour on 1h) is a spec decision. I left it for O as a follow-up and didn't invent it here.

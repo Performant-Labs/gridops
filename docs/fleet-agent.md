@@ -1123,7 +1123,7 @@ runner's tool folder).
   and a second trust path for little gain on a machine that keeps its images.
 - **Binaries a workflow downloads itself**, such as a pinned test runner fetched by an install script.
   The place to cache those is the workflow, which already knows the file and usually checks its own
-  pinned SHA-256 (as Holler's install script does for `NEXTEST_URL`). Holler's jobs on Io also run on
+  pinned SHA-256 (as Holler's install script does for `NEXTEST_URL`). Holler's jobs on the lossy host also run on
   Holler's own native runners, not in GridOps containers, so the agent could not serve them anyway.
 
 ## Playwright browser cache

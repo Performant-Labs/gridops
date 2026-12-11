@@ -15,7 +15,7 @@
     - (10) The stale-epoch case is plausibly real.
 - **Assumed:**
   - With no `survey.md`, the brief's "Notes for the implementor" are the Reuse map.
-  - linux-io is most likely pinned to Io by a profile host selector, not by grants. Two pools on the same org target can be separated only that way. This is not checked against the production database.
+  - linux-host-i is most likely pinned to the lossy host by a profile host selector, not by grants. Two pools on the same org target can be separated only that way. This is not checked against the production database.
   - The brief's spec text is issue #316 as the brief states. It was not compared against the live issue.
 - **Hedged:**
   - The 1b path relies on the docker helper answering `cleaned` for a missing container (`docker.rs:1308`), and on the agent journal never deleting environments, so dispatch still owns the identity (`journal.rs` has no environment DELETE). This comes from reading the code. Per the fixture-first rule, T/F should pin it with a test of the real dispatch path.

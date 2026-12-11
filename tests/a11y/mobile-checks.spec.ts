@@ -130,9 +130,9 @@ test("an ellipsis hiding 3 characters or fewer passes, and 4 or more fails", asy
 });
 
 test("it catches a short name squeezed out of sight, or mostly hidden", async ({ page: p }) => {
-  const header = (width: number) => `<h1 style="display: flex; width: ${width}px; margin: 0; font-size: 16px"><span style="flex: none; width: 16px">#</span><span class="truncate" style="min-width: 0">io</span></h1>`;
-  expect((await page(p, `${header(16)}<span class="sr-only truncate">for screen readers</span>`)).truncated).toEqual(['<span> "io" is squeezed out of sight']);
-  expect((await page(p, header(20))).truncated).toEqual([expect.stringMatching(/^<span> "io" hides about \d characters$/)]);
+  const header = (width: number) => `<h1 style="display: flex; width: ${width}px; margin: 0; font-size: 16px"><span style="flex: none; width: 16px">#</span><span class="truncate" style="min-width: 0">host-i</span></h1>`;
+  expect((await page(p, `${header(16)}<span class="sr-only truncate">for screen readers</span>`)).truncated).toEqual(['<span> "host-i" is squeezed out of sight']);
+  expect((await page(p, header(20))).truncated).toEqual([expect.stringMatching(/^<span> "host-i" hides about \d characters$/)]);
   expect((await page(p, header(60))).truncated).toEqual([]);
 });
 

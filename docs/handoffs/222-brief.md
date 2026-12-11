@@ -2,9 +2,9 @@
 
 ## What happened on prod
 
-On Mars (build 451), from 7:39 to 7:42 PM PST on 2026-11-22, the api logged 21 `fleet registry dependency failed kind="database" code=5` errors and answered with 503s. Code 5 is SQLITE_BUSY after the 5 s `busy_timeout` (`crates/gridops-core/src/db.rs`).
+In production (build 451), from 7:39 to 7:42 PM PST on 2026-11-22, the api logged 21 `fleet registry dependency failed kind="database" code=5` errors and answered with 503s. Code 5 is SQLITE_BUSY after the 5 s `busy_timeout` (`crates/gridops-core/src/db.rs`).
 
-The reconciler's retention pass held the write lock. `cleanup_retention` in `crates/gridops-reconciler/src/main.rs` (around line 3330–3360) runs `DELETE FROM host_samples WHERE received_at < ?` as one statement. During that window it logged `rows_affected=0` at 6.1, 7.6, 11.7, 11.9 and 13.2 s. It deleted nothing, so the whole cost was the scan: `host_samples` has 628,524 rows, and **no index leads with `received_at`**. Its indexes are `(host_id, observed_at, id)`, `(host_id, received_at, id)` and `(host_id, domain_id, id)`. A normal pass takes about 0.2 s; when Mars's disk is busy it takes seconds, while every other writer waits.
+The reconciler's retention pass held the write lock. `cleanup_retention` in `crates/gridops-reconciler/src/main.rs` (around line 3330–3360) runs `DELETE FROM host_samples WHERE received_at < ?` as one statement. During that window it logged `rows_affected=0` at 6.1, 7.6, 11.7, 11.9 and 13.2 s. It deleted nothing, so the whole cost was the scan: `host_samples` has 628,524 rows, and **no index leads with `received_at`**. Its indexes are `(host_id, observed_at, id)`, `(host_id, received_at, id)` and `(host_id, domain_id, id)`. A normal pass takes about 0.2 s; when production's disk is busy it takes seconds, while every other writer waits.
 
 This is the same failure #152 fixed for `fleet_inventory_snapshots` (migration 0049 and batched deletes, PR #189), and the same failure #179 was about (PR #180). **Every delete in the retention pass must hold the write lock only briefly.**
 

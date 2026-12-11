@@ -66,7 +66,7 @@ def main() -> None:
 
     audit = [
         ("runner_pool.updated", "runner_pool", "0f000004-0000-4000-8000-000000000001", {"name": "linux-docker", "fields": ["maxRunners", "labels"]}),
-        ("fleet_host.approved", "fleet_host", "0f000001-0000-4000-8000-000000000002", {"name": "Jupiter"}),
+        ("fleet_host.approved", "fleet_host", "0f000001-0000-4000-8000-000000000002", {"name": "Host-J"}),
         ("settings.updated", "settings", None, {"keys": ["jobCategories"]}),
         ("api_token.created", "api_token", "0f0000a1-0000-4000-8000-000000000001", {"name": "deploy bot"}),
         ("member.role_changed", "user", "a11y-member", {"from": "admin", "to": "member"}),

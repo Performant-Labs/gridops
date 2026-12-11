@@ -507,17 +507,19 @@ mod speed_index {
         );
     }
 
-    /// Three keys, each run `host_runs` times on Jupiter at twice the
-    /// duration and `rest_runs` times on io: Jupiter's index at 2 CPUs.
+    /// Three keys, each run `host_runs` times on Host-J at twice the
+    /// duration and `rest_runs` times on host-i: Host-J's index at 2 CPUs.
     async fn three_keys(host_runs: usize, rest_runs: usize) -> Result<SpeedResult> {
         let mut harness = Harness::new().await?;
         for (name, duration) in [("unit", 120_000_i64), ("lint", 60_000), ("e2e", 600_000)] {
-            harness.runs("io", 2_000, name, rest_runs, duration).await?;
             harness
-                .runs("Jupiter", 2_000, name, host_runs, 2 * duration)
+                .runs("host-i", 2_000, name, rest_runs, duration)
+                .await?;
+            harness
+                .runs("Host-J", 2_000, name, host_runs, 2 * duration)
                 .await?;
         }
-        let result = harness.result("Jupiter", 2_000).await?;
+        let result = harness.result("Host-J", 2_000).await?;
         harness.close().await?;
         Ok(result)
     }
@@ -549,17 +551,17 @@ mod speed_index {
     #[tokio::test]
     async fn top_keys_leave_out_a_ratio_of_exactly_1_and_keep_one_just_above() -> Result<()> {
         let mut harness = Harness::new().await?;
-        // Five runs on Jupiter and on io each: the fleet median is the mean
+        // Five runs on Host-J and on host-i each: the fleet median is the mean
         // of the two middle runs, so equal durations give a ratio of 1.0.
         for (name, typical, own) in [
             ("unit", 120_000_i64, 120_000_i64),
             ("lint", 60_000, 60_002),
             ("e2e", 600_000, 300_000),
         ] {
-            harness.runs("io", 2_000, name, 5, typical).await?;
-            harness.runs("Jupiter", 2_000, name, 5, own).await?;
+            harness.runs("host-i", 2_000, name, 5, typical).await?;
+            harness.runs("Host-J", 2_000, name, 5, own).await?;
         }
-        let result = harness.result("Jupiter", 2_000).await?;
+        let result = harness.result("Host-J", 2_000).await?;
         let keys: Vec<String> = result.top_keys.iter().map(|key| key.key.clone()).collect();
         assert_eq!(keys, [speed::job_key("acme/app", "CI", "lint")]);
         harness.close().await

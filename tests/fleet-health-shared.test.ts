@@ -28,7 +28,7 @@ describe("fleet health fixture and schema", () => {
     const parsed = fleetHealthSchema.parse(fixture);
     expect(parsed.window).toBe("24h");
     expect(parsed.stale).toBe(false);
-    expect(parsed.hosts.map((host) => host.name).sort()).toEqual(["Jupiter", "MacBookPro", "callisto", "europa", "io"]);
+    expect(parsed.hosts.map((host) => host.name).sort()).toEqual(["Host-J", "MacBookPro", "host-c", "host-e", "host-i"]);
     expect(fleetHealthSchema.safeParse({ ...fixture, surprise: true }).success).toBe(false);
   });
 

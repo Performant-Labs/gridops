@@ -1108,7 +1108,7 @@ async fn a_start_for_a_replaced_session_fails_as_a_lost_session() -> Result<()> 
     .await
 }
 
-/// The 2026-11-05 Jupiter lockout: the machine rebooted with a start still in
+/// The 2026-11-05 host lockout: the machine rebooted with a start still in
 /// the API's outbox, never delivered, and its placement was already counted
 /// uncertain. An uncertain placement then withheld work authority (it
 /// withholds only new work since #316); without authority the agent never

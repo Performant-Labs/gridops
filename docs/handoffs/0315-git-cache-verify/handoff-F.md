@@ -155,7 +155,7 @@ cargo test --workspace --locked --no-fail-fast (excluding gridops-api, gridops-a
 - `fsck --connectivity-only` on the wants: 0.12 s;
 - total: about 4.0 s.
 
-Io's disk and CPU are slower; expect several times that, still seconds to tens of seconds. For that long after each incremental refresh, history fetches go to GitHub. O can judge whether a follow-up should scope the check to what a refresh added.
+The lossy host's disk and CPU are slower; expect several times that, still seconds to tens of seconds. For that long after each incremental refresh, history fetches go to GitHub. O can judge whether a follow-up should scope the check to what a refresh added.
 
 ## Evidence appendix
 
@@ -169,9 +169,9 @@ None. Two observations about how the suite interacts with background work. Neith
 
 ## Known issues
 
-- **AC9 (git 2.43 and an Io-seeded real aftersight fetch)** is the operator's session, by the brief. I ran the suite on git 2.53 only. The check's commands and flags (`pack-objects --revs --stdout --delta-base-offset`, `index-pack --stdin`, `fsck --connectivity-only --no-dangling --no-progress <oid>…`, `config --replace-all`) all exist in 2.43, and they run on the host's git, not the client's.
+- **AC9 (git 2.43 and a lossy-host-seeded real aftersight fetch)** is the operator's session, by the brief. I ran the suite on git 2.53 only. The check's commands and flags (`pack-objects --revs --stdout --delta-base-offset`, `index-pack --stdin`, `fsck --connectivity-only --no-dangling --no-progress <oid>…`, `config --replace-all`) all exist in 2.43, and they run on the host's git, not the client's.
 - **`gridops-core`'s `classifying_inside_a_gitlab_write_transaction_holds_the_lock_briefly` failed** in its crate's full parallel run, twice. It passes alone. It is a lock-hold timing test, and the machine was at load average 13–16 on 16 cores from other runs. `gridops-core` has no diff in this change and does not depend on the host agent. I report it rather than claim the workspace run was clean.
-- **The check passes the want ids to `fsck` as arguments.** At about 41 bytes each, the OS argument limit (~2 MB) allows about 50 000 wants. Want refs expire after 7 days unserved; Io had 185.
+- **The check passes the want ids to `fsck` as arguments.** At about 41 bytes each, the OS argument limit (~2 MB) allows about 50 000 wants. Want refs expire after 7 days unserved; the lossy host had 185.
 - **Derived-index review (AC6, T's list): I confirm it and add nothing.**
   - Commit-graph: re-probed on 2.53. `commit-graph write --reachable` and `gc` in a shallow mirror write none. After the unshallow, `gc` writes one that `commit-graph verify` passes.
   - Multi-pack-index bitmap: a `*.bitmap`, covered by the same three measures.
