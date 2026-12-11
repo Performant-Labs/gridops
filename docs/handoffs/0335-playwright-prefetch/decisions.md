@@ -1,0 +1,31 @@
+# Decision journal: #335 Prefetch new Playwright browser revisions into the browser cache
+
+## Phase 3 Architecture (A, up-front plan review) - 2026-12-11T14:47:40+00:00
+- **Decided:** BLOCK on 1 completeness finding, plus 8 warn findings, 6 of them rulings (docs/handoffs/0335-playwright-prefetch/handoff-A.md).
+  - (1, block) The brief never names where the agent learns the `<browser>-<revision>` folders a playwright-core version pins. "The version only" from the registry rules out reading them there, because the `latest` document has no revisions; they are in `browsers.json` inside the tarball. Acceptance 2's "no container" rules out Playwright's own resolver. The amendment must choose option A (the tarball's `browsers.json`, with an archive reader and Playwright's naming rules in Rust) or option B (a dry-run in the prefetch container, with Acceptance 2 reworded).
+  - (2) The no-Docker side goes in `playwright_cache`, optionally a `playwright_cache/prefetch.rs` submodule, and the Docker side in `docker.rs` beside `check_playwright_cache`. `DockerRuntime` gets no prefetch field. `playwright_cache` never imports `crate::docker`.
+  - (3) `harvest` stays the only store writer. Reuse `make_readable`, `remove_runner_folder` and `shared_folder`. This floor is checked at Phase 7.
+  - (4) The install container follows `verify_npm_cache`: a fixed name per cache root, leftover removal, `docker rm -f` on timeout. Its args builder lives on the cache. It is a sibling of `throwaway_run` with network, no caps, a non-root `--user`, `--memory` and one mount, and has no runner label. The version is validated and passed as argv only.
+  - (5) The image is `PlaywrightCache::image()` only, with no scan, pull or persistence. The start-time check therefore normally skips and backs off until a GitHub runner has run.
+  - (6) The folder goes in a new `playwright-cache/prefetch/`. `runners/` and `staging/` each conflict with existing sweeps or documented invariants, and a folder outside the state directory fails under `PrivateTmp=true`.
+  - (7) Sightings are found by polling `runners/*/` with `children` + `browser_name`, with no file-watch dependency. The single-flight, back-off and sighted-revision state lives in one library object, testable with an injectable interval. `main.rs` only spawns the loop.
+  - (8) The setting is parsed by a pure function like `enabled`. The warning when the cache is off is logged in `main.rs`. The registry URL has a const default and a "For tests" builder override (as `with_upstream`/`with_app_api`), and plain HTTP is allowed only on loopback. The client has timeouts and a bounded body, and log lines start `Playwright cache:`.
+  - (9) A docs and comment sweep: the module doc ("four" folders), Layout, Integrity and trust ("come from a job"), the first-job note and Disk use.
+- **Assumed:**
+  - With no `survey.md`, the brief and the code it names stand in for the Reuse map.
+  - The brief's spec text is issue #335 as the brief quotes it. The live issue has no comments, checked with `gh api`.
+  - From knowledge of the npm registry and playwright-core, not fetched in this review: the `latest` document carries no browser revisions, and `browsers.json` is in the package tarball with hyphenated names and per-host `revisionOverrides`.
+- **Hedged:**
+  - Finding 1 could be called correctness ("the version only" contradicts what is needed) as well as completeness. It is filed as completeness because the missing piece is the source.
+  - Finding 5's start-time skip may not be what the operator wants from "on agent start". That is flagged for the amendment, not ruled.
+  - Finding 6 reads "never gets … the state directory" as "sees only its own folder", following the runner-folder precedent. The operator may confirm or overrule it.
+  - Runtime matters were not reviewed: whether the runner image has `npx` on PATH, the container user's HOME for npm's cache, and whether `install chromium` also installs `chromium-headless-shell`/`ffmpeg`. Those belong to F and T.
+- **Evidence:**
+  - Read in full: `playwright_cache.rs`, `verified_tree.rs`, `git_cache/warm.rs` and `deploy/systemd/gridops-host-agent.service`.
+  - Read in part:
+    - `docker.rs`: the Playwright impl, `check_playwright_cache`, `make_readable`, `throwaway_run`, `remove_runner_folder`, `owned_environments`, `verify_npm_cache`, `remove_container`, `verify_package_cache`, `docker_within`, `ensure_image`, `start_runner`, Cleanup;
+    - `main.rs` (the module doc, `serve`, the cache constructors and timers), `package_cache.rs` (`npm_verify_args`), `native.rs` (`latest_release`, `download`), `client.rs`, `tree.rs`, `git_cache/mod.rs` (`with_upstream`, `with_app_api`) and `git_cache/app.rs`;
+    - `tests/playwright_cache.rs` (the stand-in Docker and its PATH rerun, the setting test);
+    - `docs/fleet-agent.md` (Settings, Playwright browser cache).
+  - Searched for: `reqwest`, `flate2`, `tar`, `notify`/inotify across the crates; the workspace dependency set; `--name`/`--user`/`--memory` in `docker.rs`.
+  - Format precedent: `docs/handoffs/0327-warm-private-mirrors/handoff-A.md`.
