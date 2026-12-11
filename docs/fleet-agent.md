@@ -1362,6 +1362,18 @@ machine page lists the last day's failures) and acts on it in two ways:
   it stays active, keeps its running jobs, and isn't drained or retired. Fix
   the cause (often the machine's network) using the reasons on its page.
 
+Before a start, the agent fetches the runner's registration material from
+GridOps. When GridOps can't answer (a 5xx, a timeout or a connection error,
+for example while its database is busy), the agent fetches it again after 1 s,
+2 s, then every 4 s, for as long as the next fetch still leaves 8 s of the
+start's deadline. A 4xx is final at once, and the start fails as a
+configuration error, as before. When the material never comes, the start fails
+as `control_plane`, retryable: the cause is GridOps's own API, not the
+machine, so the runner is started again but the failure never counts towards
+setting the machine aside. The agent logs each retry at info and the final
+failure once as a warning. GridOps must be upgraded before its agents for
+this, since an older GridOps doesn't know `control_plane`.
+
 ## Uncertain placements
 
 A placement is **uncertain** when GridOps can't tell whether its runner is

@@ -46,7 +46,7 @@ pub(super) struct Faults {
     /// the command as delivered, but never the agent.
     swallow_command: AtomicBool,
     /// Requests for registration material wait while this is set.
-    hold_bootstrap: AtomicBool,
+    pub(super) hold_bootstrap: AtomicBool,
     /// Requests whose path ends with the suffix are answered with the status
     /// without reaching the API, as many times as the count says
     /// (`usize::MAX`: until healed).

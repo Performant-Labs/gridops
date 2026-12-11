@@ -29,6 +29,8 @@ mod api_process;
 mod agent;
 #[path = "fleet_http/api_tokens.rs"]
 mod api_tokens;
+#[path = "fleet_http/bootstrap_retry.rs"]
+mod bootstrap_retry;
 #[path = "fleet_http/budget.rs"]
 mod budget;
 #[path = "fleet_http/builtin_host.rs"]
