@@ -1603,4 +1603,61 @@ mod tests {
         assert_eq!(span_text(2 * DAY + 59 * MINUTE), "2 d");
         assert_eq!(span_text(-5 * SECOND), "0 s");
     }
+
+    /// #318 item 6: commands a machine could not be handed before their
+    /// deadline (each recorded on it as a `fleet.command.undelivered` event
+    /// naming its kind) raise a concern on that machine, counting the last
+    /// hour's and naming their kinds, so starvation shows in fleet health
+    /// before it stalls CI. On 2026-12-10 Io lost 39 starts this way and
+    /// nothing said so. One older than the hour no longer counts, and a
+    /// machine with none has no such concern.
+    #[tokio::test]
+    async fn commands_that_expired_undelivered_in_the_last_hour_raise_a_concern_on_their_machine()
+    -> Result<()> {
+        let seeded = Seeded::new().await?;
+        let io = seeded.id("io")?;
+        for (kind, at) in [
+            ("start_runner", NOW - 5 * MINUTE),
+            ("start_runner", NOW - 20 * MINUTE),
+            ("inspect", NOW - 50 * MINUTE),
+            ("start_runner", NOW - 61 * MINUTE),
+        ] {
+            sqlx::query(
+                "INSERT INTO fleet_events (id,host_id,kind,detail_json,created_at)
+                 VALUES (?,?,'fleet.command.undelivered',?,?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&io)
+            .bind(serde_json::json!({ "kind": kind }).to_string())
+            .bind(at)
+            .execute(&seeded.db)
+            .await?;
+        }
+        let (_, _, concerns) = collect_live(&seeded.db, NOW).await?;
+        let key = format!("undelivered-commands:{io}");
+        let concern = concerns
+            .iter()
+            .find(|concern| concern.key == key)
+            .ok_or_else(|| anyhow::anyhow!("no {key} concern: {concerns:?}"))?;
+        assert!(
+            matches!(&concern.subject, ConcernSubject::Host(host) if *host == io),
+            "{concern:?}"
+        );
+        assert!(
+            concern.title.contains('3') && !concern.title.contains('4'),
+            "the hour's three, not the older one: {concern:?}"
+        );
+        for kind in ["start", "inspect"] {
+            assert!(concern.detail.contains(kind), "names {kind}: {concern:?}");
+        }
+        assert_eq!(
+            concerns
+                .iter()
+                .filter(|concern| concern.key.starts_with("undelivered-commands:"))
+                .count(),
+            1,
+            "only io lost commands: {concerns:?}"
+        );
+        seeded.close().await
+    }
 }

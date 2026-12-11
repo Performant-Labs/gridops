@@ -44,7 +44,9 @@ pub(super) struct FakeDocker {
     pub(super) operations: Mutex<Vec<&'static str>>,
     /// How long each start takes, in milliseconds.
     pub(super) start_millis: AtomicU64,
-    /// Prepares never finish while this is set.
+    /// How long each prepare takes, in milliseconds.
+    pub(super) prepare_millis: AtomicU64,
+    /// Prepares don't finish while this is set.
     pub(super) hold_prepare: AtomicBool,
     /// Starts fail, as they do on a machine that can't reach the network,
     /// while this is set.
@@ -70,10 +72,12 @@ impl RuntimeHelper for FakeDocker {
                 };
             }
         }
-        if matches!(request.operation, AgentOperation::PrepareEnvironment(_))
-            && self.hold_prepare.load(Ordering::SeqCst)
-        {
-            std::future::pending::<()>().await;
+        if matches!(request.operation, AgentOperation::PrepareEnvironment(_)) {
+            let millis = self.prepare_millis.load(Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+            while self.hold_prepare.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
         let container = || LocalResourceIdentity::Docker {
             object_id: gridops_core::fleet::ids::UpstreamText::new("fake-container")

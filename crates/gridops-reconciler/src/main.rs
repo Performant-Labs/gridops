@@ -36,6 +36,8 @@ mod registration_cap_tests;
 #[cfg(test)]
 mod snapshot_retention_tests;
 #[cfg(test)]
+mod start_latency_tests;
+#[cfg(test)]
 mod start_tests;
 #[cfg(test)]
 mod tart_outage_tests;

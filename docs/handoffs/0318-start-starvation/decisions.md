@@ -23,3 +23,40 @@
   - Read in other crates: `gridops-reconciler/src/fleet.rs` (all); `main.rs` (`main`, `run_passes`, `watch_vm_slots`, workers); `tart_lane.rs` (header); `gitlab_poll.rs` (worker); `gridops-api/src/fleet/commands.rs` (all); `health_live.rs` (`collect_live` concerns); `gridops-host-agent/src/client.rs` (poll); `supervisor.rs` (the command loop); `docker.rs` (`prepare`, `docker()`); `tests/docker_runtime.rs` (the stand-in); `gridops-manager/src/main.rs` (`ensure_image`).
   - Searched for: writers of `host_commands` and callers of `issue_command`; every reconciler wake (`notify_one`, `wake`); digest and pull code; readers of `start_deadline_expired`, `start_failures_last_hour` and the admission reason codes; tracing use in core.
   - Checked: #316's state (`gh issue view 316`, `git log` of `fix/316-authority-deadlock`) and its `brief.md`, `handoff-A.md` and `decisions.md` at 75a4419.
+
+## Phase 4 Tester (T, RED) - 2026-12-11T01:33:00+00:00
+- **Decided:** RED is valid: 12 tests (handoff-T-red.md).
+  - Eleven fail on the behaviour their item adds. Of those, the two reconciler tests are compile RED on exactly `fleet::start_worker` and `fleet::start_prepared`, with an assertion RED shown behind them on a throwaway stub.
+  - One test (a moved tag is pulled) is a guard that passes today.
+  - Contracts named, following A's rulings:
+    - `NEXT_DELIVERY` orders by earliest deadline, then queue position.
+    - `fleet::start_worker`/`fleet::start_prepared`: a start within 5 s of the prepare's result, and one registration when the step meets a pass.
+    - The cap is set per host through `PUT …/budget` `maxPendingPrepares` (0 → 400); a runner refused for it has reason code `machines_busy_preparing`.
+    - The pull is skipped when `RepoDigests` matches the registry's digest; an unreachable registry with the image here serves within 30 s; a digest-pinned image here is never pulled.
+    - Visibility is a `fleet.command.undelivered` event with `{"kind"}` and a health concern `undelivered-commands:<host>`.
+  - AC1 is pinned at `RegistryService::poll_commands`, the poll API's one call. There is no separate HTTP raw-poll test: with a cap it could be built only through the new cap API (an invalid RED) or with hand-built placements.
+  - AC6's starvable kinds (start, inspect, cleanup) each run through the AC1 test.
+  - No test for AC6's PR table, AC7's docs, the `tracing::warn!` line, or the UI label and form (S and U).
+- **Assumed:**
+  - A per-host cap through the budget seam (A's recommendation) rather than per profile. The tests pin it, because they have to name a configuration path.
+  - "Prepares that have not yet started" may count `preparing` only, or `preparing` and `registering`. Test 6 passes with either.
+  - The Io end-to-end test (prepares 7.5 s, starts allowed 7 s, the test playing the reconciler) stands in for production's 30 s start and 9–56 s prepares.
+- **Hedged:**
+  - The default cap is F's choice, but test 7 runs with it. Its prepares outlast a start, so the default must stop a second prepare from being queued while a start is due: an effective 1 counting unstarted placements, or a delivery hold. A small default may break existing tests that place several runners on one machine at once; F lists them and T repairs them at GREEN.
+  - If `tick` stops issuing starts, the pass-driven reconciler tests need repair at GREEN. A shared claim avoids that.
+  - `classifier_cache_contract_tests::classifying_inside_a_gitlab_write_transaction_holds_the_lock_briefly` failed once at load average 18 and passed 3 of 3 alone. It is unrelated to this change.
+- **Evidence:**
+  - Runs used the build-env/process-guard wrapper:
+    - `cargo test -p gridops-core --lib`: 440 passed, 3 failed.
+    - `gridops-api --bins health_live::tests`: 14 passed, 1 failed.
+    - `gridops-api --test fleet_http`: 160 passed, 2 failed.
+    - `gridops-host-agent --test docker_pull`: 1 passed, 3 failed.
+    - The reconciler `--no-run` gives exactly two E0425 errors.
+    - `npx vitest run`: 764 passed, 1 failed.
+    - `tsc` errors only on `maxPendingPrepares`.
+  - Throwaway stubs, never staged and reverted:
+    - EDF `ORDER BY`: test 1 passes and the #179 plan test stays green.
+    - Reconciler stub A fails 4 and 5 (5 with 2 registrations); stub B passes both and is clippy-clean.
+    - A docker digest-check stub passes all four pull tests.
+  - Lint: `cargo fmt --all` touched only test files; clippy (CI flags) on core, api and host-agent is clean; eslint on the test file is clean.
+  - Read: the brief; `handoff-A.md`; `commands.rs`; `query_plan_tests.rs`; registry `tests.rs` (Fixture, `seed_history`); `admission.rs` (`admit_operation`, `candidates`); reconciler `fleet.rs`, `main.rs` and `start_tests.rs` (fake GitHub); `gitlab_lifecycle_tests.rs` (`Fleet`); `registration_cap_tests.rs`; `fleet_http.rs`, `placement.rs`, `start_retry.rs`, `budget.rs`, `inventory.rs` and `recovery.rs`; `health_live.rs`; host-agent `docker.rs` (`prepare`, `docker()`), `docker_runtime.rs` and `docker_gitlab.rs`; `admin-api.ts`, `admin-contracts.ts`, `fleet-profile-section.tsx` and `machine-budget.test.ts`; the `host_commands` and `fleet_events` schemas.
