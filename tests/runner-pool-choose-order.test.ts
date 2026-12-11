@@ -87,7 +87,7 @@ const sectionOf = (element: HTMLElement) => element.closest("section")?.querySel
 const toggle = (name: "Choose first" | "Choose last") => act(() => choiceSwitch(name).click());
 
 async function fillNewPool() {
-  type(input("#pool-name"), "linux-io");
+  type(input("#pool-name"), "linux-host-i");
   await pick("Targets", "octo-org/app");
 }
 

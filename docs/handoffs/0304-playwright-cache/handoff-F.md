@@ -132,7 +132,7 @@ None.
 
 ## Known issues
 - **AC6's clippy command fails on master's own code.** The pre-existing `unused_async_trait_impl` errors are listed above, in seven untouched files across four crates. Fixing them is outside #304's scope, and it would be a drive-by on other areas' code. O or the operator should decide whether that lands separately.
-- **Lock fairness.** Tokio's `RwLock` is write-preferring, so a Start can wait behind a queued eviction or harvest rename plus at most one in-flight entry copy. This is documented in the code as "at most one entry's copy". It is not measured on Io's disk.
+- **Lock fairness.** Tokio's `RwLock` is write-preferring, so a Start can wait behind a queued eviction or harvest rename plus at most one in-flight entry copy. This is documented in the code as "at most one entry's copy". It is not measured on the lossy host's disk.
 
 ## Files changed
 - `crates/gridops-host-agent/src/verified_tree.rs` (new)

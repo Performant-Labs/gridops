@@ -129,7 +129,7 @@ Rigor/arch gate: BLOCKED, overridden by aangel: round-4 architecture review run 
   - pl-runner's worker log is `<WorkingDir>/_diag/Worker_*.log` in a non-socket container (T's stand-in and A's `docker image inspect` show `WorkingDir=/actions-runner`).
   - The state dir and `SHARED_WORK_ROOT` share a file system under the systemd unit (`evidence.md`).
 - **Hedged:**
-  - There is no size-and-mtime fast path: I could not measure on Io, so Start always hashes fully.
+  - There is no size-and-mtime fast path: I could not measure on the lossy host, so Start always hashes fully.
   - A narrow FIFO-swap race in harvest: an `open` could block if a live process swaps a file. Only a socket profile's leftover job containers could do it.
   - `gridops-core`'s lock-hold timing test failed under the full parallel workspace run and passed alone. That crate is unchanged here.
 - **Evidence:**

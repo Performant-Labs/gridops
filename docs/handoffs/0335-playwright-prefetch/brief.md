@@ -30,7 +30,7 @@ Rulings from the review (warn findings 2-9), adopted as written in handoff-A.md:
 
 ## Problem
 
-The Playwright browser cache (`GRIDOPS_AGENT_PLAYWRIGHT_CACHE=on`) stores a browser only after a job has downloaded it: each new Playwright release's browsers are first downloaded by a job, which on a machine with a slow uplink costs that job about 4 minutes per browser set. When a repository bumps Playwright (Renovate bumps to the newest release), every job that starts before the first one finishes and is harvested downloads the same revision again. On Io, with a lossy ~2 MB/s uplink, a bump makes a burst of concurrent jobs each pay the download.
+The Playwright browser cache (`GRIDOPS_AGENT_PLAYWRIGHT_CACHE=on`) stores a browser only after a job has downloaded it: each new Playwright release's browsers are first downloaded by a job, which on a machine with a slow uplink costs that job about 4 minutes per browser set. When a repository bumps Playwright (Renovate bumps to the newest release), every job that starts before the first one finishes and is harvested downloads the same revision again. On the lossy host, with a lossy ~2 MB/s uplink, a bump makes a burst of concurrent jobs each pay the download.
 
 ## Design
 

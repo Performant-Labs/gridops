@@ -76,7 +76,7 @@ No new module, service, client method or `pub` item. `client.rs` is unchanged.
 **Completeness grep:** `grep -rnE '(FROM|JOIN) host_commands\b' crates --include='*.rs' | grep -vE '_tests\.rs:|/tests\.rs:|/tests/'` gives **25 hits**, matching the brief's per-file counts (resources.rs 3, placement.rs 6, commands.rs 6, delete.rs 1, retire.rs 1, unconfirmed.rs 3, retry.rs 1, start_health.rs 1, targets.rs 3). Each has a row below, by current line.
 
 **Method:**
-- **Static plans.** The plans come from `EXPLAIN QUERY PLAN` (sqlite3 3.54) against a scratch DB with all 47 migrations applied. For the three `host_commands` consts, T's `query_plan_tests` also confirms the plan with the crate's bundled SQLite. The brief's Mars plans are noted where they differ.
+- **Static plans.** The plans come from `EXPLAIN QUERY PLAN` (sqlite3 3.54) against a scratch DB with all 47 migrations applied. For the three `host_commands` consts, T's `query_plan_tests` also confirms the plan with the crate's bundled SQLite. The brief's production plans are noted where they differ.
 - **Runtime capture.** To find every statement the hot paths actually run, I ran `fleet_http`'s `agent::`, `placement::`, `recovery::`, `inventory::`, `busy_database::` and `start_retry::` modules (52 tests, all passing) with `RUST_LOG=gridops=info,sqlx::query=debug` and `TMPDIR` set to a scratch directory. I took each `db.statement` from every API log and ran `EXPLAIN QUERY PLAN` on each distinct statement that touches a history table (44 statements). Those runs cover handshake, inventory, heartbeat, poll, result, logs, output and credential rotation.
 
 ### The 25 grep hits
@@ -99,7 +99,7 @@ No new module, service, client method or `pub` item. `client.rs` is unchanged.
 | 14 | registry/unconfirmed.rs:101 | the same subquery `u` | `placement_idx (placement_id=?)` | same | Unchanged |
 | 15 | registry/retire.rs:147 | retire counts | `host_commands_poll_idx (host_id=? AND state=?)` | same | Unchanged |
 | 16 | registry/delete.rs:94 | delete counts | `host_commands_poll_idx (host_id=? AND state=?)` | same | Unchanged |
-| 17 | registry/commands.rs:48 | `NEXT_DELIVERY` (poll, in lock) | scratch/bundled: `sqlite_autoindex_host_commands_2 (host_id=?)` + temp B-tree; Mars: `host_kind_issued_idx (host_id=?)` + temp B-tree | `host_commands_poll_idx (host_id=? AND state=?)`, attempts autoindex `(command_id=?)`, temp B-tree over open rows | **Changed** |
+| 17 | registry/commands.rs:48 | `NEXT_DELIVERY` (poll, in lock) | scratch/bundled: `sqlite_autoindex_host_commands_2 (host_id=?)` + temp B-tree; production: `host_kind_issued_idx (host_id=?)` + temp B-tree | `host_commands_poll_idx (host_id=? AND state=?)`, attempts autoindex `(command_id=?)`, temp B-tree over open rows | **Changed** |
 | 18 | registry/commands.rs:62 | `UNDELIVERABLE` (poll and heartbeat, in lock) | `host_commands_host_kind_issued_idx (host_id=?)` | `host_commands_poll_idx (host_id=? AND state=?)` | **Changed** |
 | 19 | registry/commands.rs:72 | `UNRECEIVED` (handshake, in lock) | `host_commands_poll_idx (host_id=? AND state=?)` + results `(command_id=?)` | same | Already bounded. Moved into a const only. |
 | 20 | registry/commands.rs:107 | poll `open` EXISTS (read tx) | `COVERING INDEX host_commands_poll_idx (host_id=? AND state=?)` | same | Unchanged; kept as the brief requires |
@@ -198,7 +198,7 @@ test result: ok. 21 passed; 0 failed
   - The failure is `release_preflight::the_release_preflight_fails_early_without_a_macos_arm64_machine`. It fails on macOS only and does not involve this change (see "Tests that look wrong").
   - Per binary: gridops-core lib 309 (including both `query_plan_tests`); gridops-api bin 131; `control_plane_contracts` 36; `fleet_http` 149 of 150; gridops-host-agent lib 8; gridops-reconciler bin 122. Every other integration binary in the four crates passed.
 - The agent's lease deadline compares the server's wall-clock lease with the agent's wall clock (see Design decisions). Heavy clock skew shortens or lengthens the in-session resend window. It can never make the resend loop forever, because the server's own lease expiry answers `SessionConflict` (`Refused`), which ends the session.
-- **Host cron (out of scope, for the PR description).** Mars's `/etc/cron.hourly/free` (`drop_caches`) and `/etc/cron.hourly/fstrim` cause the hourly cold-cache burst at :17. The operator removes them. No code change is involved.
+- **Host cron (out of scope, for the PR description).** production's `/etc/cron.hourly/free` (`drop_caches`) and `/etc/cron.hourly/fstrim` cause the hourly cold-cache burst at :17. The operator removes them. No code change is involved.
 
 ## Files changed
 - `Cargo.toml`

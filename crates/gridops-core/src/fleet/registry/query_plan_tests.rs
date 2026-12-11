@@ -214,7 +214,7 @@ const SHORT_KINDS: [(&str, &str, i64); 3] = [
 ];
 
 /// #318: the agent runs one command at a time, so a command queued behind
-/// others waits for all of them. On Io a start allowed 30 s sat behind
+/// others waits for all of them. On the lossy host a start allowed 30 s sat behind
 /// prepares allowed 20 minutes, each taking up to a minute, and was cancelled
 /// undelivered. Delivery goes by earliest deadline, then queue position: each
 /// short command the reconciler sends (a start, an inspect, a cleanup) goes

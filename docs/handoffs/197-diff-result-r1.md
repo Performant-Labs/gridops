@@ -22,7 +22,7 @@
 
 **[W-1]** docs/handoffs/197/handoff-F.md (Known issues) — The two throwaway guard test PRs against `Performant-Labs/gridops` ("Fleet health guard fails on a PR editing a file outside an issue's list, and on one editing a contract test, then both closed") are deferred to O with only the guard's 13 unit tests as cover. Recommendation: they are a brief acceptance item and must be opened, observed failing, closed and branch-deleted (from the final head after the last guard/owners/contract-test change) before merge; record the head SHAs.
 
-**[W-2]** docs/handoffs/197/handoff-F.md (Known issues) — The Mars-database timing check ("migration applies to a 2.9 GB copy in under a minute", with load recorded and copies cleaned up even on failure) is deferred to O. Recommendation: it must be run before merge per the brief, including the failure-path cleanup of remote and local copies.
+**[W-2]** docs/handoffs/197/handoff-F.md (Known issues) — The production-database timing check ("migration applies to a 2.9 GB copy in under a minute", with load recorded and copies cleaned up even on failure) is deferred to O. Recommendation: it must be run before merge per the brief, including the failure-path cleanup of remote and local copies.
 
 **[W-3]** crates/gridops-core/src/fleet_health/speed_check.rs — the check only times a write transaction from its first row change, so a lock held by `BEGIN IMMEDIATE` before any write, or writes to `WITHOUT ROWID` tables, escape the 50 ms limit (the module doc admits this). Recommendation: acceptable for #197, but record the limitation in the design doc's testing section explicitly as a non-goal so wave-1 rollup authors don't rely on it catching BEGIN-held locks.
 

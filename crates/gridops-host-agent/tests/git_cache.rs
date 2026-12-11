@@ -2467,7 +2467,7 @@ async fn concurrent_fetches_of_one_missing_commit_share_one_refresh() -> Result<
 /// A refresh whose transfer from GitHub stalls (no bytes for the stall
 /// limit) is given up by `git` and the fetch that waited on it is passed
 /// through to GitHub at once, instead of waiting until the connection is
-/// reset: on Io on 2026-12-10 a checkout waited 30 minutes that way. The
+/// reset: on the lossy host on 2026-12-10 a checkout waited 30 minutes that way. The
 /// cache warns that the refresh failed.
 #[tokio::test]
 async fn a_refresh_that_stalls_is_given_up_and_the_fetch_passed_through() -> Result<()> {
@@ -3203,7 +3203,7 @@ async fn a_whole_looking_mirror_missing_a_parent_is_passed_through_and_rebuilt()
 }
 
 /// #315 AC1 (b), then AC2: a mirror that holds every object but has a
-/// bitmap written while it was shallow (Io's, 2026-12-10) is never served
+/// bitmap written while it was shallow (the lossy host's, 2026-12-10) is never served
 /// from. The cache has used the mirror (opened it) before the bitmap is
 /// written, so the bitmap is not one it deletes on opening; the check fails
 /// while a `*.bitmap` is in the mirror (handoff-T-red, from handoff-A

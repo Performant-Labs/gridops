@@ -1,7 +1,7 @@
 //! A prepared runner is started as soon as its prepare's result arrives, not
 //! on the next reconciler pass (#318, design item 2).
 //!
-//! On Io a start was issued only on the pass after its prepare's result,
+//! On the lossy host a start was issued only on the pass after its prepare's result,
 //! about 30 s later. By then the machine's queue held newer prepares, and
 //! the start, allowed 30 s, expired before it was delivered. The start now
 //! comes from a reconciler worker on its own short schedule (handoff-A

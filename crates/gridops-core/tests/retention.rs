@@ -1,8 +1,8 @@
 //! Retention deletes hold `SQLite`'s single write lock while they run, and
 //! every agent request waits behind them. Each must reach its rows through an
 //! index; a full scan of the webhook payloads held the lock for seconds
-//! (0034), and a scan of the 628k machine samples held it for up to 13 s on
-//! Mars, answering the API's writers with 503s (#222).
+//! (0034), and a scan of the 628k machine samples held it for up to 13 s in
+//! production, answering the API's writers with 503s (#222).
 //!
 //! #222: the reconcile pass prunes each retained table through
 //! `gridops_core::retention`, one bounded batch at a time: at most

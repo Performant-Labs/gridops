@@ -103,7 +103,7 @@ None.
 - **Not covered by tests** (T left these to S and the diff gate): the `main.rs` wiring, the RwLock between Start and the check, the `Runtime, true` mapping for other IO errors, and log levels. They were reviewed by reading only.
 - **Windows:** the mode bits are `#[cfg(unix)]`, but I did not compile for a Windows target (it is not a deployment target).
 - **A state dir path with a comma** would break the `--mount` value, which Docker parses as CSV. Real state dirs (`/var/lib/gridops-agent`, `~/.gridops/host-agent`) have none, and the code does not guard against it.
-- **AC5** is met by T's offline concurrent `cargo fetch` test. The rollout measurement on Io (cold and warm `npm ci`) is the operator's.
+- **AC5** is met by T's offline concurrent `cargo fetch` test. The rollout measurement on the lossy host (cold and warm `npm ci`) is the operator's.
 
 ## Files changed
 - `crates/gridops-host-agent/src/package_cache.rs` (new)

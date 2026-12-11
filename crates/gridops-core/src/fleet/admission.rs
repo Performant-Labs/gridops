@@ -45,7 +45,7 @@ use super::{
 /// The agent runs one command at a time, and a runner's start is allowed
 /// 30 s (25 s to be delivered). With a second prepare admitted, the agent
 /// takes it the moment the first one's result is in, before the start can be
-/// issued, and the start waits for the whole of it. On Io a prepare took 9 to
+/// issued, and the start waits for the whole of it. On the lossy host a prepare took 9 to
 /// 56 s, and starts expired undelivered behind them. At one, no prepare is
 /// ever ahead of a start: the next runner is placed once the previous one's
 /// start is issued, and the delivery order (earliest deadline first) hands

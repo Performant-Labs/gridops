@@ -18,17 +18,17 @@
 //! live and then rolled; a GitLab job with no path on an unscoped
 //! connection, NULL (`other`) until the backfill can classify it and `test`
 //! after; a machine with a budget of 0 (`MacBookPro`) and one with 0 online
-//! minutes (europa); a nearly full root disk with a fresh heartbeat
-//! (callisto, critical) and a low one with a stale heartbeat (Jupiter, no
+//! minutes (host-e); a nearly full root disk with a fresh heartbeat
+//! (host-c, critical) and a low one with a stale heartbeat (Host-J, no
 //! alarm); a busy GitLab runner with no job row; stored category rules on the
 //! workflow name and the labels; and seeded snapshots for the trend. Since
 //! #253: GitLab jobs on three machines (a GitLab speed key), a busy GitLab
 //! runner whose running job has its row, machine-fault start failures in the
 //! last hour (a `start-failures` concern) beside an operator's release that
 //! doesn't count, a revoked machine's starts, and the capacity admission
-//! charges (reserved CPU and memory). Since #262: callisto re-enrolled 10 h
+//! charges (reserved CPU and memory). Since #262: host-c re-enrolled 10 h
 //! before `T` (its old row approved and retired, sampled until then, beside
-//! the active one of the same name), and ganymede, created 6 h before `T`.
+//! the active one of the same name), and host-g, created 6 h before `T`.
 //!
 //! The evaluation runs at two moments: `NOW_A`, ten minutes into hour `T`
 //! (the hour that just ended is in its grace and computed live), and
@@ -81,8 +81,8 @@ const RUNNING_GITLAB_JOB: i64 = 960_005;
 const GITLAB_QUEUED_JOB: i64 = 960_006;
 const GITLAB_UNMATCHED_JOB: i64 = 960_007;
 const GITLAB_STARTED_JOB: i64 = 960_008;
-/// #262: callisto's old row is retired this long before `T` (it re-enrolled
-/// under the fixture's row); ganymede is created this long before `T`.
+/// #262: host-c's old row is retired this long before `T` (it re-enrolled
+/// under the fixture's row); host-g is created this long before `T`.
 const RETIRED_BEFORE_T: i64 = 10 * HOUR;
 const CREATED_BEFORE_T: i64 = 6 * HOUR;
 
@@ -96,19 +96,19 @@ const JOBS: [(&str, i64); 6] = [
     ("deploy", 90),
 ];
 
-/// The scenario's seeded fleet, and the two machines #262 adds: callisto's
-/// retired row and ganymede, created during the windows.
+/// The scenario's seeded fleet, and the two machines #262 adds: host-c's
+/// retired row and host-g, created during the windows.
 struct Scenario {
     fleet: SeededFleet,
-    retired_callisto: SeededHost,
-    ganymede: SeededHost,
-    ganymede_created: i64,
+    retired_host_c: SeededHost,
+    host_g: SeededHost,
+    host_g_created: i64,
 }
 
 impl Scenario {
     fn host(&self, name: &str) -> Result<&SeededHost> {
-        if name == "ganymede" {
-            return Ok(&self.ganymede);
+        if name == "host-g" {
+            return Ok(&self.host_g);
         }
         self.fleet.host(name)
     }
@@ -119,25 +119,25 @@ impl Scenario {
 }
 
 /// A sample of `host` at `at`: the CPU, memory and disk free its scenario
-/// gives it. callisto's newest sample (30 s before an evaluation) has 3 GiB
+/// gives it. host-c's newest sample (30 s before an evaluation) has 3 GiB
 /// free of its 100 GiB disk.
 fn sample(host: &str, at: i64, newest: i64) -> SampleSeed {
     let mut sample = SampleSeed::at(at);
     let minute = u32::try_from((at / MINUTE).rem_euclid(10)).unwrap_or(0);
     match host {
-        "io" => {
+        "host-i" => {
             // Busy every third hour, so those hours are no capacity misfit.
             let busy = (at / HOUR).rem_euclid(3) == 0;
             sample.cpu_used_millis = if busy { 20_000 } else { 6_000 } + minute * 100;
             sample.memory_used_mib = 20_000;
             sample.disk_free_bytes = Some(50 * GIB);
         }
-        "Jupiter" => {
+        "Host-J" => {
             sample.cpu_used_millis = 3_000 + minute * 50;
             sample.memory_used_mib = 30_000;
             sample.disk_free_bytes = Some(8 * GIB);
         }
-        "callisto" => {
+        "host-c" => {
             sample.cpu_used_millis = 2_000 + minute * 20;
             sample.memory_used_mib = 15_000;
             sample.disk_free_bytes = Some(if at == newest { 3 * GIB } else { 30 * GIB });
@@ -151,17 +151,17 @@ fn sample(host: &str, at: i64, newest: i64) -> SampleSeed {
 }
 
 /// A sample a minute for each sampled machine from `from` (exclusive) up to
-/// `until` (inclusive): io, callisto, `MacBookPro` and ganymede (from its
-/// creation, `created`) up to `until`, Jupiter stopping four minutes earlier
+/// `until` (inclusive): host-i, host-c, `MacBookPro` and host-g (from its
+/// creation, `created`) up to `until`, Host-J stopping four minutes earlier
 /// (a stale heartbeat while still online).
 async fn insert_samples(db: &SqlitePool, scenario: &Scenario, from: i64, until: i64) -> Result<()> {
     for (name, first, last) in [
-        ("io", from, until),
-        ("callisto", from, until),
+        ("host-i", from, until),
+        ("host-c", from, until),
         ("MacBookPro", from, until),
-        ("Jupiter", from, until - 210_000),
+        ("Host-J", from, until - 210_000),
         // Never before its creation.
-        ("ganymede", from.max(scenario.ganymede_created - 1), until),
+        ("host-g", from.max(scenario.host_g_created - 1), until),
     ] {
         let host = scenario.host(name)?;
         let mut samples = Vec::new();
@@ -184,44 +184,44 @@ async fn seed(db: &SqlitePool, t: i64, samples_until: i64) -> Result<Scenario> {
     let now_a = t + 10 * MINUTE;
     let rerun_hour = t - 5 * HOUR;
     let fleet = testdata::seed_fleet(db).await?;
-    // #262: callisto re-enrolled `RETIRED_BEFORE_T` before `t`: its old row
+    // #262: host-c re-enrolled `RETIRED_BEFORE_T` before `t`: its old row
     // stays, approved and retired, beside the fixture's row (the new one).
-    // ganymede joins the fleet `CREATED_BEFORE_T` before `t`.
-    let retired_callisto = SeededHost {
+    // host-g joins the fleet `CREATED_BEFORE_T` before `t`.
+    let retired_host_c = SeededHost {
         id: "0f000001-0000-4000-8000-0000000000fe".to_owned(),
         root_domain_id: "0f000002-0000-4000-8000-0000000000fe".to_owned(),
         backend_id: "0f000003-0000-4000-8000-0000000000fe".to_owned(),
-        ..fleet.host("callisto")?.clone()
+        ..fleet.host("host-c")?.clone()
     };
-    let ganymede = SeededHost {
+    let host_g = SeededHost {
         id: "0f000001-0000-4000-8000-0000000000fd".to_owned(),
-        name: "ganymede".to_owned(),
+        name: "host-g".to_owned(),
         cpu_budget_millis: 4_000,
         memory_budget_mib: 16_384,
         root_domain_id: "0f000002-0000-4000-8000-0000000000fd".to_owned(),
         backend_id: "0f000003-0000-4000-8000-0000000000fd".to_owned(),
-        ..fleet.host("europa")?.clone()
+        ..fleet.host("host-e")?.clone()
     };
-    let ganymede_created = t - CREATED_BEFORE_T;
+    let host_g_created = t - CREATED_BEFORE_T;
     insert_machine(
         db,
-        &retired_callisto,
+        &retired_host_c,
         "approved",
         "retired",
         1,
         Some(t - RETIRED_BEFORE_T),
     )
     .await?;
-    insert_machine(db, &ganymede, "approved", "active", ganymede_created, None).await?;
+    insert_machine(db, &host_g, "approved", "active", host_g_created, None).await?;
     let scenario = Scenario {
         fleet,
-        retired_callisto,
-        ganymede,
-        ganymede_created,
+        retired_host_c,
+        host_g,
+        host_g_created,
     };
-    let io = scenario.id("io")?;
-    let jupiter = scenario.id("Jupiter")?;
-    let callisto = scenario.id("callisto")?;
+    let host_i = scenario.id("host-i")?;
+    let host_j = scenario.id("Host-J")?;
+    let host_c = scenario.id("host-c")?;
 
     // Two stored rules after the defaults: the Release workflow deploys, and
     // a job asking for a GPU builds.
@@ -232,17 +232,17 @@ async fn seed(db: &SqlitePool, t: i64, samples_until: i64) -> Result<Scenario> {
     .execute(db)
     .await?;
 
-    // Two days of jobs, one every 10 minutes, each name on io, Jupiter and
-    // callisto in turn (callisto taking half again as long).
+    // Two days of jobs, one every 10 minutes, each name on host-i, Host-J and
+    // host-c in turn (host-c taking half again as long).
     let mut jobs = Vec::new();
     for index in 0..288_i64 {
         let slot = usize::try_from(index)?;
         let (name, typical) = JOBS[slot % JOBS.len()];
         let host_slot = (index + index / 6) % 3;
         let host = match host_slot {
-            0 => Some(io.as_str()),
-            1 => Some(jupiter.as_str()),
-            _ => Some(callisto.as_str()),
+            0 => Some(host_i.as_str()),
+            1 => Some(host_j.as_str()),
+            _ => Some(host_c.as_str()),
         };
         let factor = if host_slot == 2 { 150 } else { 100 };
         let duration = typical * 1_000 * factor / 100 * (100 + (index % 5) * 5) / 100;
@@ -284,7 +284,7 @@ async fn seed(db: &SqlitePool, t: i64, samples_until: i64) -> Result<Scenario> {
         let mut job = JobSeed::completed(
             id,
             name,
-            Some(io.as_str()),
+            Some(host_i.as_str()),
             completed - 4 * MINUTE,
             completed - 3 * MINUTE,
             completed,
@@ -322,7 +322,7 @@ async fn seed(db: &SqlitePool, t: i64, samples_until: i64) -> Result<Scenario> {
     jobs.push(JobSeed::completed(
         GRACE_JOB,
         "unit tests",
-        Some(jupiter.as_str()),
+        Some(host_j.as_str()),
         t - 4 * MINUTE,
         t - 3 * MINUTE,
         t - 20_000,
@@ -330,18 +330,18 @@ async fn seed(db: &SqlitePool, t: i64, samples_until: i64) -> Result<Scenario> {
     jobs.push(JobSeed::completed(
         CURRENT_JOB,
         "lint",
-        Some(io.as_str()),
+        Some(host_i.as_str()),
         t,
         t + MINUTE,
         t + 5 * MINUTE,
     ));
 
-    // GitLab jobs on io, Jupiter and callisto, on the project-scoped
+    // GitLab jobs on host-i, Host-J and host-c, on the project-scoped
     // connection (path known): six each, so their key qualifies for the
     // speed index (#253).
     for index in 0..18_i64 {
         let completed = t - 20 * HOUR + index * HOUR;
-        let host = [io.as_str(), jupiter.as_str(), callisto.as_str()][usize::try_from(index % 3)?];
+        let host = [host_i.as_str(), host_j.as_str(), host_c.as_str()][usize::try_from(index % 3)?];
         let mut job = JobSeed::completed(
             700 + index,
             "rspec",
@@ -354,19 +354,19 @@ async fn seed(db: &SqlitePool, t: i64, samples_until: i64) -> Result<Scenario> {
         jobs.push(job);
     }
 
-    // Running now: a GitHub job on Jupiter, and a GitLab job on io whose row
+    // Running now: a GitHub job on Host-J, and a GitLab job on host-i whose row
     // is deleted below (a busy runner with no job row).
     jobs.push(JobSeed::running(
         RUNNING_JOB,
         "unit tests",
-        Some(jupiter.as_str()),
+        Some(host_j.as_str()),
         now_a - 6 * MINUTE,
         now_a - 5 * MINUTE,
     ));
     let mut busy = JobSeed::running(
         BUSY_GITLAB_JOB,
         "rspec",
-        Some(io.as_str()),
+        Some(host_i.as_str()),
         now_a - 6 * MINUTE,
         now_a - 5 * MINUTE,
     );
@@ -377,7 +377,7 @@ async fn seed(db: &SqlitePool, t: i64, samples_until: i64) -> Result<Scenario> {
     let mut running_gitlab = JobSeed::running(
         RUNNING_GITLAB_JOB,
         "rspec",
-        Some(callisto.as_str()),
+        Some(host_c.as_str()),
         now_a - 4 * MINUTE,
         now_a - 3 * MINUTE,
     );
@@ -466,16 +466,16 @@ async fn seed(db: &SqlitePool, t: i64, samples_until: i64) -> Result<Scenario> {
     .execute(db)
     .await?;
 
-    // Runner starts: 24 on Jupiter, every fourth failing on the machine; 20
-    // on io, all succeeding. Every one over an hour old, so no start gate.
-    let jupiter_host = scenario.host("Jupiter")?;
+    // Runner starts: 24 on Host-J, every fourth failing on the machine; 20
+    // on host-i, all succeeding. Every one over an hour old, so no start gate.
+    let host_j_host = scenario.host("Host-J")?;
     for index in 0..24_i64 {
         let at = t - 22 * HOUR + index * 30 * MINUTE;
         let failed = index % 4 == 0;
         testdata::insert_start_attempt(
             db,
             &scenario.fleet,
-            jupiter_host,
+            host_j_host,
             at,
             if failed {
                 PlacementEnd::Failed
@@ -487,7 +487,7 @@ async fn seed(db: &SqlitePool, t: i64, samples_until: i64) -> Result<Scenario> {
         if failed {
             testdata::insert_placement_failure(
                 db,
-                jupiter_host,
+                host_j_host,
                 at,
                 PlacementFailureReason::StartDeadlineExpired,
                 None,
@@ -504,7 +504,7 @@ async fn seed(db: &SqlitePool, t: i64, samples_until: i64) -> Result<Scenario> {
         backend_id: "0f000003-0000-4000-8000-0000000000ff".to_owned(),
         cpu_budget_millis: 4_000,
         memory_budget_mib: 8_192,
-        ..scenario.host("europa")?.clone()
+        ..scenario.host("host-e")?.clone()
     };
     // Deleted as `delete_host` deletes: revoked, and retired when deleted.
     insert_machine(db, &revoked, "revoked", "retired", 1, Some(t - 2 * HOUR)).await?;
@@ -525,17 +525,17 @@ async fn seed(db: &SqlitePool, t: i64, samples_until: i64) -> Result<Scenario> {
         )
         .await?;
     }
-    // callisto failed 4 of 6 runner starts in the hour before `t`, all over
+    // host-c failed 4 of 6 runner starts in the hour before `t`, all over
     // 15 minutes before `now_a` (no start gate); an operator's release in
     // the same hour is not a start failure (#253).
-    let callisto_host = scenario.host("callisto")?;
+    let host_c_host = scenario.host("host-c")?;
     for index in 0..6_i64 {
         let at = t - 40 * MINUTE + index * 3 * MINUTE;
         let failed = index < 4;
         testdata::insert_start_attempt(
             db,
             &scenario.fleet,
-            callisto_host,
+            host_c_host,
             at,
             if failed {
                 PlacementEnd::Failed
@@ -547,7 +547,7 @@ async fn seed(db: &SqlitePool, t: i64, samples_until: i64) -> Result<Scenario> {
         if failed {
             testdata::insert_placement_failure(
                 db,
-                callisto_host,
+                host_c_host,
                 at,
                 PlacementFailureReason::StartDeadlineExpired,
                 None,
@@ -557,40 +557,40 @@ async fn seed(db: &SqlitePool, t: i64, samples_until: i64) -> Result<Scenario> {
     }
     testdata::insert_placement_failure(
         db,
-        callisto_host,
+        host_c_host,
         t - 35 * MINUTE,
         PlacementFailureReason::OperatorReleased,
         None,
     )
     .await?;
-    let io_host = scenario.host("io")?;
+    let host_i_host = scenario.host("host-i")?;
     for index in 0..20_i64 {
         testdata::insert_start_attempt(
             db,
             &scenario.fleet,
-            io_host,
+            host_i_host,
             t - 20 * HOUR + index * 20 * MINUTE,
             PlacementEnd::Stopped,
         )
         .await?;
     }
 
-    // Samples: europa's last was three days ago; the others report every
+    // Samples: host-e's last was three days ago; the others report every
     // minute for two days.
     testdata::insert_samples(
         db,
-        scenario.host("europa")?,
+        scenario.host("host-e")?,
         &[SampleSeed::at(t - 72 * HOUR)],
     )
     .await?;
     insert_samples(db, &scenario, t - 48 * HOUR, samples_until).await?;
-    // callisto's old row reported every minute until it was retired (the
+    // host-c's old row reported every minute until it was retired (the
     // last sample 30 s before).
     let old_samples: Vec<SampleSeed> = (1..=(48 * HOUR - RETIRED_BEFORE_T) / MINUTE)
         .map(|minute| t - 48 * HOUR + minute * MINUTE - 30_000)
-        .map(|at| sample("callisto", at, 0))
+        .map(|at| sample("host-c", at, 0))
         .collect();
-    testdata::insert_samples(db, &scenario.retired_callisto, &old_samples).await?;
+    testdata::insert_samples(db, &scenario.retired_host_c, &old_samples).await?;
 
     // Earlier snapshots for the trend; one is older than the 24 h window.
     sqlx::query(
@@ -1056,42 +1056,42 @@ fn compare(window: &str, at: &'static str, api: &Value, oracle: &Value) -> Resul
     diff.finish()
 }
 
-/// #262, beside the oracle's agreement: callisto's retired row (retired
+/// #262, beside the oracle's agreement: host-c's retired row (retired
 /// 10 h before `T`) is on no page, in no window: not in the machine list and
 /// in no concern. The fleet's components still count its hours before
 /// `retired_at`: the oracle counts it, as a fleet-only machine, on 24 h and
 /// 7 d (which hold some of its life) and not on 1 h (which starts after its
 /// retirement), and the API agrees with the oracle on every fleet component.
-/// The active callisto is on every page beside it, and ganymede, created 6 h
+/// The active host-c is on every page beside it, and host-g, created 6 h
 /// before `T` and online every minute since, is fully available on every
 /// window and not offline.
 fn check_machines(window: &str, api: &Value, oracle: &Value, scenario: &Scenario) -> Result<()> {
-    let old = scenario.retired_callisto.id.as_str();
+    let old = scenario.retired_host_c.id.as_str();
     let keys = concern_keys(api);
     ensure!(
         !array(&api["hosts"]).iter().any(|host| host["id"] == old)
             && !keys.iter().any(|key| key.contains(old)),
-        "{window}: callisto's retired row is on the page: {keys:?}"
+        "{window}: host-c's retired row is on the page: {keys:?}"
     );
     let fleet_only: Vec<&Value> = array(&oracle["fleetOnlyHosts"]).iter().collect();
     ensure!(
         fleet_only.iter().any(|id| *id == old) == (window != "1h"),
-        "{window}: the fleet counts callisto's retired row: {fleet_only:?}"
+        "{window}: the fleet counts host-c's retired row: {fleet_only:?}"
     );
-    let callisto = host(api, &scenario.id("callisto")?)?;
+    let host_c = host(api, &scenario.id("host-c")?)?;
     ensure!(
-        !callisto["live"].is_null(),
-        "{window}: the active callisto is live"
+        !host_c["live"].is_null(),
+        "{window}: the active host-c is live"
     );
-    let ganymede = host(api, &scenario.ganymede.id)?;
+    let host_g = host(api, &scenario.host_g.id)?;
     ensure!(
-        *component(ganymede, "availability") == 100,
-        "{window}: ganymede's availability {}",
-        component(ganymede, "availability")
+        *component(host_g, "availability") == 100,
+        "{window}: host-g's availability {}",
+        component(host_g, "availability")
     );
     ensure!(
-        !keys.contains(&format!("host-offline:{}", scenario.ganymede.id)),
-        "{window}: ganymede offline: {keys:?}"
+        !keys.contains(&format!("host-offline:{}", scenario.host_g.id)),
+        "{window}: host-g offline: {keys:?}"
     );
     Ok(())
 }
@@ -1183,10 +1183,10 @@ async fn the_page_matches_the_oracle_on_the_seeded_fleet() -> Result<()> {
     let db = harness.database.clone();
     let scenario = seed(&db, T, NOW_A - 30_000).await?;
     let path = harness.path().to_owned();
-    let io = scenario.id("io")?;
-    let jupiter = scenario.id("Jupiter")?;
-    let callisto = scenario.id("callisto")?;
-    let europa = scenario.id("europa")?;
+    let host_i = scenario.id("host-i")?;
+    let host_j = scenario.id("Host-J")?;
+    let host_c = scenario.id("host-c")?;
+    let host_e = scenario.id("host-e")?;
     let macbook = scenario.id("MacBookPro")?;
 
     // NOW_A: the catch-up rolls every hour up to the one in its grace.
@@ -1216,15 +1216,15 @@ async fn the_page_matches_the_oracle_on_the_seeded_fleet() -> Result<()> {
         misclassified(oracle_a),
         [(format!("gitlab:{PATHLESS}"), Value::Null, "test".to_owned())]
     );
-    // callisto's 4 machine-fault failures of 6 starts in the hour: critical;
+    // host-c's 4 machine-fault failures of 6 starts in the hour: critical;
     // the operator's release is not counted.
     let (day_a, _) = &at_a["24h"];
     let failures = array(&day_a["concerns"])
         .iter()
-        .find(|concern| concern["key"] == format!("start-failures:{callisto}"))
-        .context("no start-failures concern for callisto")?;
+        .find(|concern| concern["key"] == format!("start-failures:{host_c}"))
+        .context("no start-failures concern for host-c")?;
     assert_eq!(failures["severity"], "critical");
-    assert_eq!(host(day_a, &callisto)?["live"]["startFailuresLastHour"], 4);
+    assert_eq!(host(day_a, &host_c)?["live"]["startFailuresLastHour"], 4);
     assert_eq!(
         jobs_by_category(hour_a),
         BTreeMap::from([("check".to_owned(), 1), ("other".to_owned(), 1)])
@@ -1294,23 +1294,23 @@ async fn the_page_matches_the_oracle_on_the_seeded_fleet() -> Result<()> {
         BTreeMap::from([("check".to_owned(), 1), ("test".to_owned(), 1)]),
         "the backfill moved the pathless GitLab job from other to test"
     );
-    // 54 starts in the day: 6 failing on Jupiter, 4 on callisto and 4 on
+    // 54 starts in the day: 6 failing on Host-J, 4 on host-c and 4 on
     // the revoked machine, so 40/54 = 74.1% succeeded, under the 80% floor:
     // 0.
     assert_eq!(day["fleet"]["components"][1]["key"], "start-reliability");
     assert_eq!(day["fleet"]["components"][1]["score"], 0);
     assert_eq!(
-        component(host(day, &jupiter)?, "start-reliability"),
+        component(host(day, &host_j)?, "start-reliability"),
         0,
         "18 of 24"
     );
     assert_eq!(
-        component(host(day, &io)?, "start-reliability"),
+        component(host(day, &host_i)?, "start-reliability"),
         100,
         "20 of 20"
     );
-    // europa has rows with 0 online minutes: offline, not "not enough data".
-    assert_eq!(component(host(day, &europa)?, "availability"), 0);
+    // host-e has rows with 0 online minutes: offline, not "not enough data".
+    assert_eq!(component(host(day, &host_e)?, "availability"), 0);
     // MacBookPro has no CPU budget: no score, every component without one.
     let macbook_host = host(day, &macbook)?;
     assert_eq!(macbook_host["score"], Value::Null);
@@ -1319,17 +1319,17 @@ async fn the_page_matches_the_oracle_on_the_seeded_fleet() -> Result<()> {
             .iter()
             .all(|part| part["score"].is_null())
     );
-    // Jupiter's disk floor reads 8 GiB free of 100: between the 10 GiB and 5
+    // Host-J's disk floor reads 8 GiB free of 100: between the 10 GiB and 5
     // GiB floors, 60; its memory p95 30,000 of 49,152 MiB is under 80%.
-    assert_eq!(component(host(day, &jupiter)?, "headroom"), 60);
-    // callisto's newest sample has 3 GiB free: critical, and its heartbeat is
-    // fresh. Jupiter's 8 GiB would warn, but its heartbeat is 4 minutes old.
+    assert_eq!(component(host(day, &host_j)?, "headroom"), 60);
+    // host-c's newest sample has 3 GiB free: critical, and its heartbeat is
+    // fresh. Host-J's 8 GiB would warn, but its heartbeat is 4 minutes old.
     let keys = concern_keys(day);
-    assert!(keys.contains(&format!("disk:{callisto}")), "{keys:?}");
-    assert!(!keys.contains(&format!("disk:{jupiter}")), "{keys:?}");
-    assert!(keys.contains(&format!("host-offline:{europa}")), "{keys:?}");
+    assert!(keys.contains(&format!("disk:{host_c}")), "{keys:?}");
+    assert!(!keys.contains(&format!("disk:{host_j}")), "{keys:?}");
+    assert!(keys.contains(&format!("host-offline:{host_e}")), "{keys:?}");
     // Job 250 ended uncertain, on the machine its slot gives it.
-    let uncertain = scenario.id(["io", "Jupiter", "callisto"][(250 + 250 / 6) % 3])?;
+    let uncertain = scenario.id(["host-i", "Host-J", "host-c"][(250 + 250 / 6) % 3])?;
     assert!(keys.contains(&format!("uncertain:{uncertain}")), "{keys:?}");
     assert!(keys.contains(&"unmatched-jobs".to_owned()), "{keys:?}");
     assert!(keys.contains(&"oldest-queued".to_owned()), "{keys:?}");
@@ -1338,13 +1338,13 @@ async fn the_page_matches_the_oracle_on_the_seeded_fleet() -> Result<()> {
             .iter()
             .any(|key| key.starts_with("host-score:") && key.ends_with(&macbook))
     );
-    // The busy GitLab runner with no job row runs `other` on io.
+    // The busy GitLab runner with no job row runs `other` on host-i.
     assert_eq!(
-        host(day, &io)?["live"]["runningByCategory"],
+        host(day, &host_i)?["live"]["runningByCategory"],
         json!({"other": 1})
     );
     assert_eq!(
-        host(day, &jupiter)?["live"]["runningByCategory"],
+        host(day, &host_j)?["live"]["runningByCategory"],
         json!({"test": 1})
     );
     // The GitLab job queued 12 minutes before NOW_A has waited longer than

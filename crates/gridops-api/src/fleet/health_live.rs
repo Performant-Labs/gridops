@@ -237,7 +237,7 @@ pub(crate) async fn collect_live(
         // `undelivered-commands`: commands that expired on the machine's
         // queue before the agent could be handed them, in the last hour
         // (#318). The agent runs one command at a time, so a queue that does
-        // not clear starves the commands at its back: on Io, starts behind
+        // not clear starves the commands at its back: on the lossy host, starts behind
         // slow prepares.
         let undelivered =
             undelivered_since(db, &id, now - START_FAILURE_WINDOW_MILLIS, now).await?;
@@ -822,12 +822,12 @@ mod tests {
     }
 
     /// Item 4: the live read reads only the placements that may still be on
-    /// a machine, however long its history. On top of the synthetic week, io
+    /// a machine, however long its history. On top of the synthetic week, host-i
     /// has four more weeks of finished jobs (each a stopped placement), and
     /// both `host_live_reads` and `collect_live` stay under the speed check.
     ///
     /// #245: the speed check alone also passed before the fix (the old
-    /// statement read io's whole history in under 100 ms), so the test also
+    /// statement read host-i's whole history in under 100 ms), so the test also
     /// counts the work SQLite does: four more weeks of history must leave
     /// both reads' VM steps within 5 % of the week's. Reading the history
     /// (the whole-history count statement, `state!='released'` on the
@@ -854,7 +854,7 @@ mod tests {
         let db = gridops_core::connect_database_path(&path).await?;
         let week = testdata::build_week(&db, NOW).await?;
         let (reads_on_week, live_on_week) = live_path_steps(&path).await?;
-        let io = week.fleet.host("io")?.id.clone();
+        let host_i = week.fleet.host("host-i")?.id.clone();
         let start = NOW - 35 * DAY;
         let history: Vec<JobSeed> = (0..40_000_i64)
             .map(|index| {
@@ -862,7 +862,7 @@ mod tests {
                 JobSeed::completed(
                     10_000_000 + index,
                     "old job",
-                    Some(&io),
+                    Some(&host_i),
                     created,
                     created + SECOND,
                     created + 30 * SECOND,
@@ -872,12 +872,12 @@ mod tests {
         testdata::insert_jobs(&db, &week.fleet, &history).await?;
         let placements: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM workload_placements WHERE host_id=?")
-                .bind(&io)
+                .bind(&host_i)
                 .fetch_one(&db)
                 .await?;
         assert!(
             placements >= 40_000,
-            "io's history: {placements} placements"
+            "host-i's history: {placements} placements"
         );
         let (reads_with_history, live_with_history) = live_path_steps(&path).await?;
         for (read, on_week, with_history) in [
@@ -886,7 +886,7 @@ mod tests {
         ] {
             assert!(
                 with_history <= on_week + on_week / 20,
-                "{read}: {on_week} VM steps on the week, {with_history} with io's {placements} placements"
+                "{read}: {on_week} VM steps on the week, {with_history} with host-i's {placements} placements"
             );
         }
 
@@ -894,12 +894,12 @@ mod tests {
             host_live_reads(&db, NOW).await.map_err(anyhow::Error::from)
         })
         .await?;
-        let io_read = reads
+        let host_i_read = reads
             .iter()
-            .find(|read| read.id.to_string() == io)
-            .ok_or_else(|| anyhow::anyhow!("io was not read"))?;
-        assert_eq!(io_read.counts.running_ci_placement_count.get(), 0);
-        assert_eq!(io_read.counts.uncertain_placement_count.get(), 0);
+            .find(|read| read.id.to_string() == host_i)
+            .ok_or_else(|| anyhow::anyhow!("host-i was not read"))?;
+        assert_eq!(host_i_read.counts.running_ci_placement_count.get(), 0);
+        assert_eq!(host_i_read.counts.uncertain_placement_count.get(), 0);
         let (fleet, _, _) = speed_check::check(&db, collect_live(&db, NOW)).await?;
         assert_eq!(
             fleet.running_total, 0,
@@ -916,46 +916,46 @@ mod tests {
     #[tokio::test]
     async fn the_disk_alarm_uses_the_observed_disk_not_the_admin_budget() -> Result<()> {
         let seeded = Seeded::new().await?;
-        let io = seeded.id("io")?;
+        let host_i = seeded.id("host-i")?;
         sqlx::query("UPDATE host_resource_domains SET disk_bytes=? WHERE host_id=? AND parent_domain_id IS NULL")
             .bind(500 * GIB)
-            .bind(&io)
+            .bind(&host_i)
             .execute(&seeded.db)
             .await?;
         sqlx::query(
             "UPDATE fleet_observed_domains SET disk_bytes=? WHERE host_id=? AND local_key='root'",
         )
         .bind(2048 * GIB)
-        .bind(&io)
+        .bind(&host_i)
         .execute(&seeded.db)
         .await?;
-        seeded.sample("io", NOW - 10 * SECOND, 60 * GIB).await?;
+        seeded.sample("host-i", NOW - 10 * SECOND, 60 * GIB).await?;
         let (_, _, concerns) = collect_live(&seeded.db, NOW).await?;
         let disk = concerns
             .iter()
-            .find(|concern| concern.key == format!("disk:{io}"))
-            .ok_or_else(|| anyhow::anyhow!("no disk concern for io: {concerns:?}"))?;
+            .find(|concern| concern.key == format!("disk:{host_i}"))
+            .ok_or_else(|| anyhow::anyhow!("no disk concern for host-i: {concerns:?}"))?;
         assert_eq!(disk.severity, Severity::Critical);
         assert!(disk.detail.contains("of 2048 GiB"), "{}", disk.detail);
 
         // The other way round: a budget over the disk alarms on the disk.
         sqlx::query("UPDATE host_resource_domains SET disk_bytes=? WHERE host_id=? AND parent_domain_id IS NULL")
             .bind(4096 * GIB)
-            .bind(&io)
+            .bind(&host_i)
             .execute(&seeded.db)
             .await?;
         sqlx::query(
             "UPDATE fleet_observed_domains SET disk_bytes=? WHERE host_id=? AND local_key='root'",
         )
         .bind(100 * GIB)
-        .bind(&io)
+        .bind(&host_i)
         .execute(&seeded.db)
         .await?;
         let (_, _, concerns) = collect_live(&seeded.db, NOW).await?;
         assert!(
             concerns
                 .iter()
-                .all(|concern| concern.key != format!("disk:{io}")),
+                .all(|concern| concern.key != format!("disk:{host_i}")),
             "60 GiB free of an observed 100 GiB is fine: {concerns:?}"
         );
         seeded.close().await
@@ -966,19 +966,19 @@ mod tests {
     #[tokio::test]
     async fn a_machine_with_an_old_heartbeat_raises_no_disk_alarm() -> Result<()> {
         let seeded = Seeded::new().await?;
-        let io = seeded.id("io")?;
-        seeded.sample("io", NOW - 10 * SECOND, GIB).await?;
+        let host_i = seeded.id("host-i")?;
+        seeded.sample("host-i", NOW - 10 * SECOND, GIB).await?;
         for (heartbeat, alarms) in [(NOW - 121 * SECOND, false), (NOW - 120 * SECOND, true)] {
             sqlx::query("UPDATE fleet_hosts SET last_heartbeat_at=? WHERE id=?")
                 .bind(heartbeat)
-                .bind(&io)
+                .bind(&host_i)
                 .execute(&seeded.db)
                 .await?;
             let (_, _, concerns) = collect_live(&seeded.db, NOW).await?;
             assert_eq!(
                 concerns
                     .iter()
-                    .any(|concern| concern.key == format!("disk:{io}")),
+                    .any(|concern| concern.key == format!("disk:{host_i}")),
                 alarms,
                 "heartbeat {} s ago: {concerns:?}",
                 (NOW - heartbeat) / SECOND
@@ -998,17 +998,22 @@ mod tests {
     async fn a_busy_gitlab_runner_counts_as_running_once_and_an_online_one_does_not() -> Result<()>
     {
         let seeded = Seeded::new().await?;
-        let io = seeded.id("io")?;
+        let host_i = seeded.id("host-i")?;
         let mut github = JobSeed::running(
             1,
             "unit tests",
-            Some(&io),
+            Some(&host_i),
             NOW - 3 * MINUTE,
             NOW - 2 * MINUTE,
         );
         github.category = Some(JobCategory::Test);
-        let mut gitlab =
-            JobSeed::running(2, "rspec", Some(&io), NOW - 3 * MINUTE, NOW - 2 * MINUTE);
+        let mut gitlab = JobSeed::running(
+            2,
+            "rspec",
+            Some(&host_i),
+            NOW - 3 * MINUTE,
+            NOW - 2 * MINUTE,
+        );
         gitlab.gitlab = true;
         gitlab.category = Some(JobCategory::Build);
         testdata::insert_jobs(&seeded.db, &seeded.fleet, &[github, gitlab]).await?;
@@ -1025,14 +1030,14 @@ mod tests {
 
         set_gitlab(true, None).await?;
         assert_eq!(
-            seeded.running("io").await?,
+            seeded.running("host-i").await?,
             BTreeMap::from([(JobCategory::Test, 1), (JobCategory::Build, 1)]),
             "the GitHub job, and the busy GitLab runner's job by its own category"
         );
 
         set_gitlab(false, None).await?;
         assert_eq!(
-            seeded.running("io").await?,
+            seeded.running("host-i").await?,
             BTreeMap::from([(JobCategory::Test, 1)]),
             "an online GitLab runner runs nothing"
         );
@@ -1041,7 +1046,7 @@ mod tests {
         // counts once, and never takes that unrelated job's category.
         set_gitlab(true, Some(1)).await?;
         assert_eq!(
-            seeded.running("io").await?,
+            seeded.running("host-i").await?,
             BTreeMap::from([(JobCategory::Test, 1), (JobCategory::Build, 1)]),
         );
 
@@ -1051,7 +1056,7 @@ mod tests {
             .execute(&seeded.db)
             .await?;
         assert_eq!(
-            seeded.running("io").await?,
+            seeded.running("host-i").await?,
             BTreeMap::from([(JobCategory::Test, 1), (JobCategory::Other, 1)]),
         );
 
@@ -1061,7 +1066,7 @@ mod tests {
             .execute(&seeded.db)
             .await?;
         assert_eq!(
-            seeded.running("io").await?,
+            seeded.running("host-i").await?,
             BTreeMap::from([(JobCategory::Test, 1), (JobCategory::Other, 1)]),
             "a finished GitLab job is not what the runner runs now"
         );
@@ -1078,7 +1083,7 @@ mod tests {
             .execute(&seeded.db)
             .await?;
         assert_eq!(
-            seeded.running("io").await?,
+            seeded.running("host-i").await?,
             BTreeMap::from([(JobCategory::Test, 1), (JobCategory::Other, 1)]),
             "a job on another GitLab instance is not this runner's"
         );
@@ -1105,7 +1110,7 @@ mod tests {
         use gridops_core::fleet::failure::PlacementFailureReason as Reason;
 
         let seeded = Seeded::new().await?;
-        let io = seeded.fleet.host("io")?.clone();
+        let host_i = seeded.fleet.host("host-i")?.clone();
         for (at, reason, agent_code) in [
             (NOW - 10 * MINUTE, Reason::AgentSessionLost, None),
             (NOW - 9 * MINUTE, Reason::OperatorReleased, None),
@@ -1115,9 +1120,14 @@ mod tests {
             // A real one, but over an hour ago.
             (NOW - 61 * MINUTE, Reason::StartDeadlineExpired, None),
         ] {
-            testdata::insert_placement_failure(&seeded.db, &io, at, reason, agent_code).await?;
+            testdata::insert_placement_failure(&seeded.db, &host_i, at, reason, agent_code).await?;
         }
-        assert_eq!(host_stats(&seeded, "io").await?.start_failures_last_hour, 1);
+        assert_eq!(
+            host_stats(&seeded, "host-i")
+                .await?
+                .start_failures_last_hour,
+            1
+        );
         seeded.close().await
     }
 
@@ -1159,10 +1169,10 @@ mod tests {
     async fn a_machine_failing_a_share_of_its_starts_raises_a_start_failure_concern() -> Result<()>
     {
         let seeded = Seeded::new().await?;
-        starts(&seeded, "io", 12, 3).await?;
-        starts(&seeded, "Jupiter", 6, 3).await?;
-        starts(&seeded, "callisto", 13, 3).await?;
-        starts(&seeded, "europa", 2, 2).await?;
+        starts(&seeded, "host-i", 12, 3).await?;
+        starts(&seeded, "Host-J", 6, 3).await?;
+        starts(&seeded, "host-c", 13, 3).await?;
+        starts(&seeded, "host-e", 2, 2).await?;
         // Operator releases are not start failures, so they raise nothing
         // however many there are.
         let macbook = seeded.fleet.host("MacBookPro")?.clone();
@@ -1182,30 +1192,33 @@ mod tests {
             Ok(concerns.iter().find(|concern| concern.key == key).cloned())
         };
 
-        let io = concern("io")?.ok_or_else(|| anyhow::anyhow!("io: {concerns:?}"))?;
-        assert_eq!(io.severity, Severity::Warning, "3 of 12 is 25 %");
-        assert_eq!(io.title, "io failed 3 of 12 runner starts in the last hour");
+        let host_i = concern("host-i")?.ok_or_else(|| anyhow::anyhow!("host-i: {concerns:?}"))?;
+        assert_eq!(host_i.severity, Severity::Warning, "3 of 12 is 25 %");
         assert_eq!(
-            io.link.as_deref(),
-            Some(format!("/fleet/health#machine-{}", seeded.id("io")?).as_str())
+            host_i.title,
+            "host-i failed 3 of 12 runner starts in the last hour"
         );
-        assert_eq!(io.subject, ConcernSubject::Host(seeded.id("io")?));
         assert_eq!(
-            io.since,
+            host_i.link.as_deref(),
+            Some(format!("/fleet/health#machine-{}", seeded.id("host-i")?).as_str())
+        );
+        assert_eq!(host_i.subject, ConcernSubject::Host(seeded.id("host-i")?));
+        assert_eq!(
+            host_i.since,
             Some(NOW - 50 * MINUTE + SECOND),
             "the oldest failure"
         );
-        assert!(io.detail.contains("25%"), "{}", io.detail);
+        assert!(host_i.detail.contains("25%"), "{}", host_i.detail);
 
-        let jupiter = concern("Jupiter")?.ok_or_else(|| anyhow::anyhow!("{concerns:?}"))?;
-        assert_eq!(jupiter.severity, Severity::Critical, "3 of 6 is 50 %");
+        let host_j = concern("Host-J")?.ok_or_else(|| anyhow::anyhow!("{concerns:?}"))?;
+        assert_eq!(host_j.severity, Severity::Critical, "3 of 6 is 50 %");
         assert_eq!(
-            jupiter.title,
-            "Jupiter failed 3 of 6 runner starts in the last hour"
+            host_j.title,
+            "Host-J failed 3 of 6 runner starts in the last hour"
         );
 
-        assert!(concern("callisto")?.is_none(), "3 of 13 is under 25 %");
-        assert!(concern("europa")?.is_none(), "2 failures are under 3");
+        assert!(concern("host-c")?.is_none(), "3 of 13 is under 25 %");
+        assert!(concern("host-e")?.is_none(), "2 failures are under 3");
         assert!(
             concern("MacBookPro")?.is_none(),
             "releases are not failures"
@@ -1458,12 +1471,12 @@ mod tests {
         use gridops_core::fleet::failure::PlacementFailureReason as Reason;
 
         let seeded = Seeded::new().await?;
-        starts(&seeded, "io", 1, 1).await?;
-        let io = seeded.fleet.host("io")?.clone();
+        starts(&seeded, "host-i", 1, 1).await?;
+        let host_i = seeded.fleet.host("host-i")?.clone();
         for minute in [5, 6, 7] {
             testdata::insert_placement_failure(
                 &seeded.db,
-                &io,
+                &host_i,
                 NOW - minute * MINUTE,
                 Reason::PrepareDeadlineExpired,
                 None,
@@ -1471,22 +1484,22 @@ mod tests {
             .await?;
         }
         let (_, hosts, concerns) = collect_live(&seeded.db, NOW).await?;
-        let io_id = seeded.id("io")?;
+        let host_i_id = seeded.id("host-i")?;
         assert_eq!(
             hosts
                 .iter()
-                .find(|stats| stats.host_id == io_id)
+                .find(|stats| stats.host_id == host_i_id)
                 .map(|stats| stats.start_failures_last_hour),
             Some(4)
         );
         let concern = concerns
             .iter()
-            .find(|concern| concern.key == format!("start-failures:{io_id}"))
+            .find(|concern| concern.key == format!("start-failures:{host_i_id}"))
             .ok_or_else(|| anyhow::anyhow!("{concerns:?}"))?;
         assert_eq!(concern.severity, Severity::Critical);
         assert_eq!(
             concern.title,
-            "io failed 4 of 4 runner starts in the last hour"
+            "host-i failed 4 of 4 runner starts in the last hour"
         );
         assert!(concern.detail.starts_with("100% "), "{}", concern.detail);
         seeded.close().await
@@ -1500,7 +1513,7 @@ mod tests {
         use gridops_core::fleet::failure::PlacementFailureReason as Reason;
 
         let seeded = Seeded::new().await?;
-        let io = seeded.fleet.host("io")?.clone();
+        let host_i = seeded.fleet.host("host-i")?.clone();
         for (minute, code) in [
             (5, Some("dependency")),
             (6, None),
@@ -1509,30 +1522,35 @@ mod tests {
         ] {
             testdata::insert_placement_failure(
                 &seeded.db,
-                &io,
+                &host_i,
                 NOW - minute * MINUTE,
                 Reason::AgentReported,
                 code,
             )
             .await?;
         }
-        assert_eq!(host_stats(&seeded, "io").await?.start_failures_last_hour, 2);
+        assert_eq!(
+            host_stats(&seeded, "host-i")
+                .await?
+                .start_failures_last_hour,
+            2
+        );
         seeded.close().await
     }
 
-    /// 5,000 more finished GitLab jobs on io (each with its runner and
+    /// 5,000 more finished GitLab jobs on host-i (each with its runner and
     /// placement), completed 20 days before `NOW`, and 5,000 more
-    /// `placement_failed` events on io between 23 and 21.6 hours before it,
+    /// `placement_failed` events on host-i between 23 and 21.6 hours before it,
     /// numbered from `first`.
     async fn old_history(db: &SqlitePool, fleet: &SeededFleet, first: i64) -> Result<()> {
-        let io = fleet.host("io")?.id.clone();
+        let host_i = fleet.host("host-i")?.id.clone();
         let history: Vec<JobSeed> = (first..first + 5_000)
             .map(|index| {
                 let created = NOW - 20 * DAY + index * SECOND;
                 let mut job = JobSeed::completed(
                     100 + index,
                     "old job",
-                    Some(&io),
+                    Some(&host_i),
                     created,
                     created + SECOND,
                     created + 30 * SECOND,
@@ -1548,7 +1566,7 @@ mod tests {
                 "INSERT INTO fleet_events (id,host_id,kind,detail_json,created_at) VALUES (?,?,'placement_failed','{\"reason\":\"agent_session_lost\"}',?)",
             )
             .bind(uuid::Uuid::new_v4().to_string())
-            .bind(&io)
+            .bind(&host_i)
             .bind(NOW - 23 * 60 * MINUTE + index / 2)
             .execute(&mut *tx)
             .await?;
@@ -1577,7 +1595,7 @@ mod tests {
         testdata::insert_jobs(&db, &fleet, &[pending]).await?;
         testdata::insert_placement_failure(
             &db,
-            fleet.host("io")?,
+            fleet.host("host-i")?,
             NOW - MINUTE,
             Reason::AgentSessionLost,
             None,
@@ -1593,11 +1611,11 @@ mod tests {
         );
         let (fleet_stats, hosts, _) = collect_live(&db, NOW).await?;
         assert_eq!(fleet_stats.queued_total, 1, "the pending GitLab job");
-        let io = fleet.host("io")?.id.clone();
+        let host_i = fleet.host("host-i")?.id.clone();
         assert_eq!(
             hosts
                 .iter()
-                .find(|stats| stats.host_id == io)
+                .find(|stats| stats.host_id == host_i)
                 .map(|stats| stats.start_failures_last_hour),
             Some(1)
         );
@@ -1709,14 +1727,14 @@ mod tests {
     /// deadline (each recorded on it as a `fleet.command.undelivered` event
     /// naming its kind) raise a concern on that machine, counting the last
     /// hour's and naming their kinds, so starvation shows in fleet health
-    /// before it stalls CI. On 2026-12-10 Io lost 39 starts this way and
+    /// before it stalls CI. On 2026-12-10 the lossy host lost 39 starts this way and
     /// nothing said so. One older than the hour no longer counts, and a
     /// machine with none has no such concern.
     #[tokio::test]
     async fn commands_that_expired_undelivered_in_the_last_hour_raise_a_concern_on_their_machine()
     -> Result<()> {
         let seeded = Seeded::new().await?;
-        let io = seeded.id("io")?;
+        let host_i = seeded.id("host-i")?;
         for (kind, at) in [
             ("start_runner", NOW - 5 * MINUTE),
             ("start_runner", NOW - 20 * MINUTE),
@@ -1728,20 +1746,20 @@ mod tests {
                  VALUES (?,?,'fleet.command.undelivered',?,?)",
             )
             .bind(uuid::Uuid::new_v4().to_string())
-            .bind(&io)
+            .bind(&host_i)
             .bind(serde_json::json!({ "kind": kind }).to_string())
             .bind(at)
             .execute(&seeded.db)
             .await?;
         }
         let (_, _, concerns) = collect_live(&seeded.db, NOW).await?;
-        let key = format!("undelivered-commands:{io}");
+        let key = format!("undelivered-commands:{host_i}");
         let concern = concerns
             .iter()
             .find(|concern| concern.key == key)
             .ok_or_else(|| anyhow::anyhow!("no {key} concern: {concerns:?}"))?;
         assert!(
-            matches!(&concern.subject, ConcernSubject::Host(host) if *host == io),
+            matches!(&concern.subject, ConcernSubject::Host(host) if *host == host_i),
             "{concern:?}"
         );
         assert!(
@@ -1757,7 +1775,7 @@ mod tests {
                 .filter(|concern| concern.key.starts_with("undelivered-commands:"))
                 .count(),
             1,
-            "only io lost commands: {concerns:?}"
+            "only host-i lost commands: {concerns:?}"
         );
         seeded.close().await
     }

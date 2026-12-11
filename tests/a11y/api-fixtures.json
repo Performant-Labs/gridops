@@ -143,7 +143,7 @@
           "createdAt": "2026-11-26T18:37:00.013Z",
           "id": "a11y-audit-1",
           "ipAddress": "203.0.113.7",
-          "metadata": "{\"name\": \"Jupiter\"}",
+          "metadata": "{\"name\": \"Host-J\"}",
           "targetId": "0f000001-0000-4000-8000-000000000002",
           "targetType": "fleet_host"
         },
@@ -354,7 +354,7 @@
       "hosts": [
         {
           "id": "0f000001-0000-4000-8000-000000000001",
-          "name": "io",
+          "name": "host-i",
           "cpuBudgetMillis": 22800,
           "memoryBudgetMib": 65536,
           "diskTotalBytes": 107374182400,
@@ -442,7 +442,7 @@
         },
         {
           "id": "0f000001-0000-4000-8000-000000000002",
-          "name": "Jupiter",
+          "name": "Host-J",
           "cpuBudgetMillis": 19200,
           "memoryBudgetMib": 49152,
           "diskTotalBytes": 107374182400,
@@ -510,7 +510,7 @@
         },
         {
           "id": "0f000001-0000-4000-8000-000000000003",
-          "name": "callisto",
+          "name": "host-c",
           "cpuBudgetMillis": 8000,
           "memoryBudgetMib": 16384,
           "diskTotalBytes": 107374182400,
@@ -578,7 +578,7 @@
         },
         {
           "id": "0f000001-0000-4000-8000-000000000004",
-          "name": "europa",
+          "name": "host-e",
           "cpuBudgetMillis": 12800,
           "memoryBudgetMib": 32768,
           "diskTotalBytes": 107374182400,
@@ -698,7 +698,7 @@
         },
         {
           "id": "0f000001-0000-4000-8000-0000000000fd",
-          "name": "ganymede",
+          "name": "host-g",
           "cpuBudgetMillis": 4000,
           "memoryBudgetMib": 16384,
           "diskTotalBytes": null,
@@ -761,8 +761,8 @@
         {
           "key": "host-offline:0f000001-0000-4000-8000-000000000004",
           "severity": "critical",
-          "title": "europa is offline",
-          "detail": "europa has sent no sample for 3 d, so nothing can start there.",
+          "title": "host-e is offline",
+          "detail": "host-e has sent no sample for 3 d, so nothing can start there.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000004"
@@ -773,8 +773,8 @@
         {
           "key": "start-failures:0f000001-0000-4000-8000-000000000003",
           "severity": "critical",
-          "title": "callisto failed 4 of 6 runner starts in the last hour",
-          "detail": "66% of the runner starts on callisto in the last hour failed on the machine; an operator's release or a runner removed before it started does not count.",
+          "title": "host-c failed 4 of 6 runner starts in the last hour",
+          "detail": "66% of the runner starts on host-c in the last hour failed on the machine; an operator's release or a runner removed before it started does not count.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000003"
@@ -807,8 +807,8 @@
         {
           "key": "host-score:0f000001-0000-4000-8000-000000000004",
           "severity": "critical",
-          "title": "europa scores 29",
-          "detail": "europa's weakest part is Availability (0): Online 0.0% of the window against a 100% target: −71.",
+          "title": "host-e scores 29",
+          "detail": "host-e's weakest part is Availability (0): Online 0.0% of the window against a 100% target: −71.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000004"
@@ -819,8 +819,8 @@
         {
           "key": "disk:0f000001-0000-4000-8000-000000000003",
           "severity": "critical",
-          "title": "callisto is low on disk",
-          "detail": "callisto has 3 GiB free of 100 GiB, under its critical floor.",
+          "title": "host-c is low on disk",
+          "detail": "host-c has 3 GiB free of 100 GiB, under its critical floor.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000003"
@@ -842,8 +842,8 @@
         {
           "key": "uncertain:0f000001-0000-4000-8000-000000000001",
           "severity": "warning",
-          "title": "io has an uncertain placement",
-          "detail": "1 placement on io is uncertain: GridOps can't tell whether its runner is running.",
+          "title": "host-i has an uncertain placement",
+          "detail": "1 placement on host-i is uncertain: GridOps can't tell whether its runner is running.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000001"
@@ -854,8 +854,8 @@
         {
           "key": "disk:0f000001-0000-4000-8000-000000000002",
           "severity": "warning",
-          "title": "Jupiter is low on disk",
-          "detail": "Jupiter has 8 GiB free of 100 GiB, under its warning floor.",
+          "title": "Host-J is low on disk",
+          "detail": "Host-J has 8 GiB free of 100 GiB, under its warning floor.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000002"
@@ -1004,7 +1004,7 @@
       "hosts": [
         {
           "id": "0f000001-0000-4000-8000-000000000001",
-          "name": "io",
+          "name": "host-i",
           "cpuBudgetMillis": 22800,
           "memoryBudgetMib": 65536,
           "diskTotalBytes": 107374182400,
@@ -1267,7 +1267,7 @@
         },
         {
           "id": "0f000001-0000-4000-8000-000000000002",
-          "name": "Jupiter",
+          "name": "Host-J",
           "cpuBudgetMillis": 19200,
           "memoryBudgetMib": 49152,
           "diskTotalBytes": 107374182400,
@@ -1513,7 +1513,7 @@
         },
         {
           "id": "0f000001-0000-4000-8000-000000000003",
-          "name": "callisto",
+          "name": "host-c",
           "cpuBudgetMillis": 8000,
           "memoryBudgetMib": 16384,
           "diskTotalBytes": 107374182400,
@@ -1800,7 +1800,7 @@
         },
         {
           "id": "0f000001-0000-4000-8000-000000000004",
-          "name": "europa",
+          "name": "host-e",
           "cpuBudgetMillis": 12800,
           "memoryBudgetMib": 32768,
           "diskTotalBytes": 107374182400,
@@ -1920,7 +1920,7 @@
         },
         {
           "id": "0f000001-0000-4000-8000-0000000000fd",
-          "name": "ganymede",
+          "name": "host-g",
           "cpuBudgetMillis": 4000,
           "memoryBudgetMib": 16384,
           "diskTotalBytes": null,
@@ -1983,8 +1983,8 @@
         {
           "key": "host-offline:0f000001-0000-4000-8000-000000000004",
           "severity": "critical",
-          "title": "europa is offline",
-          "detail": "europa has sent no sample for 3 d, so nothing can start there.",
+          "title": "host-e is offline",
+          "detail": "host-e has sent no sample for 3 d, so nothing can start there.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000004"
@@ -1995,8 +1995,8 @@
         {
           "key": "start-failures:0f000001-0000-4000-8000-000000000003",
           "severity": "critical",
-          "title": "callisto failed 4 of 6 runner starts in the last hour",
-          "detail": "66% of the runner starts on callisto in the last hour failed on the machine; an operator's release or a runner removed before it started does not count.",
+          "title": "host-c failed 4 of 6 runner starts in the last hour",
+          "detail": "66% of the runner starts on host-c in the last hour failed on the machine; an operator's release or a runner removed before it started does not count.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000003"
@@ -2062,8 +2062,8 @@
         {
           "key": "host-score:0f000001-0000-4000-8000-000000000004",
           "severity": "critical",
-          "title": "europa scores 0",
-          "detail": "europa's weakest part is Availability (0): Online 0.0% of the window against a 100% target: −71.",
+          "title": "host-e scores 0",
+          "detail": "host-e's weakest part is Availability (0): Online 0.0% of the window against a 100% target: −71.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000004"
@@ -2074,8 +2074,8 @@
         {
           "key": "host-score:0f000001-0000-4000-8000-0000000000fd",
           "severity": "critical",
-          "title": "ganymede scores 40",
-          "detail": "ganymede's weakest part is Busy share (0): Busy 0% of its CPU budget against a 50% target while jobs waited: −20.",
+          "title": "host-g scores 40",
+          "detail": "host-g's weakest part is Busy share (0): Busy 0% of its CPU budget against a 50% target while jobs waited: −20.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-0000000000fd"
@@ -2086,8 +2086,8 @@
         {
           "key": "disk:0f000001-0000-4000-8000-000000000003",
           "severity": "critical",
-          "title": "callisto is low on disk",
-          "detail": "callisto has 3 GiB free of 100 GiB, under its critical floor.",
+          "title": "host-c is low on disk",
+          "detail": "host-c has 3 GiB free of 100 GiB, under its critical floor.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000003"
@@ -2109,8 +2109,8 @@
         {
           "key": "host-score:0f000001-0000-4000-8000-000000000002",
           "severity": "warning",
-          "title": "Jupiter scores 54",
-          "detail": "Jupiter's weakest part is Start reliability (0): 75.0% of runner starts succeeded against a 99% target: −25.",
+          "title": "Host-J scores 54",
+          "detail": "Host-J's weakest part is Start reliability (0): 75.0% of runner starts succeeded against a 99% target: −25.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000002"
@@ -2121,8 +2121,8 @@
         {
           "key": "host-score:0f000001-0000-4000-8000-000000000003",
           "severity": "warning",
-          "title": "callisto scores 58",
-          "detail": "callisto's weakest part is Busy share (9): Busy 4.4% of its CPU budget against a 50% target while jobs waited: −12.",
+          "title": "host-c scores 58",
+          "detail": "host-c's weakest part is Busy share (9): Busy 4.4% of its CPU budget against a 50% target while jobs waited: −12.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000003"
@@ -2133,8 +2133,8 @@
         {
           "key": "host-slow:0f000001-0000-4000-8000-000000000003:2000",
           "severity": "warning",
-          "title": "callisto is slow at 2 CPUs",
-          "detail": "callisto takes 1.34× as long as the fleet at 2 CPUs; most behind it: acme/app / CI / deploy (2 min 29 s against 1 min 44 s).",
+          "title": "host-c is slow at 2 CPUs",
+          "detail": "host-c takes 1.34× as long as the fleet at 2 CPUs; most behind it: acme/app / CI / deploy (2 min 29 s against 1 min 44 s).",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000003"
@@ -2145,8 +2145,8 @@
         {
           "key": "uncertain:0f000001-0000-4000-8000-000000000001",
           "severity": "warning",
-          "title": "io has an uncertain placement",
-          "detail": "1 placement on io is uncertain: GridOps can't tell whether its runner is running.",
+          "title": "host-i has an uncertain placement",
+          "detail": "1 placement on host-i is uncertain: GridOps can't tell whether its runner is running.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000001"
@@ -2157,8 +2157,8 @@
         {
           "key": "disk:0f000001-0000-4000-8000-000000000002",
           "severity": "warning",
-          "title": "Jupiter is low on disk",
-          "detail": "Jupiter has 8 GiB free of 100 GiB, under its warning floor.",
+          "title": "Host-J is low on disk",
+          "detail": "Host-J has 8 GiB free of 100 GiB, under its warning floor.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000002"
@@ -2288,7 +2288,7 @@
       "hosts": [
         {
           "id": "0f000001-0000-4000-8000-000000000001",
-          "name": "io",
+          "name": "host-i",
           "cpuBudgetMillis": 22800,
           "memoryBudgetMib": 65536,
           "diskTotalBytes": 107374182400,
@@ -2724,7 +2724,7 @@
         },
         {
           "id": "0f000001-0000-4000-8000-000000000002",
-          "name": "Jupiter",
+          "name": "Host-J",
           "cpuBudgetMillis": 19200,
           "memoryBudgetMib": 49152,
           "diskTotalBytes": 107374182400,
@@ -3146,7 +3146,7 @@
         },
         {
           "id": "0f000001-0000-4000-8000-000000000003",
-          "name": "callisto",
+          "name": "host-c",
           "cpuBudgetMillis": 8000,
           "memoryBudgetMib": 16384,
           "diskTotalBytes": 107374182400,
@@ -3602,7 +3602,7 @@
         },
         {
           "id": "0f000001-0000-4000-8000-000000000004",
-          "name": "europa",
+          "name": "host-e",
           "cpuBudgetMillis": 12800,
           "memoryBudgetMib": 32768,
           "diskTotalBytes": 107374182400,
@@ -3722,7 +3722,7 @@
         },
         {
           "id": "0f000001-0000-4000-8000-0000000000fd",
-          "name": "ganymede",
+          "name": "host-g",
           "cpuBudgetMillis": 4000,
           "memoryBudgetMib": 16384,
           "diskTotalBytes": null,
@@ -3785,8 +3785,8 @@
         {
           "key": "host-offline:0f000001-0000-4000-8000-000000000004",
           "severity": "critical",
-          "title": "europa is offline",
-          "detail": "europa has sent no sample for 3 d, so nothing can start there.",
+          "title": "host-e is offline",
+          "detail": "host-e has sent no sample for 3 d, so nothing can start there.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000004"
@@ -3797,8 +3797,8 @@
         {
           "key": "start-failures:0f000001-0000-4000-8000-000000000003",
           "severity": "critical",
-          "title": "callisto failed 4 of 6 runner starts in the last hour",
-          "detail": "66% of the runner starts on callisto in the last hour failed on the machine; an operator's release or a runner removed before it started does not count.",
+          "title": "host-c failed 4 of 6 runner starts in the last hour",
+          "detail": "66% of the runner starts on host-c in the last hour failed on the machine; an operator's release or a runner removed before it started does not count.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000003"
@@ -3864,8 +3864,8 @@
         {
           "key": "host-score:0f000001-0000-4000-8000-000000000002",
           "severity": "critical",
-          "title": "Jupiter scores 34",
-          "detail": "Jupiter's weakest part is Availability (0): Online 28.8% of the window against a 100% target: −25.",
+          "title": "Host-J scores 34",
+          "detail": "Host-J's weakest part is Availability (0): Online 28.8% of the window against a 100% target: −25.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000002"
@@ -3876,8 +3876,8 @@
         {
           "key": "host-score:0f000001-0000-4000-8000-000000000003",
           "severity": "critical",
-          "title": "callisto scores 30",
-          "detail": "callisto's weakest part is Availability (0): Online 28.8% of the window against a 100% target: −33.",
+          "title": "host-c scores 30",
+          "detail": "host-c's weakest part is Availability (0): Online 28.8% of the window against a 100% target: −33.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000003"
@@ -3888,8 +3888,8 @@
         {
           "key": "host-score:0f000001-0000-4000-8000-000000000004",
           "severity": "critical",
-          "title": "europa scores 30",
-          "detail": "europa's weakest part is Availability (0): Online 0.0% of the window against a 100% target: −50.",
+          "title": "host-e scores 30",
+          "detail": "host-e's weakest part is Availability (0): Online 0.0% of the window against a 100% target: −50.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000004"
@@ -3900,8 +3900,8 @@
         {
           "key": "disk:0f000001-0000-4000-8000-000000000003",
           "severity": "critical",
-          "title": "callisto is low on disk",
-          "detail": "callisto has 3 GiB free of 100 GiB, under its critical floor.",
+          "title": "host-c is low on disk",
+          "detail": "host-c has 3 GiB free of 100 GiB, under its critical floor.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000003"
@@ -3923,8 +3923,8 @@
         {
           "key": "host-score:0f000001-0000-4000-8000-000000000001",
           "severity": "warning",
-          "title": "io scores 65",
-          "detail": "io's weakest part is Availability (0): Online 28.8% of the window against a 100% target: −25.",
+          "title": "host-i scores 65",
+          "detail": "host-i's weakest part is Availability (0): Online 28.8% of the window against a 100% target: −25.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000001"
@@ -3935,8 +3935,8 @@
         {
           "key": "host-slow:0f000001-0000-4000-8000-000000000003:2000",
           "severity": "warning",
-          "title": "callisto is slow at 2 CPUs",
-          "detail": "callisto takes 1.37× as long as the fleet at 2 CPUs; most behind it: acme/app / CI / deploy (2 min 29 s against 1 min 44 s).",
+          "title": "host-c is slow at 2 CPUs",
+          "detail": "host-c takes 1.37× as long as the fleet at 2 CPUs; most behind it: acme/app / CI / deploy (2 min 29 s against 1 min 44 s).",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000003"
@@ -3947,8 +3947,8 @@
         {
           "key": "uncertain:0f000001-0000-4000-8000-000000000001",
           "severity": "warning",
-          "title": "io has an uncertain placement",
-          "detail": "1 placement on io is uncertain: GridOps can't tell whether its runner is running.",
+          "title": "host-i has an uncertain placement",
+          "detail": "1 placement on host-i is uncertain: GridOps can't tell whether its runner is running.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000001"
@@ -3959,8 +3959,8 @@
         {
           "key": "disk:0f000001-0000-4000-8000-000000000002",
           "severity": "warning",
-          "title": "Jupiter is low on disk",
-          "detail": "Jupiter has 8 GiB free of 100 GiB, under its warning floor.",
+          "title": "Host-J is low on disk",
+          "detail": "Host-J has 8 GiB free of 100 GiB, under its warning floor.",
           "subject": {
             "kind": "host",
             "id": "0f000001-0000-4000-8000-000000000002"
@@ -3979,7 +3979,7 @@
       "item": {
         "projection": "host",
         "id": "0f000001-0000-4000-8000-000000000001",
-        "name": "io",
+        "name": "host-i",
         "hostOs": "linux",
         "architecture": "x64",
         "enrollment": "approved",
@@ -4190,7 +4190,7 @@
         {
           "projection": "host",
           "id": "0f000001-0000-4000-8000-000000000001",
-          "name": "io",
+          "name": "host-i",
           "hostOs": "linux",
           "architecture": "x64",
           "enrollment": "approved",
@@ -4258,7 +4258,7 @@
         {
           "projection": "host",
           "id": "0f000001-0000-4000-8000-000000000002",
-          "name": "Jupiter",
+          "name": "Host-J",
           "hostOs": "linux",
           "architecture": "x64",
           "enrollment": "approved",
@@ -4326,7 +4326,7 @@
         {
           "projection": "host",
           "id": "0f000001-0000-4000-8000-000000000003",
-          "name": "callisto",
+          "name": "host-c",
           "hostOs": "linux",
           "architecture": "x64",
           "enrollment": "approved",
@@ -4394,7 +4394,7 @@
         {
           "projection": "host",
           "id": "0f000001-0000-4000-8000-000000000004",
-          "name": "europa",
+          "name": "host-e",
           "hostOs": "linux",
           "architecture": "x64",
           "enrollment": "approved",
@@ -4530,7 +4530,7 @@
         {
           "projection": "host",
           "id": "0f000001-0000-4000-8000-0000000000fd",
-          "name": "ganymede",
+          "name": "host-g",
           "hostOs": "linux",
           "architecture": "x64",
           "enrollment": "approved",
@@ -4598,7 +4598,7 @@
         {
           "projection": "host",
           "id": "0f000001-0000-4000-8000-0000000000fe",
-          "name": "callisto",
+          "name": "host-c",
           "hostOs": "linux",
           "architecture": "x64",
           "enrollment": "approved",
@@ -4746,7 +4746,7 @@
       "machines": [
         {
           "id": "0f000001-0000-4000-8000-000000000002",
-          "name": "Jupiter",
+          "name": "Host-J",
           "cpuMillis": 19200,
           "memoryMib": 49152
         },
@@ -4758,25 +4758,25 @@
         },
         {
           "id": "0f000001-0000-4000-8000-000000000003",
-          "name": "callisto",
+          "name": "host-c",
           "cpuMillis": 8000,
           "memoryMib": 16384
         },
         {
           "id": "0f000001-0000-4000-8000-000000000004",
-          "name": "europa",
+          "name": "host-e",
           "cpuMillis": 12800,
           "memoryMib": 32768
         },
         {
           "id": "0f000001-0000-4000-8000-0000000000fd",
-          "name": "ganymede",
+          "name": "host-g",
           "cpuMillis": 4000,
           "memoryMib": 16384
         },
         {
           "id": "0f000001-0000-4000-8000-000000000001",
-          "name": "io",
+          "name": "host-i",
           "cpuMillis": 22800,
           "memoryMib": 65536
         }
@@ -10045,13 +10045,13 @@
             "detail": "8.0 GiB free of 100 GiB (8% free)",
             "href": "/fleet",
             "level": "warning",
-            "title": "Fleet machine Jupiter is running out of disk"
+            "title": "Fleet machine Host-J is running out of disk"
           },
           {
             "detail": "3.0 GiB free of 100 GiB (3% free)",
             "href": "/fleet",
             "level": "error",
-            "title": "Fleet machine callisto is running out of disk"
+            "title": "Fleet machine host-c is running out of disk"
           }
         ],
         "failures": [

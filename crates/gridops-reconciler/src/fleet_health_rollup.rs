@@ -322,7 +322,7 @@ mod tests {
             })
         }
 
-        /// A successful job on io completing at `completed`, part of run
+        /// A successful job on host-i completing at `completed`, part of run
         /// `run_id` at `attempt`.
         async fn job(&self, id: i64, run_id: i64, attempt: i64, completed: i64) -> Result<()> {
             self.named_job(id, run_id, attempt, "unit tests", completed)
@@ -338,11 +338,11 @@ mod tests {
             name: &str,
             completed: i64,
         ) -> Result<()> {
-            let io = self.fleet.host("io")?.id.clone();
+            let host_i = self.fleet.host("host-i")?.id.clone();
             let mut job = JobSeed::completed(
                 id,
                 name,
-                Some(&io),
+                Some(&host_i),
                 completed - 3 * MINUTE,
                 completed - 2 * MINUTE,
                 completed,

@@ -42,7 +42,7 @@ Checked by reading the full diff (`master...HEAD`): `docker.rs`, `docker/externa
 | 5. Tests, no daemon needed; every failure path has an exact `(FailureCode, retryable)` pair and reason text | YES (one gap, S-1) | All five listed failure paths are tested with exact pairs; the reason text is asserted at the failing function. The Start-level test asserts the pair but not the text (the text is asserted on `externals_cache`) |
 | 6. Docs: fleet-agent.md, `work_folder.rs` module doc, CHANGELOG with Upgrading item | YES | All present. CHANGELOG has the `### Upgrading` item and the `### Fixed` entry; fleet-agent.md carries its own "Upgrading" sentence; anchors resolve |
 
-**Constraints.** `CARGO_BUILD_JOBS=2` and `RUST_TEST_THREADS=2` used by F and T. No fleet host, Mars or deployed agent touched. What was and was not exercised is stated plainly in handoff-F and handoff-T-green; I agree with that list (below).
+**Constraints.** `CARGO_BUILD_JOBS=2` and `RUST_TEST_THREADS=2` used by F and T. No fleet host, production or deployed agent touched. What was and was not exercised is stated plainly in handoff-F and handoff-T-green; I agree with that list (below).
 
 **Production code read for defects, none found.** Points I checked specifically:
 - Secret-read ordering: the setup runs after `IFS= read -r S`, so the 85 MB copy cannot race `feed_secret`.
@@ -171,8 +171,8 @@ PASS. S-1 is resolved as specified. Spec-compliant; production code, docs and CH
 
 ## Advisory notes (round 2)
 - **Live evidence from the orchestrator, which closes part of round 1's "not exercised" list:**
-  - Callisto, Docker 29.9.2: a bind source reached through a symlink (`<tmp>/root/externals -> <tmp>/cache`) exposed the cache's files at `/__e` both when mounted with `-v` and when mounted with `--mount type=bind,...,readonly`. This confirms the fix's premise: the daemon resolves a host bind source through the runner root's `externals` link, and `--mount ...,readonly` works on a real engine.
-  - Callisto: `--mount` with a missing source refused to start. A missing cache therefore fails loudly at the engine as well, not only at the agent's own check.
+  - A dev host, Docker 29.9.2: a bind source reached through a symlink (`<tmp>/root/externals -> <tmp>/cache`) exposed the cache's files at `/__e` both when mounted with `-v` and when mounted with `--mount type=bind,...,readonly`. This confirms the fix's premise: the daemon resolves a host bind source through the runner root's `externals` link, and `--mount ...,readonly` works on a real engine.
+  - A dev host: `--mount` with a missing source refused to start. A missing cache therefore fails loudly at the engine as well, not only at the agent's own check.
   - actions/runner v2.338.2 source: `ContainerInfo.cs:54-56` adds the path mappings Work (`/__w`), Tools (`/__t`) and Externals (`/__e`), in that order. `HostContext.cs:387-395` sets Externals = Root/externals and Root = the parent of Bin, the entry assembly's directory. This confirms the runner derives the externals host path from its install root, which is why the per-runner root with an `externals` link is the right seam.
 - **Still not exercised:** Start's full success path through `call` on a real host (it needs a writable `/var/lib/gridops-agent`), `docker cp -L` filling the cache from a real runner image, and an end-to-end `container:` job on a fleet host. The first fleet host to take this build should still run one `container:` job before the issue is called fixed.
 - Round 1's other advisories stand: the upgrade window, silent skips on root, the `.partial` filter, the stand-in fidelity pin, the 7-row predicate table, and the shared forwarder state path.

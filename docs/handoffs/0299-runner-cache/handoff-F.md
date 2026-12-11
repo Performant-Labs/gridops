@@ -73,7 +73,7 @@ None wrong. Two follow-ups are T's to make (I edited no test):
 
 ## Known issues
 - An action past the 256th distinct one in a runner's logs is ignored for that Cleanup. Its `.used` is not refreshed and no build is queued for it. This is the intended bound, and the next runner that names it within the bound picks it up again.
-- S's other advisories stay open as follow-ups: the unmeasured re-hash on Io, untested wiring, the `docker cp` of the whole `_diag`, A-dup's two warns, the load-sensitive timing tests and the unnumbered #298 follow-up issue.
+- S's other advisories stay open as follow-ups: the unmeasured re-hash on the lossy host, untested wiring, the `docker cp` of the whole `_diag`, A-dup's two warns, the load-sensitive timing tests and the unnumbered #298 follow-up issue.
 
 ## Files changed
 This round:

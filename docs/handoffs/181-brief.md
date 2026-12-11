@@ -4,7 +4,7 @@ Part of epic #136. Found by the GitLab end-to-end check on production (master `4
 
 ## What happened on prod
 
-The test pool `gl-e2e-prod` had min 0 and max 2 and was pinned to the fleet machine callisto, which has a ready Docker backend and a grant for the GitLab project target. A pipeline with 3 pending jobs started at 5:39 PM PST. The pool event said "3 queued jobs raised desired capacity from 0 to 2", but for 5 minutes no runner was placed, the fleet queue stayed empty and the reconciler logged nothing for the pool. At 5:44 PM PST, `min_count` was raised to 1, and a runner was placed at once and took a job.
+The test pool `gl-e2e-prod` had min 0 and max 2 and was pinned to the fleet machine host-c, which has a ready Docker backend and a grant for the GitLab project target. A pipeline with 3 pending jobs started at 5:39 PM PST. The pool event said "3 queued jobs raised desired capacity from 0 to 2", but for 5 minutes no runner was placed, the fleet queue stayed empty and the reconciler logged nothing for the pool. At 5:44 PM PST, `min_count` was raised to 1, and a runner was placed at once and took a job.
 
 ## Root cause (traced)
 
@@ -52,4 +52,4 @@ GridOps has no queued-job signal for Bitbucket at all: there is no Bitbucket job
 
 - #182 (no v0.2.0 release) and #183 (no way to retire a fleet target).
 - Bitbucket queue-driven scaling (no signal exists; see above).
-- Deploying to Mars, or any write to prod.
+- Deploying to production, or any write to prod.

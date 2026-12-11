@@ -1670,7 +1670,7 @@ mod stall_tests {
     use super::stall_config;
 
     /// The refresh's `git fetch` gives a transfer up below 1 KB/s for the
-    /// default 60 s: a slow first fetch over Io's ~1 MB/s uplink is far above
+    /// default 60 s: a slow first fetch over the lossy host's ~1 MB/s uplink is far above
     /// the rate, a dead one is far below it.
     #[test]
     fn the_default_stall_limit_is_under_1_kb_per_second_for_60_seconds() {

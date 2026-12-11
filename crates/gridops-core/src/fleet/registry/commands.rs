@@ -782,7 +782,7 @@ pub const COMMAND_UNDELIVERED_EVENT: &str = "fleet.command.undelivered";
 /// A pending command of any kind cancelled because its deadline came first
 /// is logged and recorded on its machine as a
 /// [`COMMAND_UNDELIVERED_EVENT`] (#318): the machine's queue did not clear
-/// in time, which is how starts starved behind slow prepares on Io.
+/// in time, which is how starts starved behind slow prepares on the lossy host.
 pub(super) async fn cancel_undeliverable(
     tx: &mut Transaction<'_, Sqlite>,
     host_id: &str,

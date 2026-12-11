@@ -59,7 +59,7 @@ I read the production diff (`git diff 11c1cf0..HEAD` for `src/` and `docs/fleet-
 | Accessibility | N/A | No UI. |
 | Architecture gate | PASS | A: PASS with 9 warns, all reflected in F's design. A-dup: PASS, no parallel path. No quality finding conflicts with A. |
 | Code organization | PASS | The change lives in the owning modules. `Serving`, `Warnings`, `keep_binding` and `exclusive` are private and small. No dead code, no commented-out code, no TODO/FIXME, no `dbg!`/`println!`. `git diff --check` is clean. |
-| Security | PASS | The listener refuses an address no runner can reach, and the check is not bypassable through an IPv4-mapped form. The new log lines carry the address and the io error only, with no token or credential. The lock bound removes a way for one slow client to stall upkeep for every mirror (the brief's gap 3). |
+| Security | PASS | The listener refuses an address no runner can reach, and the check is not bypassable through an IPv4-mapped form. The new log lines carry the address and the host-i error only, with no token or credential. The lock bound removes a way for one slow client to stall upkeep for every mirror (the brief's gap 3). |
 | Performance | PASS | The retry is a sleeping background task with a 60 s ceiling. A timed-out lock wait is dropped, which also frees its place in the lock queue. See advisory 1 for the wait itself. |
 | Visual regression | N/A | No visual surface. |
 | Naming consistency | PASS | `Git cache:` prefix as in every other line of the module, `with_*` builder, `LOCK_TIMEOUT` beside `GC_TIMEOUT` and `GIT_TIMEOUT`, and `BIND_*` consts. The brief's lowercase prefix is the one accepted deviation (A warn 6). |

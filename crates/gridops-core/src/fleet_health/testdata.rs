@@ -26,10 +26,10 @@ const DAY: i64 = 24 * HOUR;
 
 /// The five fixture machines and their root CPU budgets (millis).
 pub const FLEET_HOSTS: [(&str, u32); 5] = [
-    ("io", 22_800),
-    ("Jupiter", 19_200),
-    ("callisto", 8_000),
-    ("europa", 12_800),
+    ("host-i", 22_800),
+    ("Host-J", 19_200),
+    ("host-c", 8_000),
+    ("host-e", 12_800),
     ("MacBookPro", 0),
 ];
 

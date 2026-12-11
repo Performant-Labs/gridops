@@ -8,7 +8,7 @@ The issue body follows, verbatim; it is the spec.
 
 ## Problem
 
-On a machine with a slow uplink, every GridOps Docker runner downloads its package dependencies again, because each runner is a fresh container with an empty npm cache and an empty Cargo registry. On Io (lossy ~2 MB/s wireless uplink) job setup takes 30–45 minutes; the target is 5–10.
+On a machine with a slow uplink, every GridOps Docker runner downloads its package dependencies again, because each runner is a fresh container with an empty npm cache and an empty Cargo registry. On the lossy host (lossy ~2 MB/s wireless uplink) job setup takes 30–45 minutes; the target is 5–10.
 
 - Performant-Labs/aftersight's CI runs `npm ci` in every job and deliberately turns off `actions/setup-node`'s `cache: npm` (aftersight #1532/#1595). The repository uses no GitHub Actions caches at all.
 - Jobs that build Rust download the crates.io registry index and every crate in every job.
@@ -51,7 +51,7 @@ When it is on, every **GitHub** runner container the agent creates (not GitLab r
 6. `cargo clippy --workspace --all-targets -- -D warnings` and the workspace tests pass.
 7. `docs/fleet-agent.md` documents the feature, the trust caveat, and the setting.
 
-Rollout (with #297, approved by the operator): deploy the agent to Io, set `GRIDOPS_AGENT_PACKAGE_CACHE=on`, measure a cold and a warm aftersight `npm ci` on Io.
+Rollout (with #297, approved by the operator): deploy the agent to the lossy host, set `GRIDOPS_AGENT_PACKAGE_CACHE=on`, measure a cold and a warm aftersight `npm ci` on the lossy host.
 
 ## Notes for the implementor
 

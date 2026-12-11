@@ -496,7 +496,7 @@ fn each_concern_rule_fires_at_its_threshold_and_not_just_below_it() {
     // host-slow:<host>:<cpu>: a speed index of 1.3 or more at one size.
     let info = HostInfo {
         id: "h-1".to_owned(),
-        name: "io".to_owned(),
+        name: "host-i".to_owned(),
         cpu_budget_millis: 22_800,
         memory_budget_mib: 65_536,
         disk_total_bytes: Some(500 * GIB),

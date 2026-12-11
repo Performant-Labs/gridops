@@ -147,21 +147,21 @@ mod tests {
     }
 
     impl Harness {
-        /// The seeded fleet with 30 jobs and a day of samples on io in the
+        /// The seeded fleet with 30 jobs and a day of samples on host-i in the
         /// hours before `NOW`.
         async fn new() -> Result<Self> {
             let directory =
                 std::env::temp_dir().join(format!("gridops-snapshot-{}", uuid::Uuid::new_v4()));
             let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
             let fleet = testdata::seed_fleet(&db).await?;
-            let io = fleet.host("io")?.clone();
+            let host_i = fleet.host("host-i")?.clone();
             let jobs: Vec<JobSeed> = (0..30)
                 .map(|index| {
                     let completed = NOW - 3 * HOUR + index * 4 * MINUTE;
                     JobSeed::completed(
                         index + 1,
                         "unit tests",
-                        Some(io.id.as_str()),
+                        Some(host_i.id.as_str()),
                         completed - 5 * MINUTE,
                         completed - 3 * MINUTE,
                         completed,
@@ -172,7 +172,7 @@ mod tests {
             let samples: Vec<SampleSeed> = (0..24 * 60)
                 .map(|minute| SampleSeed::at(NOW - 24 * HOUR + minute * MINUTE))
                 .collect();
-            testdata::insert_samples(&db, &io, &samples).await?;
+            testdata::insert_samples(&db, &host_i, &samples).await?;
             Ok(Self {
                 directory,
                 db,

@@ -2640,11 +2640,11 @@ async fn seed_two_gitlab_connections(database: &SqlitePool) -> Result<()> {
     .await
 }
 
-/// An approved fleet machine ("callisto") with one Linux Docker backend.
+/// An approved fleet machine ("host-c") with one Linux Docker backend.
 async fn seed_fleet_machine(database: &SqlitePool) -> Result<()> {
     seed(database, &[format!(
         "INSERT INTO fleet_hosts (id,name,host_os,architecture,enrollment_state,lifecycle_state,integrity_state,created_at,updated_at)
-           VALUES ('{FLEET_MACHINE}','callisto','linux','x64','approved','active','verified',1,1);
+           VALUES ('{FLEET_MACHINE}','host-c','linux','x64','approved','active','verified',1,1);
          INSERT INTO host_resource_domains (id,host_id,parent_domain_id,name,cpu_millis,memory_mib,disk_bytes)
            VALUES ('{FLEET_MACHINE_DOMAIN}','{FLEET_MACHINE}',NULL,'Physical',4000,8192,107374182400);
          INSERT INTO host_backends (id,host_id,domain_id,runtime_kind,execution_os,architecture,readiness,enabled,created_at,updated_at)

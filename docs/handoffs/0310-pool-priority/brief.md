@@ -8,9 +8,9 @@ The issue body follows, verbatim; it is the spec.
 
 ## Problem
 
-Two organization pools serve the same labels: `linux` (created 2026-11-02) and `linux-io` (created 2026-11-21). Both carry `self-hosted-linux` and `self-hosted-linux-fast`. Every place that chooses among compatible pools orders them by `created_at`, so `linux` always wins. `linux-io` only gets work once `linux` is at its max.
+Two organization pools serve the same labels: `linux` (created 2026-11-02) and `linux-host-i` (created 2026-11-21). Both carry `self-hosted-linux` and `self-hosted-linux-fast`. Every place that chooses among compatible pools orders them by `created_at`, so `linux` always wins. `linux-host-i` only gets work once `linux` is at its max.
 
-The operator needs `linux-io` to take this work first and `linux` to take only the overflow, so the `linux` pool's machines stay free for other work. Nothing in GridOps lets an operator say which of two overlapping pools comes first.
+The operator needs `linux-host-i` to take this work first and `linux` to take only the overflow, so the `linux` pool's machines stay free for other work. Nothing in GridOps lets an operator say which of two overlapping pools comes first.
 
 ## Design
 

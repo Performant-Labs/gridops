@@ -417,14 +417,14 @@ enough data never raises one.
 |---|---|---|
 | `host-offline:<host>` | critical | a fleet machine (not retired, #262) with a CPU budget above 0 has no `host_samples` row in the last 5 minutes; `since` is its last sample |
 | `start-gate:<host>` | warning | `start_health::start_gate` sets the machine aside from new placements |
-| `start-failures:<host>` | warning from 25 %, critical from 50 % | at least 3 start failures in the last hour (as the machine's live stats count them, below) that are at least 25 % of its starts in the hour. The denominator counts only the placements issued a `start_runner` command in the hour (`host_commands_host_kind_issued_idx`, as the machine rollup counts `start_attempts`): a failure before any start command (`prepare_deadline_expired`), or of a start issued before the hour, adds to the failures and not to the starts. So the starts are clamped to at least the failures, and the share is at most 100 % ("io failed 4 of 4 runner starts" for 4 such failures and 1 start). Title "Jupiter failed 9 of 24 runner starts in the last hour"; links to the machine's row (`/fleet/health#machine-<host>`); `since` is the oldest of those failures (#253) |
-| `undelivered-commands:<host>` | warning | at least one command expired on the machine's queue before its agent could be handed it in the last hour: a `fleet.command.undelivered` event (#318), read for the machine through `fleet_events_host_kind_time_idx` as the start failures are. The agent runs one command at a time, so a queue that does not clear starves the commands at its back. Title "io: 3 commands expired before delivery in the last hour"; `detail` counts them by kind (start, prepare, inspect, …); links to the machine's page (`/fleet/machines/<host>`); `since` is the oldest of them |
+| `start-failures:<host>` | warning from 25 %, critical from 50 % | at least 3 start failures in the last hour (as the machine's live stats count them, below) that are at least 25 % of its starts in the hour. The denominator counts only the placements issued a `start_runner` command in the hour (`host_commands_host_kind_issued_idx`, as the machine rollup counts `start_attempts`): a failure before any start command (`prepare_deadline_expired`), or of a start issued before the hour, adds to the failures and not to the starts. So the starts are clamped to at least the failures, and the share is at most 100 % ("host-i failed 4 of 4 runner starts" for 4 such failures and 1 start). Title "Host-J failed 9 of 24 runner starts in the last hour"; links to the machine's row (`/fleet/health#machine-<host>`); `since` is the oldest of those failures (#253) |
+| `undelivered-commands:<host>` | warning | at least one command expired on the machine's queue before its agent could be handed it in the last hour: a `fleet.command.undelivered` event (#318), read for the machine through `fleet_events_host_kind_time_idx` as the start failures are. The agent runs one command at a time, so a queue that does not clear starves the commands at its back. Title "host-i: 3 commands expired before delivery in the last hour"; `detail` counts them by kind (start, prepare, inspect, …); links to the machine's page (`/fleet/machines/<host>`); `since` is the oldest of them |
 | `disk:<host>` | critical or warning | the Overview's disk alarm, from the same read (`crate::resources::fleet_root_disks`, #240): `disk::alarm_for` on the newest sample's free space against the root disk's observed size (`fleet_observed_domains`, not the admin-set budget), only for an approved machine that is not retired and whose heartbeat (`last_heartbeat_at`) is at most 120 s old |
 | `unmatched-jobs` | critical | queued jobs no pool can run (the Overview's split, `fleet_queue_breakdown`, plus the waiting GitLab jobs no pool will run, #253) |
 | `oldest-queued` | critical over 10 min, warning over 5 min | the oldest queued job's wait, GitHub or GitLab; `detail` names the job and the repository (a GitLab job's project path) |
 | `uncertain:<host>` | warning | the machine has placements in state `uncertain` |
 
-`title` is short ("europa is offline"); `detail` is one sentence with the numbers.
+`title` is short ("host-e is offline"); `detail` is one sentence with the numbers.
 
 ## The live half
 
@@ -635,7 +635,7 @@ thread that called `check`:
 - a write transaction is wall-clock time less the time those two threads spent runnable and
   waiting for a CPU (`run_delay`), less the time the worker spent blocked in the kernel inside
   statements that return no rows and read nothing from the disk (a write's disk I/O, which a busy
-  disk stretches; a scan's reads from a cold database, such as a copy of Mars's, still count), and
+  disk stretches; a scan's reads from a cold database, such as a copy of production's, still count), and
   never less than the CPU time the two used.
 
 A full scan counts in full in both: it holds the lock as long on a busy host as on an idle one. A
@@ -685,7 +685,7 @@ machines with their budgets, one installation, repository `acme/app` and a pool 
 **The end-to-end test and the oracle (#204).** `crates/gridops-api/src/fleet/health_e2e_tests.rs`
 seeds two days of the five fixture machines (jobs, a re-run across an hour boundary, a job in the
 hour still in its grace, a pathless GitLab job on a group-scoped connection, a machine with no
-budget and one never online, a re-enrolled machine (a retired row named callisto, retired 10 h
+budget and one never online, a re-enrolled machine (a retired row named host-c, retired 10 h
 before the evaluation hour, beside the active one: on no page and in no concern in any window,
 while the fleet's components count its hours before `retired_at` on 24 h and 7 d), a machine
 created 6 h before the evaluation hour (scored only from its `created_at`), a nearly full disk with a fresh heartbeat and a low one with a stale
@@ -749,8 +749,8 @@ every `mod` line is in a #197 file; frontend issues add theirs as
 - **The cache's clock is on the health state** (`RegistryClock`, set with
   `AppState::with_fleet_health_clock`), not on the fake; the fake counts calls, fails on demand
   and holds calls.
-- **The fixture** is `fake::fixture(Day)`: five machines (io, Jupiter, callisto, europa and
-  MacBookPro, CPU budgets 22.8, 19.2, 8, 12.8 and 0), callisto slow at 2 CPUs, Jupiter with start
+- **The fixture** is `fake::fixture(Day)`: five machines (host-i, Host-J, host-c, host-e and
+  MacBookPro, CPU budgets 22.8, 19.2, 8, 12.8 and 0), host-c slow at 2 CPUs, Host-J with start
   failures, a queue backlog 3 hours before `FIXTURE_NOW`, every severity of concern. Its scores,
   deductions and concerns are written by hand for such a fleet; #192's contract tests check them
   against the engine run on `fake::fixture_inputs()`, whose hourly rows fold each machine's day

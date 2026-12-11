@@ -16,9 +16,9 @@ and container jobs"). `/actions-runner/externals` and `/opt/hostedtoolcache` exi
 mounts empty, root-owned host directories it creates itself (it also leaves `/actions-runner/externals` and
 `/opt/hostedtoolcache` behind on the host, shared by every runner).
 
-## Facts established (read-only, callisto, 2026-11-22)
+## Facts established (read-only, host-c, 2026-11-22)
 
-- Pool image `harbor.performantlabs.com/performantlabs/pl-runner:1.70.4`: `WORKDIR /actions-runner`, entrypoint `/entrypoint.sh`
+- Pool image `harbor.example/performantlabs/pl-runner:1.70.4`: `WORKDIR /actions-runner`, entrypoint `/entrypoint.sh`
   (bypassed by the agent), env includes `AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache`. `/actions-runner` is 683 MB, almost all of it
   `externals` (node20, node24, ...). `/opt/hostedtoolcache` is **empty** in the image.
 - The runner derives the `/__e` source from its own install root (`<root>/externals`, root = parent of the running `bin/`), not from
@@ -106,7 +106,7 @@ mounts empty, root-owned host directories it creates itself (it also leaves `/ac
 ## Constraints
 
 - `CARGO_BUILD_JOBS=2`, `RUST_TEST_THREADS=2`; prefer `cargo test -p gridops-host-agent` / `-p gridops-core`. Never set `CARGO_TARGET_DIR`.
-- Do not touch any fleet host, Mars, or a deployed agent. No live verification on the fleet: the agent's real path cannot be run
+- Do not touch any fleet host, production or a deployed agent. No live verification on the fleet: the agent's real path cannot be run
   from the Mac. Say plainly in the result what was and was not exercised.
 
 ## Architecture decisions (plan review R1, binding)

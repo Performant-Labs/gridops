@@ -187,7 +187,7 @@ fn the_default_rules_classify_by_job_name_with_other_as_the_fallback() {
         ("Docker", JobCategory::Build),
         ("clippy", JobCategory::Check),
         ("TypeCheck", JobCategory::Check),
-        ("deploy to Mars", JobCategory::Deploy),
+        ("deploy to production", JobCategory::Deploy),
         ("GitHub Pages", JobCategory::Deploy),
         ("notify slack", JobCategory::Other),
         // First match wins: `test` is position 0, before `build`.
@@ -413,11 +413,11 @@ fn the_fixture_has_the_five_machines_and_every_severity() -> Result<()> {
     assert_eq!(
         sorted,
         vec![
-            ("Jupiter", 19_200),
+            ("Host-J", 19_200),
             ("MacBookPro", 0),
-            ("callisto", 8_000),
-            ("europa", 12_800),
-            ("io", 22_800)
+            ("host-c", 8_000),
+            ("host-e", 12_800),
+            ("host-i", 22_800)
         ]
     );
     for severity in [Severity::Critical, Severity::Warning, Severity::Info] {

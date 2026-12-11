@@ -1,6 +1,6 @@
 # [GitLab: a connection used on the fleet can never be removed](https://github.com/Performant-Labs/gridops/issues/183)
 
-Part of epic #136. Found on prod (Mars) on 2026-11-21, while cleaning up after the GitLab production check. The connection "gridops-e2e (prod check)" (`044f513b-…`) can't be removed because of fleet target `b429d80e-d590-4c84-96f7-ff63afafd235`. That target's pool is deleted, and its only host grant (on callisto) has schedule, native and Docker socket all off.
+Part of epic #136. Found on prod on 2026-11-21, while cleaning up after the GitLab production check. The connection "gridops-e2e (prod check)" (`044f513b-…`) can't be removed because of fleet target `b429d80e-d590-4c84-96f7-ff63afafd235`. That target's pool is deleted, and its only host grant (on host-c) has schedule, native and Docker socket all off.
 
 ## The problem (as it is on master `5e122c1`)
 
@@ -85,7 +85,7 @@ The full detail is in `docs/handoffs/183/handoff-A.md` and `docs/handoffs/183/de
 
 ## Out of scope
 
-- Deploying to Mars, or touching prod data. The prod connection is removed by an operator after deploy.
+- Deploying to production, or touching prod data. The prod connection is removed by an operator after deploy.
 - #182 (the v0.2.0 release).
 - Retiring GitHub or Bitbucket targets.
 - Retention or GC of retired targets.

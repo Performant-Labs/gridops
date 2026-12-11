@@ -72,7 +72,7 @@ test("it catches a document wider than the phone", async ({ page: p }) => {
 });
 
 test("it catches content spilling out of its box over what is beside it, not a glyph's overhang", async ({ page: p }) => {
-  const problems = await page(p, `<div style="display: flex; width: 300px"><div style="min-width: 0; flex: 1"><span style="display: flex; gap: 8px"><span style="flex: none">workflow_job · queued</span><span style="flex: none">GitHub</span></span></div><button style="flex: none; width: 140px; height: 32px">Copy JSON</button></div><div style="width: 17px"><span style="display: block; width: 22px">io</span></div>`);
+  const problems = await page(p, `<div style="display: flex; width: 300px"><div style="min-width: 0; flex: 1"><span style="display: flex; gap: 8px"><span style="flex: none">workflow_job · queued</span><span style="flex: none">GitHub</span></span></div><button style="flex: none; width: 140px; height: 32px">Copy JSON</button></div><div style="width: 17px"><span style="display: block; width: 22px">host-i</span></div>`);
   expect(problems.sideways).toEqual([expect.stringMatching(/^<span> "workflow_job · queued GitHub" spills \d+ px out of its 160 px box$/)]);
 });
 
@@ -130,9 +130,9 @@ test("an ellipsis hiding 3 characters or fewer passes, and 4 or more fails", asy
 });
 
 test("it catches a short name squeezed out of sight, or mostly hidden", async ({ page: p }) => {
-  const header = (width: number) => `<h1 style="display: flex; width: ${width}px; margin: 0; font-size: 16px"><span style="flex: none; width: 16px">#</span><span class="truncate" style="min-width: 0">io</span></h1>`;
-  expect((await page(p, `${header(16)}<span class="sr-only truncate">for screen readers</span>`)).truncated).toEqual(['<span> "io" is squeezed out of sight']);
-  expect((await page(p, header(20))).truncated).toEqual([expect.stringMatching(/^<span> "io" hides about \d characters$/)]);
+  const header = (width: number) => `<h1 style="display: flex; width: ${width}px; margin: 0; font-size: 16px"><span style="flex: none; width: 16px">#</span><span class="truncate" style="min-width: 0">host-i</span></h1>`;
+  expect((await page(p, `${header(16)}<span class="sr-only truncate">for screen readers</span>`)).truncated).toEqual(['<span> "host-i" is squeezed out of sight']);
+  expect((await page(p, header(20))).truncated).toEqual([expect.stringMatching(/^<span> "host-i" hides about \d characters$/)]);
   expect((await page(p, header(60))).truncated).toEqual([]);
 });
 

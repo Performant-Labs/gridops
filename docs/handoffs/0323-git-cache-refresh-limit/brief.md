@@ -3,7 +3,7 @@
 - Title (Conventional Commit): fix(host-agent): bound the Git cache refresh a checkout waits on, and keep busy mirrors warm
 - Closes (PR body): #323
 - Rigor: in-session
-- Urgency: TOP. Io runs this cache; a checkout waited 30 minutes on an unbounded refresh today. Keep the change focused; land items 1, 2 and 6 of the design with their tests first in the plan, then 3, 4 and 5.
+- Urgency: TOP. The lossy host runs this cache; a checkout waited 30 minutes on an unbounded refresh today. Keep the change focused; land items 1, 2 and 6 of the design with their tests first in the plan, then 3, 4 and 5.
 
 The issue body follows, verbatim; it is the spec.
 
@@ -11,12 +11,12 @@ The issue body follows, verbatim; it is the spec.
 
 A job's checkout through the host agent's Git cache waits on the cache's refresh of the mirror, and that wait is effectively unbounded. On a lossy link, one stalled fetch costs a whole job.
 
-**What happened on Io (2026-12-10, times MST; agent 4b0dd31, cache on):**
+**What happened on the lossy host (2026-12-10, times MST; agent 4b0dd31, cache on):**
 - aftersight's queue job 149480899780 started a checkout at 1:48 PM.
 - The checkout waited while the cache refreshed the aftersight mirror, until the job was cancelled at its 30-minute limit.
 - At 2:18:44 PM (21:18:44 UTC) the refresh failed with `RPC failed; curl 56 Recv failure: Connection reset by peer`, and the agent logged that it was passing the fetch to GitHub. By then the job was gone.
 - The next refresh fetched a single commit in 245.4 s.
-- Io is on a lossy uplink: about 16 Mbit/s with 20–30% packet loss past its LAN.
+- The lossy host is on a lossy uplink: about 16 Mbit/s with 20–30% packet loss past its LAN.
 
 **Cause in the code:**
 - `crates/gridops-host-agent/src/git_cache/store.rs`: `REFRESH_TIMEOUT` is 60 minutes, applied to the refresh on the request path. A request whose wants the mirror lacks waits for the whole refresh.
@@ -30,7 +30,7 @@ A job's checkout through the host agent's Git cache waits on the cache's refresh
    - When the limit passes, or the refresh fails sooner, the request is answered at once: passed through to GitHub, as for a miss today. Where the protocol allows it, serve the existing mirror's objects so the client fetches only the missing tip from GitHub; if it doesn't, pass through, which is today's correct fallback.
    - The refresh is not cancelled at the limit: it carries on in the background, still under its own overall limit, so the next request finds the mirror current.
 2. **No request waits on another's refresh past the limit.** A request that finds a refresh in flight for its repository waits on it for at most the same limit, then is answered as in item 1. That includes the history fetches that make a mirror whole (`--unshallow`).
-3. **Why a one-commit refresh takes 245 s.** Measure the refresh fetch against Io's mirrors (or a local reproduction over a lossy link: `tc netem` loss and delay) and fix what is in our control:
+3. **Why a one-commit refresh takes 245 s.** Measure the refresh fetch against the lossy host's mirrors (or a local reproduction over a lossy link: `tc netem` loss and delay) and fix what is in our control:
    - protocol v2 (`-c protocol.version=2`) for the refresh;
    - fetching only the requested wants and refs, no `+refs/*` or tag sweep;
    - the negotiation tips sent (`--negotiation-tip` limited to the mirror's want refs and default branch, or `fetch.negotiationAlgorithm=skipping`), since a mirror with many want refs sends many `have` lines;
@@ -66,4 +66,4 @@ Each test must fail without the change.
 - #315 (bitmaps off, background verify) is on master as 1e860a3: keep its behaviour, including the verify running off the request path.
 - #321 fixes a race in `no_token_reaches_a_log_line_a_childs_arguments_or_a_file` (master is red only because of it). If master still has that red check when you start, expect that test to flake; do not change it here.
 - A refresh credential is the job's token; never store it, log it, or keep it for warm-up.
-- The workspace lints forbid unwrap/expect/panic and unsafe; clippy pedantic is on. CI runs clippy 1.98.1 with `-A clippy::unused_async_trait_impl`. Git 2.43 tests: `~/tmp/git243-test.sh` on Callisto runs them in ubuntu:24.04.
+- The workspace lints forbid unwrap/expect/panic and unsafe; clippy pedantic is on. CI runs clippy 1.98.1 with `-A clippy::unused_async_trait_impl`. Git 2.43 tests: `~/tmp/git243-test.sh` on the dev host runs them in ubuntu:24.04.
