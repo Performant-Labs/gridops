@@ -79,7 +79,7 @@ Unchanged from the first audit except where this round touches it. Every row of 
 | Design 4 / AC4: pull only when needed | `ensure_image`; four `docker_pull` tests (match, differ, registry down, pinned) | YES (saving unmeasured, advisory 5) |
 | Design 5 / AC6: the sweep | Table below, re-verified: the writers are still the four `issue_command` calls in `reconciler/src/fleet.rs` (lines 761, 838, 851, 899) and the prepare `INSERT` at `admission.rs:1210`; no new kind | YES |
 | Design 6: count, log and show expired-undelivered commands | `cancel_undeliverable` warn plus `fleet.command.undelivered` event; `undelivered-commands:<host>` concern; the design doc's table now has its row | YES |
-| AC5: the Io scenario end to end | `on_a_machine_whose_prepares_outlast_a_start_every_start_is_delivered` (RED on the base) | YES |
+| AC5: the lossy-host scenario end to end | `on_a_machine_whose_prepares_outlast_a_start_every_start_is_delivered` (RED on the base) | YES |
 | AC7: docs | `docs/fleet-agent.md`, `fleet-api.md`, `fleet-automation.md`, OpenAPI, CHANGELOG, and now `design/fleet-health.md` | YES |
 | AC8: checks | fmt and clippy re-run by me for the changed crate; workspace tests, `npm run lint`, `npm test` and `tsc` reported clean by F and T-green, with nothing outside the reconciler changed since | YES |
 
@@ -135,7 +135,7 @@ Non-blocking; none holds the story. Items 2 to 4, 6 and 7 are for the PR text.
 2. **AC1 "through the poll API".** The order is tested at `RegistryService::poll_commands`, the one call the poll handler loops; there is no raw HTTP poll test. A reason is on record; adding one now would only duplicate the signal.
 3. **The plan pin for the worker's `registering` read was not written.** I checked by hand in the first audit that `workload_placements_state_idx` serves it. A pin in `query_plan_tests.rs` would stop a later change to `placement::placements` from making a 1 Hz read scan the table.
 4. **Default cap of 1 slows every machine until it is raised.** On a fast machine a burst of runners waits about 2 to 3 s per runner. The CHANGELOG says so; the PR description should too, and name `maxPendingPrepares` as the knob.
-5. **Item 4's saving is unmeasured**, and which digest command Io's Docker supports is unverified. Where neither gives a comparable digest, the prepare pulls as today, bounded by the 10 s check and 3 min pull limits. The PR should not promise a saving on Io until someone measures it.
+5. **Item 4's saving is unmeasured**, and which digest command the lossy host's Docker supports is unverified. Where neither gives a comparable digest, the prepare pulls as today, bounded by the 10 s check and 3 min pull limits. The PR should not promise a saving on the lossy host until someone measures it.
 6. **A runner held by the cap still ages toward `QUEUE_TIMEOUT_MILLIS` (10 min).** On a machine whose prepares take about a minute, a burst of more than about 10 runners can see the last given up and replaced by the pool. Not lost work; worth a line in the PR.
 7. **#316 is not in this branch.** Whichever PR merges second reconciles the shared seams (`NEXT_DELIVERY`, admission's candidate loop, the start step now in `start_registering`, `health_live.rs`). If #316's filtered delivery lands after this, it should use `ORDER BY c.deadline_at,c.cursor`.
 8. **UI.** `pendingPreparesRequest` has no unit test and no U walk has happened; the server bounds the value, so the risk is a poor error message, not bad data.

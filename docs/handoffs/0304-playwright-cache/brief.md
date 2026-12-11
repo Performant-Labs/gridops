@@ -8,7 +8,7 @@ The issue body follows, verbatim; it is the spec. #299 (runner cache, merged in 
 
 ## Problem
 
-On Io, an aftersight CI job spends about 4 minutes in "Install Playwright browsers" (243 s on 2026-12-09, runner `linux-io-6a6b6185`). Every ephemeral runner container downloads the same browser builds again over Io's lossy, roughly 2 MB/s uplink. The Git cache (#297), the package cache (#298) and the runner cache (#299) do not cover these downloads.
+On the lossy host, an aftersight CI job spends about 4 minutes in "Install Playwright browsers" (243 s on 2026-12-09, runner `linux-host-i-6a6b6185`). Every ephemeral runner container downloads the same browser builds again over the lossy host's lossy, roughly 2 MB/s uplink. The Git cache (#297), the package cache (#298) and the runner cache (#299) do not cover these downloads.
 
 The operator's rule for every cache applies: every cached item is integrity-checked, and a mismatch refreshes it instead of breaking the job.
 

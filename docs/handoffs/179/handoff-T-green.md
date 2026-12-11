@@ -83,5 +83,5 @@ None.
   what the brief requires, and A's R3 warn 1 recommended it. Not a blocker.
 - The agent compares the server's wall-clock lease with its own clock. Skew only shifts the resend window; it cannot
   loop forever, because a server-side lease expiry answers `Refused`.
-- The PR should name the Mars host cron (`/etc/cron.hourly/free`, `fstrim`) and the intended new WARNs from migrations
+- The PR should name the production host cron (`/etc/cron.hourly/free`, `fstrim`) and the intended new WARNs from migrations
   and the reconciler's retention deletes, and say which parts are proven (1 and 2) and defensive (3).

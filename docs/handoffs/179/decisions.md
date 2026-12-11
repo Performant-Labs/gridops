@@ -10,7 +10,7 @@
     - (7) no migration uses `IF NOT EXISTS`, and the sweep may need no new index;
     - (8) the sweep table should say whether `uncertain` counts as open (`settle_unreceived` reads it at every handshake).
 - **Assumed:**
-  - Mars's `GRIDOPS_ENV_FILE` does not set `RUST_LOG`. `.env.example` and compose do not; I did not read the host's env file. Block 1 holds either way, because the proposed call equals sqlx's default.
+  - Production's `GRIDOPS_ENV_FILE` does not set `RUST_LOG`. `.env.example` and compose do not; I did not read the host's env file. Block 1 holds either way, because the proposed call equals sqlx's default.
   - With no `survey.md`, the objects the brief names serve as the Reuse map.
 - **Hedged:**
   - The lockout in block 2 is traced through code (`commands.rs:91-97`, `:769-777`; `inventory.rs:207`, `:1081-1095`), not run. The pinned recovery test would fail against an in-session poll retry, which T's RED run would show.

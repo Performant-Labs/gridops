@@ -8,7 +8,7 @@ None.
 
 **[NV-2]** Claim: Docker's daemon resolves bind-mount sources on the host and silently creates missing source directories (motivating the `--mount`-not-`-v` rule in decision 6) — a Docker documentation page or daemon source excerpt would settle it.
 
-**[NV-3]** Claim: the fleet pool image `pl-runner:1.70.4` has `AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache`, an empty tool cache, and 683 MB of `externals` — the `docker image inspect`/`du` output from `callisto` would settle it; only the brief's own field notes assert it.
+**[NV-3]** Claim: the fleet pool image `pl-runner:1.70.4` has `AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache`, an empty tool cache, and 683 MB of `externals` — the `docker image inspect`/`du` output from `host-c` would settle it; only the brief's own field notes assert it.
 
 **[NV-4]** Claim: the agent runs `docker create` for container jobs with exactly the three mounts `-v /…:/__w -v /actions-runner/externals:/__e -v /opt/hostedtoolcache:/__t` (issue-reported symptom) — an excerpt of the runner's job-container invocation or issue #126's log text would settle it; `docker.rs` is said to be read in full but no excerpt showing these mounts is attached.
 

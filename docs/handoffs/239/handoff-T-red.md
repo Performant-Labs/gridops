@@ -33,7 +33,7 @@ None of the tests reference symbols that don't exist yet. In particular, `ROLLUP
 | Test | Item / rule | What it pins |
 |---|---|---|
 | `top_keys_hold_only_keys_slower_than_the_fleet` | 10, rule (g) | Keys at 1.2x, 1.0x and 0.8x still give an index, but `top_keys` is only the 1.2x key. |
-| `a_job_counts_once_whatever_duplicate_runner_or_placement_rows_it_has` | 11 (A warn 6: both subqueries) | Jupiter's `unit` runners get a second, older `runners` row with the same `github_runner_id` and their own placement. Its `lint` runners get a second, gen-2 placement. Every key must still read 6 machine runs and 24 fleet runs, which is the newest runner row's newest placement, as in #191. |
+| `a_job_counts_once_whatever_duplicate_runner_or_placement_rows_it_has` | 11 (A warn 6: both subqueries) | Host-J's `unit` runners get a second, older `runners` row with the same `github_runner_id` and their own placement. Its `lint` runners get a second, gen-2 placement. Every key must still read 6 machine runs and 24 fleet runs, which is the newest runner row's newest placement, as in #191. |
 
 ### `crates/gridops-reconciler/src/fleet_health_rollup.rs` (new `mod tests`, SQLite integration)
 | Test | Item / rule | What it pins |

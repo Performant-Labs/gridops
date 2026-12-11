@@ -299,7 +299,7 @@ mod tests {
         FleetHealthInputs {
             window: HealthWindow::Day,
             now: HOUR_MILLIS,
-            hosts: vec![info("h-1", "io")],
+            hosts: vec![info("h-1", "host-i")],
             retired_hosts: Vec::new(),
             hourly,
             host_hourly: Vec::new(),
@@ -338,7 +338,7 @@ mod tests {
         let scored = ScoredFleet {
             score: Some(40),
             components: vec![component("queue-wait", "Queue wait", Some(40))],
-            hosts: vec![host("h-1", "io", Some(60), Some(0.1))],
+            hosts: vec![host("h-1", "host-i", Some(60), Some(0.1))],
         };
         let concerns = windowed(&inputs, &scored);
         let summary: Vec<(String, Severity)> = concerns
@@ -374,7 +374,7 @@ mod tests {
             "the slow concern names the slowest job key: {}",
             concerns[2].detail
         );
-        assert_eq!(concerns[2].title, "io is slow at 2 CPUs");
+        assert_eq!(concerns[2].title, "host-i is slow at 2 CPUs");
         assert!(
             concerns[3]
                 .detail
@@ -402,7 +402,7 @@ mod tests {
                 component("queue-wait", "Queue wait", Some(60)),
                 component("availability", "Availability", Some(100)),
             ],
-            hosts: vec![host("h-1", "io", Some(80), Some(0.1))],
+            hosts: vec![host("h-1", "host-i", Some(80), Some(0.1))],
         };
         assert!(
             windowed(&inputs, &scored)
@@ -417,14 +417,14 @@ mod tests {
         let scored = ScoredFleet {
             score: None,
             components: vec![component("queue-wait", "Queue wait", None)],
-            hosts: vec![host("h-1", "io", None, None)],
+            hosts: vec![host("h-1", "host-i", None, None)],
         };
         assert_eq!(windowed(&inputs, &scored), Vec::new());
     }
 
     #[test]
     fn slow_runner_sizes_format_their_cpu_key() {
-        let info = info("h-1", "io");
+        let info = info("h-1", "host-i");
         let at = |cpu_millis: u32| SpeedResult {
             host_id: "h-1".to_owned(),
             cpu_millis,
@@ -438,7 +438,7 @@ mod tests {
         );
         assert_eq!(
             host_slow(&info, &result).map(|concern| concern.title),
-            Some("io is slow at 1.5 CPUs".to_owned())
+            Some("host-i is slow at 1.5 CPUs".to_owned())
         );
     }
 
@@ -465,7 +465,7 @@ mod tests {
         let scored = ScoredFleet {
             score: Some(30),
             components: vec![component("queue-wait", "Queue wait", Some(30))],
-            hosts: vec![host("h-1", "io", Some(30), None)],
+            hosts: vec![host("h-1", "host-i", Some(30), None)],
         };
         for concern in windowed(&inputs, &scored) {
             let link = concern.link.unwrap_or_default();

@@ -304,12 +304,12 @@ mod tests {
             std::env::temp_dir().join(format!("gridops-machines-live-{}", uuid::Uuid::new_v4()));
         let db = connect_database_path(&directory.join("db.sqlite")).await?;
         let fleet = crate::fleet_health::testdata::seed_fleet(&db).await?;
-        let callisto = fleet.host("callisto")?.id.clone();
-        let europa = fleet.host("europa")?.id.clone();
-        // callisto's row was retired when it re-enrolled; europa was revoked.
+        let host_c = fleet.host("host-c")?.id.clone();
+        let host_e = fleet.host("host-e")?.id.clone();
+        // host-c's row was retired when it re-enrolled; host-e was revoked.
         sqlx::query("UPDATE fleet_hosts SET lifecycle_state='retired',retired_at=? WHERE id=?")
             .bind(T)
-            .bind(&callisto)
+            .bind(&host_c)
             .execute(&db)
             .await?;
         sqlx::query(
@@ -317,7 +317,7 @@ mod tests {
                     retired_at=?1 WHERE id=?2",
         )
         .bind(T)
-        .bind(&europa)
+        .bind(&host_e)
         .execute(&db)
         .await?;
         let names: Vec<String> = crate::fleet::registry::host_live_reads(&db, T + HOUR_MILLIS)
@@ -328,7 +328,7 @@ mod tests {
         let mut expected: Vec<String> = fleet
             .hosts
             .iter()
-            .filter(|host| host.id != callisto && host.id != europa)
+            .filter(|host| host.id != host_c && host.id != host_e)
             .map(|host| host.name.clone())
             .collect();
         expected.sort_by_key(|name| {

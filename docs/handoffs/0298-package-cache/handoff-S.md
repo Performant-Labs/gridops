@@ -101,7 +101,7 @@ Findings, none blocking (no "delete or merge" finding):
 ## Scope check
 F delivered the brief's Work list and nothing beyond it: the `docker.rs` change, the new `package_cache.rs`, the `main.rs` wiring, the docs section, the settings rows, plus the CHANGELOG entry and `main.rs` doc comment A warn 8 asked for. No over-delivery. Two choices go slightly past the brief and are within its intent: the `actions/setup-node` `cache:` example for the signal, and the non-root-image and moved-`CARGO_HOME` caveats in the trust section (A flagged these for O and S).
 
-The rollout step (deploy to Io, set the setting, measure a cold and a warm aftersight `npm ci`) is the operator's and is not part of this diff.
+The rollout step (deploy to the lossy host, set the setting, measure a cold and a warm aftersight `npm ci`) is the operator's and is not part of this diff.
 
 ## Verdict
 

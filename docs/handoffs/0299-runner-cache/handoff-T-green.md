@@ -70,4 +70,4 @@ None.
 - Untested by design (unchanged from last round): `main.rs` wiring, the background builder and requeue, the socket Start's rename to `<work>/_tool` and its `EXDEV` fallback, root-owned files, the lock.
 - The 16-file bound (`MAX_WORKER_LOGS`) is private and has no test; the action bound dominates it for any realistic log set, and the brief names no file count.
 - Two load-sensitive timing tests in `gridops-core` / `gridops-api` fail in a full parallel workspace run and pass alone (untouched crates; as in the previous round). CI should confirm.
-- S's other advisories (unmeasured re-hash on Io, A-dup's two warns, #298 follow-up issue number) remain open as follow-ups.
+- S's other advisories (unmeasured re-hash on the lossy host, A-dup's two warns, #298 follow-up issue number) remain open as follow-ups.

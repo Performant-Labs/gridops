@@ -3,7 +3,7 @@
 //! The reconcile pass deletes rows older than each table's retention window.
 //! The deletes run under `SQLite`'s single write lock, which the API's writers
 //! (another process) wait on for at most the busy timeout. One unbounded
-//! `DELETE` held it for up to 13 s on Mars while it read all 628k machine
+//! `DELETE` held it for up to 13 s in production while it read all 628k machine
 //! samples, and the API answered with 503s (#222).
 //!
 //! So each batch is one autocommit statement of at most `batch_size` rows,

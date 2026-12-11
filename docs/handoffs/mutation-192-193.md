@@ -1,7 +1,7 @@
 # Mutation tests on #192 and #193 (#246)
 
 `cargo-mutants` 27.1.0 on the scoring engine (`score.rs`, `concerns.rs`, #192) and the speed
-index (`speed.rs`, #193). Run on Jupiter, 2026-11-24, from master at `529cefe`.
+index (`speed.rs`, #193). Run on Host-J, 2026-11-24, from master at `529cefe`.
 
 ## How it was run
 

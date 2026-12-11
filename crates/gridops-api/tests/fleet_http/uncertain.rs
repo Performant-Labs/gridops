@@ -1,9 +1,9 @@
 //! #316: an uncertain placement no longer deadlocks its machine.
 //!
-//! On 2026-12-10 a placement's cleanup on Io was cut short by a planned agent
+//! On 2026-12-10 a placement's cleanup on the lossy host was cut short by a planned agent
 //! restart, so the placement became `uncertain`. The machine then lost its
 //! work authority for as long as the placement stayed uncertain, and without
-//! authority the cleanup that would have settled it was never issued: Io took
+//! authority the cleanup that would have settled it was never issued: the lossy host took
 //! no work for 80 minutes. Now the machine keeps its work authority, so the
 //! cleanup reaches the agent, and only the agent's proof that the runner is
 //! gone (`Cleaned`) settles the placement. Until then the machine takes no
@@ -83,7 +83,7 @@ async fn reconciled_session(f: &Fixture, host: &str) -> Result<Option<String>> {
     .flatten())
 }
 
-/// The Io incident: the agent stops (a planned swap) while the placement's
+/// The lossy-host incident: the agent stops (a planned swap) while the placement's
 /// cleanup is under way, so the placement is `uncertain`, and the agent
 /// comes back through `origin` with a new session. Waits until the new
 /// session's complete inventory is current, then answers the machine as it

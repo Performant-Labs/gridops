@@ -206,7 +206,7 @@ mod tests {
             std::env::temp_dir().join(format!("gridops-host-rollup-own-{}", uuid::Uuid::new_v4()));
         let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let fleet = testdata::seed_fleet(&db).await?;
-        let io = fleet.host("io")?;
+        let host_i = fleet.host("host-i")?;
         let hour = NOW - HOUR;
         // The catch-up's next hour is the one that just ended.
         sqlx::query("INSERT INTO settings (key,value,updated_at) VALUES (?,?,?)")
@@ -226,7 +226,7 @@ mod tests {
                   WHERE hour=? AND host_id=?",
             )
             .bind(hour)
-            .bind(&io.id)
+            .bind(&host_i.id)
             .fetch_one(&db)
         };
         let rows = || {
@@ -236,12 +236,12 @@ mod tests {
         };
 
         // The first 50 minutes arrive on time.
-        testdata::insert_samples(&db, io, &every_30_s(hour, 100)).await?;
+        testdata::insert_samples(&db, host_i, &every_30_s(hour, 100)).await?;
         run_pass(&db, NOW + GRACE - 1_000).await?;
         assert_eq!(rows().await?, 0, "rolled inside the grace");
 
         // The last 10 minutes arrive late, after the hour ended.
-        testdata::insert_samples(&db, io, &every_30_s(hour + 50 * MINUTE, 20)).await?;
+        testdata::insert_samples(&db, host_i, &every_30_s(hour + 50 * MINUTE, 20)).await?;
         run_pass(&db, NOW + GRACE).await?;
         assert_eq!(
             online().await?,
@@ -270,11 +270,11 @@ mod tests {
         ));
         let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let fleet = testdata::seed_fleet(&db).await?;
-        let io = fleet.host("io")?;
+        let host_i = fleet.host("host-i")?;
         let (old, recent) = (NOW - 3 * 24 * HOUR, NOW - 2 * HOUR);
         testdata::insert_samples(
             &db,
-            io,
+            host_i,
             &[
                 SampleSeed::at(old + MINUTE),
                 SampleSeed::at(recent + MINUTE),
@@ -286,7 +286,7 @@ mod tests {
                 "SELECT COALESCE(SUM(online_minutes),0) FROM fleet_host_hourly WHERE hour=? AND host_id=?",
             )
             .bind(hour)
-            .bind(&io.id)
+            .bind(&host_i.id)
             .fetch_one(&db)
         };
         let last = || {

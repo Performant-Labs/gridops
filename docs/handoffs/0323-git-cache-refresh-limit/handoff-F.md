@@ -165,11 +165,11 @@ These tests call `checked_out` before `same_result`:
 ## Known issues
 
 - **AC6: item 3's measurement is not done.** No refresh-argument changes were made.
-  - The 245 s one-commit fetch can only be measured against Io's mirrors and link, or with `tc netem` loss, which needs root. I had neither.
+  - The 245 s one-commit fetch can only be measured against the lossy host's mirrors and link, or with `tc netem` loss, which needs root. I had neither.
   - What holds already is pinned by T's guard test: the refresh speaks protocol v2, fetches exact wants with `--no-tags`, and sends no `ls-refs`.
   - My own probe shows a by-SHA fetch sends no `ls-refs` and a by-name one sends `ref-prefix`.
   - The candidates (`fetch.negotiationAlgorithm=skipping`, `--negotiation-tip`) trade fewer negotiation rounds for possibly larger packs. They should not ship without numbers.
-  - **Recommendation:** a follow-up measured on Io, with T adding an argument test per change, as handoff-T-red planned.
+  - **Recommendation:** a follow-up measured on the lossy host, with T adding an argument test per change, as handoff-T-red planned.
 - **AC7: item 5's sweep is listed here, with no code change.** A finding 12 allowed O to split the code out. Each blocking network step of the host agent, its limit and its fallback:
 
   | Step | Limit | Fallback / why none |

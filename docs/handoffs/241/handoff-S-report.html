@@ -39,8 +39,8 @@
 <section id="diff" class="card"><h2>What I see different</h2>
  <ul>
   <li><b>Areas of concern, every viewport.</b> The small coloured dot in front of each concern is now a shaped icon: a red circle with a cross for critical, an amber clock for warning, a grey circle with a slash for info. The title and the sentence under it start about 6 px further to the right to make room. Nothing else in the list moved.</li>
-  <li><b>Memory bar in an expanded machine (callisto), every viewport.</b> Before, the bright "used" bar (11.7 GB) sat on top of the "reserved" bar (8 GB), so the reservation vanished. Now the bright part stops at 8 GB and the extra 3.7 GB is drawn as an orange hatch. The CPU bar looks the same as before (it was never hiding anything).</li>
-  <li><b>"Machine detail" box under the machine list, every viewport.</b> With a machine open it now reads "Showing callisto: what it is doing now and what it ran in the window are in its row above." in a solid-bordered box. With nothing open it is the same dashed box and the same sentence as before.</li>
+  <li><b>Memory bar in an expanded machine (host-c), every viewport.</b> Before, the bright "used" bar (11.7 GB) sat on top of the "reserved" bar (8 GB), so the reservation vanished. Now the bright part stops at 8 GB and the extra 3.7 GB is drawn as an orange hatch. The CPU bar looks the same as before (it was never hiding anything).</li>
+  <li><b>"Machine detail" box under the machine list, every viewport.</b> With a machine open it now reads "Showing host-c: what it is doing now and what it ran in the window are in its row above." in a solid-bordered box. With nothing open it is the same dashed box and the same sentence as before.</li>
   <li><b>Clicking a concern that names a machine.</b> On master the page scrolls to the machine and leaves it closed. On this branch the machine opens and the box above names it (see "Link click, before / after").</li>
   <li><b>Not visible in pictures, checked separately.</b> Weights are whole percents and "—" for no score (the demo data already had whole numbers, so nothing moves), the "not enough data" explanations come from the server, and the oldest-job wait now follows the clock (master 7 min, branch 84 h 54 min on today's clock).</li>
   <li>The fleet score card, the live strip, the category legend and every other row of the machine list are pixel-identical at all three widths.</li>
@@ -116,11 +116,11 @@
 </section>
 
 <section id="behaviour" class="card"><h2>Link click, before / after</h2>
- <p class="meta">1280 wide. Page opened with no hash, "Show all 13" clicked, then the concern link "Jupiter scores 63" clicked (same page, no reload). Live (branch) left, reference (master) right, scaled to 50%. This is a behaviour check, not a regression number: the two pages end up different on purpose, so a whole-page pixel count (3.5% at 1280) is not meaningful.</p>
+ <p class="meta">1280 wide. Page opened with no hash, "Show all 13" clicked, then the concern link "Host-J scores 63" clicked (same page, no reload). Live (branch) left, reference (master) right, scaled to 50%. This is a behaviour check, not a regression number: the two pages end up different on purpose, so a whole-page pixel count (3.5% at 1280) is not meaningful.</p>
  <img class="full" src="screenshots/cycle-1/t3-health-clicked-1280-composite-20261124.png" alt="Clicked state, branch left, master right">
  <table style="margin-top:10px"><tr><th></th><th>master 73de941</th><th>branch</th></tr>
- <tr><td>Jupiter's row after the click</td><td><code>aria-expanded="false"</code>, still closed</td><td><code>aria-expanded="true"</code>, open, scrolled into view</td></tr>
- <tr><td>Machine detail box</td><td>"Expand a machine above…"</td><td>"Showing Jupiter: …"</td></tr></table>
+ <tr><td>Host-J's row after the click</td><td><code>aria-expanded="false"</code>, still closed</td><td><code>aria-expanded="true"</code>, open, scrolled into view</td></tr>
+ <tr><td>Machine detail box</td><td>"Expand a machine above…"</td><td>"Showing Host-J: …"</td></tr></table>
 </section>
 
 <section id="checks" class="card"><h2>Other checks</h2>

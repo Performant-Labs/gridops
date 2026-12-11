@@ -70,7 +70,7 @@ None.
 
 ## Known issues
 None for F. O's merge conditions are unchanged from `handoff-S.md`:
-- the Mars-copy timing;
+- the production-copy timing;
 - the two live guard test PRs, which must be cut **after** this round, because it changes `scripts/fleet-health-guard.mjs`;
 - adding the required check;
 - the #190, #194 and #201 comments;
@@ -130,7 +130,7 @@ None.
 - Diff gate **B-1** is met by T's marker-removal run (`handoff-T-red.md`, round 2, item 3). There is no production change for it.
 - The following are not F's and are carried for O. None of them blocks this round's tests.
   - **W-1:** the guard's two sample PRs. They must be cut from a head after T's round-2 contract-test edit.
-  - **W-2:** the Mars-copy timing.
+  - **W-2:** the production-copy timing.
   - **W-5:** the #204 reminder to move `FakeFleetHealthSource` behind `test-support`.
 - **W-4** is T's doc comment in `health_wiring_tests.rs`.
 - The NITs are left as they are:
@@ -321,7 +321,7 @@ Items 1 and 2 stop the core, api and reconciler test targets from compiling unti
 
 - **Scope cap: no split.** The scope is well over 6 files and several surfaces, but the brief requires #197 to land as one PR containing every shared hook, so that wave 1 can work in parallel. A passed that plan at Phase 3, and T wrote the suite for the whole scope.
 - **The guard's live test PRs are O's.** The brief's sample PRs against `Performant-Labs/gridops`, one passing and one that the guard should refuse, need a push and a PR, which F doesn't do. The guard's logic is covered by its 13 unit tests.
-- **The Mars database speed measurement is O's.** The brief's timing on a copy of the production database needs an ssh session to Mars. I didn't run it. Locally, the synthetic week passes the speed check.
+- **The production database speed measurement is O's.** The brief's timing on a copy of the production database needs an ssh session to production. I didn't run it. Locally, the synthetic week passes the speed check.
 - **`gridops-manager` tests fail locally with "SUN_LEN".** This is environmental (macOS socket path length), and the crate is untouched.
 - **Local stable clippy (1.99.1) fires new lints in code that was already there.** CI runs 1.98.1, which is clean on the production targets.
 

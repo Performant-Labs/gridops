@@ -64,7 +64,7 @@ Server start and API smoke: not applicable beyond the e2e suite, which starts th
 | 6 trigger and class | PASS | `a_mirror_gcd_while_shallow_then_made_whole_serves_a_whole_full_fetch`, `every_mirror_new_or_existing_is_configured_to_write_no_bitmap`, `the_bitmaps_an_existing_mirror_holds_are_deleted_when_the_cache_opens_it`, `a_stale_bitmap_in_a_verified_mirror_is_never_used_to_serve` (now isolating the serve-time layer). Other derived indexes: reasons recorded (F confirms T's list, adds none) |
 | 7 docs | PASS (read as present in `docs/fleet-agent.md` § Git cache; the diff adds 94 lines; wording is S's to judge) | none (docs) |
 | 8 checks | PASS, with the unrelated `gridops-core` timing flake noted | fmt, clippy, tests above |
-| 9 git 2.43 and an Io-seeded real fetch | NOT RUN, the operator's session by the brief. Tests ran on git 2.53 only | none |
+| 9 git 2.43 and a lossy-host-seeded real fetch | NOT RUN, the operator's session by the brief. Tests ran on git 2.53 only | none |
 | Item 4 WARN after sending | PASS | `upload_pack_failing_after_it_started_sending_is_a_warning_naming_the_repository` |
 
 ## Blocking issues
@@ -73,9 +73,9 @@ None.
 
 ## Advisory notes
 
-- AC9 (git 2.43, a real aftersight `fetch-depth: 0` against an Io-style seeded mirror) remains the operator's before staging.
+- AC9 (git 2.43, a real aftersight `fetch-depth: 0` against a lossy-host-style seeded mirror) remains the operator's before staging.
 - The rebuild back-off (`REBUILD_RETRY_AFTER`, 10 min) and the 6 h leftover removal have no test. Both are guards the brief does not spell out; a test would need to fake time or a failing GitHub. Acceptable.
 - The two layers against bitmaps (mirror config, serve-time env) are now each pinned: the config by `every_mirror_new_or_existing_…`, the serve time by the repaired test.
 - The sweep inside `start()` (deviation from A finding 7) is stable: 10 green runs of the suite in this phase.
 - `no_token_reaches_a_log_line_…` walks every file under the root while a background check removes `.verifying-*`; F notes it is racy in principle. It passed in all my runs. Worth watching for a flake.
-- The check's time on Io is unmeasured; F measured about 4 s on a 248 MiB bare clone, and for that long after each refresh history fetches go to GitHub. O's call whether a follow-up scopes the check to what a refresh added.
+- The check's time on the lossy host is unmeasured; F measured about 4 s on a 248 MiB bare clone, and for that long after each refresh history fetches go to GitHub. O's call whether a follow-up scopes the check to what a refresh added.

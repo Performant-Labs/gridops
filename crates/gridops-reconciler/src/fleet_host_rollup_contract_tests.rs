@@ -149,48 +149,48 @@ fn cpu_series(sorted_index: i64) -> u32 {
 #[tokio::test]
 async fn an_hour_of_samples_starts_and_failures_gives_one_row_per_machine() -> Result<()> {
     let harness = Harness::new().await?;
-    let io = harness.id("io")?;
-    let jupiter = harness.id("Jupiter")?;
-    let callisto = harness.id("callisto")?;
-    let europa = harness.id("europa")?;
+    let host_i = harness.id("host-i")?;
+    let host_j = harness.id("Host-J")?;
+    let host_c = harness.id("host-c")?;
+    let host_e = harness.id("host-e")?;
     let laptop = harness.id("MacBookPro")?;
 
-    // io: a full hour of samples, one with 20 GiB free.
+    // host-i: a full hour of samples, one with 20 GiB free.
     harness
-        .samples("io", H, 120, |index, sample| {
+        .samples("host-i", H, 120, |index, sample| {
             if index == 77 {
                 sample.disk_free_bytes = Some(20 * GIB);
             }
         })
         .await?;
-    // Jupiter: a full hour of the known CPU series (out of time order) and
+    // Host-J: a full hour of the known CPU series (out of time order) and
     // memory at 2,048 MiB but for 10 samples at 6,000 (p95 = 6,000).
     harness
-        .samples("Jupiter", H, 120, |index, sample| {
+        .samples("Host-J", H, 120, |index, sample| {
             let scrambled = (index * 7) % 120;
             sample.cpu_used_millis = cpu_series(scrambled);
             sample.memory_used_mib = if scrambled >= 110 { 6_000 } else { 2_048 };
         })
         .await?;
-    // callisto: offline for the second half of the hour.
-    harness.samples("callisto", H, 60, |_, _| {}).await?;
+    // host-c: offline for the second half of the hour.
+    harness.samples("host-c", H, 60, |_, _| {}).await?;
     // Samples just outside the hour count for neither.
     harness
-        .samples("europa", H - 30 * SECOND, 1, |_, _| {})
+        .samples("host-e", H - 30 * SECOND, 1, |_, _| {})
         .await?;
-    harness.samples("europa", H + HOUR, 1, |_, _| {}).await?;
+    harness.samples("host-e", H + HOUR, 1, |_, _| {}).await?;
 
-    // io's starts: three in the hour (one ends uncertain), one before it.
-    let io_host = harness.fleet.host("io")?.clone();
+    // host-i's starts: three in the hour (one ends uncertain), one before it.
+    let host_i_host = harness.fleet.host("host-i")?.clone();
     for (at, end) in [
         (H + 5 * MINUTE, PlacementEnd::Stopped),
         (H + 15 * MINUTE, PlacementEnd::Failed),
         (H + 25 * MINUTE, PlacementEnd::Uncertain),
         (H - MINUTE, PlacementEnd::Stopped),
     ] {
-        testdata::insert_start_attempt(&harness.db, &harness.fleet, &io_host, at, end).await?;
+        testdata::insert_start_attempt(&harness.db, &harness.fleet, &host_i_host, at, end).await?;
     }
-    // io's failures: the machine's fault three times; not its fault twice
+    // host-i's failures: the machine's fault three times; not its fault twice
     // (an agent-reported cancellation, an operator release); one next hour.
     for (at, reason, code) in [
         (H + 6 * MINUTE, PlacementFailureReason::AgentReported, None),
@@ -216,7 +216,7 @@ async fn an_hour_of_samples_starts_and_failures_gives_one_row_per_machine() -> R
         ),
         (H + HOUR, PlacementFailureReason::StartDeadlineExpired, None),
     ] {
-        testdata::insert_placement_failure(&harness.db, &io_host, at, reason, code).await?;
+        testdata::insert_placement_failure(&harness.db, &host_i_host, at, reason, code).await?;
     }
 
     fleet_host_rollup::rollup_hour(&harness.db, H, NOW).await?;
@@ -241,28 +241,28 @@ async fn an_hour_of_samples_starts_and_failures_gives_one_row_per_machine() -> R
     // `SampleSeed::at` reports 1,000 CPU millis, 1,024 MiB and half the
     // 100 GiB disk free.
     assert_eq!(
-        row_for(&rows, &io)?,
+        row_for(&rows, &host_i)?,
         &Row {
             start_attempts: 3,
             start_failures: json!({"agent_reported": 1, "start_deadline_expired": 2}),
             uncertain: 1,
-            ..quiet(&io, 60, Some((1_000, 1_000, 1_024, 20 * GIB)))
+            ..quiet(&host_i, 60, Some((1_000, 1_000, 1_024, 20 * GIB)))
         },
         "a full hour"
     );
     assert_eq!(
-        row_for(&rows, &jupiter)?,
-        &quiet(&jupiter, 60, Some((1_500, 4_000, 6_000, default_disk))),
+        row_for(&rows, &host_j)?,
+        &quiet(&host_j, 60, Some((1_500, 4_000, 6_000, default_disk))),
         "percentiles on the known series"
     );
     assert_eq!(
-        row_for(&rows, &callisto)?,
-        &quiet(&callisto, 30, Some((1_000, 1_000, 1_024, default_disk))),
+        row_for(&rows, &host_c)?,
+        &quiet(&host_c, 30, Some((1_000, 1_000, 1_024, default_disk))),
         "offline for half the hour"
     );
     assert_eq!(
-        row_for(&rows, &europa)?,
-        &quiet(&europa, 0, None),
+        row_for(&rows, &host_e)?,
+        &quiet(&host_e, 0, None),
         "no samples in the hour"
     );
     assert_eq!(row_for(&rows, &laptop)?, &quiet(&laptop, 0, None));
@@ -273,22 +273,22 @@ async fn an_hour_of_samples_starts_and_failures_gives_one_row_per_machine() -> R
 async fn rolling_a_machine_hour_up_again_gives_the_same_row() -> Result<()> {
     let harness = Harness::new().await?;
     harness
-        .samples("io", H, 90, |index, sample| {
+        .samples("host-i", H, 90, |index, sample| {
             sample.cpu_used_millis = 500 + u32::try_from(index).unwrap_or(0) * 10;
         })
         .await?;
-    let io_host = harness.fleet.host("io")?.clone();
+    let host_i_host = harness.fleet.host("host-i")?.clone();
     testdata::insert_start_attempt(
         &harness.db,
         &harness.fleet,
-        &io_host,
+        &host_i_host,
         H + MINUTE,
         PlacementEnd::Uncertain,
     )
     .await?;
     testdata::insert_placement_failure(
         &harness.db,
-        &io_host,
+        &host_i_host,
         H + 2 * MINUTE,
         PlacementFailureReason::AgentSessionLost,
         None,
@@ -307,10 +307,10 @@ async fn rolling_a_machine_hour_up_again_gives_the_same_row() -> Result<()> {
     let first = snapshot().await?;
     fleet_host_rollup::rollup_hour(&harness.db, H, NOW).await?;
     assert_eq!(snapshot().await?, first, "the same rows, none added");
-    let io_row = rows(&harness.db, H).await?;
-    let io_row = row_for(&io_row, &harness.id("io")?)?;
-    assert_eq!(io_row.online_minutes, 45);
-    assert_eq!(io_row.start_failures, json!({"agent_session_lost": 1}));
+    let host_i_row = rows(&harness.db, H).await?;
+    let host_i_row = row_for(&host_i_row, &harness.id("host-i")?)?;
+    assert_eq!(host_i_row.online_minutes, 45);
+    assert_eq!(host_i_row.start_failures, json!({"agent_session_lost": 1}));
     harness.finish().await
 }
 
@@ -322,8 +322,8 @@ async fn rolling_a_machine_hour_up_again_gives_the_same_row() -> Result<()> {
 #[tokio::test]
 async fn a_pass_leaves_the_recompute_list_to_the_job_rollup() -> Result<()> {
     let harness = Harness::new().await?;
-    harness.samples("io", H, 120, |_, _| {}).await?;
-    harness.samples("io", NOW, 60, |_, _| {}).await?;
+    harness.samples("host-i", H, 120, |_, _| {}).await?;
+    harness.samples("host-i", NOW, 60, |_, _| {}).await?;
     for hour in [H, NOW] {
         sqlx::query("INSERT INTO fleet_health_recompute (hour,requested_at) VALUES (?,?)")
             .bind(hour)

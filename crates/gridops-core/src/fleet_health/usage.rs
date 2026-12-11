@@ -113,7 +113,7 @@ mod tests {
     ) -> HourlyJobRow {
         HourlyJobRow {
             hour,
-            host: RollupHost::Managed("io".to_owned()),
+            host: RollupHost::Managed("host-i".to_owned()),
             pool_id: "pool".to_owned(),
             category,
             job_count: jobs,

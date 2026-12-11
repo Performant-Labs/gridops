@@ -4,7 +4,7 @@
 //! starts each runner as soon as its environment is prepared, as the
 //! reconciler's start worker now does (design item 2).
 //!
-//! The motivating case, from a copy of Mars's database on 2026-12-10: on Io
+//! The motivating case, from a copy of the production database on 2026-12-10: on the lossy host
 //! every prepare pulled the runner image over a slow link and took 9 to 56 s.
 //! The agent runs one command at a time and took the oldest first, so a
 //! start (allowed 30 s) waited behind the prepares queued before it and was
@@ -31,7 +31,7 @@ use super::{
 /// What the harness allows each start, as the reconciler allows 30 s: the
 /// delivery margin (5 s) plus a 2 s window to deliver it in.
 const START_ALLOWED_MS: i64 = 7_000;
-/// Each prepare takes longer than a start is allowed, as Io's did.
+/// Each prepare takes longer than a start is allowed, as the lossy host's did.
 const PREPARE_TAKES_MS: u64 = 7_500;
 
 fn put_budget(f: &Fixture, host: &str) -> reqwest::RequestBuilder {
@@ -194,7 +194,7 @@ async fn a_machine_takes_no_more_unstarted_prepares_than_its_cap_and_the_next_ru
     stop(machine).await
 }
 
-/// Design items 1 to 3 / AC5, the Io scenario end to end: three runners for
+/// Design items 1 to 3 / AC5, the lossy-host scenario end to end: three runners for
 /// one machine whose every prepare takes longer than a start is allowed.
 /// Every start is delivered, none expires undelivered, and every runner
 /// runs. Through the agent's own polls, each start is the next command the

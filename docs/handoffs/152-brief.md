@@ -1,6 +1,6 @@
 # [Prune fleet_inventory_snapshots: it grows without bound](https://github.com/Performant-Labs/gridops/issues/152)
 
-`fleet_inventory_snapshots` is never pruned. On prod (Mars) it was 711 MB of a 2.3 GB database after 26 days: 181,546 rows, about 7,000 a day across 8 hosts, about 4 KB each, plus 38 MB of index. It slows the pre-deploy `VACUUM INTO` backup and grows the database by about 27 MB a day. No UI change.
+`fleet_inventory_snapshots` is never pruned. On prod it was 711 MB of a 2.3 GB database after 26 days: 181,546 rows, about 7,000 a day across 8 hosts, about 4 KB each, plus 38 MB of index. It slows the pre-deploy `VACUUM INTO` backup and grows the database by about 27 MB a day. No UI change.
 
 This lands right after #179 (PR #180), which fixed a SQLITE_BUSY lock storm on the same database. **Every delete added here must hold the write lock only briefly.** The agent hot paths (heartbeat, inventory, poll) take `BEGIN IMMEDIATE` and wait at most `busy_timeout` (5 s, `crates/gridops-core/src/db.rs`). A single unbounded `DELETE` of ~150k rows of 4 KB would hold the lock for seconds and recreate the storm.
 

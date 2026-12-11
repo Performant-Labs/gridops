@@ -9,7 +9,7 @@
 //! windowed concerns.
 //!
 //! The fixture's job rollup folds the day into one hour per (machine,
-//! category), plus one backlog hour on `io`: scores and concerns only read
+//! category), plus one backlog hour on `host-i`: scores and concerns only read
 //! sums over the window, so the fold changes none of them. The hourly usage
 //! the page charts spreads the same totals over the day.
 //!
@@ -42,17 +42,17 @@ pub const FIXTURE_NOW: i64 = 1_795_215_600_000;
 const MINUTE: i64 = 60_000;
 const GIB: u64 = 1024 * 1024 * 1024;
 
-const IO: &str = "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e01";
-const JUPITER: &str = "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e02";
-const CALLISTO: &str = "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e03";
-const EUROPA: &str = "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e04";
+const HOST_I: &str = "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e01";
+const HOST_J: &str = "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e02";
+const HOST_C: &str = "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e03";
+const HOST_E: &str = "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e04";
 const MACBOOK: &str = "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e05";
 const POOL: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
 
-/// The fixture machine with the worst relative speed (`callisto`).
-pub const SLOW_HOST: &str = CALLISTO;
-/// The fixture machine with the worst start reliability (`Jupiter`).
-pub const FAILING_STARTS_HOST: &str = JUPITER;
+/// The fixture machine with the worst relative speed (`host-c`).
+pub const SLOW_HOST: &str = HOST_C;
+/// The fixture machine with the worst start reliability (`Host-J`).
+pub const FAILING_STARTS_HOST: &str = HOST_J;
 
 /// The main hour of the folded rollup, and the hour of the queue backlog.
 const MAIN_HOUR: i64 = FIXTURE_NOW - 12 * HOUR_MILLIS;
@@ -66,10 +66,10 @@ const DAY_SHAPE: [u32; 24] = [
 
 fn hosts() -> Vec<HostInfo> {
     [
-        (IO, "io", 22_800, 65_536, 500 * GIB),
-        (JUPITER, "Jupiter", 19_200, 49_152, 1024 * GIB),
-        (CALLISTO, "callisto", 8_000, 16_384, 200 * GIB),
-        (EUROPA, "europa", 12_800, 32_768, 512 * GIB),
+        (HOST_I, "host-i", 22_800, 65_536, 500 * GIB),
+        (HOST_J, "Host-J", 19_200, 49_152, 1024 * GIB),
+        (HOST_C, "host-c", 8_000, 16_384, 200 * GIB),
+        (HOST_E, "host-e", 12_800, 32_768, 512 * GIB),
         (MACBOOK, "MacBookPro", 0, 16_384, 1024 * GIB),
     ]
     .into_iter()
@@ -86,10 +86,10 @@ fn hosts() -> Vec<HostInfo> {
 
 fn host_name(id: &str) -> &'static str {
     match id {
-        IO => "io",
-        JUPITER => "Jupiter",
-        CALLISTO => "callisto",
-        EUROPA => "europa",
+        HOST_I => "host-i",
+        HOST_J => "Host-J",
+        HOST_C => "host-c",
+        HOST_E => "host-e",
         _ => "MacBookPro",
     }
 }
@@ -126,7 +126,7 @@ fn hourly() -> Vec<HourlyJobRow> {
     vec![
         job_row(
             h,
-            IO,
+            HOST_I,
             Test,
             (110, 104, 0),
             39_930_000,
@@ -136,7 +136,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             h,
-            IO,
+            HOST_I,
             Build,
             (60, 60, 0),
             25_920_000,
@@ -146,7 +146,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             h,
-            IO,
+            HOST_I,
             Check,
             (50, 48, 0),
             3_850_000,
@@ -156,7 +156,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             h,
-            IO,
+            HOST_I,
             Other,
             (80, 80, 0),
             2_200_000,
@@ -166,7 +166,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             BACKLOG_HOUR,
-            IO,
+            HOST_I,
             Test,
             (40, 38, 0),
             14_520_000,
@@ -176,7 +176,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             h,
-            JUPITER,
+            HOST_J,
             Test,
             (100, 93, 2),
             36_300_000,
@@ -186,7 +186,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             h,
-            JUPITER,
+            HOST_J,
             Build,
             (40, 37, 3),
             17_280_000,
@@ -196,7 +196,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             h,
-            JUPITER,
+            HOST_J,
             Check,
             (40, 40, 0),
             3_080_000,
@@ -206,7 +206,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             h,
-            JUPITER,
+            HOST_J,
             Deploy,
             (20, 20, 0),
             4_680_000,
@@ -216,7 +216,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             h,
-            JUPITER,
+            HOST_J,
             Other,
             (60, 60, 0),
             1_650_000,
@@ -226,7 +226,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             h,
-            CALLISTO,
+            HOST_C,
             Test,
             (70, 66, 0),
             25_410_000,
@@ -236,7 +236,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             h,
-            CALLISTO,
+            HOST_C,
             Build,
             (25, 25, 0),
             10_860_000,
@@ -246,7 +246,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             h,
-            CALLISTO,
+            HOST_C,
             Check,
             (30, 30, 0),
             2_310_000,
@@ -256,7 +256,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             h,
-            CALLISTO,
+            HOST_C,
             Other,
             (50, 50, 0),
             1_375_000,
@@ -266,7 +266,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             h,
-            EUROPA,
+            HOST_E,
             Test,
             (80, 77, 0),
             29_040_000,
@@ -276,7 +276,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             h,
-            EUROPA,
+            HOST_E,
             Build,
             (25, 25, 0),
             10_860_000,
@@ -286,7 +286,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             h,
-            EUROPA,
+            HOST_E,
             Check,
             (30, 30, 0),
             2_310_000,
@@ -296,7 +296,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             h,
-            EUROPA,
+            HOST_E,
             Deploy,
             (30, 30, 0),
             7_020_000,
@@ -306,7 +306,7 @@ fn hourly() -> Vec<HourlyJobRow> {
         ),
         job_row(
             h,
-            EUROPA,
+            HOST_E,
             Other,
             (60, 60, 0),
             1_650_000,
@@ -344,7 +344,7 @@ fn online(offline_hours: &[(usize, u32)]) -> [u32; 24] {
 fn host_hourly() -> Vec<HourlyHostRow> {
     let days = [
         HostDay {
-            id: IO,
+            id: HOST_I,
             cpu_budget_millis: 22_800,
             online: online(&[]),
             memory_p95_mib: 26_214,
@@ -354,7 +354,7 @@ fn host_hourly() -> Vec<HourlyHostRow> {
             uncertain: 1,
         },
         HostDay {
-            id: JUPITER,
+            id: HOST_J,
             cpu_budget_millis: 19_200,
             online: online(&[(4, 24), (16, 24)]),
             memory_p95_mib: 29_491,
@@ -364,7 +364,7 @@ fn host_hourly() -> Vec<HourlyHostRow> {
             uncertain: 0,
         },
         HostDay {
-            id: CALLISTO,
+            id: HOST_C,
             cpu_budget_millis: 8_000,
             online: online(&[(9, 36)]),
             memory_p95_mib: 14_418,
@@ -374,7 +374,7 @@ fn host_hourly() -> Vec<HourlyHostRow> {
             uncertain: 0,
         },
         HostDay {
-            id: EUROPA,
+            id: HOST_E,
             cpu_budget_millis: 12_800,
             online: online(&[(6, 0)]),
             memory_p95_mib: 16_384,
@@ -454,13 +454,13 @@ fn speed() -> Vec<SpeedResult> {
         };
     vec![
         result(
-            IO,
+            HOST_I,
             1_500,
             None,
             vec![speed_key("lint", 66_000, 60_000, (3, 140))],
         ),
         result(
-            IO,
+            HOST_I,
             2_000,
             Some(1.01),
             vec![
@@ -470,7 +470,7 @@ fn speed() -> Vec<SpeedResult> {
             ],
         ),
         result(
-            JUPITER,
+            HOST_J,
             2_000,
             Some(0.97),
             vec![
@@ -480,7 +480,7 @@ fn speed() -> Vec<SpeedResult> {
             ],
         ),
         result(
-            CALLISTO,
+            HOST_C,
             2_000,
             Some(1.42),
             vec![
@@ -490,7 +490,7 @@ fn speed() -> Vec<SpeedResult> {
             ],
         ),
         result(
-            EUROPA,
+            HOST_E,
             3_000,
             Some(1.08),
             vec![
@@ -551,7 +551,7 @@ fn hosts_live() -> Vec<HostLiveStats> {
     };
     vec![
         stats(
-            IO,
+            HOST_I,
             true,
             Some(20_000),
             &[(Test, 3), (Build, 1), (FixAgent, 1)],
@@ -560,7 +560,7 @@ fn hosts_live() -> Vec<HostLiveStats> {
             0,
         ),
         stats(
-            JUPITER,
+            HOST_J,
             true,
             Some(15_000),
             &[(Test, 1), (Check, 1)],
@@ -569,7 +569,7 @@ fn hosts_live() -> Vec<HostLiveStats> {
             3,
         ),
         stats(
-            CALLISTO,
+            HOST_C,
             true,
             Some(25_000),
             &[(Test, 2)],
@@ -578,7 +578,7 @@ fn hosts_live() -> Vec<HostLiveStats> {
             0,
         ),
         stats(
-            EUROPA,
+            HOST_E,
             false,
             Some(12 * MINUTE),
             &[],
@@ -771,30 +771,30 @@ fn windowed_concerns() -> Vec<Concern> {
         ),
         host_concern(
             "host-score",
-            JUPITER,
-            "Jupiter scores 63",
-            "Jupiter's weakest part is Start reliability (0): 62.5% of its runner starts succeeded.",
+            HOST_J,
+            "Host-J scores 63",
+            "Host-J's weakest part is Start reliability (0): 62.5% of its runner starts succeeded.",
         ),
         Concern {
-            key: format!("host-slow:{CALLISTO}:2000"),
+            key: format!("host-slow:{HOST_C}:2000"),
             ..host_concern(
                 "host-slow",
-                CALLISTO,
-                "callisto is slow at 2 CPUs",
-                "callisto takes 1.42× as long as the fleet at 2 CPUs; most behind it: acme/app / CI / e2e (14 min 30 s against 10 min).",
+                HOST_C,
+                "host-c is slow at 2 CPUs",
+                "host-c takes 1.42× as long as the fleet at 2 CPUs; most behind it: acme/app / CI / e2e (14 min 30 s against 10 min).",
             )
         },
         host_concern(
             "host-idle-while-queued",
-            JUPITER,
-            "Jupiter is idle while jobs wait",
-            "Jupiter was busy 20% of its CPU budget while the fleet's queue wait scored 61.",
+            HOST_J,
+            "Host-J is idle while jobs wait",
+            "Host-J was busy 20% of its CPU budget while the fleet's queue wait scored 61.",
         ),
         host_concern(
             "host-idle-while-queued",
-            EUROPA,
-            "europa is idle while jobs wait",
-            "europa was busy 25% of its CPU budget while the fleet's queue wait scored 61.",
+            HOST_E,
+            "host-e is idle while jobs wait",
+            "host-e was busy 25% of its CPU budget while the fleet's queue wait scored 61.",
         ),
         Concern {
             key: "category-other".to_owned(),
@@ -817,7 +817,7 @@ pub fn windowed_part(window: HealthWindow) -> WindowedHealth {
     let none = |reason: &'static str| (None, Some(reason));
     let hosts = vec![
         host(
-            IO,
+            HOST_I,
             Some(99),
             host_components([
                 (Some(100), None),
@@ -840,7 +840,7 @@ pub fn windowed_part(window: HealthWindow) -> WindowedHealth {
             ],
         ),
         host(
-            JUPITER,
+            HOST_J,
             Some(63),
             host_components([
                 (
@@ -867,7 +867,7 @@ pub fn windowed_part(window: HealthWindow) -> WindowedHealth {
             ],
         ),
         host(
-            CALLISTO,
+            HOST_C,
             Some(76),
             host_components([
                 (
@@ -898,7 +898,7 @@ pub fn windowed_part(window: HealthWindow) -> WindowedHealth {
             ],
         ),
         host(
-            EUROPA,
+            HOST_E,
             Some(88),
             host_components([
                 (
@@ -982,12 +982,12 @@ pub fn live_part() -> LiveHealth {
         hosts: hosts_live(),
         concerns: vec![
             live(
-                format!("host-offline:{EUROPA}"),
+                format!("host-offline:{HOST_E}"),
                 Severity::Critical,
-                "europa is offline",
-                "europa has sent no sample for 12 min, so nothing can start there.",
-                ConcernSubject::Host(EUROPA.to_owned()),
-                &machine(EUROPA),
+                "host-e is offline",
+                "host-e has sent no sample for 12 min, so nothing can start there.",
+                ConcernSubject::Host(HOST_E.to_owned()),
+                &machine(HOST_E),
                 12 * MINUTE,
             ),
             live(
@@ -1000,21 +1000,21 @@ pub fn live_part() -> LiveHealth {
                 6 * MINUTE,
             ),
             live(
-                format!("start-gate:{JUPITER}"),
+                format!("start-gate:{HOST_J}"),
                 Severity::Warning,
-                "Jupiter's starts are paused",
-                "3 runner starts failed on Jupiter in 15 min, so GridOps has paused starting runners there.",
-                ConcernSubject::Host(JUPITER.to_owned()),
-                &machine(JUPITER),
+                "Host-J's starts are paused",
+                "3 runner starts failed on Host-J in 15 min, so GridOps has paused starting runners there.",
+                ConcernSubject::Host(HOST_J.to_owned()),
+                &machine(HOST_J),
                 9 * MINUTE,
             ),
             live(
-                format!("disk:{CALLISTO}"),
+                format!("disk:{HOST_C}"),
                 Severity::Warning,
-                "callisto is low on disk",
-                "callisto has 16 GiB free of 200 GiB, under its 20 GiB warning floor.",
-                ConcernSubject::Host(CALLISTO.to_owned()),
-                &machine(CALLISTO),
+                "host-c is low on disk",
+                "host-c has 16 GiB free of 200 GiB, under its 20 GiB warning floor.",
+                ConcernSubject::Host(HOST_C.to_owned()),
+                &machine(HOST_C),
                 3 * HOUR_MILLIS,
             ),
             live(
@@ -1027,12 +1027,12 @@ pub fn live_part() -> LiveHealth {
                 7 * MINUTE,
             ),
             live(
-                format!("uncertain:{IO}"),
+                format!("uncertain:{HOST_I}"),
                 Severity::Warning,
-                "io has an uncertain placement",
-                "1 placement on io is uncertain: GridOps can't tell whether its runner is running.",
-                ConcernSubject::Host(IO.to_owned()),
-                &machine(IO),
+                "host-i has an uncertain placement",
+                "1 placement on host-i is uncertain: GridOps can't tell whether its runner is running.",
+                ConcernSubject::Host(HOST_I.to_owned()),
+                &machine(HOST_I),
                 25 * MINUTE,
             ),
         ],

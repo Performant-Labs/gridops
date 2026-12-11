@@ -144,7 +144,7 @@ async fn ten_thousand_rows_are_backfilled_in_short_transactions_and_a_rerun_chan
 async fn backfill_ten_thousand_rows() -> Result<()> {
     let harness = Harness::new().await?;
     let now = now_millis();
-    let io = harness.fleet.host("io")?.id.clone();
+    let host_i = harness.fleet.host("host-i")?.id.clone();
     let jobs: Vec<JobSeed> = (0..10_000_i64)
         .map(|id| {
             let (name, _) = NAMES[usize::try_from(id).unwrap_or(0) % NAMES.len()];
@@ -152,7 +152,7 @@ async fn backfill_ten_thousand_rows() -> Result<()> {
             let mut job = JobSeed::completed(
                 id + 1,
                 name,
-                Some(&io),
+                Some(&host_i),
                 completed - 120_000,
                 completed - 60_000,
                 completed,
@@ -193,12 +193,12 @@ async fn a_rule_change_reclassifies_the_last_7_days_and_lists_their_hours() -> R
     let _serial = testdata::CLASSIFIER_TEST_LOCK.lock().await;
     let harness = Harness::new().await?;
     let now = now_millis();
-    let io = harness.fleet.host("io")?.id.clone();
+    let host_i = harness.fleet.host("host-i")?.id.clone();
     let seed = |id: i64, completed: i64| {
         let mut job = JobSeed::completed(
             id,
             "notify slack",
-            Some(&io),
+            Some(&host_i),
             completed - 120_000,
             completed - 60_000,
             completed,

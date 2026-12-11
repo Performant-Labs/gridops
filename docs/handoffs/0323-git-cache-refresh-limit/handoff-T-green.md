@@ -54,7 +54,7 @@ F's reported commands were re-run; results match F's scratch-copy claim (35/35) 
 3. Failure is immediate: PASS, `a_failed_refresh_answers_every_fetch_waiting_on_it_at_once_not_after_the_limit`.
 4. Warm-up: PASS, `a_mirror_a_job_used_recently_is_refreshed_on_the_warm_up_timer`, `a_mirror_no_job_used_within_the_window_is_not_refreshed`, `warm_up_failures_back_off_and_a_success_resets_the_backoff`, `a_repository_github_refuses_to_the_warm_up_is_skipped_and_logged_once`, `a_fetch_waits_no_longer_than_the_limit_on_a_held_warm_up`.
 5. Config and docs: PASS, `the_refresh_limit_and_warm_up_settings_are_whole_seconds_with_defaults`, `..._documented_with_their_defaults`.
-6. Refresh cost: NOT DONE (design item 3 measurement needs Io or `tc netem`/root). Guard test `a_refresh_asks_github_over_protocol_v2_for_the_wanted_commit_only` pins the current arguments. No refresh-argument change was made, so no argument test is owed. The PR must state the item is deferred.
+6. Refresh cost: NOT DONE (design item 3 measurement needs the lossy host or `tc netem`/root). Guard test `a_refresh_asks_github_over_protocol_v2_for_the_wanted_commit_only` pins the current arguments. No refresh-argument change was made, so no argument test is owed. The PR must state the item is deferred.
 7. Sweep: listed in handoff-F as a table; no step needed new code (so no new tests owed). The PR body must carry the table.
 8. Checks: PASS (fmt, clippy, workspace tests save the unrelated flake; git_cache on 2.43 and 2.53).
 
@@ -64,7 +64,7 @@ None. F's production code needs no change.
 
 ## Advisory notes
 
-- AC6 (measurement) and the code half of AC7 are not delivered; the brief's urgency note ("land items 1, 2 and 6 first, then 3, 4 and 5") and A finding 12 allow O to split them. O should file a follow-up (measurement on Io) and the PR must say so rather than claim AC6 done. `Proxy::authorize` (`CHECK_TIMEOUT` 60 s) can add to the request wait before the limit starts: a follow-up candidate.
+- AC6 (measurement) and the code half of AC7 are not delivered; the brief's urgency note ("land items 1, 2 and 6 first, then 3, 4 and 5") and A finding 12 allow O to split them. O should file a follow-up (measurement on the lossy host) and the PR must say so rather than claim AC6 done. `Proxy::authorize` (`CHECK_TIMEOUT` 60 s) can add to the request wait before the limit starts: a follow-up candidate.
 - Not covered by a test: a hung warm-up listing (bounded by `LIST_TIMEOUT`), unit tests of `protocol::ls_refs`/`listed` (exercised end to end by the 5 warm-up tests), and the tidy-clock half of A finding 8.
 - The classifier test flake in gridops-core is #321-style pre-existing timing sensitivity under load, not this change.
 - No UI surface: U is N/A.

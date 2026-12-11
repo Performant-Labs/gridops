@@ -977,7 +977,7 @@
                   "hosts": [
                     {
                       "id": "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e01",
-                      "name": "io",
+                      "name": "host-i",
                       "cpuBudgetMillis": 22800,
                       "memoryBudgetMib": 65536,
                       "diskTotalBytes": 536870912000,
@@ -1328,7 +1328,7 @@
                     },
                     {
                       "id": "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e02",
-                      "name": "Jupiter",
+                      "name": "Host-J",
                       "cpuBudgetMillis": 19200,
                       "memoryBudgetMib": 49152,
                       "diskTotalBytes": 1099511627776,
@@ -1696,7 +1696,7 @@
                     },
                     {
                       "id": "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e03",
-                      "name": "callisto",
+                      "name": "host-c",
                       "cpuBudgetMillis": 8000,
                       "memoryBudgetMib": 16384,
                       "diskTotalBytes": 214748364800,
@@ -2032,7 +2032,7 @@
                     },
                     {
                       "id": "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e04",
-                      "name": "europa",
+                      "name": "host-e",
                       "cpuBudgetMillis": 12800,
                       "memoryBudgetMib": 32768,
                       "diskTotalBytes": 549755813888,
@@ -2557,8 +2557,8 @@
                     {
                       "key": "host-offline:3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e04",
                       "severity": "critical",
-                      "title": "europa is offline",
-                      "detail": "europa has sent no sample for 12 min, so nothing can start there.",
+                      "title": "host-e is offline",
+                      "detail": "host-e has sent no sample for 12 min, so nothing can start there.",
                       "subject": {
                         "kind": "host",
                         "id": "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e04"
@@ -2580,8 +2580,8 @@
                     {
                       "key": "disk:3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e03",
                       "severity": "warning",
-                      "title": "callisto is low on disk",
-                      "detail": "callisto has 16 GiB free of 200 GiB, under its 20 GiB warning floor.",
+                      "title": "host-c is low on disk",
+                      "detail": "host-c has 16 GiB free of 200 GiB, under its 20 GiB warning floor.",
                       "subject": {
                         "kind": "host",
                         "id": "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e03"
@@ -2592,8 +2592,8 @@
                     {
                       "key": "uncertain:3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e01",
                       "severity": "warning",
-                      "title": "io has an uncertain placement",
-                      "detail": "1 placement on io is uncertain: GridOps can't tell whether its runner is running.",
+                      "title": "host-i has an uncertain placement",
+                      "detail": "1 placement on host-i is uncertain: GridOps can't tell whether its runner is running.",
                       "subject": {
                         "kind": "host",
                         "id": "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e01"
@@ -2604,8 +2604,8 @@
                     {
                       "key": "start-gate:3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e02",
                       "severity": "warning",
-                      "title": "Jupiter's starts are paused",
-                      "detail": "3 runner starts failed on Jupiter in 15 min, so GridOps has paused starting runners there.",
+                      "title": "Host-J's starts are paused",
+                      "detail": "3 runner starts failed on Host-J in 15 min, so GridOps has paused starting runners there.",
                       "subject": {
                         "kind": "host",
                         "id": "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e02"
@@ -2649,8 +2649,8 @@
                     {
                       "key": "host-score:3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e02",
                       "severity": "warning",
-                      "title": "Jupiter scores 63",
-                      "detail": "Jupiter's weakest part is Start reliability (0): 62.5% of its runner starts succeeded.",
+                      "title": "Host-J scores 63",
+                      "detail": "Host-J's weakest part is Start reliability (0): 62.5% of its runner starts succeeded.",
                       "subject": {
                         "kind": "host",
                         "id": "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e02"
@@ -2661,8 +2661,8 @@
                     {
                       "key": "host-slow:3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e03:2000",
                       "severity": "warning",
-                      "title": "callisto is slow at 2 CPUs",
-                      "detail": "callisto takes 1.42× as long as the fleet at 2 CPUs; most behind it: acme/app / CI / e2e (14 min 30 s against 10 min).",
+                      "title": "host-c is slow at 2 CPUs",
+                      "detail": "host-c takes 1.42× as long as the fleet at 2 CPUs; most behind it: acme/app / CI / e2e (14 min 30 s against 10 min).",
                       "subject": {
                         "kind": "host",
                         "id": "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e03"
@@ -2673,8 +2673,8 @@
                     {
                       "key": "host-idle-while-queued:3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e02",
                       "severity": "warning",
-                      "title": "Jupiter is idle while jobs wait",
-                      "detail": "Jupiter was busy 20% of its CPU budget while the fleet's queue wait scored 61.",
+                      "title": "Host-J is idle while jobs wait",
+                      "detail": "Host-J was busy 20% of its CPU budget while the fleet's queue wait scored 61.",
                       "subject": {
                         "kind": "host",
                         "id": "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e02"
@@ -2685,8 +2685,8 @@
                     {
                       "key": "host-idle-while-queued:3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e04",
                       "severity": "warning",
-                      "title": "europa is idle while jobs wait",
-                      "detail": "europa was busy 25% of its CPU budget while the fleet's queue wait scored 61.",
+                      "title": "host-e is idle while jobs wait",
+                      "detail": "host-e was busy 25% of its CPU budget while the fleet's queue wait scored 61.",
                       "subject": {
                         "kind": "host",
                         "id": "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e04"

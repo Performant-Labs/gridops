@@ -98,7 +98,7 @@ These are S's advisories, carried for the PR text. None was a required change.
 - AC1 is tested at `RegistryService::poll_commands`, with no raw HTTP poll test.
 - The plan test A ruled for the worker's `registering` read was not written (S verified the plan by hand). That is T's to add.
 - `pendingPreparesRequest` has no unit test, and no U walk exists yet.
-- Item 4's saving on Io is unmeasured.
+- Item 4's saving on the lossy host is unmeasured.
 - A capped runner can still hit the 10 min queue timeout.
 - The #316 merge order matters for the shared seams. If #316 lands second, its start-step changes belong in `start_registering`.
 
