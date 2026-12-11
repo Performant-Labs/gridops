@@ -36,6 +36,10 @@ Known problems in the current release are in the README's
   several runners at once now prepares them one after another, each placed
   once the previous one's start is issued; raise it per machine where
   prepares are quick. (#318)
+- **Upgrade GridOps before its fleet agents.** An agent from this release
+  can report a start as failed with the new code `control_plane`, which an
+  older GridOps does not accept. Deploy the server first; to roll back,
+  roll back the agents first, then the server. (#339)
 
 ### Added
 
@@ -137,6 +141,15 @@ Known problems in the current release are in the README's
   machine when the registry does not answer within 10 s. Every command that
   expires undelivered is logged, recorded as a `fleet.command.undelivered`
   event, and shown in fleet health on its machine. (#318)
+- **A busy GridOps no longer fails runner starts as misconfigured.** When
+  GridOps answered an agent's fetch of a runner's registration material with
+  a 503 (its database's write lock held by admission), the agent started the
+  runner without it, which failed as a permanent `configuration` error: the
+  runner was not retried and the pool had to make another. The agent now
+  fetches it again (1 s, 2 s, then every 4 s) while 8 s of the start's
+  deadline remain. A start whose material never comes fails as
+  `control_plane`, which GridOps retries and never counts against the
+  machine's start gate. A 4xx is still final at once. (#339)
 
 ## 0.2.0 - 2026-11-22
 

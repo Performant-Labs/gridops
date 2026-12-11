@@ -52,6 +52,32 @@ pub enum DispatchError {
     Internal(#[from] anyhow::Error),
 }
 
+/// A start's registration material, as the supervisor's fetch of it ended.
+#[derive(Debug, Default)]
+pub enum Registration {
+    /// None was fetched: the command references none (every command but a
+    /// start), or `GridOps` refused the reference (a 4xx). A start then goes
+    /// to the runtime without material, which refuses it as `configuration`.
+    #[default]
+    Absent,
+    /// The material, for the runtime.
+    Fetched(Bootstrap),
+    /// `GridOps`'s own API couldn't hand it over (a 5xx, a timeout or a
+    /// connection error) before too little of the start's deadline was left
+    /// to fetch it again (#339). The start fails as `control_plane`,
+    /// retryable: the server retries it and the machine is not blamed.
+    Unavailable,
+}
+
+impl Registration {
+    const fn bootstrap(&self) -> Option<&Bootstrap> {
+        match self {
+            Self::Fetched(bootstrap) => Some(bootstrap),
+            Self::Absent | Self::Unavailable => None,
+        }
+    }
+}
+
 pub struct Dispatcher<H> {
     journal: Journal,
     helper: H,
@@ -75,16 +101,18 @@ impl<H: RuntimeHelper> Dispatcher<H> {
         session: &ExpectedAgentSession,
         now: WireTimestamp,
     ) -> Result<AgentCommandResult, DispatchError> {
-        self.dispatch_with(body, session, now, None).await
+        self.dispatch_with(body, session, now, Registration::Absent)
+            .await
     }
 
-    /// Like [`Self::dispatch`], with registration material for a start.
+    /// Like [`Self::dispatch`], with how the fetch of a start's registration
+    /// material ended.
     pub async fn dispatch_with(
         &self,
         body: &[u8],
         session: &ExpectedAgentSession,
         now: WireTimestamp,
-        bootstrap: Option<Bootstrap>,
+        registration: Registration,
     ) -> Result<AgentCommandResult, DispatchError> {
         let envelope: AgentCommandEnvelope = parse_json(body, DEFAULT_JSON_BYTES)?;
         envelope.validate_binding(session)?;
@@ -110,8 +138,8 @@ impl<H: RuntimeHelper> Dispatcher<H> {
             }
             Receipt::New => {
                 let started = std::time::Instant::now();
-                activity::starting(&envelope, bootstrap.as_ref());
-                let outcome = self.execute(&envelope, bootstrap).await?;
+                activity::starting(&envelope, registration.bootstrap());
+                let outcome = self.execute(&envelope, registration).await?;
                 activity::finished(&envelope, &outcome, started.elapsed());
                 outcome
             }
@@ -225,7 +253,7 @@ impl<H: RuntimeHelper> Dispatcher<H> {
     async fn execute(
         &self,
         envelope: &AgentCommandEnvelope,
-        bootstrap: Option<Bootstrap>,
+        registration: Registration,
     ) -> anyhow::Result<CommandOutcome> {
         let placement = match &envelope.scope {
             CommandScope::Placement {
@@ -306,15 +334,24 @@ impl<H: RuntimeHelper> Dispatcher<H> {
             // agent refuses them rather than replace itself.
             _ => return Ok(refused(FailureCode::Unsupported)),
         };
-        let bootstrap = if matches!(operation, AgentOperation::StartRunner(_)) {
-            bootstrap
-        } else {
-            None
+        let start = matches!(operation, AgentOperation::StartRunner(_));
+        let (bootstrap, unavailable) = match registration {
+            Registration::Fetched(bootstrap) if start => (Some(bootstrap), false),
+            Registration::Unavailable if start => (None, true),
+            _ => (None, false),
         };
+        // A start whose material GridOps couldn't hand over still goes to the
+        // runtime, which refuses it for the missing material and removes what
+        // Prepare staged for it (Docker's runner-tools and Playwright
+        // folders), through the helper socket too. Its answer is then the
+        // control plane's failure, not the runtime's.
         let response = self
             .helper
             .call(self.request(Some(&environment), operation, bootstrap))
             .await;
+        if unavailable && matches!(response, HelperResponse::Failed { .. }) {
+            return Ok(control_plane());
+        }
         if let HelperResponse::Succeeded { evidence } = &response {
             if let SuccessEvidence::RunnerStarted { local_identity, .. } = evidence.as_ref() {
                 self.journal
@@ -462,6 +499,16 @@ const fn refused(code: FailureCode) -> CommandOutcome {
     CommandOutcome::Failed {
         code,
         retryable: false,
+        diagnostic: None,
+    }
+}
+
+/// `GridOps`'s own API failed the command (#339): a later attempt can succeed,
+/// and the machine is not to blame.
+const fn control_plane() -> CommandOutcome {
+    CommandOutcome::Failed {
+        code: FailureCode::ControlPlane,
+        retryable: true,
         diagnostic: None,
     }
 }

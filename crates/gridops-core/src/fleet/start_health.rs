@@ -36,15 +36,27 @@ pub const START_GATE_WINDOW_MILLIS: i64 = 15 * 60_000;
 /// would fail the same way anywhere, so they don't count against a machine.
 const NOT_THE_MACHINES_FAULT: [&str; 3] = ["cancelled", "configuration", "unsupported"];
 
+/// The agent's failure code (`FailureCode::ControlPlane`) for a start that
+/// `GridOps`'s own API failed: the agent could not fetch the start's
+/// registration material because the API answered 5xx, timed out or could
+/// not be reached (#339). It is not the machine's fault, so it never counts
+/// here; unlike the codes above, a retry can succeed, so the start is retried
+/// ([`is_retryable_start_failure`]).
+const CONTROL_PLANE: &str = "control_plane";
+
 /// Whether a recorded failure says a start failed on the machine, as opposed
-/// to an administrator or the pool withdrawing it, or no cause being known.
-/// `agent_code` is the agent's own failure code, when it reported one.
+/// to an administrator or the pool withdrawing it, `GridOps`'s own API failing
+/// it, or no cause being known. `agent_code` is the agent's own failure code,
+/// when it reported one.
+///
+/// The other causes counted here are recorded with nothing that tells the
+/// server's fault from the machine's (the server records none of its own 5xx
+/// answers), so they keep counting (#339).
 #[must_use]
 pub fn is_start_failure(reason: PlacementFailureReason, agent_code: Option<&str>) -> bool {
     match reason {
-        PlacementFailureReason::AgentReported => {
-            !agent_code.is_some_and(|code| NOT_THE_MACHINES_FAULT.contains(&code))
-        }
+        PlacementFailureReason::AgentReported => !agent_code
+            .is_some_and(|code| NOT_THE_MACHINES_FAULT.contains(&code) || code == CONTROL_PLANE),
         PlacementFailureReason::AgentOutcomeUnknown
         | PlacementFailureReason::PrepareDeadlineExpired
         | PlacementFailureReason::StartDeadlineExpired
@@ -55,6 +67,18 @@ pub fn is_start_failure(reason: PlacementFailureReason, agent_code: Option<&str>
         | PlacementFailureReason::RegistrationTimedOut
         | PlacementFailureReason::Unknown => false,
     }
+}
+
+/// Whether a failed start is worth starting again: a start failure on the
+/// machine ([`is_start_failure`]), or one `GridOps`'s own API caused, which a
+/// later attempt can get past and which the start gate never counts (#339).
+#[must_use]
+pub fn is_retryable_start_failure(
+    reason: PlacementFailureReason,
+    agent_code: Option<&str>,
+) -> bool {
+    is_start_failure(reason, agent_code)
+        || (reason == PlacementFailureReason::AgentReported && agent_code == Some(CONTROL_PLANE))
 }
 
 /// A machine set aside from new placements, and why.

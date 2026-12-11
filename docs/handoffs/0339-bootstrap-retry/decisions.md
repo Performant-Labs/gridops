@@ -37,3 +37,25 @@
     - the full `fleet_http` passes, 174 of 174, and so do `gridops-core` and `gridops-host-agent`;
     - mutations M1, M3, M4 and M7 were each caught.
   - The shared target dir was `cargo clean -p`'d before the worktree RED was taken.
+
+## Phase 6 Feature Implementor (F) - 2026-12-11
+- **Decided:** implementation done (docs/handoffs/0339-bootstrap-retry/handoff-F.md).
+  - Core:
+    - `FailureCode::ControlPlane` (`control_plane`);
+    - `start_health::is_start_failure` no longer counts it;
+    - a new `is_retryable_start_failure`, which `retry_failed_start` uses, still retries it.
+  - Agent:
+    - `Supervisor::registration` fetches again after 1 s, 2 s, then every 4 s on `ClientError::Unavailable` only, while the next fetch would begin at least 8 s before the envelope's `deadline_at`. INFO per retry, one WARN at the end;
+    - `dispatch::Registration { Absent, Fetched, Unavailable }` replaces `Option<Bootstrap>`;
+    - a start with `Unavailable` still goes to the runtime without material, so Docker removes the Prepare-staged folders (also through the helper socket), and any `Failed` answer becomes `control_plane, true`.
+  - Client: `exchange(request, settled)` under `send`. Only `bootstrap` reads a body-less 4xx as final (`ClientError::Rejected`); every other route is unchanged.
+  - Class sweep: one site changed, the fetch. The five other gate inputs keep counting, because nothing recorded tells a server cause.
+  - Docs paragraph, plus CHANGELOG Fixed and Upgrading (server first) entries.
+- **Assumed:**
+  - "Retry timeouts" is satisfied by retrying a timeout that ends with room left. A fetch's own timeout is not capped at the deadline, since the existing recovery test pins `deadline` for a fetch the server holds past it.
+  - CHANGELOG entries are expected of a fix PR (recent fix PRs add them), and they are the "release notes" of Acceptance 8.
+- **Hedged:**
+  - `dispatch.rs:137` `refused(Deadline)` and `shared_runner`'s folder-creation `configuration` are kept and flagged as follow-ups in the sweep table, not changed.
+  - Clippy (`-D warnings`) fails on five doc and lint findings in T's new test files. They are flagged for T, not edited.
+  - `fleet::health::tests::concurrent_misses_on_every_window_share_one_live_reading` failed once in the parallel workspace run. It passed 3 of 3 alone. It is timing-based and unrelated.
+- **Evidence:** read `supervisor.rs`, `client.rs`, `dispatch.rs`, `helper.rs`, `runtime.rs`, `docker.rs` (every `failed`/`Refusal` site), `native.rs`, `activity.rs`, `start_health.rs`, `retry.rs`, `registry/commands.rs`, `outcomes.rs`, the fleet_http harness and T's tests. Ran fmt and clippy, then T's 8 tests (GREEN) and the workspace suite (see handoff-F.md). Source facts are in evidence.md.

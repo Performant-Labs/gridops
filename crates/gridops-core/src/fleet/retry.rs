@@ -26,7 +26,7 @@ use super::{
     failure::{PLACEMENT_FAILED_EVENT, PlacementFailureReason},
     ids::{Generation, OperationId, PlacementId, WorkloadId},
     service::submit_intent_in,
-    start_health::is_start_failure,
+    start_health::is_retryable_start_failure,
 };
 
 /// The `fleet_events.kind` recorded, on the machine where the start failed,
@@ -77,8 +77,9 @@ pub enum NotRetried {
     /// The failure has no recorded cause.
     NoRecordedFailure,
     FailureTooOld,
-    /// The cause was not the machine's (an administrator or the pool withdrew
-    /// it, or the request itself was invalid).
+    /// Another attempt can't help: an administrator or the pool withdrew the
+    /// start, or the request itself was invalid. A failure `GridOps`'s own API
+    /// caused is retried although it is not the machine's (#339).
     NotAStartFailure,
     AttemptsExhausted,
     AlreadyRetried,
@@ -193,7 +194,8 @@ pub async fn retry_failed_start(
     );
     let refusal = if failure.get::<i64, _>("created_at") < now - RETRY_WINDOW_MILLIS {
         Some(NotRetried::FailureTooOld)
-    } else if !is_start_failure(reason, detail.get("agent_code").and_then(Value::as_str)) {
+    } else if !is_retryable_start_failure(reason, detail.get("agent_code").and_then(Value::as_str))
+    {
         Some(NotRetried::NotAStartFailure)
     } else if attempt >= MAX_START_ATTEMPTS {
         Some(NotRetried::AttemptsExhausted)
