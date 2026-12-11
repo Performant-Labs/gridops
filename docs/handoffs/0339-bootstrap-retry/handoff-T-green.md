@@ -54,3 +54,20 @@ None.
 - Flaky `concurrent_misses_on_every_window_share_one_live_reading` under a loaded parallel workspace run; pre-existing and unrelated.
 - Known issues F listed stay open as follow-ups: a fetch that hangs to the client's 30 s timeout still ends `deadline`; `refused(Deadline)` and `shared_runner` folder creation keep their classification.
 - The PR body must carry the deploy section and `Closes`/`Refs #339`.
+
+## Test-only rework round (S finding S-1)
+
+S returned REWORK: `the_gates_other_inputs_still_count_as_recorded_today` duplicated `start_health.rs::only_failures_the_machine_could_have_caused_count` (which exists at base), re-pinned the reason round trip already covered by `failure.rs::reason_codes_are_stable_and_round_trip`, fanned 11 detail shapes through 5 branches, and guarded no changed behaviour.
+
+Changed, in `crates/gridops-core/tests/fleet_start_gate_cause.rs` only (no production code):
+- Deleted `the_gates_other_inputs_still_count_as_recorded_today` and its doc comment.
+- Removed what only it used: the `Database::forget_failures` helper, the `PlacementFailureReason` import, and the module-doc sentence about the other inputs.
+- Did not apply S's two optional trims (the six-step loop in the AC7 test, and the AC4 guard cases); they are non-blocking.
+
+Re-run results (under the process guard):
+- `cargo fmt --all -- --check`: PASS.
+- `cargo clippy --locked -p gridops-core --all-targets -- -D warnings`: PASS, no warnings.
+- `cargo test --locked -p gridops-core --test fleet_start_gate_cause`: 2 passed, 0 failed (`control_plane_is_a_failure_code_on_the_wire`, `the_control_planes_failures_never_close_a_machines_start_gate`).
+- `cargo test --locked -p gridops-core --lib start_health`: 6 passed, including the base-existing `only_failures_the_machine_could_have_caused_count`, which now alone covers the other gate inputs.
+
+No blocking issues. No UI surface: U is N/A.

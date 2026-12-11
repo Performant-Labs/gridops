@@ -2,14 +2,12 @@
 //! control plane's. A burst of API 503s in a busy hour must not set a healthy
 //! machine aside, so a start the agent failed as `control_plane` (its
 //! registration material could not be fetched from `GridOps`) does not count,
-//! while a failure on the machine still does. The other inputs the gate
-//! counts keep counting as they are recorded today, because nothing in what
-//! is recorded for them tells the server's fault from the machine's.
+//! while a failure on the machine still does.
 
 use anyhow::Result;
 use gridops_core::{
     connect_database_path,
-    fleet::{failure::PlacementFailureReason, protocol::outcomes::FailureCode, start_health},
+    fleet::{protocol::outcomes::FailureCode, start_health},
     fleet_health::testdata::{self, SeededFleet, SeededHost},
 };
 use serde_json::{Value, json};
@@ -56,14 +54,6 @@ impl Database {
         .bind(at)
         .execute(&self.db)
         .await?;
-        Ok(())
-    }
-
-    async fn forget_failures(&self, host: &SeededHost) -> Result<()> {
-        sqlx::query("DELETE FROM fleet_events WHERE host_id=? AND kind='placement_failed'")
-            .bind(&host.id)
-            .execute(&self.db)
-            .await?;
         Ok(())
     }
 
@@ -155,96 +145,5 @@ async fn the_control_planes_failures_never_close_a_machines_start_gate() -> Resu
         .await?;
     let gate = database.gate(&machine, now).await?;
     assert_eq!(gate.map(|gate| gate.failures), Some(3), "{gate:?}");
-    database.close().await
-}
-
-/// The other inputs the gate counts, recorded as the server records them
-/// today (`registry::commands`: `settle_unreceived`, `undeliverable_cause`,
-/// `agent_reported`). Nothing in these records tells a cause on the server's
-/// side from one on the machine's, so each still closes the gate after three.
-#[tokio::test]
-async fn the_gates_other_inputs_still_count_as_recorded_today() -> Result<()> {
-    use PlacementFailureReason as R;
-    let database = Database::new().await?;
-    let now = gridops_core::now_millis();
-    let machine = database.fleet.hosts[0].clone();
-    let timing = |kind: &str, delivered: bool| {
-        json!({
-            "command_kind": kind, "delivered": delivered, "attempts": 1,
-            "elapsed_ms": 30_500, "allowed_ms": 30_000,
-        })
-    };
-    let with = |reason: PlacementFailureReason, base: Value, extra: Value| {
-        let mut detail = base;
-        detail["reason"] = json!(reason.as_str());
-        detail["message"] = json!("Recorded as today.");
-        if let (Some(detail), Some(extra)) = (detail.as_object_mut(), extra.as_object()) {
-            detail.extend(extra.clone());
-        }
-        detail
-    };
-    let mut cases = vec![
-        with(
-            R::AgentSessionLost,
-            timing("start_runner", true),
-            json!({"session": "reconnected"}),
-        ),
-        with(
-            R::AgentSessionLost,
-            timing("start_runner", false),
-            json!({"session": "ended"}),
-        ),
-        with(
-            R::AgentSessionLost,
-            timing("start_runner", false),
-            json!({"session": "replaced"}),
-        ),
-        with(
-            R::HostEpochChanged,
-            timing("start_runner", false),
-            json!({}),
-        ),
-        with(
-            R::StartDeadlineExpired,
-            timing("start_runner", false),
-            json!({"delivery_margin_ms": 5_000}),
-        ),
-        with(
-            R::PrepareDeadlineExpired,
-            timing("prepare_environment", false),
-            json!({"delivery_margin_ms": 5_000}),
-        ),
-        with(
-            R::PrepareDeadlineExpired,
-            timing("prepare_environment", true),
-            json!({}),
-        ),
-    ];
-    for code in [
-        "authority_lost",
-        "delivery_unknown",
-        "local_state_unknown",
-        "timeout",
-    ] {
-        cases.push(with(
-            R::AgentOutcomeUnknown,
-            json!({"command_kind": "prepare_environment"}),
-            json!({"agent_code": code}),
-        ));
-    }
-    for detail in cases {
-        database.forget_failures(&machine).await?;
-        for minutes in 1..=3 {
-            database
-                .failure(&machine, now - minutes * MINUTE, &detail)
-                .await?;
-        }
-        let gate = database.gate(&machine, now).await?;
-        assert_eq!(
-            gate.map(|gate| gate.failures),
-            Some(3),
-            "three of these must still close the gate: {detail}"
-        );
-    }
     database.close().await
 }
