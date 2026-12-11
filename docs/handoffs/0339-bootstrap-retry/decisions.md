@@ -59,3 +59,10 @@
   - Clippy (`-D warnings`) fails on five doc and lint findings in T's new test files. They are flagged for T, not edited.
   - `fleet::health::tests::concurrent_misses_on_every_window_share_one_live_reading` failed once in the parallel workspace run. It passed 3 of 3 alone. It is timing-based and unrelated.
 - **Evidence:** read `supervisor.rs`, `client.rs`, `dispatch.rs`, `helper.rs`, `runtime.rs`, `docker.rs` (every `failed`/`Refusal` site), `native.rs`, `activity.rs`, `start_health.rs`, `retry.rs`, `registry/commands.rs`, `outcomes.rs`, the fleet_http harness and T's tests. Ran fmt and clippy, then T's 8 tests (GREEN) and the workspace suite (see handoff-F.md). Source facts are in evidence.md.
+
+## T (Phase 7, GREEN)
+
+- **Decided:** repaired the five clippy findings in my own new test files (doc backticks, hoisted `use`) rather than leave CI red; touched no production code. Verdict PASS.
+- **Assumed:** the `concurrent_misses_on_every_window_share_one_live_reading` failure in the loaded workspace run is a pre-existing timing flake; it passed 3 of 3 alone and touches no changed code.
+- **Hedged:** none beyond F's flagged follow-ups.
+- **Evidence:** fmt and clippy (`-D warnings`) clean; workspace 1592 passed, 1 flake; mutation (drop `CONTROL_PLANE` from the gate exclusion) failed two authored tests, then reverted.

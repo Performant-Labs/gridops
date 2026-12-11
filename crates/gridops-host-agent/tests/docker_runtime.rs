@@ -748,10 +748,10 @@ fn files_under(root: &Path) -> Result<Vec<std::path::PathBuf>> {
 }
 
 /// #339 acceptance 4: material the server did send but that can't be used
-/// (not JSON, a kind GridOps never makes, a persistent runner's registration
+/// (not JSON, a kind `GridOps` never makes, a persistent runner's registration
 /// for an ephemeral runner) is still a non-retryable configuration failure,
 /// refused before any container exists. Only material that never arrived
-/// because GridOps's API couldn't answer is the control plane's.
+/// because `GridOps`'s API couldn't answer is the control plane's.
 #[tokio::test]
 async fn material_that_arrived_but_is_invalid_is_still_a_configuration_failure() -> Result<()> {
     const TEST: &str = "material_that_arrived_but_is_invalid_is_still_a_configuration_failure";

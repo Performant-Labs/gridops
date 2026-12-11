@@ -1,4 +1,4 @@
-//! #339: a start's registration material is fetched again while GridOps's
+//! #339: a start's registration material is fetched again while `GridOps`'s
 //! own API can't answer, and a fetch that never gets through is reported as
 //! the control plane's failure, not the machine's.
 //!

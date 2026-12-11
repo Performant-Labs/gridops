@@ -1,7 +1,7 @@
 //! #339: the start gate counts a machine's own start failures, never the
 //! control plane's. A burst of API 503s in a busy hour must not set a healthy
 //! machine aside, so a start the agent failed as `control_plane` (its
-//! registration material could not be fetched from GridOps) does not count,
+//! registration material could not be fetched from `GridOps`) does not count,
 //! while a failure on the machine still does. The other inputs the gate
 //! counts keep counting as they are recorded today, because nothing in what
 //! is recorded for them tells the server's fault from the machine's.
@@ -164,6 +164,7 @@ async fn the_control_planes_failures_never_close_a_machines_start_gate() -> Resu
 /// side from one on the machine's, so each still closes the gate after three.
 #[tokio::test]
 async fn the_gates_other_inputs_still_count_as_recorded_today() -> Result<()> {
+    use PlacementFailureReason as R;
     let database = Database::new().await?;
     let now = gridops_core::now_millis();
     let machine = database.fleet.hosts[0].clone();
@@ -182,7 +183,6 @@ async fn the_gates_other_inputs_still_count_as_recorded_today() -> Result<()> {
         }
         detail
     };
-    use PlacementFailureReason as R;
     let mut cases = vec![
         with(
             R::AgentSessionLost,
