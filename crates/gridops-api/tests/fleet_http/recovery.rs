@@ -245,13 +245,17 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<Option<T>>>,
 {
-    for _ in 0..450 {
+    // A deadline, not a count of tries, so each probe's own time counts too (#337).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    loop {
         if let Some(value) = probe().await? {
             return Ok(value);
         }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("timed out waiting for {what} (45 s)");
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    bail!("timed out waiting for {what}")
 }
 
 async fn has_authority(f: &Fixture, host: &str) -> Result<Option<()>> {
