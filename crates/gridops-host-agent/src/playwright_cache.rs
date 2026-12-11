@@ -111,7 +111,7 @@ impl StoreEntry {
 }
 
 /// The Playwright cache of one agent. Clones share everything: the lock and the image of the last
-/// runner that got the cache.
+/// runner prepared or started with the cache.
 #[derive(Clone)]
 pub struct PlaywrightCache {
     root: PathBuf,
@@ -122,8 +122,9 @@ pub struct PlaywrightCache {
     /// aside. Prepare takes it per entry, never across the whole fill, and the pass re-hashes under
     /// the shared side, so a Start waits for at most one entry's copy.
     lock: Arc<RwLock<()>>,
-    /// The image of the last GitHub runner started with the cache: a throwaway container from it
-    /// removes what a root job left in a runner's folder.
+    /// The image of the last GitHub runner prepared or started with the cache: a throwaway
+    /// container from it removes what a root job left in a runner's folder, and the prefetch
+    /// (#335) runs in it.
     image: Arc<StdMutex<Option<String>>>,
 }
 
@@ -202,12 +203,12 @@ impl PlaywrightCache {
         self.lock.write().await
     }
 
-    /// Remembers the image of a runner started with the cache.
+    /// Remembers the image of a runner prepared or started with the cache.
     pub(crate) fn remember_image(&self, image: &str) {
         *self.image.lock().unwrap_or_else(PoisonError::into_inner) = Some(image.to_owned());
     }
 
-    /// The image of the last runner started with the cache, if one was.
+    /// The image of the last runner prepared or started with the cache, if one was.
     pub(crate) fn image(&self) -> Option<String> {
         self.image
             .lock()

@@ -1226,12 +1226,15 @@ It needs the Playwright cache: with `GRIDOPS_AGENT_PLAYWRIGHT_CACHE` off, or the
 `GRIDOPS_AGENT_HELPER_SOCKET` is set, the agent logs a warning naming the setting and does not
 prefetch. Nothing in a job's container changes, and no workflow change is needed.
 
-**When.** A check runs when the agent starts, then once a day. While runners run, the agent also
-looks into their Playwright folders every 30 seconds. A `<browser>-<revision>` folder there that the
-store lacks, finished or not, is a job downloading a revision; the first time the agent sees a
-revision it runs a check at once rather than waiting for the day. Only the jobs that start before
-that check finishes still download it. Each revision triggers one check, however many runners show
-it. One check runs at a time: a revision seen while one runs starts no second.
+**When.** A check runs when the agent starts, as soon as it knows a runner image, then once a day.
+Right after it starts the agent knows no runner image yet; it learns one at the first GitHub
+runner's Prepare (or Start), and the start-time check runs at most 30 seconds later. Waiting for
+the image is no failure: it is logged once, at info, and nothing backs off. While runners run, the
+agent also looks into their Playwright folders every 30 seconds. A `<browser>-<revision>` folder
+there that the store lacks, finished or not, is a job downloading a revision; the first time the
+agent sees a revision it runs a check at once rather than waiting for the day. Only the jobs that
+start before that check finishes still download it. Each revision triggers one check, however many
+runners show it. One check runs at a time: a revision seen while one runs starts no second.
 
 **What a check does and downloads.**
 
@@ -1257,7 +1260,7 @@ Prefetched browsers are like harvested ones in every respect: the same manifest,
 30-day expiry, size limit and eviction.
 
 **The container.** Both runs use a throwaway container of the image of the last GitHub runner
-started with the cache since the agent started, never another image, and never pulled
+prepared or started with the cache since the agent started, never another image, and never pulled
 (`--pull=never`). The image needs `npx` on its `PATH`, as `pl-runner` has. The container has the
 network (Docker's default bridge, not `GRIDOPS_AGENT_DOCKER_NETWORK`), runs as the agent's own user
 (never root), with every capability dropped, no new privileges, a 2 GB memory limit, and a time limit
@@ -1268,20 +1271,18 @@ directory, no credential, and no runner label, so the agent never takes it for a
 fixed name per machine (`gridops-playwright-prefetch-…`); a leftover of that name is removed before
 each run, and a run that times out or fails is removed with `docker rm -f`.
 
-Right after the agent starts it knows no runner image yet, so the start-time check logs a warning
-and is tried again an hour later: in practice the first prefetch runs an hour or more after the
-first GitHub runner has started.
-
-**Failures.** A failed registry read, a missing runner image, a container that fails to start, a
-failed dry run or install, a dry run whose output names no browser folder, or an install the harvest
-does not store, is logged as a warning with the reason. No check of any kind then runs for an hour.
-A failure never affects a runner's Prepare, Start or Cleanup, and a partial install is never stored.
+**Failures.** A failed registry read, a container that fails to start, a failed dry run or install,
+a dry run whose output names no browser folder, or an install the harvest does not store, is logged
+as a warning with the reason. No check of any kind then runs for an hour. A failure never affects
+a runner's Prepare, Start or Cleanup, and a partial install is never stored.
 
 **Logs.** Every line starts `Playwright cache:`:
 
 - `prefetch on: …`, once at agent start;
-- `prefetch check (at agent start)`, `(daily)` or `(a runner is downloading chromium-1229, which the
-  store lacks)`, when a check starts;
+- `no runner image yet, so the prefetch check waits until a GitHub runner is prepared or started`,
+  at info, once, when a round finds no runner image to check in;
+- `prefetch check (at agent start)`, `(the runner image is now known)`, `(daily)` or `(a runner is
+  downloading chromium-1229, which the store lacks)`, when a check starts;
 - `the store has every browser Playwright 1.64.0 pins (…), so nothing is installed`;
 - `prefetching Playwright 1.64.0's chromium-1229, chromium_headless_shell-1229 in <image>`, then
   the harvest's own `harvested the browser … into the store` and
