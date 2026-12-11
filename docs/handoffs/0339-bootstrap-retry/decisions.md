@@ -73,3 +73,10 @@
 - **Assumed:** the brief's "Where" section serves as the Reuse map; no separate survey map was provided.
 - **Hedged:** three `warn` findings (the second back-off loop, the separate `CONTROL_PLANE` constant and predicate, the `Rejected` variant). Each is a deliberate, documented divergence.
 - **Evidence:** diff 3d7cca4..42c1952 of core and host-agent sources; grep of every `is_start_failure` caller and every code list; handoff-F reuse section and sweep.
+
+## A (Phase 7, anti-duplication gate, round 2)
+
+- **Decided:** PASS again. The only change since the round-1 PASS (42c1952) is T's test-only deletion of one duplicate test in `fleet_start_gate_cause.rs`; no `src/` file changed, so there is no new drift or parallel path.
+- **Assumed:** the brief's "Where" section still serves as the Reuse map.
+- **Hedged:** the same three `warn` findings (second back-off loop, separate `CONTROL_PLANE` constant and predicate, `Rejected` variant), each a deliberate, documented divergence.
+- **Evidence:** `git diff 42c1952 HEAD` lists no file under `crates/*/src`; the test file's remaining imports are all used.
