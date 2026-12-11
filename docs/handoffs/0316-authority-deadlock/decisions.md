@@ -50,3 +50,28 @@
   - Read: the amended brief and round 1's handoff-A.
   - Read in the relevant part: `fleet/registry/inventory.rs` (heartbeat, `reconciled`, `work_authority`); `fleet/registry/commands.rs` (`poll_commands`, `NEXT_DELIVERY`, `UNDELIVERABLE`, `apply_to_placement`, `release`, `settle_unreceived`, `cancel_undeliverable`); `fleet/placement.rs` (`host_has_authority`, `issue_command`); `fleet/admission.rs` (`diagnose`, `candidates`, `host_selector_matches`, the insert sites); `fleet/targets.rs` (`authorized_backends!`, `pool_blocked_hosts`, `choose_platform`); `fleet/registry/queries.rs` (`profile_selector_predicate`, `host_live_reads`); `fleet/registry/unconfirmed.rs`; `fleet/registry/output.rs:285-310`; `fleet/registry/handshake.rs:160-200`; `fleet/protocol/agent.rs` (`validate_against`); `autoscaling.rs` (the macros, both candidate queries, `QueuedJobCandidate`, `assign_queued_jobs`); `fleet/retry.rs`; `gridops-reconciler/src/fleet.rs` (`tick`, `register_and_start`, `follow`, `finish`); `gridops-host-agent/src/supervisor.rs` (the heartbeat grant and poll gate); `docker.rs:1290-1310`; `gridops-api/src/fleet/health_live.rs` (the module contract and the uncertain concern).
   - Searched for: every reader of `authority_expires_at`; every `INSERT INTO host_commands` and `INSERT INTO workload_placements`; writers of `state='uncertain'`; readers of the observation-session state; `macro_rules!` and `#[macro_export]` sites; module order in `fleet/mod.rs`.
+
+## Phase 4 Tester (T, RED) - 2026-12-11
+- **Decided:** RED is valid. 13 new tests, each failing at the assertion of the behaviour it pins (docs/handoffs/0316-authority-deadlock/handoff-T-red.md):
+  - 6 e2e in `crates/gridops-api/tests/fleet_http/uncertain.rs`: AC1/AC4, AC2 ×3 (failed, unanswered, undelivered over a day), AC3 retry, AC7 stale epoch.
+  - 2 core admission tests: AC3 admission and the scaler checks plus AC4; AC3 start issue inside `issue_command` (ruling 14).
+  - 2 reconciler tests: AC6 log and count, duplicate neither (ruling 16); AC3 `register_and_start` with no GitHub registration, then AC4.
+  - 3 core queue integration tests: AC5 GitHub (older pool) and GitLab (Choose first), and per-platform eligibility (ruling 12).
+- **Assumed:**
+  - T pinned names the brief leaves open:
+    - admission reason `uncertain_placements` (ruling 13);
+    - `fleet_hosts.refused_command_count` (ruling 16 allowed host or placement; T chose host);
+    - the warning is a `WARN` line with the placement ID and `cleanup`;
+    - the `uncertain:<host>` detail contains the placement IDs and "new work".
+  - F proposes a different name through O; T changes the test.
+  - The `issue_command` return type is deliberately not pinned. Tests read the inserted rows through a new `issue` helper, so F's enum change needs no test edits.
+- **Hedged:**
+  - The AC7 test asserts the desired outcome: an old-epoch cleanup is delivered and settles the placement. Design 6 allows a stop-and-report if that can't be built, and T would then replace the test per O's ruling.
+  - The later steps of the e2e tests can't run on today's code. T checked them with a temporary local removal of the uncertain clause in `reconciled()`, reverted at once and not in the diff. That check found one setup flaw (the unanswered-cleanup sweep needs a poll) and T fixed it.
+  - Room::load has no separate test; it shares `authorized_backends!` with `machine_ready` and `machine_available`.
+  - One unrelated timing test (`classifier_cache_contract_tests`, 65 ms > 50 ms) failed under parallel-build load and passes alone.
+- **Evidence:**
+  - Ran `cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl`: exit 0.
+  - Ran `cargo fmt --all -- --check`: clean.
+  - Ran `cargo test -p gridops-core --lib` (440 pass / 3 fail: 2 new, 1 timing flake), `--test fleet_queue_eligibility` (3 new fail), `-p gridops-reconciler` (174 / 2 new), and `-p gridops-api --test fleet_http` (160 / 6 new).
+  - Read: brief, handoff-A (both rounds); `placement.rs` (`issue_command`, `host_has_authority`); `inventory.rs` (`reconciled`, `work_authority`, heartbeat); `commands.rs` (`poll_commands`, `apply_to_placement`, `release`, `cancel_undeliverable`); `admission.rs` (`diagnose`, `candidates`); `targets.rs` (`authorized_backends!`, `machine_ready`, `Room`); `autoscaling.rs` (ownership and candidate queries); `retry.rs`; reconciler `fleet.rs`; host-agent `dispatch.rs` (ownership by placement and generation, not epoch); `registry/mod.rs` (recovery's epoch bump); `health_live.rs`.

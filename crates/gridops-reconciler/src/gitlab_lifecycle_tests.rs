@@ -458,7 +458,7 @@ fn assert_refusal(event: &RefusalEvent, connection: &str, gitlab_runner_id: i64,
 /// the token-secrecy check. A test runs on one thread, so a thread-local
 /// subscriber sees everything its pass logs.
 #[derive(Clone, Default)]
-struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(crate) struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for Logs {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -483,7 +483,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
 }
 
 impl Logs {
-    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+    pub(crate) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
         let logs = Self::default();
         let subscriber = tracing_subscriber::registry()
             .with(
@@ -501,7 +501,7 @@ impl Logs {
         (logs, guard)
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8_lossy(
             &self
                 .0
@@ -1699,7 +1699,7 @@ async fn a_pool_whose_sweep_warning_cannot_be_written_does_not_silence_the_other
 // host agent does.
 // ---------------------------------------------------------------------------
 
-const HOST: &str = "b1000000-0000-4000-8000-000000000001";
+pub(crate) const HOST: &str = "b1000000-0000-4000-8000-000000000001";
 const DOMAIN: &str = "b2000000-0000-4000-8000-000000000001";
 const BACKEND: &str = "b3000000-0000-4000-8000-000000000001";
 const SESSION: &str = "b4000000-0000-4000-8000-000000000001";
@@ -2079,7 +2079,7 @@ impl Fleet {
         .await
     }
 
-    async fn cleaned(&self, placement: PlacementId) -> Result<()> {
+    pub(crate) async fn cleaned(&self, placement: PlacementId) -> Result<()> {
         let resource = Self::container()?;
         let now = WireTimestamp::from_millis(now_millis())?;
         let evidence = || -> Result<DiagnosticReference> {
@@ -2122,7 +2122,7 @@ impl Fleet {
     }
 
     /// Registered, started, and seen online; the pass issued its inspect.
-    async fn running(&self) -> Result<(String, PlacementId)> {
+    pub(crate) async fn running(&self) -> Result<(String, PlacementId)> {
         let (runner, placement) = self.registered().await?;
         self.started(placement).await?;
         self.pass().await?;

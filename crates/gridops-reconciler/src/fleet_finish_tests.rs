@@ -177,3 +177,179 @@ async fn a_pass_finishes_each_ended_placement_once() -> Result<()> {
     assert_eq!(h.queued_states().await?, ["uncertain"]);
     h.finish().await
 }
+
+// ---------------------------------------------------------------------------
+// #316: an uncertain placement on a machine. Through the machine of
+// `gitlab_lifecycle_tests::Fleet` serving a GitHub organization pool, whose
+// `pass` keeps the machine's work authority current as its agent does.
+// ---------------------------------------------------------------------------
+
+mod uncertain {
+    use super::*;
+    use crate::gitlab_lifecycle_tests::{Fleet, HOST, Logs};
+    use gridops_core::fleet::ids::PlacementId;
+
+    async fn set_state(fleet: &Fleet, placement: PlacementId, state: &str) -> Result<()> {
+        sqlx::query("UPDATE workload_placements SET state=? WHERE id=?")
+            .bind(state)
+            .bind(placement.to_string())
+            .execute(&fleet.setup.app.database)
+            .await?;
+        Ok(())
+    }
+
+    async fn placement_state(fleet: &Fleet, placement: PlacementId) -> Result<String> {
+        Ok(
+            sqlx::query_scalar("SELECT state FROM workload_placements WHERE id=?")
+                .bind(placement.to_string())
+                .fetch_one(&fleet.setup.app.database)
+                .await?,
+        )
+    }
+
+    /// The machine's work authority: until `expires`, or none.
+    async fn authority(fleet: &Fleet, expires: Option<i64>) -> Result<()> {
+        sqlx::query("UPDATE fleet_hosts SET authority_expires_at=? WHERE id=?")
+            .bind(expires)
+            .bind(HOST)
+            .execute(&fleet.setup.app.database)
+            .await?;
+        Ok(())
+    }
+
+    /// The machine's count of refused commands, as fleet health reads it.
+    async fn refused(fleet: &Fleet) -> Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT refused_command_count FROM fleet_hosts WHERE id=?")
+                .bind(HOST)
+                .fetch_one(&fleet.setup.app.database)
+                .await?,
+        )
+    }
+
+    /// The warnings logged about the placement's cleanup.
+    fn cleanup_warnings(logs: &Logs, placement: PlacementId) -> usize {
+        let placement = placement.to_string();
+        logs.text()
+            .lines()
+            .filter(|line| {
+                line.contains("WARN") && line.contains(&placement) && line.contains("cleanup")
+            })
+            .count()
+    }
+
+    /// Waits out the end of the minute if it is near, so two passes fall in
+    /// the same minute and the reconciler's second cleanup of the
+    /// placement reuses the first one's idempotency key.
+    async fn clear_of_a_minute_boundary() -> Result<()> {
+        let into = now_millis().rem_euclid(60_000);
+        if into > 50_000 {
+            tokio::time::sleep(Duration::from_millis(u64::try_from(60_100 - into)?)).await;
+        }
+        Ok(())
+    }
+
+    /// Brief AC6: a cleanup refused because the machine has no work
+    /// authority (it went offline) is no longer silent. Each pass's refusal
+    /// is a warning naming the placement and the command, and is counted on
+    /// the machine (handoff-A ruling 16). A cleanup whose key was already
+    /// used (the same minute's, again) is a duplicate, which is benign: it
+    /// is neither logged nor counted.
+    #[tokio::test]
+    async fn a_refused_cleanup_is_logged_and_counted_and_a_duplicate_is_not() -> Result<()> {
+        let fleet = Fleet::github().await?;
+        let (_, placement) = fleet.running().await?;
+        set_state(&fleet, placement, "uncertain").await?;
+        authority(&fleet, None).await?;
+        let (logs, _guard) = Logs::capture();
+
+        fleet::tick(&fleet.setup.app).await?;
+        assert_eq!(
+            cleanup_warnings(&logs, placement),
+            1,
+            "the refused cleanup is a warning naming the placement: {}",
+            logs.text()
+        );
+        assert_eq!(refused(&fleet).await?, 1);
+        fleet::tick(&fleet.setup.app).await?;
+        assert_eq!(cleanup_warnings(&logs, placement), 2);
+        assert_eq!(refused(&fleet).await?, 2);
+        assert_eq!(fleet.commands(placement, "cleanup").await?, 0);
+
+        clear_of_a_minute_boundary().await?;
+        authority(&fleet, Some(now_millis() + 90_000)).await?;
+        fleet::tick(&fleet.setup.app).await?;
+        assert_eq!(fleet.commands(placement, "cleanup").await?, 1, "issued");
+        fleet::tick(&fleet.setup.app).await?;
+        assert_eq!(
+            fleet.commands(placement, "cleanup").await?,
+            1,
+            "a duplicate"
+        );
+        assert_eq!(
+            cleanup_warnings(&logs, placement),
+            2,
+            "neither an issued cleanup nor a duplicate is a warning: {}",
+            logs.text()
+        );
+        assert_eq!(refused(&fleet).await?, 2);
+        fleet.finish().await
+    }
+
+    /// Brief AC3 (the start issue) and AC4: a runner prepared on a machine
+    /// while another placement on it is uncertain is neither registered
+    /// with GitHub nor started, though the machine holds work authority. The
+    /// uncertain placement's cleanup is issued, and once the agent's proof
+    /// settles it, the next pass starts the runner.
+    #[tokio::test]
+    async fn a_prepared_runner_is_not_started_while_another_placement_on_its_machine_is_uncertain()
+    -> Result<()> {
+        let fleet = Fleet::github().await?;
+        let (_, first) = fleet.running().await?;
+        sqlx::query("UPDATE runner_pools SET min_count=2,desired_count=2 WHERE id='pool-gh'")
+            .execute(&fleet.setup.app.database)
+            .await?;
+        let mut second = None;
+        for _ in 0..3 {
+            fleet.pass().await?;
+            let (_, newest) = fleet.newest().await?;
+            if newest != first {
+                second = Some(newest);
+                break;
+            }
+        }
+        let second = second.context("a second runner was placed")?;
+        // Meanwhile the first runner's cleanup was cut short.
+        set_state(&fleet, first, "uncertain").await?;
+        fleet.prepared(second).await?;
+        let asked = fleet
+            .setup
+            .github_registrations
+            .asked
+            .load(Ordering::SeqCst);
+
+        fleet.pass().await?;
+        assert_eq!(
+            fleet.commands(second, "start_runner").await?,
+            0,
+            "no start while a placement on the machine is uncertain"
+        );
+        assert_eq!(
+            fleet
+                .setup
+                .github_registrations
+                .asked
+                .load(Ordering::SeqCst),
+            asked,
+            "no runner is registered with GitHub for a start that can't be issued"
+        );
+        assert_eq!(placement_state(&fleet, second).await?, "registering");
+        assert_eq!(fleet.commands(first, "cleanup").await?, 1);
+
+        fleet.cleaned(first).await?;
+        assert_eq!(placement_state(&fleet, first).await?, "cleaned");
+        fleet.pass().await?;
+        assert_eq!(fleet.commands(second, "start_runner").await?, 1);
+        fleet.finish().await
+    }
+}
