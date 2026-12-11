@@ -3974,9 +3974,10 @@ async fn a_cleanup_by_placement_is_issued_only_to_an_agent_that_declared_it() ->
     database.close().await
 }
 
-/// The capacity count admission runs inside its write transaction reads a pool's intents through
-/// the index, never by scanning every intent: the scan held the write lock long enough to time out
-/// the API's writes (503).
+/// The capacity count admission runs inside its write transaction walks only the partial indexes
+/// of unsettled placements and held allocations (migration 0059) and looks each intent up by its
+/// key, never walking a pool's intents: walking them held the write lock long enough to time out
+/// the API's writes (503), first as a scan and then through `workload_intents_pool_kind_idx`.
 #[tokio::test]
 async fn the_capacity_count_walks_only_unsettled_placements_and_held_allocations() -> Result<()> {
     let database = Database::ready().await?;
