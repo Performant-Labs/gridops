@@ -1,6 +1,7 @@
 //! The Playwright browser cache (#304), under `<state dir>/playwright-cache`: the browser builds a
-//! GitHub runner's jobs install with `npx playwright install`, kept on the machine so the next
-//! runner does not download them again, each verified by hash.
+//! GitHub runner's jobs install with `npx playwright install`, or that the agent's own prefetch of a
+//! new Playwright release installs ([`Prefetch`], #335), kept on the machine so the next runner
+//! does not download them again, each verified by hash.
 //!
 //! - `store/<browser>-<revision>/`, Playwright's own layout (`chromium-1228`,
 //!   `chromium_headless_shell-1228`, `firefox-5678`, `webkit-2100`, `ffmpeg-1011`), beside it the
@@ -9,12 +10,17 @@
 //! - `runners/<environment>/`: one runner's own folder (mode 0777), mounted read-write at
 //!   `/gridops-playwright` and named by `PLAYWRIGHT_BROWSERS_PATH`. Prepare fills it with verified
 //!   copies; Cleanup harvests the complete installs in it into the store, then it is removed.
+//! - `prefetch/<check>/`: one prefetch check's own folder (mode 0777), the only folder its
+//!   container sees, at `/gridops-playwright`. A successful install in it is harvested like a
+//!   runner's folder; it is removed when the check ends.
 //! - `staging/` and `removing/`: the agent's own work in progress, never counted or mounted.
 //!
-//! All four are in one folder, so every rename between them stays on one file system.
+//! All five are in one folder, so every rename between them stays on one file system.
 //!
 //! This module needs no Docker. The Docker side (the mount at Start, the harvest at Cleanup, the
-//! container listing for the hourly pass) is in [`crate::docker`].
+//! container listing for the hourly pass, the prefetch's containers) is in [`crate::docker`].
+
+mod prefetch;
 
 use std::{
     collections::HashSet,
@@ -36,11 +42,14 @@ use crate::verified_tree::{
     self, CopyError, PassSummary, Reason, copy_checked, place_harvest, stage_harvest, verify_entry,
 };
 
+pub(crate) use prefetch::{Check, Version, pinned_folders, prefetch_args};
+pub use prefetch::{Prefetch, SIGHTING_INTERVAL, prefetch_enabled};
+
 /// The cache's folder in the state directory.
 const FOLDER: &str = "playwright-cache";
 /// The limit when `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB` is not set.
 pub const DEFAULT_MAX_GB: u64 = 10;
-/// Where a runner sees its own folder.
+/// Where a runner, or a prefetch container, sees its own folder.
 const TARGET: &str = "/gridops-playwright";
 /// The variable that points Playwright at it.
 const VARIABLE: &str = "PLAYWRIGHT_BROWSERS_PATH";

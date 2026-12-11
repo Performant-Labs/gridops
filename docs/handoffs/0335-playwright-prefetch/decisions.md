@@ -74,3 +74,23 @@
   - Stub v2: 12/12 pass, 5 runs in a row.
   - 26 mutations applied: the 25 harmful ones were all caught, and the one harmless form is explained in the handoff.
   - The scratch copy shared the run's target dir and left a stale test binary. It was cleared with `cargo clean -p gridops-host-agent`, and the scratch was deleted.
+
+## Phase 6 Feature (F, implementation) - 2026-12-11T15:38:58+00:00
+- **Decided:** All 12 RED tests pass, as does the whole host-agent suite. CI's fmt and clippy gates are clean (docs/handoffs/0335-playwright-prefetch/handoff-F.md).
+  - The no-Docker side is a new `playwright_cache/prefetch.rs`: `Prefetch` with shared `Arc<Mutex<State>>`, a `Check` single-flight guard, the registry read, `Version`, `prefetch_args` and `pinned_folders`. The Docker side is `docker::prefetch_playwright_browsers` and its helpers, beside `check_playwright_cache`. `main.rs` warns or spawns a 30 s loop.
+  - The order inside a check is: leftovers, image, kinds, registry, folder, dry run, lacking check, install, `make_readable`, `harvest`, post-harvest check, then removal on every path.
+  - A failure blocks every check for 1 h, and the next check is due when that hour ends. An empty `<kinds>` is a success (info log, next daily).
+  - The container runs as the agent's own uid:gid (nobody if the agent is root), with `HOME`/`--workdir` set to `/tmp`, `--security-opt no-new-privileges` and `--memory 2g`. The limits are 5 min for the dry run and 1 h for the install.
+  - `npm_verify_container`'s hashing moved into a shared `cache_container(prefix, root)`, and the npm name is unchanged.
+- **Assumed:**
+  - "Retried no sooner than an hour later" means one hour after a failure, as A's finding 5 implies ("backs off until a GitHub runner has run"). It does not mean waiting for the next daily check.
+  - Sightings during a running check or a back-off may be consumed. The tests leave this open.
+  - Playwright writes the `PLAYWRIGHT_BROWSERS_PATH` it is given verbatim in its `Install location:` lines, so the parser requires the `/gridops-playwright/` prefix.
+- **Hedged:**
+  - Each run's `npx` needs a writable `HOME` when the uid is not in the image's passwd. `HOME=/tmp` is set for that, but it was not verified against a real image.
+  - A failure that persists (for example, an image without `npx`) retries hourly: one registry read and one dry-run container per hour.
+  - The time limits, `rm -f` after a timeout and refusing non-loopback HTTP are untested, as T's handoff already lists.
+- **Evidence:**
+  - `cargo test -p gridops-host-agent`: every suite passes. `playwright_prefetch` passed 12/12 in 4 runs in a row.
+  - `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl` both exit 0.
+  - The unchanged-code facts the change relies on are in evidence.md.
