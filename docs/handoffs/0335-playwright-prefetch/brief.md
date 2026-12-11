@@ -13,6 +13,21 @@ Operator rulings (fixed; do not reopen):
 - No change to what a job's container gets.
 - Tests use a fake registry and a fake container runtime; no test downloads a browser.
 
+Amendment after the architecture review (BLOCK on how a version maps to browser revisions), operator choice **Option B**:
+- The pins come from Playwright's own resolver, never from parsing the package: in the hardened prefetch container the agent runs `npx --yes playwright@<version> install --dry-run <kinds>` and reads the "Install location" lines for the `<browser>-<revision>` folder names (Playwright applies its Linux `revisionOverrides` itself). The registry read stays the version only (`version` from the `latest` document).
+- If every named folder is already in the store, nothing is installed. Otherwise the same container image runs `npx --yes playwright@<version> install <kinds>`. Both runs use the hardened container below; `<version>` is validated (semver characters only) and passed as argv, never inside a `sh -c` string.
+- `<kinds>` is derived from the store's browser names: `chromium` or `chromium_headless_shell` becomes `chromium` (Playwright installs both and ffmpeg), `firefox` becomes `firefox`, `webkit` becomes `webkit`; `ffmpeg` alone adds nothing.
+
+Rulings from the review (warn findings 2-9), adopted as written in handoff-A.md:
+- Placement: the no-Docker side (registry read, store-lacks check, sighting scan, decision state) lives in `playwright_cache` (a `playwright_cache/prefetch.rs` submodule is fine). The Docker side is one pub async fn in docker.rs beside `check_playwright_cache`. `playwright_cache` never imports `crate::docker`; `DockerRuntime` gets no prefetch field; Prepare, Start, Cleanup and `runner_args` are untouched.
+- Reuse: call `harvest` unchanged, after `make_readable`; create the folder with `tree::shared_folder` and remove it with `remove_runner_folder`. Nothing outside `harvest` stages, places, renames into `store/` or writes a manifest.
+- Container: follow `verify_npm_cache`: a fixed name per cache root (also enforcing one prefetch per agent), remove a leftover container first, `docker rm -f` on timeout. A sibling of `throwaway_run`, not `throwaway_run` itself. Flags: `--rm --pull=never --cap-drop ALL`, a non-root `--user`, `--memory`, exactly one `--mount` (the prefetch folder as `PLAYWRIGHT_BROWSERS_PATH`), no `io.gridops.fleet.environment` label, network on.
+- Image: `PlaywrightCache::image()` only, as `verify_package_cache` does; no image scan, pull or persistence. Right after an agent start no image is known, so the start-time check skips (logged) and backs off until a GitHub runner has run; document this.
+- Folder: a new `playwright-cache/prefetch/`, not `runners/`, not `staging/`, not outside the state directory.
+- Scheduler: sightings by polling `runners/*/` with `children` + `browser_name`, no file-watch dependency. The single-flight flag, the 1 h `not_before` back-off, the daily due time and the set of sighted revisions live in one library object shared by clones, with an injectable interval as `with_warm_interval`. main.rs only spawns the loop.
+- Settings and HTTP: a pure parser like `enabled`; main.rs warns when the Playwright cache is off (including because of the helper socket). The registry URL is a const with a "For tests" override like `with_upstream`; plain HTTP only on loopback. The reqwest client has timeouts, a user agent and a bounded body. Log lines start "Playwright cache:". Add the setting to main.rs's module doc and the Settings table.
+- Docs and comment sweep: playwright_cache.rs's module doc (jobs install the builds; "four" folders), and in fleet-agent.md the Layout list (`prefetch/`), Integrity and trust ("The browsers come from a job"), the first-job note, Disk use, and the new prefetch subsection.
+
 ## Problem
 
 The Playwright browser cache (`GRIDOPS_AGENT_PLAYWRIGHT_CACHE=on`) stores a browser only after a job has downloaded it: each new Playwright release's browsers are first downloaded by a job, which on a machine with a slow uplink costs that job about 4 minutes per browser set. When a repository bumps Playwright (Renovate bumps to the newest release), every job that starts before the first one finishes and is harvested downloads the same revision again. On Io, with a lossy ~2 MB/s uplink, a bump makes a burst of concurrent jobs each pay the download.
@@ -38,8 +53,8 @@ Opt-in per machine with `GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH=on`, which needs the 
 
 ## Acceptance
 
-1. With the setting on and a store holding `chromium-N`, `chromium_headless_shell-N` and `ffmpeg-M`, a registry answer naming a newer version that pins `chromium-N+1` etc. leads to a prefetch, and the next runner's Prepare copies `chromium-N+1` into its folder. Tests use a fake registry and a fake container runtime; no real download.
-2. A registry answer whose browsers the store already has does nothing (no container).
+1. With the setting on and a store holding `chromium-N`, `chromium_headless_shell-N` and `ffmpeg-M`, a registry answer naming a newer version that pins `chromium-N+1` etc. leads to a prefetch, and the next runner's Prepare copies `chromium-N+1` into its folder. Tests use a fake registry and a fake container runtime that answers the dry run; no real download.
+2. A version whose browsers (per the dry run) the store already has installs nothing: one dry-run container, no install container.
 3. A runner folder showing an incomplete `chromium-K` the store lacks triggers the check once, even with several runners showing it.
 4. A failing install or registry read is logged, backs off, and leaves runners unaffected; a partial install is never stored.
 5. With the setting off, or the Playwright cache off, no registry read and no container (existing tests unchanged).
