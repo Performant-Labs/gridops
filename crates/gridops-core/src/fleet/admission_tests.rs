@@ -82,7 +82,8 @@ async fn configure_host(database: &Database, host_id: &str, target_id: &str) -> 
     sqlx::query(
         "UPDATE fleet_hosts
             SET agent_session_id='88888888-8888-4888-8888-888888888888',boot_id='boot-1',authority_incarnation='77777777-7777-4777-8777-777777777777',
-                last_heartbeat_at=?,authority_expires_at=?,inventory_complete=0,pressure_state='normal'
+                last_heartbeat_at=?,authority_expires_at=?,inventory_complete=0,pressure_state='normal',
+                max_pending_prepares=64
           WHERE id=?",
     )
     .bind(now)

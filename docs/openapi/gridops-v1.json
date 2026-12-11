@@ -314,7 +314,8 @@
         "properties": {
           "cpuMillis": { "type": "integer", "minimum": 1, "description": "CPU in thousandths of a core, at most what the machine reports." },
           "memoryMib": { "type": "integer", "minimum": 1, "description": "Memory in MiB, at most what the machine reports." },
-          "diskBytes": { "type": "integer", "minimum": 1, "description": "Disk in bytes, at most what the machine reports." }
+          "diskBytes": { "type": "integer", "minimum": 1, "description": "Disk in bytes, at most what the machine reports." },
+          "maxPendingPrepares": { "type": "integer", "minimum": 1, "maximum": 64, "description": "How many runners the machine may hold prepared but not yet started; a runner beyond it waits queued with reason `machines_busy_preparing`. The default is 1." }
         },
         "additionalProperties": false
       },
@@ -326,9 +327,10 @@
             "properties": {
               "cpuMillis": { "type": "integer", "minimum": 0 },
               "memoryMib": { "type": "integer", "minimum": 0 },
-              "diskBytes": { "type": "integer", "minimum": 0 }
+              "diskBytes": { "type": "integer", "minimum": 0 },
+              "maxPendingPrepares": { "type": "integer", "minimum": 1, "description": "The machine's prepare cap in force: its own, or the default of 1." }
             },
-            "required": ["cpuMillis", "memoryMib", "diskBytes"]
+            "required": ["cpuMillis", "memoryMib", "diskBytes", "maxPendingPrepares"]
           }
         },
         "required": ["budget"]
@@ -679,7 +681,7 @@
         "security": [{ "bearerAuth": ["fleet:read"] }, { "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/HostId" }],
         "responses": {
-          "200": { "description": "Host detail (projection `host`). The `host` projection also carries `failedPlacementsLastHour` (integer), `recentPlacementFailures`, the last 24 hours of recorded placement failures grouped by reason, newest group first (see `PlacementFailureGroup`), and `startGate`, set while the machine takes no new runners because it keeps failing to start them and `null` otherwise (see `StartGate`).", "content": { "application/json": { "schema": { "type": "object", "properties": { "item": { "type": "object", "properties": { "failedPlacementsLastHour": { "type": "integer", "minimum": 0 }, "recentPlacementFailures": { "type": "array", "maxItems": 10, "items": { "$ref": "#/components/schemas/PlacementFailureGroup" } }, "startGate": { "oneOf": [{ "$ref": "#/components/schemas/StartGate" }, { "type": "null" }] }, "duplicateHardwareOf": { "type": "array", "maxItems": 5, "description": "Other approved, unretired machines reporting the same hardware that the reader may see, so the stale record is easy to tell from the live one.", "items": { "type": "object", "properties": { "id": { "$ref": "#/components/schemas/Uuid" }, "name": { "type": "string" } }, "required": ["id", "name"], "additionalProperties": false } } } } } } } } },
+          "200": { "description": "Host detail (projection `host`). The `host` projection also carries `failedPlacementsLastHour` (integer), `recentPlacementFailures`, the last 24 hours of recorded placement failures grouped by reason, newest group first (see `PlacementFailureGroup`), `startGate`, set while the machine takes no new runners because it keeps failing to start them and `null` otherwise (see `StartGate`), and `maxPendingPrepares`, how many runners it may hold prepared but not yet started (its own cap, set with its budget, or the default of 1).", "content": { "application/json": { "schema": { "type": "object", "properties": { "item": { "type": "object", "properties": { "failedPlacementsLastHour": { "type": "integer", "minimum": 0 }, "maxPendingPrepares": { "type": "integer", "minimum": 1 }, "recentPlacementFailures": { "type": "array", "maxItems": 10, "items": { "$ref": "#/components/schemas/PlacementFailureGroup" } }, "startGate": { "oneOf": [{ "$ref": "#/components/schemas/StartGate" }, { "type": "null" }] }, "duplicateHardwareOf": { "type": "array", "maxItems": 5, "description": "Other approved, unretired machines reporting the same hardware that the reader may see, so the stale record is easy to tell from the live one.", "items": { "type": "object", "properties": { "id": { "$ref": "#/components/schemas/Uuid" }, "name": { "type": "string" } }, "required": ["id", "name"], "additionalProperties": false } } } } } } } } },
           "default": { "$ref": "#/components/responses/ErrorResponse" }
         }
       },
@@ -2869,7 +2871,7 @@
       "put": {
         "tags": ["fleet-operate"],
         "summary": "Set a machine's physical budget",
-        "description": "The room GridOps may fill on the machine. Send any of `cpuMillis`, `memoryMib`, `diskBytes`; a figure left out is kept. Each must be greater than zero and no more than the machine reports, so a figure the machine has not reported cannot be set. A budget below what runners already hold is accepted: those runners finish, and nothing new is placed until enough room is free. Returns the budget now in force.",
+        "description": "The room GridOps may fill on the machine. Send any of `cpuMillis`, `memoryMib`, `diskBytes`; a figure left out is kept. Each must be greater than zero and no more than the machine reports, so a figure the machine has not reported cannot be set. A budget below what runners already hold is accepted: those runners finish, and nothing new is placed until enough room is free. `maxPendingPrepares` (1 to 64, default 1) caps the runners the machine holds prepared but not yet started: the agent runs one command at a time, so a start waits behind every prepare taken before it. Returns the budget now in force, with the cap.",
         "security": [{ "bearerAuth": ["fleet:operate"] }, { "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/HostId" }],
         "requestBody": {

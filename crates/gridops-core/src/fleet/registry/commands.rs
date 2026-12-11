@@ -40,17 +40,21 @@ const MAX_ATTEMPTS: i64 = 10;
 // 59,136 commands held the write lock for about 550 ms per poll, and every
 // other writer timed out behind it (#179).
 
-/// The oldest command to hand the agent: pending, or delivered with no
-/// answer for [`REDELIVERY_MILLIS`] and attempts to spare. Binds the host,
-/// the earliest deadline still deliverable, the session, [`MAX_ATTEMPTS`] and
-/// the redelivery cutoff.
+/// The command to hand the agent next: pending, or delivered with no answer
+/// for [`REDELIVERY_MILLIS`] and attempts to spare. The one with the earliest
+/// deadline goes first, and of those the oldest (#318): the agent runs one
+/// command at a time, so a start allowed 30 s queued behind prepares allowed
+/// 20 minutes waited for every one of them and was cancelled undelivered.
+/// A command the agent is already running is never taken back. Binds the
+/// host, the earliest deadline still deliverable, the session,
+/// [`MAX_ATTEMPTS`] and the redelivery cutoff.
 pub(super) const NEXT_DELIVERY: &str =
     "SELECT c.id,c.payload_json,c.attempt_count FROM host_commands c
   WHERE c.host_id=? AND c.state IN ('pending','delivered') AND c.deadline_at>?
     AND json_extract(c.payload_json,'$.authority_session_id')=?
     AND (c.state='pending' OR (c.state='delivered' AND c.attempt_count<? AND NOT EXISTS (
          SELECT 1 FROM host_command_attempts a WHERE a.command_id=c.id AND a.recorded_at>?)))
-  ORDER BY c.cursor LIMIT 1";
+  ORDER BY c.deadline_at,c.cursor LIMIT 1";
 
 /// Open commands that can no longer be delivered (see
 /// [`cancel_undeliverable`]). Binds the host, now (the delivered cutoff), and
@@ -81,8 +85,9 @@ pub enum ResultDisposition {
 }
 
 impl RegistryService {
-    /// The oldest command the agent should run now, if any. Returns nothing
-    /// when the session has no current work authority.
+    /// The command the agent should run now, if any: the one with the
+    /// earliest deadline, then the oldest ([`NEXT_DELIVERY`]). Returns
+    /// nothing when the session has no current work authority.
     ///
     /// The agent runs commands one at a time, so it gets them one at a time.
     /// A batch would leave the later commands waiting on the host, where a
@@ -755,6 +760,11 @@ fn undeliverable_cause(
     }
 }
 
+/// The event each command cancelled because its deadline came before it
+/// could be delivered writes on its machine, with the command's `kind`
+/// (#318). Fleet health counts them into the `undelivered-commands` concern.
+pub const COMMAND_UNDELIVERED_EVENT: &str = "fleet.command.undelivered";
+
 /// Cancels pending commands that can no longer be delivered: their session
 /// ended or their deadline is within the delivery margin. A delivered command
 /// past its deadline is uncertain, because the agent may have acted on it.
@@ -762,6 +772,11 @@ fn undeliverable_cause(
 /// unanswered `inspect` leaves the placement as it was, and a later inspect
 /// checks again. An unanswered prepare fails its placement, as an uncertain
 /// one does (see `apply_to_placement`).
+///
+/// A pending command of any kind cancelled because its deadline came first
+/// is logged and recorded on its machine as a
+/// [`COMMAND_UNDELIVERED_EVENT`] (#318): the machine's queue did not clear
+/// in time, which is how starts starved behind slow prepares on Io.
 pub(super) async fn cancel_undeliverable(
     tx: &mut Transaction<'_, Sqlite>,
     host_id: &str,
@@ -781,10 +796,13 @@ pub(super) async fn cancel_undeliverable(
             .bind(&id)
             .execute(&mut **tx)
             .await?;
+        let kind: String = row.get("kind");
+        if !delivered && row.get::<i64, _>("deadline_at") <= now + DELIVERY_MARGIN_MILLIS {
+            record_undelivered(tx, host_id, &id, &kind, &row, now).await?;
+        }
         let Some(placement_id) = row.get::<Option<String>, _>("placement_id") else {
             continue;
         };
-        let kind: String = row.get("kind");
         if delivered && kind == "inspect" {
             continue;
         }
@@ -802,4 +820,44 @@ pub(super) async fn cancel_undeliverable(
         }
     }
     Ok(())
+}
+
+/// Logs a pending command whose deadline came before it could be delivered
+/// and records it on its machine (see [`cancel_undeliverable`]).
+async fn record_undelivered(
+    tx: &mut Transaction<'_, Sqlite>,
+    host_id: &str,
+    command_id: &str,
+    kind: &str,
+    row: &sqlx::sqlite::SqliteRow,
+    now: i64,
+) -> Result<(), RegistryError> {
+    let (issued_at, deadline_at): (i64, i64) = (row.get("issued_at"), row.get("deadline_at"));
+    let placement_id: Option<String> = row.get("placement_id");
+    tracing::warn!(
+        host = host_id,
+        command = command_id,
+        kind,
+        placement = placement_id.as_deref().unwrap_or(""),
+        allowed_ms = deadline_at - issued_at,
+        elapsed_ms = now - issued_at,
+        "a command expired on its machine's queue before it could be delivered"
+    );
+    audit_and_event(
+        tx,
+        None,
+        Some(host_id.parse()?),
+        COMMAND_UNDELIVERED_EVENT,
+        "command",
+        command_id,
+        json!({
+            "kind": kind,
+            "placement_id": placement_id,
+            "allowed_ms": deadline_at - issued_at,
+            "elapsed_ms": now - issued_at,
+            "delivery_margin_ms": DELIVERY_MARGIN_MILLIS,
+        }),
+        now,
+    )
+    .await
 }

@@ -30,6 +30,18 @@ describe("setHostBudget", () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
+  it("PUTs the machine's prepare cap and returns it, refusing one under 1 or fractional (#318)", async () => {
+    const budget = { cpuMillis: 8000, memoryMib: 16_384, diskBytes: 0, maxPendingPrepares: 2 };
+    const fetcher = vi.fn().mockResolvedValue(Response.json({ budget }));
+    vi.stubGlobal("fetch", fetcher);
+    await expect(setHostBudget(hostId, { maxPendingPrepares: 2 })).resolves.toEqual({ budget });
+    const [, init] = fetcher.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toEqual({ maxPendingPrepares: 2 });
+    expect(() => setHostBudget(hostId, { maxPendingPrepares: 0 })).toThrow();
+    expect(() => setHostBudget(hostId, { maxPendingPrepares: 1.5 })).toThrow();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
   it("surfaces the server's refusal as a fleet error", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(
       { code: "invalid_request", message: "Invalid fleet request", requestId: hostId, details: null }, { status: 400 })));

@@ -2072,7 +2072,7 @@ impl RegistryService {
         visibility: HostVisibility,
         target_filter: Option<&str>,
     ) -> Result<HostReadV1, QueryError> {
-        let row = sqlx::query("SELECT id,name,host_os,architecture,enrollment_state,lifecycle_state,integrity_state,revision,agent_version,tags_json,last_heartbeat_at,last_inventory_at,pressure_state,inventory_complete,inventory_revision,inventory_digest,authority_incarnation,inventory_session_id,inventory_boot_id,inventory_epoch FROM fleet_hosts WHERE id=? AND deleted_at IS NULL").bind(host_id.to_string()).fetch_optional(&mut **tx).await?.ok_or(QueryError::NotFound)?;
+        let row = sqlx::query("SELECT id,name,host_os,architecture,enrollment_state,lifecycle_state,integrity_state,revision,agent_version,tags_json,last_heartbeat_at,last_inventory_at,pressure_state,inventory_complete,inventory_revision,inventory_digest,authority_incarnation,inventory_session_id,inventory_boot_id,inventory_epoch,max_pending_prepares FROM fleet_hosts WHERE id=? AND deleted_at IS NULL").bind(host_id.to_string()).fetch_optional(&mut **tx).await?.ok_or(QueryError::NotFound)?;
         let counts = counts(
             tx,
             snapshot,
@@ -2214,6 +2214,13 @@ impl RegistryService {
             failed_placements_last_hour,
             recent_placement_failures,
             start_gate,
+            max_pending_prepares: Some(BrowserUint53::new(
+                u64::try_from(
+                    row.get::<Option<i64>, _>("max_pending_prepares")
+                        .unwrap_or(crate::fleet::admission::DEFAULT_MAX_PENDING_PREPARES),
+                )
+                .map_err(|_| QueryError::MalformedData)?,
+            )?),
         })
     }
 

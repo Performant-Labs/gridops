@@ -201,6 +201,143 @@ async fn a_long_history_changes_nothing_poll_cancels_or_delivers() -> Result<()>
     history.f.close().await
 }
 
+/// How long the reconciler allows each command it sends, and so the deadline
+/// it gives it (#318's sweep): a prepare 20 minutes
+/// (`admission::build_prepare_envelope`), a start 30 s
+/// (`START_COMMAND_DEADLINE_MILLIS`), an inspect 25 s and a cleanup 55 s
+/// (`fleet::follow`).
+const PREPARE_ALLOWED: i64 = 20 * 60_000;
+const SHORT_KINDS: [(&str, &str, i64); 3] = [
+    ("start_runner", "starting", 30_000),
+    ("inspect", "running", 25_000),
+    ("cleanup", "running", 55_000),
+];
+
+/// #318: the agent runs one command at a time, so a command queued behind
+/// others waits for all of them. On Io a start allowed 30 s sat behind
+/// prepares allowed 20 minutes, each taking up to a minute, and was cancelled
+/// undelivered. Delivery goes by earliest deadline, then queue position: each
+/// short command the reconciler sends (a start, an inspect, a cleanup) goes
+/// out ahead of two prepares queued before it, and the prepares then follow
+/// in queue order. (`NEXT_DELIVERY`, through the poll the agent makes.)
+#[tokio::test]
+async fn a_short_deadline_command_goes_out_before_older_long_deadline_prepares() -> Result<()> {
+    for (kind, state, allowed) in SHORT_KINDS {
+        let queue = History::empty().await?;
+        queue.add_placement("first", "preparing").await?;
+        queue.add_placement("second", "preparing").await?;
+        queue.add_placement("short", state).await?;
+        queue
+            .queued(
+                "first-prepare",
+                "first",
+                "prepare_environment",
+                NOW - 2_000,
+                PREPARE_ALLOWED,
+            )
+            .await?;
+        queue
+            .queued(
+                "second-prepare",
+                "second",
+                "prepare_environment",
+                NOW - 1_000,
+                PREPARE_ALLOWED,
+            )
+            .await?;
+        queue
+            .queued("short-command", "short", kind, NOW, allowed)
+            .await?;
+
+        assert_eq!(queue.poll().await?, ["short-command"], "{kind} goes first");
+        assert_eq!(queue.poll().await?, ["first-prepare"], "after the {kind}");
+        assert_eq!(queue.poll().await?, ["second-prepare"], "after the {kind}");
+        assert_eq!(
+            queue.poll().await?,
+            Vec::<String>::new(),
+            "after the {kind}"
+        );
+        queue.f.close().await?;
+    }
+    Ok(())
+}
+
+/// #318 item 6: every command cancelled because it could no longer be
+/// delivered before its deadline is recorded on its machine with its kind,
+/// as a `fleet.command.undelivered` event, so starvation shows on the
+/// machine before it stalls CI. Before, an inspect or cleanup cancelled this
+/// way left no trace at all, and a prepare or start only its placement's
+/// failure. A command the agent was handed and never answered went
+/// uncertain, not undelivered, and is not recorded this way.
+#[tokio::test]
+async fn every_command_that_expires_undelivered_is_recorded_on_its_machine_with_its_kind()
+-> Result<()> {
+    let queue = History::empty().await?;
+    for (placement, state) in [
+        ("start", "starting"),
+        ("prepare", "preparing"),
+        ("inspect", "running"),
+        ("cleanup", "running"),
+        ("handed", "running"),
+    ] {
+        queue.add_placement(placement, state).await?;
+    }
+    // Still pending, with less than the delivery margin left.
+    for (placement, kind) in [
+        ("start", "start_runner"),
+        ("prepare", "prepare_environment"),
+        ("inspect", "inspect"),
+        ("cleanup", "cleanup"),
+    ] {
+        queue
+            .raw(
+                &format!("expired-{placement}"),
+                Some(placement),
+                kind,
+                "pending",
+                1,
+                queue.session,
+                NOW + 3_000,
+            )
+            .await?;
+    }
+    // Handed to the agent, and past its deadline with no answer.
+    queue
+        .raw(
+            "handed-inspect",
+            Some("handed"),
+            "inspect",
+            "delivered",
+            1,
+            queue.session,
+            NOW - 1,
+        )
+        .await?;
+
+    assert_eq!(queue.poll().await?, Vec::<String>::new());
+    for placement in ["start", "prepare", "inspect", "cleanup"] {
+        assert_eq!(
+            queue.command_state(&format!("expired-{placement}")).await?,
+            "cancelled"
+        );
+    }
+    assert_eq!(queue.command_state("handed-inspect").await?, "uncertain");
+    let recorded: Vec<String> = sqlx::query_scalar(
+        "SELECT json_extract(detail_json,'$.kind') FROM fleet_events
+          WHERE host_id=? AND kind='fleet.command.undelivered'
+          ORDER BY json_extract(detail_json,'$.kind')",
+    )
+    .bind(queue.host.to_string())
+    .fetch_all(&queue.f.pool)
+    .await?;
+    assert_eq!(
+        recorded,
+        ["cleanup", "inspect", "prepare_environment", "start_runner"],
+        "one event per command cancelled undelivered, with its kind"
+    );
+    queue.f.close().await
+}
+
 /// A host with a long finished command history and a handful of open
 /// commands, one of each kind the cancel and delivery rules tell apart.
 struct History {
@@ -212,6 +349,22 @@ struct History {
 
 impl History {
     async fn new() -> Result<Self> {
+        let history = Self::open().await?;
+        history.seed().await?;
+        Ok(history)
+    }
+
+    /// The host with its session, work authority and backend, and nothing
+    /// open on its queue: the fixture's own pending inspect is marked done.
+    async fn empty() -> Result<Self> {
+        let history = Self::open().await?;
+        sqlx::query("UPDATE host_commands SET state='succeeded' WHERE id='registry-command'")
+            .execute(&history.f.pool)
+            .await?;
+        Ok(history)
+    }
+
+    async fn open() -> Result<Self> {
         let f = Fixture::new(NOW).await?;
         f.install_target().await?;
         let enrolled = f.consume(&f.issue_empty("query-plan").await?).await?;
@@ -228,14 +381,12 @@ impl History {
             .bind(host.to_string())
             .execute(&f.pool)
             .await?;
-        let history = Self {
+        Ok(Self {
             f,
             host,
             session,
             authenticated,
-        };
-        history.seed().await?;
-        Ok(history)
+        })
     }
 
     async fn seed(&self) -> Result<()> {
@@ -396,6 +547,58 @@ impl History {
             .execute(&self.f.pool)
             .await?;
         }
+        Ok(())
+    }
+
+    /// A pending command of the placement, issued at `issued_at` and allowed
+    /// `allowed` ms, with a real envelope because delivery hands it out.
+    /// Delivery reads only the row, so the envelope is the host inspect
+    /// [`Self::deliverable`] builds, with this command's id and deadline.
+    async fn queued(
+        &self,
+        id: &str,
+        placement: &str,
+        kind: &str,
+        issued_at: i64,
+        allowed: i64,
+    ) -> Result<()> {
+        let envelope = AgentCommandEnvelope {
+            protocol_version: ProtocolVersion::new(1)?,
+            command_id: CommandId::try_new(Uuid::new_v4())?,
+            operation_id: OperationId::try_new(Uuid::new_v4())?,
+            idempotency_key: IdempotencyKey::parse(id)?,
+            host_id: self.host,
+            host_epoch: HostEpoch::new(1)?,
+            control_plane_incarnation: crate::fleet::ids::ControlPlaneIncarnation::try_new(
+                Uuid::new_v4(),
+            )?,
+            authority_session_id: self.session,
+            scope: CommandScope::Host,
+            expected_revision: Revision::new(1)?,
+            issued_at: WireTimestamp::from_millis(issued_at)?,
+            deadline_at: WireTimestamp::from_millis(issued_at + allowed)?,
+            request_hash: String::new(),
+            operation: AgentOperation::InspectHost,
+        }
+        .seal_hash()?;
+        sqlx::query(
+            "INSERT INTO host_commands
+             (id,operation_id,scope,placement_id,host_id,backend_id,host_epoch,generation,kind,state,
+              protocol_version,request_hash,payload_json,expected_revision,issued_at,deadline_at,
+              attempt_count,idempotency_key)
+             VALUES (?,'registry-command-op','placement',?,?,'registry-backend',1,1,?,'pending',1,?,?,1,?,?,0,?)",
+        )
+        .bind(id)
+        .bind(placement)
+        .bind(self.host.to_string())
+        .bind(kind)
+        .bind(&envelope.request_hash)
+        .bind(serde_json::to_string(&envelope)?)
+        .bind(issued_at)
+        .bind(issued_at + allowed)
+        .bind(id)
+        .execute(&self.f.pool)
+        .await?;
         Ok(())
     }
 

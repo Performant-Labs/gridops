@@ -38,6 +38,21 @@ use super::{
     store,
 };
 
+/// How many runners a machine may hold prepared but not yet started (its
+/// placements `preparing` or `registering`) unless an operator set its own
+/// cap with its budget (`fleet_hosts.max_pending_prepares`, #318).
+///
+/// The agent runs one command at a time, and a runner's start is allowed
+/// 30 s (25 s to be delivered). With a second prepare admitted, the agent
+/// takes it the moment the first one's result is in, before the start can be
+/// issued, and the start waits for the whole of it. On Io a prepare took 9 to
+/// 56 s, and starts expired undelivered behind them. At one, no prepare is
+/// ever ahead of a start: the next runner is placed once the previous one's
+/// start is issued, and the delivery order (earliest deadline first) hands
+/// the agent that start before the next prepare. A machine whose prepares
+/// are quick can be given more.
+pub const DEFAULT_MAX_PENDING_PREPARES: i64 = 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScanLimit(usize);
 
@@ -268,6 +283,10 @@ pub(crate) async fn admit_operation(
         }
         if let Some(reason) = domains_fit(tx, &candidate).await? {
             last_reason = Some(reason);
+            continue;
+        }
+        if busy_preparing(tx, &candidate.host_id).await? {
+            last_reason = Some("machines_busy_preparing");
             continue;
         }
         insert_admission(tx, &intent, &candidate, now).await?;
@@ -956,6 +975,25 @@ async fn pool_has_capacity(
         .checked_add(managed)
         .ok_or(FleetError::Invariant("pool count overflow"))?
         < max_count)
+}
+
+/// Whether the machine already holds as many runners prepared but not yet
+/// started as it may ([`DEFAULT_MAX_PENDING_PREPARES`], or its own cap). The
+/// runner then waits, queued, until one of them has its start issued. Read
+/// on `workload_placements_host_idx(host_id,state)`.
+async fn busy_preparing(
+    tx: &mut Transaction<'_, Sqlite>,
+    host_id: &str,
+) -> Result<bool, FleetError> {
+    Ok(sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM workload_placements
+                  WHERE host_id=?1 AND state IN ('preparing','registering'))
+                >= COALESCE((SELECT max_pending_prepares FROM fleet_hosts WHERE id=?1),?2)",
+    )
+    .bind(host_id)
+    .bind(DEFAULT_MAX_PENDING_PREPARES)
+    .fetch_one(&mut **tx)
+    .await?)
 }
 
 async fn domains_fit(

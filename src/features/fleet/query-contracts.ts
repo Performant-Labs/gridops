@@ -189,6 +189,8 @@ const hostReadV1HostSchema = z.strictObject({
   failedPlacementsLastHour: safeInteger,
   recentPlacementFailures: z.array(placementFailureGroupSchema).max(10),
   startGate: startGateSchema.nullable(),
+  /** How many runners it may hold prepared but not yet started (#318); absent from an older server. */
+  maxPendingPrepares: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
 });
 
 const hostReadV1TargetSchema = z.strictObject({

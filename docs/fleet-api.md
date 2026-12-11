@@ -721,7 +721,18 @@ its retention cleanup on each pass.
   its message carries the last attempt's error, `elapsed_ms` and
   `allowed_ms` hold the numbers, and its capacity is released. The pool then
   replaces the runner, and any registration already made upstream is removed
-  with it. Until then the reconciler retries the registration every pass.
+  with it. The first attempt is made within about a second of the prepare's
+  result; after a failed attempt the reconciler waits 15 seconds before the
+  next, and also retries on every pass (about every 30 seconds).
+- Commands go to the agent earliest deadline first, then oldest, one at a
+  time; a machine holds at most `maxPendingPrepares` runners prepared but not
+  yet started (1 unless set with its budget), and a runner beyond it waits
+  with the queue reason `machines_busy_preparing`. A pending command whose
+  deadline comes before it can be delivered is cancelled and records a
+  `fleet.command.undelivered` event on its host, with `kind`,
+  `placement_id`, `allowed_ms`, `elapsed_ms` and `delivery_margin_ms` in its
+  detail; the host's event feed shows it as a command change. See
+  [How a machine takes its work](fleet-agent.md#how-a-machine-takes-its-work).
 - A runner whose placement failed to start is started again as a new runner
   (new name, new registration), placed with the machines its earlier attempts
   failed on tried last. That is only done once nothing of the failed
