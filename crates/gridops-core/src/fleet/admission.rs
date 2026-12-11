@@ -945,21 +945,30 @@ async fn host_selector_matches(
     Ok(matching_tags.count() == usize::try_from(tag_selectors).unwrap_or(usize::MAX))
 }
 
-/// The placements a pool's CI runners still hold. It runs once per candidate machine inside
-/// admission's write transaction, so it must read the pool's intents through
-/// `workload_intents_pool_kind_idx`, not scan every intent ever made: a scan held the write lock
-/// long enough to time out the API's writes (503) on a busy hour.
-pub(crate) const MANAGED_RUNNER_COUNT: &str = "SELECT COUNT(*) FROM workload_placements p
-          JOIN workload_intents i ON i.id=p.intent_id
-         WHERE i.pool_id=? AND i.kind='ci_runner'
-           AND NOT (
-             p.local_absence_proven_at IS NOT NULL
-             AND p.delayed_starts_excluded_at IS NOT NULL
-             AND NOT EXISTS (
-               SELECT 1 FROM capacity_allocations a
-                WHERE a.placement_id=p.id AND a.state != 'released'
-             )
-           )";
+/// The placements a pool's CI runners still hold: those not yet proven gone and excluded from
+/// delayed starts, and those proven so but still holding an allocation. It runs once per
+/// candidate machine inside admission's write transaction, so it must not walk the pool's
+/// history: a busy pool keeps tens of thousands of intents, and walking them (first as a scan,
+/// then through `workload_intents_pool_kind_idx`) held the write lock long enough to time out the
+/// API's writes (503) on a busy hour. It walks the two partial indexes of migration 0059 instead,
+/// which hold only the unsettled placements and the held allocations, and looks each intent up by
+/// its key. `CROSS JOIN` fixes that order and `INDEXED BY` the indexes, since production keeps
+/// no planner statistics. The two parts are disjoint.
+pub(crate) const MANAGED_RUNNER_COUNT: &str = "SELECT
+      (SELECT COUNT(*)
+         FROM workload_placements p INDEXED BY workload_placements_unsettled_idx
+        CROSS JOIN workload_intents i ON i.id=p.intent_id
+        WHERE (p.local_absence_proven_at IS NULL OR p.delayed_starts_excluded_at IS NULL)
+          AND i.pool_id=?1 AND i.kind='ci_runner')
+    + (SELECT COUNT(*)
+         FROM workload_placements p
+        CROSS JOIN workload_intents i ON i.id=p.intent_id
+        WHERE p.id IN (SELECT a.placement_id
+                         FROM capacity_allocations a INDEXED BY capacity_allocations_held_idx
+                        WHERE a.state != 'released')
+          AND p.local_absence_proven_at IS NOT NULL
+          AND p.delayed_starts_excluded_at IS NOT NULL
+          AND i.pool_id=?1 AND i.kind='ci_runner')";
 
 async fn pool_has_capacity(
     tx: &mut Transaction<'_, Sqlite>,
