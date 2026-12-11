@@ -81,6 +81,8 @@ struct Recorder {
     start_failure: Mutex<Option<HelperResponse>>,
     /// What a cleanup answers instead of removing its runner, when set.
     cleanup_failure: Mutex<Option<HelperResponse>>,
+    /// The environment of each `discard_environment`.
+    discarded: Mutex<Vec<Option<String>>>,
 }
 
 impl Recorder {
@@ -90,6 +92,12 @@ impl Recorder {
 }
 
 impl RuntimeHelper for Recorder {
+    async fn discard_environment(&self, request: HelperRequest) {
+        if let Ok(mut discarded) = self.discarded.lock() {
+            discarded.push(request.environment_id.map(|id| id.to_string()));
+        }
+    }
+
     async fn interrupted_start(&self, _request: HelperRequest, rebooted: bool) -> StartRemains {
         if let Ok(mut seen) = self.rebooted.lock() {
             seen.push(rebooted);
@@ -316,6 +324,15 @@ impl Harness {
 
     /// Each lookup of a runner by its environment, as whether it was told
     /// the host rebooted since the start was received.
+    fn discarded(&self) -> Result<Vec<Option<String>>> {
+        Ok(self
+            .recorder
+            .discarded
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .clone())
+    }
+
     fn lookups(&self) -> Result<Vec<bool>> {
         Ok(self
             .recorder
@@ -825,7 +842,9 @@ async fn a_cleanup_by_placement_cleans_the_runner_bound_to_the_placement_or_the_
 
 /// Brief AC2 and AC3 (#331): nothing of the placement exists, so the cleanup
 /// by placement answers `Cleaned` naming no runtime object, and the runtime
-/// is never asked to remove anything. Either the lookup by environment finds
+/// is never asked to remove a runner. What the environment left on the host
+/// is discarded: the answer settles the placement, and nothing reaches the
+/// environment again (#333 review). Either the lookup by environment finds
 /// no runner (the start never made one, or it is gone already), or no
 /// environment was journaled for the placement: a prepare journals its
 /// environment before anything runs, so nothing of it ever ran, and the
@@ -834,7 +853,7 @@ async fn a_cleanup_by_placement_cleans_the_runner_bound_to_the_placement_or_the_
 async fn a_cleanup_by_placement_answers_absence_when_nothing_of_the_placement_exists() -> Result<()>
 {
     let h = Harness::new(Trust::default()).await?;
-    h.prepared().await?;
+    let environment = h.prepared().await?;
     *h.recorder
         .remains
         .lock()
@@ -844,12 +863,14 @@ async fn a_cleanup_by_placement_answers_absence_when_nothing_of_the_placement_ex
     assert!(h.cleanups()?.is_empty());
     assert_eq!(h.lookups()?, [false]);
     assert_eq!(h.bound().await?, None);
+    assert_eq!(h.discarded()?, [Some(environment)]);
 
     let h = Harness::new(Trust::default()).await?;
     let outcome = h.send(&sealed(command(3, cleanup_by_placement()))?).await?;
     assert_eq!(cleaned_object(&outcome)?, None);
     assert_eq!(h.recorder.calls(), 0);
     assert!(h.lookups()?.is_empty());
+    assert!(h.discarded()?.is_empty());
     Ok(())
 }
 

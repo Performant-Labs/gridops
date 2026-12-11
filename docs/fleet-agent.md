@@ -1233,7 +1233,9 @@ takes no new work.
     agent asks the runtime for the runner by the environment's name
     (`gridops-<environment>` for Docker). It asks again for every cleanup,
     rather than trust an earlier "can't tell". A runner it finds is cleaned;
-    if there is none, nothing of the placement exists.
+    if there is none, nothing of the placement exists, and the agent removes
+    what the environment left on the host (a native runner's directory; Docker
+    keeps nothing for an environment before its container exists).
   - If no environment was journaled for the placement, nothing of it ever
     ran: a prepare journals its environment before anything runs, and a
     prepare starts nothing. This holds as long as the agent kept its data

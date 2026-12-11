@@ -334,7 +334,8 @@ impl<H: RuntimeHelper> Dispatcher<H> {
     ///   the runner by the environment, every time: an `unknown` journaled by
     ///   an earlier recovery sticks to that start, and the runtime may answer
     ///   now. What it finds is bound, then cleaned; if it finds nothing, no
-    ///   runner of the placement exists. If it can't tell, nothing is claimed.
+    ///   runner of the placement exists, and the environment's leftovers on
+    ///   the host are discarded. If it can't tell, nothing is claimed.
     /// - With no environment journaled, nothing of the placement exists: a
     ///   prepare journals its environment before anything runs, and a prepare
     ///   never starts anything.
@@ -358,7 +359,18 @@ impl<H: RuntimeHelper> Dispatcher<H> {
                         .await?;
                     identity
                 }
-                StartRemains::Nothing => return Ok(outcome(crate::docker::cleaned(None))),
+                StartRemains::Nothing => {
+                    // Settled by this answer, so nothing reaches the
+                    // environment again: remove what it left on the host.
+                    self.helper
+                        .discard_environment(self.request(
+                            Some(&environment),
+                            &envelope.operation,
+                            None,
+                        ))
+                        .await;
+                    return Ok(outcome(crate::docker::cleaned(None)));
+                }
                 StartRemains::Unknown => return Ok(unknown()),
             }
         };
