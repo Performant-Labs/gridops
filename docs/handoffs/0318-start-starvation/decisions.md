@@ -99,3 +99,9 @@
   - Every reconciler and host-agent test passes.
   - clippy (CI flags), `cargo fmt`, `npm run lint` and `tsc` are clean.
   - Source facts are in evidence.md.
+
+## A (Phase 7, anti-duplication gate)
+
+- **Verdict:** PASS. F extended `NEXT_DELIVERY`, `cancel_undeliverable` / `audit_and_event`, `admit_operation`, `set_host_budget`, `collect_live`, the reconciler worker pattern and `docker()`, and added no parallel path.
+- **Warns, no action required:** `StartClaim` is a keyed static claim beside `TartClaim` (a different shape, with no reusable keyed claim existing); `undelivered_since` is a separate read from `start_failures_since` because it reads another event kind; `PendingPreparesForm` is a separate form but uses the same budget endpoint.
+- **Handoff:** `handoff-A-dup.md`.
