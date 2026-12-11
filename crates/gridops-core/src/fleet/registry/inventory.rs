@@ -321,8 +321,11 @@ impl RegistryService {
         // already counts as uncertain would otherwise hold the host without
         // work for good: the 2026-11-05 Jupiter lockout.
         super::commands::cancel_undeliverable(&mut tx, &session.host_id.to_string(), now).await?;
-        // A reconciling session becomes ready once its complete inventory is
-        // current and no placement on the host awaits review.
+        // A reconciling session becomes ready, and gets work authority, once
+        // its complete inventory is current. An uncertain placement on the
+        // host doesn't hold it back (#316): without authority, the cleanup
+        // that settles the placement could never reach the agent. The host
+        // takes no new work meanwhile (`fleet_host_takes_new_work!`).
         let state = if session.state == ObservationSessionState::Reconciling
             && reconciled(&mut tx, &session).await?
         {
@@ -1080,14 +1083,13 @@ async fn pressure_from(
     })
 }
 
+/// Whether the session's complete inventory is current on the host.
 async fn reconciled(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     session: &CurrentInventorySession,
 ) -> Result<bool, InventoryError> {
     let current: bool = sqlx::query_scalar(
-        "SELECT inventory_complete=1 AND inventory_session_id=? AND NOT EXISTS (
-            SELECT 1 FROM workload_placements p WHERE p.host_id=fleet_hosts.id AND p.state='uncertain')
-           FROM fleet_hosts WHERE id=?",
+        "SELECT inventory_complete=1 AND inventory_session_id=? FROM fleet_hosts WHERE id=?",
     )
     .bind(session.authority_session_id.to_string())
     .bind(session.host_id.to_string())

@@ -75,3 +75,25 @@
   - Ran `cargo fmt --all -- --check`: clean.
   - Ran `cargo test -p gridops-core --lib` (440 pass / 3 fail: 2 new, 1 timing flake), `--test fleet_queue_eligibility` (3 new fail), `-p gridops-reconciler` (174 / 2 new), and `-p gridops-api --test fleet_http` (160 / 6 new).
   - Read: brief, handoff-A (both rounds); `placement.rs` (`issue_command`, `host_has_authority`); `inventory.rs` (`reconciled`, `work_authority`, heartbeat); `commands.rs` (`poll_commands`, `apply_to_placement`, `release`, `cancel_undeliverable`); `admission.rs` (`diagnose`, `candidates`); `targets.rs` (`authorized_backends!`, `machine_ready`, `Room`); `autoscaling.rs` (ownership and candidate queries); `retry.rs`; reconciler `fleet.rs`; host-agent `dispatch.rs` (ownership by placement and generation, not epoch); `registry/mod.rs` (recovery's epoch bump); `health_live.rs`.
+
+## Phase 5 Feature Implementor (F) - 2026-12-11
+- **Decided:** Implemented 1b + 2B against T's RED suite; all 13 new tests are GREEN (docs/handoffs/0316-authority-deadlock/handoff-F.md).
+  - Ruling 17: `reconciled()` drops its uncertain clause, so the session becomes `ready` and gets the one grant. The uncertain rule now exists once, as `fleet_host_takes_new_work!` in `fleet::targets`.
+  - Ruling 13: `diagnose` gets a `settled` step after `online`, with the reason `uncertain_placements`.
+  - Ruling 14: the predicate sits inside `issue_command`'s IMMEDIATE transaction (for start and prepare) and in `host_has_authority`.
+  - Ruling 12: `fleet_authorized_backends!($profile)` correlates on a profile id literal. `authorized_backends!()` is it with `"?"`, so its callers' binds are unchanged. `fleet_platform_eligible!` adds the selector rule (`fleet_profile_selects_host!`, which `profile_selector_predicate` now uses), and `pool_platforms!` gets an `eligible` column (1 on the built-in branch).
+  - `QueuedJobCandidate.eligible`; `assign_queued_jobs` treats an ineligible (job, pool) pair as having no room.
+  - Ruling 7: `issue_command` returns `IssuedCommand { Issued, Duplicate, Refused(IssueRefusal) }`. A refusal is counted in `fleet_hosts.refused_command_count` (migration 0055) in the same transaction, then logged with `tracing::warn!`.
+  - Ruling 11: `unconfirmed::host_unconfirmed` is the principal-free SELECT. `unconfirmed_placements` calls it after its admin gate, `host_live_reads` carries the ids on `HostLiveRead.uncertain_placements`, and the `uncertain:<host>` detail names them and says that new work is withheld.
+  - Design 6: the stale epoch is real, and a delivered cleanup does reach the placement. No stop-and-report is needed. A cleanup (and only a cleanup) is issued for a placement of an earlier epoch. Its row keeps the placement's epoch, which the FK requires; its envelope is sealed to the host's current epoch, which the agent checks. `UNDELIVERABLE` cancels a command on an epoch change only when neither its row epoch nor its sealed epoch is current.
+- **Assumed:**
+  - An uncertain placement with no `RunnerStarted` evidence can't be cleaned: the agent matches `expected_resource` against the journal's local identity, which the server never learned. It stays uncertain and listed until the admin repair (design 1, third bullet).
+  - Typecheck (`tsc`) needs the generated route tree that `vite build` writes. It is not part of AC10 and was not run as part of it.
+- **Hedged:**
+  - A `running` placement left on an earlier epoch (recovered while running) now has its per-pass inspect refused with `StaleEpoch`, which is logged and counted each pass. Before this change it was refused silently. This is not new stranding, but it is new log volume, and A may want it noted.
+  - The refusal count grows by one per pass for a host with no authority (ruling 16 accepted this).
+- **Evidence:**
+  - The tests were run under the build env and process guard: `cargo test -p gridops-core --test fleet_queue_eligibility` (3/3), `-p gridops-core --lib`, `-p gridops-reconciler` (176/176), and `-p gridops-api --test fleet_http` (166/166).
+  - `cargo test --workspace --no-fail-fast` leaves four test-only failures for T, listed in handoff-F: `fleet_schema` ×2 (the 0055 column isn't in the expected added-columns lists) and `gitlab_pool_fleet` ×2 (they pin the pre-#316 ownership of a pool with no eligible host).
+  - `cargo fmt --check` and clippy `-D warnings` pass. So do `npm run lint` and `npm test` (764/764).
+  - Read: `dispatch.rs` (cleanup ownership), `journal.rs` (`placement_environment`), `protocol/agent.rs` (`validate_binding`), `0022_fleet_foundation.sql` (the `host_commands` FKs), `commands.rs` (`NEXT_DELIVERY`, `UNDELIVERABLE`, `UNRECEIVED`, `apply_to_placement`) and `webhooks.rs` (`scale_for_queued_job`).

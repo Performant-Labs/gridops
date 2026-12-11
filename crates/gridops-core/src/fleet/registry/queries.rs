@@ -1021,7 +1021,7 @@ async fn visible_backend_ids(
     } else {
         ""
     };
-    let selector = profile_selector_predicate("p", "b");
+    let selector = profile_selector_predicate();
     let target_clause = if full {
         "1=1".to_owned()
     } else if target_filter.is_some() {
@@ -1063,10 +1063,10 @@ async fn visible_backend_ids(
         .await?)
 }
 
-fn profile_selector_predicate(profile: &str, host: &str) -> String {
-    format!(
-        "((EXISTS (SELECT 1 FROM profile_host_selectors any_selector WHERE any_selector.profile_id={profile}.id) OR {profile}.all_authorized_hosts=1) AND (NOT EXISTS (SELECT 1 FROM profile_host_selectors hs WHERE hs.profile_id={profile}.id AND hs.kind='host') OR EXISTS (SELECT 1 FROM profile_host_selectors hs WHERE hs.profile_id={profile}.id AND hs.kind='host' AND hs.host_id={host}.host_id)) AND NOT EXISTS (SELECT 1 FROM profile_host_selectors ts WHERE ts.profile_id={profile}.id AND ts.kind='tag' AND NOT EXISTS (SELECT 1 FROM json_each((SELECT tags_json FROM fleet_hosts WHERE id={host}.host_id)) WHERE json_each.key=ts.tag_key AND json_each.value=ts.tag_value)))"
-    )
+/// The profile selector rule for profile `p` and backend `b`, the one
+/// `fleet::targets` defines ([`crate::fleet_profile_selects_host!`]).
+const fn profile_selector_predicate() -> &'static str {
+    crate::fleet_profile_selects_host!("p", "b")
 }
 
 async fn backend_visible_for_target(
@@ -1077,7 +1077,7 @@ async fn backend_visible_for_target(
     backend_id: BackendId,
     target_filter: Option<CiTargetId>,
 ) -> Result<bool, QueryError> {
-    let selector = profile_selector_predicate("p", "b");
+    let selector = profile_selector_predicate();
     let (prefix, target_clause) = if target_filter.is_some() {
         (
             "",
@@ -2404,6 +2404,10 @@ pub struct HostLiveRead {
     /// start failures itself, as the start gate does (#253).
     pub failed_placements_last_hour: BrowserUint53,
     pub start_gate: Option<StartGateReadV1>,
+    /// The ids of the machine's `uncertain` placements, oldest first, as
+    /// `RegistryService::unconfirmed_placements` lists them (#316). The
+    /// machine takes no new work while there are any.
+    pub uncertain_placements: Vec<String>,
 }
 
 /// Every fleet machine's (approved, not deleted, not retired: #262,
@@ -2457,6 +2461,11 @@ pub async fn host_live_reads(
         // reads are not part of the live view (#253).
         let failed_placements_last_hour =
             failed_placements_last_hour(&mut tx, host_id, now).await?;
+        let uncertain_placements = super::unconfirmed::host_unconfirmed(&mut tx, &id)
+            .await?
+            .into_iter()
+            .map(|placement| placement.placement_id)
+            .collect();
         reads.push(HostLiveRead {
             id: host_id,
             name: checked_text(name)?,
@@ -2467,6 +2476,7 @@ pub async fn host_live_reads(
                 .await?,
             failed_placements_last_hour,
             start_gate: start_gate_read(&mut tx, host_id, now).await?,
+            uncertain_placements,
         });
     }
     tx.commit().await?;

@@ -1155,6 +1155,45 @@ machine page lists the last day's failures) and acts on it in two ways:
   it stays active, keeps its running jobs, and isn't drained or retired. Fix
   the cause (often the machine's network) using the reasons on its page.
 
+## Uncertain placements
+
+A placement is **uncertain** when GridOps can't tell whether its runner is
+still on the machine. This happens when a command that could have changed it
+went unanswered, for example when the agent restarted part way through a
+runner's start or cleanup. Fleet health shows one **uncertain** concern per
+machine. The concern names each uncertain placement and says that the machine
+takes no new work.
+
+- **Only the machine's proof settles it.** The machine keeps its work
+  authority, so GridOps sends the placement's cleanup to the agent. When the
+  agent answers that the runner is gone (it was cleaned, or was already
+  gone), the placement is settled and its capacity is released. Nothing else
+  settles it: not the machine's inventory, not the time that has passed, and
+  not a cleanup that failed, never arrived or was never answered. Until the
+  proof arrives, the placement stays uncertain and listed.
+- **The machine takes no new work meanwhile.** It keeps the runners it has,
+  but GridOps places and starts no new runner on it. A runner waiting for a
+  machine says why: *Every online machine has a placement GridOps can't
+  confirm* (`uncertain_placements` in the pool queue). The machine takes work
+  again as soon as its last uncertain placement settles, with no extra wait.
+- **Jobs go to another pool.** A pool none of whose machines can take a job
+  (and which can't run it on the built-in host) doesn't hold on to the job:
+  it goes to the next pool that can run it, which scales up for it. Once a
+  machine of the first pool can take work again, new jobs go back to it.
+- **A recovered machine is no different.** A placement from before the
+  machine was recovered or re-enrolled is cleaned up the same way, as long as
+  the agent kept its data directory.
+- **When the cleanup can't be sent.** GridOps knows what to clean only once
+  the agent has confirmed the runner started. A placement whose start was
+  never confirmed stays uncertain until an administrator repairs it on the
+  machine page (**Unconfirmed jobs**). The repair cancels whatever is
+  still open for the placement and releases it on the administrator's word.
+
+Each command GridOps could not send to a machine (because the machine was
+offline, the placement belonged to an earlier epoch, or the command was new
+work for a machine that takes none) is logged as a warning naming the
+placement, the command and the reason. It is also counted on the machine.
+
 ## Exit codes
 
 `run` exits with 3 when GridOps doesn't support this agent version (upgrade the

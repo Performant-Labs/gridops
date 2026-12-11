@@ -54,7 +54,12 @@ pub(super) const NEXT_DELIVERY: &str =
 
 /// Open commands that can no longer be delivered (see
 /// [`cancel_undeliverable`]). Binds the host, now (the delivered cutoff), and
-/// now plus the delivery margin (the pending cutoff).
+/// now plus the delivery margin (the pending cutoff). A pending command of an
+/// earlier epoch is undeliverable unless its envelope is sealed to the
+/// current one: the row's `host_epoch` is its placement's, and a cleanup of a
+/// placement from before the host was recovered is sealed to the host's
+/// current epoch, which the agent checks, so it can still reach the agent
+/// (#316). Every other command is sealed to its row's epoch.
 pub(super) const UNDELIVERABLE: &str =
     "SELECT c.id,c.kind,c.state,c.placement_id,c.issued_at,c.deadline_at,c.attempt_count,
         c.host_epoch AS command_epoch,h.epoch AS host_epoch,h.agent_session_id AS current_session,
@@ -65,7 +70,8 @@ pub(super) const UNDELIVERABLE: &str =
       c.deadline_at<=?
       OR h.agent_session_id IS NULL
       OR json_extract(c.payload_json,'$.authority_session_id') IS NOT h.agent_session_id
-      OR c.host_epoch IS NOT h.epoch)))";
+      OR (c.host_epoch IS NOT h.epoch
+          AND json_extract(c.payload_json,'$.host_epoch') IS NOT h.epoch))))";
 
 /// Commands an earlier session was handed and never answered (see
 /// [`settle_unreceived`]). Binds the host, its epoch and the new session.

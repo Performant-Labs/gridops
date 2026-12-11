@@ -4,7 +4,9 @@
 //! that, such as starting the runner once upstream registration exists,
 //! inspecting it and cleaning it up, is a command the reconciler issues
 //! through here. Commands are sealed to the host's current session, so a host
-//! without live work authority gets no command at all.
+//! without live work authority gets no command at all. A host with authority
+//! gets no new work (a start) while a placement on it is uncertain, only the
+//! commands that settle it (#316).
 
 use sqlx::{Row as _, SqlitePool};
 use uuid::Uuid;
@@ -288,15 +290,20 @@ pub async fn prepared_with(
     })
 }
 
-/// Whether the placement's host can receive commands right now.
+/// Whether the placement's host can take its start right now: it holds live
+/// work authority in the placement's epoch, and no placement on it is
+/// uncertain ([`crate::fleet_host_takes_new_work!`]). The reconciler checks
+/// this before it mints an upstream registration; [`issue_command`] checks
+/// it again in the transaction that issues the start.
 pub async fn host_has_authority(
     pool: &SqlitePool,
     placement: PlacementId,
 ) -> Result<bool, FleetError> {
-    Ok(sqlx::query_scalar::<_, bool>(
-        "SELECT h.authority_expires_at>? AND p.host_epoch=h.epoch FROM workload_placements p
-           JOIN fleet_hosts h ON h.id=p.host_id WHERE p.id=?",
-    )
+    Ok(sqlx::query_scalar::<_, bool>(concat!(
+        "SELECT h.authority_expires_at>? AND p.host_epoch=h.epoch AND ",
+        crate::fleet_host_takes_new_work!("h"),
+        " FROM workload_placements p JOIN fleet_hosts h ON h.id=p.host_id WHERE p.id=?"
+    ))
     .bind(crate::now_millis() + 5_000)
     .bind(placement.to_string())
     .fetch_optional(pool)
@@ -409,31 +416,127 @@ pub async fn command_state(
     .await?)
 }
 
+/// Why [`issue_command`] issued nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueRefusal {
+    /// There is no such placement.
+    UnknownPlacement,
+    /// The placement's host holds no live work authority: it is offline, or
+    /// its session ended.
+    NoAuthority,
+    /// The placement is on an earlier epoch of its host (the host was
+    /// recovered or re-enrolled since). Only a cleanup reaches it: the agent
+    /// finds what to clean by the placement, and only its `Cleaned` proof
+    /// settles anything.
+    StaleEpoch,
+    /// New work (a start) for a host that takes none while a placement on it
+    /// is uncertain.
+    NewWorkWithheld,
+}
+
+impl IssueRefusal {
+    /// The reason, as logged.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::UnknownPlacement => "the placement does not exist",
+            Self::NoAuthority => "the machine holds no work authority",
+            Self::StaleEpoch => "the placement is on an earlier epoch of its machine",
+            Self::NewWorkWithheld => {
+                "the machine takes no new work while a placement on it is uncertain"
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for IssueRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.reason())
+    }
+}
+
+/// What [`issue_command`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum IssuedCommand {
+    /// The command was issued.
+    Issued(CommandId),
+    /// A command with this idempotency key already exists. This is benign:
+    /// the reconciler re-issues a cleanup or inspect with the same key all
+    /// through its time bucket.
+    Duplicate,
+    /// Nothing was issued, for this reason. The refusal was logged and
+    /// counted on the host (`fleet_hosts.refused_command_count`).
+    Refused(IssueRefusal),
+}
+
+impl IssuedCommand {
+    /// The command issued now, if one was.
+    pub const fn issued(self) -> Option<CommandId> {
+        match self {
+            Self::Issued(command_id) => Some(command_id),
+            Self::Duplicate | Self::Refused(_) => None,
+        }
+    }
+}
+
 /// Issues a command for a placement, sealed to its host's current session.
-/// Returns `None` when the host has no live work authority, or when a command
-/// with this idempotency key already exists.
+///
+/// The host must hold live work authority. A command for a placement on an
+/// earlier epoch of the host is refused unless it is a cleanup, and a start
+/// is refused while any placement on the host is uncertain
+/// ([`crate::fleet_host_takes_new_work!`]), checked in this transaction so a
+/// placement going uncertain can't race it. A refusal is logged and counted
+/// on the host in the same transaction; a duplicate idempotency key is
+/// neither.
 pub async fn issue_command(
     pool: &SqlitePool,
     placement: PlacementId,
     operation: AgentOperation,
     idempotency_key: &str,
     ttl_ms: i64,
-) -> Result<Option<CommandId>, FleetError> {
+) -> Result<IssuedCommand, FleetError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let now = crate::now_millis();
-    let Some(row) = sqlx::query(
+    let kind = operation.database_kind();
+    let row = sqlx::query(concat!(
         "SELECT p.intent_id,p.host_id,p.backend_id,p.generation,p.profile_revision,h.epoch,
-                h.agent_session_id,h.authority_incarnation
+                p.host_epoch AS placement_epoch,h.agent_session_id,h.authority_incarnation,
+                COALESCE(h.authority_expires_at>? AND h.agent_session_id IS NOT NULL
+                         AND h.authority_incarnation IS NOT NULL,0) AS authorized,
+                p.host_epoch=h.epoch AS current_epoch,
+                ",
+        crate::fleet_host_takes_new_work!("h"),
+        " AS takes_new_work
            FROM workload_placements p JOIN fleet_hosts h ON h.id=p.host_id
-          WHERE p.id=? AND p.host_epoch=h.epoch AND h.authority_expires_at>?
-            AND h.agent_session_id IS NOT NULL AND h.authority_incarnation IS NOT NULL",
-    )
-    .bind(placement.to_string())
+          WHERE p.id=?"
+    ))
     .bind(now)
+    .bind(placement.to_string())
     .fetch_optional(&mut *tx)
-    .await?
-    else {
-        return Ok(None);
+    .await?;
+    let checked = match row {
+        None => Err(IssueRefusal::UnknownPlacement),
+        Some(row) if !row.get::<bool, _>("authorized") => Err(IssueRefusal::NoAuthority),
+        Some(row)
+            if !row.get::<bool, _>("current_epoch")
+                && !matches!(operation, AgentOperation::Cleanup { .. }) =>
+        {
+            Err(IssueRefusal::StaleEpoch)
+        }
+        Some(row)
+            if !row.get::<bool, _>("takes_new_work")
+                && matches!(
+                    operation,
+                    AgentOperation::StartRunner(_) | AgentOperation::PrepareEnvironment(_)
+                ) =>
+        {
+            Err(IssueRefusal::NewWorkWithheld)
+        }
+        Some(row) => Ok(row),
+    };
+    let row = match checked {
+        Ok(row) => row,
+        Err(refusal) => return refuse(tx, placement, kind, refusal).await,
     };
     let command_id =
         CommandId::try_new(Uuid::new_v4()).map_err(|_| FleetError::Invariant("command ID"))?;
@@ -482,9 +585,12 @@ pub async fn issue_command(
     .bind(placement.to_string())
     .bind(host_id.to_string())
     .bind(backend_id.to_string())
-    .bind(row.get::<i64, _>("epoch"))
+    // The row keeps the placement's epoch, which its key references; the
+    // envelope is sealed to the host's current one, which the agent checks.
+    // They differ only for a cleanup of a placement from an earlier epoch.
+    .bind(row.get::<i64, _>("placement_epoch"))
     .bind(row.get::<i64, _>("generation"))
-    .bind(envelope.operation.database_kind())
+    .bind(kind)
     .bind(&envelope.request_hash)
     .bind(serde_json::to_string(&envelope).map_err(|_| FleetError::Invariant("envelope"))?)
     .bind(row.get::<i64, _>("profile_revision"))
@@ -495,7 +601,36 @@ pub async fn issue_command(
     .await?
     .rows_affected();
     tx.commit().await?;
-    Ok((inserted == 1).then_some(command_id))
+    Ok(if inserted == 1 {
+        IssuedCommand::Issued(command_id)
+    } else {
+        IssuedCommand::Duplicate
+    })
+}
+
+/// Records a refused [`issue_command`]: counted on the placement's host in
+/// the transaction that refused it, then logged.
+async fn refuse(
+    mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+    placement: PlacementId,
+    kind: &str,
+    refusal: IssueRefusal,
+) -> Result<IssuedCommand, FleetError> {
+    sqlx::query(
+        "UPDATE fleet_hosts SET refused_command_count=refused_command_count+1
+          WHERE id=(SELECT host_id FROM workload_placements WHERE id=?)",
+    )
+    .bind(placement.to_string())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    tracing::warn!(
+        placement = %placement,
+        command = kind,
+        reason = %refusal,
+        "a command for a fleet placement was not issued"
+    );
+    Ok(IssuedCommand::Refused(refusal))
 }
 
 /// Seals one-time runner registration material for this placement's host.
