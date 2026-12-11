@@ -157,6 +157,14 @@ jobs:
     # so the limit is 45.
     runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.TRUSTED_CI_AUTHORS || '[]'), github.event.pull_request.user.login))) && 'self-hosted-linux-fast' || 'ubuntu-latest' }}
     timeout-minutes: 45
+    # A fresh checkout builds everything once, so incremental compilation only
+    # adds writes it never reuses, and full debug info is most of what lands in
+    # target/. Line tables keep test backtraces' file and line. Together they
+    # cut the job's disk writes on a runner host whose disk is shared by every
+    # runner on it (#358).
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
