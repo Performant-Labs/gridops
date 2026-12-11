@@ -69,3 +69,9 @@
 - **Assumed:** F's unpinned items (60 s mint bound, mint mutex, sensitive header) are verified by reading and left to A-dup.
 - **Hedged:** none.
 - **Evidence:** a temporary mutation (the listing sent no credential) failed 5 of the 7 new tests and was reverted; no `jsonwebtoken` or second `app_jwt` in the host agent. Details in handoff-T-green.md.
+
+## Phase 7 Anti-duplication gate (A) - 2026-12-11
+- **Decided:** PASS. F extended the named objects (`Proxy::list`, `Store::warm`, `fetch`'s env path, `listable`) and minted through one Config-free function in `gridops_core::github`. No second JWT signer in the agent, and the holder goes to `warm::run` only.
+- **Assumed:** none.
+- **Hedged:** two warns, neither a block: `listable_with` wraps `listable` (ruling 4 said to tell `listable` itself), and core now has three POSTs to `access_tokens` because routing the two existing ones through the new function was optional.
+- **Evidence:** handoff-A-dup.md floor-check table, from the diff 1fe1ba6..c5e6694.
