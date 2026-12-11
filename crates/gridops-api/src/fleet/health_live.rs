@@ -834,6 +834,17 @@ mod tests {
     #[tokio::test]
     async fn the_live_path_passes_the_speed_check_however_long_the_placement_history() -> Result<()>
     {
+        // Each attempt from a fresh setup and a cold cache: a stall of a
+        // loaded runner fails one, work too slow fails all
+        // (`speed_check::confirmed`).
+        speed_check::confirmed(
+            the_live_path_passes_the_speed_check_however_long_the_placement_history_attempt,
+        )
+        .await
+    }
+
+    async fn the_live_path_passes_the_speed_check_however_long_the_placement_history_attempt()
+    -> Result<()> {
         let directory =
             std::env::temp_dir().join(format!("gridops-live-history-{}", uuid::Uuid::new_v4()));
         let path = directory.join("db.sqlite");

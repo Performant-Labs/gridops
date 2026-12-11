@@ -120,6 +120,13 @@ async fn fast_work_passes_and_its_value_and_errors_come_through() -> Result<()> 
 /// within the lock rules it is used to enforce.
 #[tokio::test]
 async fn the_synthetic_week_has_the_fixture_machines_at_realistic_volume() -> Result<()> {
+    // Each attempt from a fresh setup: a stall of a loaded runner fails one,
+    // work too slow fails all (`speed_check::confirmed`).
+    speed_check::confirmed(attempt_the_synthetic_week_has_the_fixture_machines_at_realistic_volume)
+        .await
+}
+
+async fn attempt_the_synthetic_week_has_the_fixture_machines_at_realistic_volume() -> Result<()> {
     let (directory, pool) = database().await?;
     let end = 1_800_000_000_000_i64; // a whole hour: 500,000 hours since the epoch
     // The budget is for the work, not for a busy machine (#247): the time
@@ -205,6 +212,7 @@ fn work_slowed_by_a_busy_cpu_passes_and_real_work_still_fails() -> Result<()> {
 mod busy_cpu {
     use std::{
         future::Future,
+        io::Write as _,
         process::Command,
         sync::{
             Arc,
@@ -254,29 +262,52 @@ mod busy_cpu {
             String::from_utf8_lossy(&unpinned.stdout),
             String::from_utf8_lossy(&unpinned.stderr)
         );
-        let output = Command::new("taskset")
-            .args(["-c", &cpu])
-            .arg(std::env::current_exe()?)
-            .args([
-                "--exact",
-                inner,
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(PINNED, "1")
-            .output()
-            .context("taskset (util-linux) pins this test's child to one CPU")?;
-        let printed = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        ensure!(
-            output.status.success() && printed.contains("1 passed"),
-            "the pinned child failed:\n{printed}"
-        );
-        Ok(())
+        // The child's one CPU is shared with whatever else the runner runs,
+        // which its spinners cannot account for (a loaded runner once
+        // stretched its light work to 277 ms of work time), so a failed
+        // child runs again. One passing run proves every claim together: the
+        // light work passed and the heavy work, the slow read and the lock
+        // held through a sleep all failed, on the same busy CPU. A timer
+        // that is really wrong fails every run.
+        let mut failures = Vec::new();
+        for _ in 0..speed_check::CONFIRM_ATTEMPTS {
+            let output = Command::new("taskset")
+                .args(["-c", &cpu])
+                .arg(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    inner,
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(PINNED, "1")
+                .output()
+                .context("taskset (util-linux) pins this test's child to one CPU")?;
+            let printed = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if output.status.success() && printed.contains("1 passed") {
+                if !failures.is_empty() {
+                    // Past libtest's capture, as `speed_check::confirmed` does.
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "the pinned child passed after {} failed run(s):\n{}",
+                        failures.len(),
+                        failures.join("\n")
+                    );
+                }
+                return Ok(());
+            }
+            failures.push(printed);
+        }
+        bail!(
+            "the pinned child failed all {} runs:\n{}",
+            speed_check::CONFIRM_ATTEMPTS,
+            failures.join("\n")
+        )
     }
 
     /// Threads that keep the CPU busy until dropped.

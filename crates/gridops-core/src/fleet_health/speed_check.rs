@@ -73,6 +73,7 @@ use std::{
     collections::HashMap,
     fmt::{self, Debug},
     future::Future,
+    io::Write as _,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
@@ -661,12 +662,83 @@ pub async fn check<T>(
     if found.is_empty() {
         Ok(value)
     } else {
-        anyhow::bail!(
+        Err(SpeedCheckFailed { path, found }.into())
+    }
+}
+
+/// [`check`]'s failure when the work itself succeeded but was too slow: a
+/// slow statement or a long write transaction. [`confirmed`] tells it from
+/// the work's own errors by this type.
+#[derive(Debug)]
+pub struct SpeedCheckFailed {
+    path: PathBuf,
+    found: Vec<String>,
+}
+
+impl fmt::Display for SpeedCheckFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
             "speed_check failed on {}:\n- {}",
-            path.display(),
-            found.join("\n- ")
+            self.path.display(),
+            self.found.join("\n- ")
         )
     }
+}
+
+impl std::error::Error for SpeedCheckFailed {}
+
+/// How many times [`confirmed`] runs an attempt that only failed the speed
+/// check.
+pub const CONFIRM_ATTEMPTS: usize = 3;
+
+/// Runs `attempt` (a fresh run of a test's timed work, each from its own
+/// setup) until it passes, and fails only when the speed check fails on
+/// every one of [`CONFIRM_ATTEMPTS`] attempts. Any other error is returned at
+/// once, unretried. A pass after attempts that were too slow writes them to
+/// the process's stderr, past libtest's capture.
+///
+/// The timers take off what they can see of a busy machine (a wait for a
+/// CPU, a write's disk stall), but not all of it: memory reclaim or a stall
+/// of the whole host on a loaded CI runner still once stretched a 50 ms
+/// limit's transaction to 761 ms, and a rerun passed. Such a stall does not
+/// repeat three times in a row; work that is really too slow is too slow on
+/// every attempt, so the check still fails it.
+///
+/// # Errors
+/// The attempt's own error, or the speed check's failures on every attempt.
+pub async fn confirmed<T, F, Fut>(mut attempt: F) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    let mut failures = Vec::new();
+    for _ in 0..CONFIRM_ATTEMPTS {
+        match attempt().await {
+            Ok(value) => {
+                if !failures.is_empty() {
+                    // Straight to the stderr handle, which libtest does not
+                    // capture (it captures `eprintln!`), so a pass that
+                    // needed another attempt still shows in a CI log.
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "speed_check: passed after {} attempt(s) that were too slow:\n{}",
+                        failures.len(),
+                        failures.join("\n")
+                    );
+                }
+                return Ok(value);
+            }
+            Err(error) if error.chain().any(|cause| cause.is::<SpeedCheckFailed>()) => {
+                failures.push(format!("{error:#}"));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    anyhow::bail!(
+        "the speed check failed on all {CONFIRM_ATTEMPTS} attempts:\n{}",
+        failures.join("\n")
+    )
 }
 
 /// This module's dispatcher, registered with an inert second one.
@@ -1166,5 +1238,66 @@ mod tests {
             busy(Duration::from_millis(70), std::iter::empty()),
             Duration::from_millis(70)
         );
+    }
+
+    fn too_slow() -> anyhow::Error {
+        SpeedCheckFailed {
+            path: PathBuf::from("db"),
+            found: vec!["a write transaction held the write lock 761 ms".to_owned()],
+        }
+        .into()
+    }
+
+    #[tokio::test]
+    async fn confirmed_reruns_an_attempt_that_was_only_too_slow() -> anyhow::Result<()> {
+        let mut runs = 0;
+        let value = confirmed(|| {
+            runs += 1;
+            let run = runs;
+            async move {
+                if run < CONFIRM_ATTEMPTS {
+                    Err(too_slow().context("a pass"))
+                } else {
+                    Ok(run)
+                }
+            }
+        })
+        .await?;
+        assert_eq!(value, CONFIRM_ATTEMPTS);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn confirmed_fails_work_too_slow_on_every_attempt() -> anyhow::Result<()> {
+        let mut runs = 0;
+        let outcome: anyhow::Result<()> = confirmed(|| {
+            runs += 1;
+            async { Err(too_slow()) }
+        })
+        .await;
+        let Err(error) = outcome else {
+            anyhow::bail!("work too slow on every attempt passed");
+        };
+        let error = format!("{error:#}");
+        assert_eq!(runs, CONFIRM_ATTEMPTS);
+        assert!(error.contains("all 3 attempts"), "{error}");
+        assert!(error.contains("761 ms"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn confirmed_returns_the_works_own_error_at_once() -> anyhow::Result<()> {
+        let mut runs = 0;
+        let outcome: anyhow::Result<()> = confirmed(|| {
+            runs += 1;
+            async { Err(anyhow::anyhow!("the rollup lost a row")) }
+        })
+        .await;
+        let Err(error) = outcome else {
+            anyhow::bail!("the work's own error was lost");
+        };
+        assert_eq!(runs, 1);
+        assert_eq!(format!("{error:#}"), "the rollup lost a row");
+        Ok(())
     }
 }
