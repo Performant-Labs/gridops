@@ -1,0 +1,11 @@
+-- Whether the machine's current agent session answers a cleanup addressed by
+-- placement (#331).
+--
+-- A placement whose start was never confirmed has no runtime object the
+-- server can name, so when it becomes uncertain its cleanup is addressed by
+-- the placement and the agent finds the object from its journal. The agent
+-- declares that it understands this form in its handshake
+-- (`cleans_by_placement`), and every new session writes the declaration here,
+-- so a machine whose agent is replaced by an older one stops receiving it.
+-- An existing machine has no such session until its agent says so.
+ALTER TABLE fleet_hosts ADD COLUMN cleans_by_placement INTEGER NOT NULL DEFAULT 0;

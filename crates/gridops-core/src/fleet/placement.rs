@@ -311,6 +311,25 @@ pub async fn host_has_authority(
     .unwrap_or(false))
 }
 
+/// Whether the placement's host has an agent session that declared it cleans
+/// by placement (`AgentOperation::CleanupPlacement`, #331). The reconciler
+/// checks this before it issues one, so an older agent sees nothing new: no
+/// command, no refusal logged or counted. [`issue_command`] checks it again
+/// in its own transaction, which an agent replaced in between can't race.
+pub async fn host_cleans_by_placement(
+    pool: &SqlitePool,
+    placement: PlacementId,
+) -> Result<bool, FleetError> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT h.cleans_by_placement FROM workload_placements p JOIN fleet_hosts h ON h.id=p.host_id
+          WHERE p.id=?",
+    )
+    .bind(placement.to_string())
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or(false))
+}
+
 /// Evidence from the latest applied, successful command of `kind`.
 pub async fn succeeded_evidence(
     pool: &SqlitePool,
@@ -427,8 +446,15 @@ pub enum IssueRefusal {
     /// The placement is on an earlier epoch of its host (the host was
     /// recovered or re-enrolled since). Only a cleanup reaches it: the agent
     /// finds what to clean by the placement, and only its `Cleaned` proof
-    /// settles anything.
+    /// settles anything. That is either a cleanup of the runtime object its
+    /// confirmed start reported, or, on an agent that declared it, a cleanup
+    /// by placement for a start that was never confirmed (#331); an older
+    /// agent's placement of that kind waits for an administrator's repair.
     StaleEpoch,
+    /// A cleanup addressed by placement for a host whose agent session did
+    /// not declare that it cleans by placement (#331). An older agent refuses
+    /// the form, so it is never sent one.
+    CleanupByPlacementUnsupported,
     /// New work (a start) for a host that takes none while a placement on it
     /// is uncertain.
     NewWorkWithheld,
@@ -441,6 +467,9 @@ impl IssueRefusal {
             Self::UnknownPlacement => "the placement does not exist",
             Self::NoAuthority => "the machine holds no work authority",
             Self::StaleEpoch => "the placement is on an earlier epoch of its machine",
+            Self::CleanupByPlacementUnsupported => {
+                "the machine's agent does not clean a placement by placement"
+            }
             Self::NewWorkWithheld => {
                 "the machine takes no new work while a placement on it is uncertain"
             }
@@ -481,9 +510,11 @@ impl IssuedCommand {
 
 /// Issues a command for a placement, sealed to its host's current session.
 ///
-/// The host must hold live work authority. A command for a placement on an
-/// earlier epoch of the host is refused unless it is a cleanup, and a start
-/// is refused while any placement on the host is uncertain
+/// The host must hold live work authority. A cleanup by placement is refused
+/// unless the host's agent session declared it cleans by placement. A command
+/// for a placement on an earlier epoch of the host is refused unless it is a
+/// cleanup (of either form), and a start is refused while any placement on
+/// the host is uncertain
 /// ([`crate::fleet_host_takes_new_work!`]), checked in this transaction so a
 /// placement going uncertain can't race it. A refusal is logged and counted
 /// on the host in the same transaction; a duplicate idempotency key is
@@ -501,6 +532,7 @@ pub async fn issue_command(
     let row = sqlx::query(concat!(
         "SELECT p.intent_id,p.host_id,p.backend_id,p.generation,p.profile_revision,h.epoch,
                 p.host_epoch AS placement_epoch,h.agent_session_id,h.authority_incarnation,
+                h.cleans_by_placement,
                 COALESCE(h.authority_expires_at>? AND h.agent_session_id IS NOT NULL
                          AND h.authority_incarnation IS NOT NULL,0) AS authorized,
                 p.host_epoch=h.epoch AS current_epoch,
@@ -518,8 +550,17 @@ pub async fn issue_command(
         None => Err(IssueRefusal::UnknownPlacement),
         Some(row) if !row.get::<bool, _>("authorized") => Err(IssueRefusal::NoAuthority),
         Some(row)
+            if !row.get::<bool, _>("cleans_by_placement")
+                && matches!(operation, AgentOperation::CleanupPlacement) =>
+        {
+            Err(IssueRefusal::CleanupByPlacementUnsupported)
+        }
+        Some(row)
             if !row.get::<bool, _>("current_epoch")
-                && !matches!(operation, AgentOperation::Cleanup { .. }) =>
+                && !matches!(
+                    operation,
+                    AgentOperation::Cleanup { .. } | AgentOperation::CleanupPlacement
+                ) =>
         {
             Err(IssueRefusal::StaleEpoch)
         }

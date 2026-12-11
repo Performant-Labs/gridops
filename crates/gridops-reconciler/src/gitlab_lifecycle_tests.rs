@@ -24,8 +24,8 @@ use gridops_core::{
                 LocalResourceIdentity,
             },
             outcomes::{
-                AgentCommandResult, CommandOutcome, DelayedStartExclusionClaim, DiagnosticCode,
-                DiagnosticReference, FailureCode, LocalAbsenceClaim, SuccessEvidence,
+                AgentCommandResult, CommandOutcome, DiagnosticCode, DiagnosticReference,
+                FailureCode, SuccessEvidence,
             },
             primitives::{Sha256Digest, WireTimestamp},
         },
@@ -1956,7 +1956,11 @@ impl Fleet {
         Ok((runner, placement.parse()?))
     }
 
-    async fn command(&self, placement: PlacementId, kind: &str) -> Result<AgentCommandEnvelope> {
+    pub(crate) async fn command(
+        &self,
+        placement: PlacementId,
+        kind: &str,
+    ) -> Result<AgentCommandEnvelope> {
         let payload: String = sqlx::query_scalar(
             "SELECT payload_json FROM host_commands WHERE placement_id=? AND kind=? ORDER BY cursor DESC LIMIT 1",
         )
@@ -1981,7 +1985,7 @@ impl Fleet {
     }
 
     /// The agent's answer to the placement's newest `kind` command.
-    async fn answer(
+    pub(crate) async fn answer(
         &self,
         placement: PlacementId,
         kind: &str,
@@ -2088,19 +2092,14 @@ impl Fleet {
                 code: DiagnosticCode::Runtime,
             })
         };
-        let cleaned = SuccessEvidence::Cleaned {
-            local_identity: resource.clone(),
-            local_absence: LocalAbsenceClaim {
-                resource: resource.clone(),
-                observed_at: now,
-                evidence: evidence()?,
-            },
-            delayed_start_exclusion: DelayedStartExclusionClaim {
-                resource,
-                excluded_at: now,
-                evidence: evidence()?,
-            },
-        };
+        // Through the wire form, so it holds whether `Cleaned` requires its
+        // identity or not (#331).
+        let cleaned: SuccessEvidence = serde_json::from_value(json!({
+            "kind": "cleaned",
+            "local_identity": resource,
+            "local_absence": {"resource": resource, "observed_at": now, "evidence": evidence()?},
+            "delayed_start_exclusion": {"resource": resource, "excluded_at": now, "evidence": evidence()?},
+        }))?;
         self.answer(
             placement,
             "cleanup",
@@ -2113,7 +2112,7 @@ impl Fleet {
 
     /// A pass admits a new runner, its environment is prepared, and the next
     /// pass registers it and asks the machine to start it.
-    async fn registered(&self) -> Result<(String, PlacementId)> {
+    pub(crate) async fn registered(&self) -> Result<(String, PlacementId)> {
         self.pass().await?;
         let (runner, placement) = self.newest().await?;
         self.prepared(placement).await?;

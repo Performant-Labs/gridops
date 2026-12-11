@@ -178,6 +178,14 @@ pub enum AgentOperation {
     Cleanup {
         expected_resource: LocalResourceIdentity,
     },
+    /// Clean whatever the agent's journal binds to the placement (#331).
+    /// The server sends it for a placement whose start it never saw
+    /// confirmed, so it knows no runtime object to name. The agent resolves
+    /// the object from its journal and the runtime, and answers `Cleaned`
+    /// only once that object is gone or proven never to have existed. Stored
+    /// as a `cleanup`, like [`Self::Cleanup`]; sent only to an agent whose
+    /// handshake declared `cleans_by_placement`.
+    CleanupPlacement,
     UpgradeAgent {
         signed_manifest_reference: ReleaseManifestId,
         expected_version: UpstreamText,
@@ -248,7 +256,7 @@ impl AgentOperation {
             Self::InspectHost | Self::Inspect { .. } => "inspect",
             Self::DrainHost | Self::Drain { .. } => "drain",
             Self::Stop { .. } => "stop",
-            Self::Cleanup { .. } => "cleanup",
+            Self::Cleanup { .. } | Self::CleanupPlacement => "cleanup",
             Self::UpgradeAgent { .. } => "upgrade_agent",
             Self::ExecuteSandbox { .. } => "execute_sandbox",
             Self::SandboxFile { .. } => "sandbox_file",

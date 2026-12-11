@@ -171,9 +171,15 @@ impl RuntimeHelper for NativeRuntime {
                 if let Some(id) = request.environment_id {
                     let _ = tokio::fs::remove_dir_all(self.environment(&id.to_string())).await;
                 }
-                crate::docker::cleaned(expected_resource)
+                crate::docker::cleaned(Some(expected_resource))
             }
             _ => failed(FailureCode::Unsupported, false),
+        }
+    }
+
+    async fn discard_environment(&self, request: HelperRequest) {
+        if let Some(id) = request.environment_id {
+            let _ = tokio::fs::remove_dir_all(self.environment(&id.to_string())).await;
         }
     }
 
@@ -611,6 +617,38 @@ const fn failed(code: FailureCode, retryable: bool) -> HelperResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gridops_core::fleet::ids::PreparedEnvironmentId;
+
+    /// A cleanup by placement that finds no runner settles the placement,
+    /// so nothing reaches the environment again: discarding it removes its
+    /// runner copy and configuration (#331, #333 review). Another
+    /// environment is left alone.
+    #[tokio::test]
+    async fn discarding_an_environment_removes_its_directory() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("gridops-native-discard-{}", uuid::Uuid::new_v4()));
+        let runtime = NativeRuntime::new(root.clone());
+        let discarded = PreparedEnvironmentId::try_new(uuid::Uuid::new_v4())?;
+        let kept = PreparedEnvironmentId::try_new(uuid::Uuid::new_v4())?;
+        for id in [discarded, kept] {
+            let directory = runtime.environment(&id.to_string());
+            std::fs::create_dir_all(&directory)?;
+            std::fs::write(directory.join(".runner"), "{}")?;
+        }
+        runtime
+            .discard_environment(HelperRequest {
+                environment_id: Some(discarded),
+                docker_socket: false,
+                prepared: None,
+                bootstrap: None,
+                operation: AgentOperation::InspectHost,
+            })
+            .await;
+        assert!(!runtime.environment(&discarded.to_string()).exists());
+        assert!(runtime.environment(&kept.to_string()).exists());
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
+    }
 
     #[test]
     fn windows_runners_find_git_bash_wherever_git_is_installed() -> Result<()> {

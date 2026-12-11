@@ -1223,16 +1223,49 @@ takes no new work.
 - **A recovered machine is no different.** A placement from before the
   machine was recovered or re-enrolled is cleaned up the same way, as long as
   the agent kept its data directory.
-- **When the cleanup can't be sent.** GridOps knows what to clean only once
-  the agent has confirmed the runner started. A placement whose start was
-  never confirmed stays uncertain until an administrator repairs it on the
-  machine page (**Unconfirmed jobs**). The repair cancels whatever is
-  still open for the placement and releases it on the administrator's word.
+- **A start that was never confirmed.** GridOps learns which runtime object
+  a runner is only when the agent confirms its start. For a placement whose
+  start was never confirmed, GridOps sends a cleanup addressed by the
+  placement instead, and the agent works out what to clean from its own
+  journal:
+  - If its start bound a runner, the agent cleans that runner.
+  - If the placement's environment was prepared but no runner was bound, the
+    agent asks the runtime for the runner by the environment's name
+    (`gridops-<environment>` for Docker). It asks again for every cleanup,
+    rather than trust an earlier "can't tell". A runner it finds is cleaned;
+    if there is none, nothing of the placement exists, and the agent removes
+    what the environment left on the host (a native runner's directory; Docker
+    keeps nothing for an environment before its container exists).
+  - If no environment was journaled for the placement, nothing of it ever
+    ran: a prepare journals its environment before anything runs, and a
+    prepare starts nothing. This holds as long as the agent kept its data
+    directory; an agent enrolled with a new data directory has lost that
+    journal.
+
+  The agent answers that the placement is cleaned only once its runner is
+  gone or proven never to have existed, and the placement then settles like
+  any cleaned one. While the runtime can't tell (Docker isn't answering yet,
+  for example), the agent says so, nothing is released, and the placement
+  stays uncertain and listed; GridOps sends the cleanup again a minute later.
+  Native runners are looked up the same way. Tart VMs, and an agent that
+  reaches its runtimes through the privileged helper socket
+  (`GRIDOPS_AGENT_HELPER_SOCKET`), can't look a runner up: a placement there
+  whose environment was prepared but whose runner was never bound stays
+  uncertain until an administrator repairs it.
+- **Older agents.** The cleanup by placement needs an agent built with #331
+  (the first release after v0.2.0), which says in its handshake that it
+  understands it. GridOps never sends it to an older agent, and logs or
+  counts nothing for it: on such a machine a placement whose start was never
+  confirmed stays uncertain until an administrator repairs it on the machine
+  page (**Unconfirmed jobs**). The repair cancels whatever is still open for
+  the placement and releases it on the administrator's word. Upgrade GridOps
+  before its agents: an older GridOps refuses the handshake of a newer agent.
 
 Each command GridOps could not send to a machine (because the machine was
-offline, the placement belonged to an earlier epoch, or the command was new
-work for a machine that takes none) is logged as a warning naming the
-placement, the command and the reason. It is also counted on the machine.
+offline, the placement belonged to an earlier epoch, the command was new work
+for a machine that takes none, or it was a cleanup by placement for an agent
+that no longer understands one) is logged as a warning naming the placement,
+the command and the reason. It is also counted on the machine.
 
 ## Exit codes
 

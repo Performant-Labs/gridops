@@ -94,12 +94,28 @@ pub trait RuntimeHelper: Send + Sync {
     /// What a start in the request's environment launched before the agent
     /// stopped part way through it. `rebooted` says the host has booted since
     /// the agent received the start, so no process it spawned still runs.
+    ///
+    /// A cleanup by placement asks it too, for an environment with no runner
+    /// bound, and asks again each time rather than trust an earlier answer
+    /// (#331); the request's operation is then `CleanupPlacement`, and a
+    /// runtime may answer it sooner. Through the `SocketHelper` it is unknown.
     fn interrupted_start(
         &self,
         _request: HelperRequest,
         _rebooted: bool,
     ) -> impl Future<Output = StartRemains> + Send {
         async { StartRemains::Unknown }
+    }
+
+    /// Removes what the request's environment left on the host when no
+    /// runner of it exists: a cleanup by placement that finds nothing (#331)
+    /// settles the placement, and no later command reaches the environment.
+    /// The native runtime removes the environment's directory (its runner
+    /// copy and configuration). Docker keeps nothing on disk for an
+    /// environment until its container exists, and finds a runner's shared
+    /// folders from the container's mounts, so it has nothing to remove.
+    fn discard_environment(&self, _request: HelperRequest) -> impl Future<Output = ()> + Send {
+        async {}
     }
 
     /// Execution backends this host can offer right now, for inventory.
@@ -177,6 +193,10 @@ impl<H: RuntimeHelper> RuntimeHelper for std::sync::Arc<H> {
         rebooted: bool,
     ) -> impl Future<Output = StartRemains> + Send {
         (**self).interrupted_start(request, rebooted)
+    }
+
+    fn discard_environment(&self, request: HelperRequest) -> impl Future<Output = ()> + Send {
+        (**self).discard_environment(request)
     }
 }
 

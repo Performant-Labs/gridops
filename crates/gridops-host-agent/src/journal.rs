@@ -285,6 +285,24 @@ impl Journal {
         Ok(boot.is_some_and(|boot| boot != crate::probe::boot_id()))
     }
 
+    /// Whether the host has booted since the newest start in this
+    /// environment was received. `false` when no start was received, or the
+    /// journal didn't record the boot: a start received in this boot may
+    /// have spawned a process that still runs.
+    pub async fn rebooted_since_start(&self, environment: PreparedEnvironmentId) -> Result<bool> {
+        let boot: Option<String> = sqlx::query_scalar(
+            "SELECT boot_id FROM commands
+              WHERE json_extract(envelope,'$.operation.kind')='start_runner'
+                AND json_extract(envelope,'$.operation.prepared_environment_id')=?
+              ORDER BY received_at DESC,rowid DESC LIMIT 1",
+        )
+        .bind(environment.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        Ok(boot.is_some_and(|boot| boot != crate::probe::boot_id()))
+    }
+
     pub async fn complete(&self, result: &AgentCommandResult) -> Result<()> {
         let updated =
             sqlx::query("UPDATE commands SET result=? WHERE command_id=? AND result IS NULL")

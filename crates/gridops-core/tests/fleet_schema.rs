@@ -214,12 +214,14 @@ const ADDED_BY_0050: [(&str, &[&str]); 5] = [
         ],
     ),
     // 0055 (#318): a machine's cap on runners preparing at once. 0056 (#316):
-    // how many commands for a machine's placements were refused.
+    // how many commands for a machine's placements were refused. 0057
+    // (#331): whether the machine's agent cleans by placement.
     (
         "fleet_hosts",
         &[
             "max_pending_prepares INTEGER CHECK (max_pending_prepares IS NULL OR max_pending_prepares >= 1)",
             "refused_command_count INTEGER NOT NULL DEFAULT 0",
+            "cleans_by_placement INTEGER NOT NULL DEFAULT 0",
         ],
     ),
 ];
@@ -361,12 +363,14 @@ const FLEET_ADDED_COLUMNS: AddedColumns = &[
         &[("contended_at", "INTEGER", None)],
     ),
     // 0055 (#318): NULL keeps the default cap on runners preparing at once.
-    // 0056 (#316): no refused command for any existing machine.
+    // 0056 (#316): no refused command for any existing machine. 0057 (#331):
+    // no existing machine cleans by placement until its agent says so.
     (
         "fleet_hosts",
         &[
             ("max_pending_prepares", "INTEGER", None),
             ("refused_command_count", "INTEGER", Some(0)),
+            ("cleans_by_placement", "INTEGER", Some(0)),
         ],
     ),
 ];
@@ -1524,12 +1528,14 @@ async fn the_0048_rebuild_keeps_every_target_and_reference() -> Result<()> {
                 &[("contended_at", "INTEGER", None)],
             ),
             // 0055 (#318): NULL keeps the default cap on runners preparing at once.
-            // 0056 (#316): no refused command for any existing machine.
+            // 0056 (#316): no refused command for any existing machine. 0057
+            // (#331): no existing machine cleans by placement.
             (
                 "fleet_hosts",
                 &[
                     ("max_pending_prepares", "INTEGER", None),
                     ("refused_command_count", "INTEGER", Some(0)),
+                    ("cleans_by_placement", "INTEGER", Some(0)),
                 ],
             ),
         ],

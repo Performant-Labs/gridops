@@ -73,6 +73,16 @@ impl RuntimeHelper for HostRuntime {
         }
     }
 
+    async fn discard_environment(&self, request: HelperRequest) {
+        if request
+            .prepared
+            .as_ref()
+            .is_some_and(|prepared| prepared.runtime_kind == RuntimeKind::NativeProcess)
+        {
+            self.native.discard_environment(request).await;
+        }
+    }
+
     async fn output(&self, resource: LocalResourceIdentity) -> Option<RunnerOutput> {
         match resource {
             LocalResourceIdentity::Docker { .. } => self.docker.output(resource).await,

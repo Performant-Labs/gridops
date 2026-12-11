@@ -26,7 +26,7 @@ use gridops_core::{
 use gridops_host_agent::{
     client::Client,
     dispatch::Trust,
-    helper::{HelperRequest, HelperResponse, RunnerOutput, RuntimeHelper},
+    helper::{HelperRequest, HelperResponse, RunnerOutput, RuntimeHelper, StartRemains},
     journal::Journal,
     supervisor::{Stop, Supervisor},
 };
@@ -56,6 +56,12 @@ pub(super) struct FakeDocker {
     pub(super) fail_cleanups: AtomicBool,
     /// The started container's console, written by the test.
     console: Mutex<Option<tokio::io::DuplexStream>>,
+    /// What looking up a runner by its environment's name finds (#331): the
+    /// lookup behind an interrupted start, and behind a cleanup by placement.
+    /// The runtime can't tell while this is unset.
+    pub(super) runner_left: Mutex<Option<StartRemains>>,
+    /// How often that lookup ran.
+    pub(super) lookups: AtomicU64,
 }
 
 impl RuntimeHelper for FakeDocker {
@@ -142,19 +148,21 @@ impl RuntimeHelper for FakeDocker {
                         serde_json::from_value(json!({"id": Uuid::new_v4(), "code": "runtime"}))
                             .unwrap_or_else(|_| unreachable!())
                     };
-                SuccessEvidence::Cleaned {
-                    local_identity: expected_resource.clone(),
-                    local_absence: serde_json::from_value(json!({
+                // Through the wire form, so it holds whether `Cleaned`
+                // requires its identity or not (#331).
+                serde_json::from_value(json!({
+                    "kind": "cleaned",
+                    "local_identity": expected_resource,
+                    "local_absence": {
                         "resource": expected_resource, "observed_at": now,
                         "evidence": reference(),
-                    }))
-                    .unwrap_or_else(|_| unreachable!()),
-                    delayed_start_exclusion: serde_json::from_value(json!({
+                    },
+                    "delayed_start_exclusion": {
                         "resource": expected_resource, "excluded_at": now,
                         "evidence": reference(),
-                    }))
-                    .unwrap_or_else(|_| unreachable!()),
-                }
+                    },
+                }))
+                .unwrap_or_else(|_| unreachable!())
             }
             _ => {
                 return HelperResponse::Failed {
@@ -167,6 +175,15 @@ impl RuntimeHelper for FakeDocker {
         HelperResponse::Succeeded {
             evidence: Box::new(evidence),
         }
+    }
+
+    async fn interrupted_start(&self, _request: HelperRequest, _rebooted: bool) -> StartRemains {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        self.runner_left
+            .lock()
+            .ok()
+            .and_then(|left| left.clone())
+            .unwrap_or(StartRemains::Unknown)
     }
 
     async fn output(&self, _resource: LocalResourceIdentity) -> Option<RunnerOutput> {

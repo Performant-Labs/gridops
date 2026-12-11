@@ -875,9 +875,12 @@ async fn follow(app: &Reconciler, placement: &Placement) -> Result<()> {
 /// authority while the placement is uncertain, so the cleanup reaches the
 /// agent, even for a placement from before the machine was recovered (#316).
 /// An uncertain placement with no confirmed start has no runtime object the
-/// server knows: the agent cleans only what its journal bound to the
-/// placement, which the server never learned, so it waits for the
-/// administrator's repair. Returns whether a failed start was retried.
+/// server knows. On a machine whose agent declared it cleans by placement,
+/// it gets a cleanup addressed by the placement: the agent finds the object
+/// from its journal and the runtime, and its `Cleaned` proof settles the
+/// placement like any cleanup's (#331). On an older agent's machine nothing
+/// is issued, logged or counted for it, and it waits for the administrator's
+/// repair. Returns whether a failed start was retried.
 async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
     let mut retried = false;
     if placement.state == "failed" {
@@ -903,20 +906,34 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
             }
         }
     }
-    if placement.state == "uncertain"
-        && let Some(SuccessEvidence::RunnerStarted { local_identity, .. }) =
-            placement::succeeded_evidence(&app.database, placement.id, "start_runner").await?
-    {
-        let _ = placement::issue_command(
-            &app.database,
-            placement.id,
-            AgentOperation::Cleanup {
-                expected_resource: local_identity,
-            },
-            &format!("cleanup:{}:{}", placement.id, now_millis() / 60_000),
-            55_000,
-        )
-        .await?;
+    if placement.state == "uncertain" {
+        let cleanup =
+            match placement::succeeded_evidence(&app.database, placement.id, "start_runner").await?
+            {
+                Some(SuccessEvidence::RunnerStarted { local_identity, .. }) => {
+                    Some(AgentOperation::Cleanup {
+                        expected_resource: local_identity,
+                    })
+                }
+                // Checked here so an older agent's machine sees nothing new;
+                // `issue_command` checks it again in its transaction.
+                _ if placement::host_cleans_by_placement(&app.database, placement.id).await? => {
+                    Some(AgentOperation::CleanupPlacement)
+                }
+                _ => None,
+            };
+        if let Some(cleanup) = cleanup {
+            // Issued, a duplicate of this minute's, or refused (logged and
+            // counted inside); the next pass issues it again either way.
+            let _ = placement::issue_command(
+                &app.database,
+                placement.id,
+                cleanup,
+                &format!("cleanup:{}:{}", placement.id, now_millis() / 60_000),
+                55_000,
+            )
+            .await?;
+        }
     }
     let left = sqlx::query(
         "UPDATE runners SET status='failed',updated_at=? WHERE id=? AND status NOT IN ('deleted','failed')",

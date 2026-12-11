@@ -60,6 +60,14 @@ const LABEL: &str = "io.gridops.fleet.environment";
 const CARGO_DELETION_MOUNT_POINT: &str = "/c/cargo";
 /// How many times, 3 s apart, an interrupted start waits for Docker to answer.
 const DOCKER_WAIT_ATTEMPTS: u32 = 20;
+/// How many times, 3 s apart, a cleanup by placement looks for its runner
+/// (#331), each look taking at most [`DOCKER_CLEANUP_LOOKUP_LIMIT`]. The
+/// agent runs one command at a time, and the cleanup has 55 s: one that
+/// waited out Docker's start after a reboot would hold every other command
+/// behind it. It answers unknown sooner, and the reconciler asks again a
+/// minute later.
+const DOCKER_CLEANUP_LOOKUP_ATTEMPTS: u32 = 3;
+const DOCKER_CLEANUP_LOOKUP_LIMIT: Duration = Duration::from_secs(5);
 
 pub struct DockerRuntime {
     network: Option<String>,
@@ -1303,7 +1311,7 @@ impl RuntimeHelper for DockerRuntime {
                     return failed(FailureCode::Unsupported, false);
                 };
                 match docker(&["inspect", object_id.as_str()]).await {
-                    Err(error) if missing(&error) => cleaned(expected_resource),
+                    Err(error) if missing(&error) => cleaned(Some(expected_resource)),
                     _ => failed(FailureCode::Runtime, true),
                 }
             }
@@ -1319,10 +1327,16 @@ impl RuntimeHelper for DockerRuntime {
             return StartRemains::Unknown;
         };
         let name = format!("gridops-{environment}");
+        // A cleanup by placement asks the same question with less patience.
+        let (attempts, limit) = if matches!(request.operation, AgentOperation::CleanupPlacement) {
+            (DOCKER_CLEANUP_LOOKUP_ATTEMPTS, DOCKER_CLEANUP_LOOKUP_LIMIT)
+        } else {
+            (DOCKER_WAIT_ATTEMPTS, DOCKER_LIMIT)
+        };
         // A container outlives a reboot, but Docker may still be starting
         // after one, and until it answers nothing can be said.
-        for _ in 0..DOCKER_WAIT_ATTEMPTS {
-            match docker(&["inspect", "-f", "{{.Id}}", &name]).await {
+        for _ in 0..attempts {
+            match docker_within(limit, &["inspect", "-f", "{{.Id}}", &name]).await {
                 Ok(id) => {
                     return UpstreamText::new(id).map_or(StartRemains::Unknown, |object_id| {
                         StartRemains::Runner(LocalResourceIdentity::Docker { object_id })
@@ -2386,7 +2400,9 @@ fn started(start: &StartRunner, id: String) -> HelperResponse {
     })
 }
 
-pub(crate) fn cleaned(resource: &LocalResourceIdentity) -> HelperResponse {
+/// `Cleaned` for the runtime object `resource`, now gone, or, with `None`,
+/// for a placement of which nothing exists, so no object is named (#331).
+pub(crate) fn cleaned(resource: Option<&LocalResourceIdentity>) -> HelperResponse {
     let (Ok(now), Ok(absence), Ok(exclusion)) = (
         WireTimestamp::from_millis(gridops_core::now_millis()),
         DiagnosticId::try_new(Uuid::new_v4()),
@@ -2395,9 +2411,9 @@ pub(crate) fn cleaned(resource: &LocalResourceIdentity) -> HelperResponse {
         return failed(FailureCode::Runtime, true);
     };
     succeeded(SuccessEvidence::Cleaned {
-        local_identity: resource.clone(),
+        local_identity: resource.cloned(),
         local_absence: LocalAbsenceClaim {
-            resource: resource.clone(),
+            resource: resource.cloned(),
             observed_at: now,
             evidence: DiagnosticReference {
                 id: absence,
@@ -2405,7 +2421,7 @@ pub(crate) fn cleaned(resource: &LocalResourceIdentity) -> HelperResponse {
             },
         },
         delayed_start_exclusion: DelayedStartExclusionClaim {
-            resource: resource.clone(),
+            resource: resource.cloned(),
             excluded_at: now,
             evidence: DiagnosticReference {
                 id: exclusion,

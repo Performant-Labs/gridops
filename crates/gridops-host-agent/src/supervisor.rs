@@ -239,7 +239,9 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
                     // reports it, which also covers recovery.
                     None,
                 )
-                .with_results_flushed(),
+                .with_results_flushed()
+                // The dispatcher answers `CleanupPlacement` (#331).
+                .with_cleans_by_placement(),
             )
             .await?;
         if handshake.negotiated_protocol == ProtocolNegotiation::Incompatible {
