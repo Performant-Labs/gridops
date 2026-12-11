@@ -1,11 +1,54 @@
-# Handoff-A: Phase 3 - Prefetch new Playwright browser revisions into the browser cache  (up-front plan review)
+# Handoff-A: Phase 3 - Prefetch new Playwright browser revisions into the browser cache  (up-front plan review, round 2)
 
 **Date:** 2026-12-11
-**Branch:** feat/335-playwright-prefetch (code base e5695fa)
-**Brief reviewed:** docs/handoffs/0335-playwright-prefetch/brief.md   **Reuse map:** none (no `survey.md`). The brief names the object to extend: `PlaywrightCache` (`crates/gridops-host-agent/src/playwright_cache.rs`), its `harvest`, the `verified_tree` helpers, the hourly pass it mirrors and the "Playwright browser cache" section of `docs/fleet-agent.md`. The Docker-side precedents in `docker.rs` were found in this review   **Wireframe:** N/A (no screen; a setting, logs and docs only)
-**Verdict:** BLOCK
+**Branch:** feat/335-playwright-prefetch (brief amended at b681dae; no code change since e5695fa, checked with `git diff e5695fa HEAD -- crates docs/fleet-agent.md deploy`)
+**Brief reviewed:** docs/handoffs/0335-playwright-prefetch/brief.md (amended)   **Reuse map:** none (no `survey.md`). The brief names `PlaywrightCache` and its `harvest`, and its "Rulings from the review" adopt round 1's findings 2-9 as written below   **Wireframe:** N/A (no screen; a setting, logs and docs only)
+**Verdict:** PASS
 
 ## Summary
+
+PASS. The amendment resolves round 1's only block finding. It names the pins' source: Playwright's own resolver, a `--dry-run` in the hardened prefetch container (Option B). The registry read stays the version only, and Acceptance 2 now says "one dry-run container, no install container". The brief also adopts round 1's rulings 2-9 as written, so the object to extend (`PlaywrightCache`, with `harvest` as the only store writer) and the Docker / no-Docker split stay settled. Four warn findings remain. They cover how Option B's new pieces fit that split: where the dry run's args and parser go, the empty and unmapped `<kinds>` cases, which folder the dry run mounts, and the two time limits. None of them changes what is extended or where it lives.
+
+## Resolved findings
+
+- **[R-1]** **[B-1]** "The brief never names where the agent learns the revisions a version pins, and it rules out both obvious sources" — the amendment (operator choice Option B) names Playwright's own resolver. In the hardened prefetch container the agent runs `npx --yes playwright@<version> install --dry-run <kinds>` and reads the `<browser>-<revision>` folder names from the "Install location" lines. So no archive reader, no `tar` dependency, and none of Playwright's naming or `revisionOverrides` rules enter Rust. The registry read stays `version` from the `latest` document. Acceptance 1 has the fake container runtime answer the dry run, and Acceptance 2 is reworded to "one dry-run container, no install container", which removes the contradiction. `<kinds>` is derived from the store's names, and `<version>` is validated and passed only as argv.
+  *Label note:* the task text could not read the earlier labels ("none could be read"). B-1 here is finding 1 of round 1 (the table below, under "Round 1 review"), that round's only `block` finding.
+
+## Findings (round 2)
+
+No block findings.
+
+| # | Severity | Plan element | Drift dimension | Finding | Suggested fix |
+|---|---|---|---|---|---|
+| 1 | warn | Amendment: "reads the 'Install location' lines for the `<browser>-<revision>` folder names"; the placement ruling lists "(registry read, store-lacks check, sighting scan, decision state)" | layering / pattern consistency | Option B adds two pure pieces that the placement ruling does not place: the argument lists of the two runs, and the parser of the dry run's output. The package cache sets the precedent. It builds its container's arguments on the cache type (`PackageCache::npm_verify_args`, `package_cache.rs:132-145`) and parses Docker's output in the cache module (`package_cache::no_runner_running`, `package_cache.rs:51-53`). `docker.rs` adds the container name and the hardening, then runs it (`verify_npm_cache`, `docker.rs:748-794`). `docker_within` already returns the trimmed stdout (`docker.rs:2361-2383`), so the Docker side needs no new helper. | <ul><li>Put the dry-run and install argument builders and the dry-run parser in `playwright_cache` (the `prefetch.rs` submodule). Unit-test them on fixture output, with no stand-in Docker.</li><li>The parser takes the last path component of each `Install location:` line and keeps only names that pass `browser_name`, the gate `complete_installs` uses (`playwright_cache.rs:62-73`, `:541-552`). It compares names only and never builds a path from what it read.</li><li>An output that names no folder is a failure (a warning, then back-off), not "the store has everything". Otherwise a change in Playwright's output format would make every check pass silently.</li><li>The `pub async fn` in `docker.rs` runs the two containers and passes the dry run's stdout to the parser.</li></ul> |
+| 2 | warn | Amendment: "`<kinds>` is derived from the store's browser names … `ffmpeg` alone adds nothing"; Design (a) "of the kinds the store already holds" | contract shape (edge cases) | The mapping covers five names, but `browser_name` accepts any `^[a-z_]+-[0-9]+$` (`playwright_cache.rs:62-73`). So the store can hold names outside the mapping, such as `chromium_tip_of_tree-N` from a job's `install chromium-tip-of-tree`. Separately, `playwright install` with no browser names installs Playwright's default set. An empty `<kinds>` passed straight through would therefore download Firefox and WebKit onto a machine whose jobs never used them, which contradicts Design (a). | <ul><li>Names outside the mapping add no kind.</li><li>An empty `<kinds>` (an empty store, `ffmpeg` alone, or only unmapped names) ends the check before any container starts, with a log line.</li><li>`<kinds>` is made only of the literals `chromium`, `firefox` and `webkit` (never a store name), with no duplicates, in a fixed order, each a separate argv item.</li><li>T pins these cases in Phase 4. Running this local check before the registry read saves a request, but that order is F's choice.</li></ul> |
+| 3 | warn | Amendment: "Both runs use the hardened container below"; Container ruling "exactly one `--mount` (the prefetch folder as `PLAYWRIGHT_BROWSERS_PATH`)"; Folder ruling `playwright-cache/prefetch/` | file structure / lifetime | The single-mount rule now covers the dry run too, but the brief does not say which folder the dry run mounts, or when the folder is made and removed. A folder made only for the install would leave the dry run out of the rule. A folder made for the dry run but not removed when "nothing to install" would accumulate one empty child per check (daily, plus each sighting). Nothing else sweeps `prefetch/`: the cache only ever touches `store/`, `runners/`, `staging/` and `removing/` (`playwright_cache.rs:147-165`). | <ul><li>Each check uses one fresh child of `playwright-cache/prefetch/`. It is made with `shared_folder` before the dry run, and both runs mount it at the same target.</li><li>It is harvested (after `make_readable`) only after a successful install.</li><li>It is removed with `remove_runner_folder` on every exit path, including "nothing to install" and a failed dry run.</li><li>Each check first removes any leftover child of `prefetch/`, through the same removal.</li></ul> |
+| 4 | warn | Design (a) "memory and time limits"; Container ruling "`docker rm -f` on timeout" | cross-cutting (process lifetime) | `docker()` runs under `DOCKER_LIMIT`, 10 minutes (`docker.rs:2225`, `:2355-2357`). An install of several kinds over Io's lossy ~2 MB/s uplink can run past that, and the dry run should end much sooner. A timeout kills only the `docker run` client and leaves the container running, which is why `verify_npm_cache` calls `remove_container` (`docker.rs:780-788`, `:811-825`). Both runs now share the one fixed container name, one after the other. | <ul><li>Name two consts, a short one for the dry run and a longer one for the install, and pass each through `docker_within`.</li><li>Whenever either run ends other than by its own success, call `remove_container` on the fixed name.</li><li>Remove a leftover before **each** run, not only before the first, so a dry run that timed out cannot block the install's `--name`.</li></ul> |
+| 5 | warn | Acceptance 6 "what it downloads and when"; round 1 finding 9's docs sweep | drift (docs) | Under Option B, every check starts one container that downloads the `playwright` npm package with `npx --yes`. The container has no package-cache mount, which the operator ruled out, so this download repeats for every dry run and every install. The check runs daily and on each new sighted revision. The browsers are downloaded only when the store lacks one. | <ul><li>The prefetch subsection in `docs/fleet-agent.md` says what each check downloads: the `playwright` package in the dry run, again in the install, and the browsers only when the store lacks one.</li><li>It also says the pins come from Playwright's own `--dry-run` inside the remembered runner image, so they match what that image's jobs would install.</li></ul> |
+
+## Notes for O
+
+No amendment is needed; the brief can go to T-red as amended.
+
+**Phase 7 A-dup will check** round 1's list (in round 1's Notes for O below) and also:
+- The argument builders and the dry-run parser are in `playwright_cache`. The parser filters with `browser_name`, builds no path from the dry run's output, and treats an output that names no folder as a failure (finding 1).
+- An empty `<kinds>` starts no container, and `<kinds>` holds only the mapping's literals (finding 2).
+- There is one `prefetch/` child per check, removed on every exit path, including "nothing to install" (finding 3).
+- There are named time limits for the two runs, and `remove_container` on the fixed name before each run and after any failed ending (finding 4).
+
+## Patterns referenced
+
+- `crates/gridops-host-agent/src/package_cache.rs`: `no_runner_running` (Docker output parsed in the cache module) and `npm_verify_args` (container arguments built on the cache type).
+- `crates/gridops-host-agent/src/docker.rs`: `verify_npm_cache`, `npm_verify_container`, `remove_container`, `DOCKER_LIMIT`, `docker`/`docker_within` (stdout returned, client-only kill), `make_readable`, `remove_runner_folder`, `throwaway_run`.
+- `crates/gridops-host-agent/src/playwright_cache.rs`: `browser_name`, `harvest` (takes any folder, `pub(crate)`), `complete_installs`, the root's four children (`store`, `runners_root`, `staging`, `removing`), `image`.
+- `crates/gridops-host-agent/tests/playwright_cache.rs`: the stand-in `docker` on PATH, the seam the "fake container runtime that answers the dry run" extends.
+- `.github/runner/Dockerfile` (pl-runner: `npx` at `/usr/local/bin/npx`, final `USER runner`) and `docs/fleet-agent.md` ("Playwright browser cache").
+
+---
+
+## Round 1 review (2026-12-11, code base e5695fa): verdict BLOCK, now resolved (R-1 above); findings 2-9 stay in force as the brief's adopted rulings
+
+### Summary
 
 BLOCK, with one completeness finding. The plan picks the right object: it extends `PlaywrightCache`, feeds prefetched installs through the existing `harvest` (the only code that writes the store), and leaves what a job's container gets alone. That matches the codebase.
 
@@ -13,7 +56,7 @@ What blocks is a missing contract. The brief never says how the agent learns whi
 
 Findings 2 to 9 are rulings drawn from existing precedent. They settle placement, reuse, the install container, the image, the folder, the scheduler, the settings and the docs sweep. They hold whichever source the amendment picks.
 
-## Findings
+### Findings
 
 | # | Severity | Plan element | Drift dimension | Finding | Suggested fix |
 |---|---|---|---|---|---|
@@ -27,7 +70,7 @@ Findings 2 to 9 are rulings drawn from existing precedent. They settle placement
 | 8 | warn (ruling) | `GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH=on` "needs the Playwright cache on (otherwise a warning naming the setting …)"; the registry read; logs | naming / cross-cutting (settings, outbound HTTP, logging) | <ul><li>Settings are read only in `main.rs`, while pure parsers live in the library and are unit-tested: `playwright_cache::enabled` (`:56-60`) and the test `only_the_value_on_turns_the_playwright_cache_on…`.</li><li>`main.rs::playwright_cache()` (`:571-599`) already warns and stays off with `GRIDOPS_AGENT_HELPER_SOCKET`.</li><li>Test-only upstreams are builder overrides, documented "For tests": `git_cache::Config::with_upstream` (`mod.rs:159-171`) and `with_app_api` (`:236-241`).</li><li>`client.rs:67-79` allows plain HTTP only on loopback, with connect and total timeouts.</li><li>`native.rs:435-447` reads a "latest" JSON with a user agent and a timeout.</li><li>Every cache log line starts `Playwright cache:`.</li></ul> | <ul><li>A pure `playwright_cache` function parses the setting the way `enabled` does (only the exact value `on`).</li><li>`main.rs` reads it and logs one warning naming both settings when it is on but the cache is off. That includes the cache staying off because of the helper socket.</li><li>The registry base URL is a const `https://registry.npmjs.org` with a "For tests" builder override. Plain HTTP is allowed only on loopback, as `client.rs` does.</li><li>Use a reqwest client with connect and total timeouts, a user agent and a bounded body (the git cache's `limited` is the pattern). A failed read is a warning naming the reason, then back-off.</li><li>Log lines start `Playwright cache:` (e.g. `Playwright cache: prefetch …`).</li><li>Add the setting to the `main.rs` module doc (`:42-44`) and the Settings table (`docs/fleet-agent.md:337-361`).</li></ul> |
 | 9 | warn | Acceptance 6 and statements the feature makes untrue | drift (docs and comments) | These statements become wrong or incomplete:<ul><li>`playwright_cache.rs:1-17`: "the browser builds a GitHub runner's jobs install"; "All four are in one folder", which becomes five with `prefetch/`.</li><li>`docs/fleet-agent.md`:<ul><li>Layout (`:1174-1185`) lacks `prefetch/`;</li><li>Integrity and trust (`:1206`): "The browsers come from a job";</li><li>"the first job on a machine that needs one of those revisions downloads it once" (`:1171`);</li><li>Disk use (`:1235-1248`): one extra install's worth of disk while a prefetch runs, then removed.</li></ul></li></ul> | <ul><li>Update each statement. Stored browsers come from a job's install or from the agent's own prefetch of the version it chose (Rules, bullet 4).</li><li>Add the prefetch subsection that Acceptance 6 asks for: the setting, what it downloads and when (including finding 1's choice), the image rule (finding 5), its log lines, its failure and back-off behaviour.</li></ul> |
 
-## Notes for O
+### Notes for O
 
 **Amend the brief before the re-review.** Finding 1 needs one written choice in Design (a), Acceptance 1 and 2 and the "fake registry" ruling. Two options fit the codebase; the operator picks one:
 
@@ -54,7 +97,7 @@ Findings 2 to 9 are rulings drawn from existing precedent. They settle placement
 - finding 5: no image scan, pull or persistence;
 - finding 7: no file-watch dependency.
 
-## Patterns referenced
+### Patterns referenced
 
 - `crates/gridops-host-agent/src/playwright_cache.rs`: the module doc, `enabled`, `browser_name`, `PlaywrightCache` (`lock`, `image`), `harvest`, `complete_installs`, `verify_and_expire`. Also `verified_tree.rs`: `stage_harvest`, `place_harvest`, `new_staging`, `move_stale_aside`, `remove_stale_staging`.
 - `crates/gridops-host-agent/src/docker.rs`:

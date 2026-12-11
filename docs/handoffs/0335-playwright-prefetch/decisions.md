@@ -29,3 +29,27 @@
     - `docs/fleet-agent.md` (Settings, Playwright browser cache).
   - Searched for: `reqwest`, `flate2`, `tar`, `notify`/inotify across the crates; the workspace dependency set; `--name`/`--user`/`--memory` in `docker.rs`.
   - Format precedent: `docs/handoffs/0327-warm-private-mirrors/handoff-A.md`.
+
+## Phase 3 Architecture (A, up-front plan review, round 2) - 2026-12-11T14:58:23+00:00
+- **Decided:** PASS, with no block findings and 5 warn findings (docs/handoffs/0335-playwright-prefetch/handoff-A.md). Round 1's review is kept below it word for word, because the brief adopts its findings 2-9 "as written in handoff-A.md".
+  - (R-1, resolves round 1's block finding 1) The amendment picks Option B. The pins come from `npx --yes playwright@<version> install --dry-run <kinds>` in the hardened prefetch container, the registry read stays the version only, and Acceptance 2 becomes "one dry-run container, no install container".
+  - (1) The argument builders for the two runs and the dry-run parser go in `playwright_cache`, following `npm_verify_args` and `no_runner_running`. The parser keeps only names that pass `browser_name` and builds no path from them. An output that names no folder is a failure, not "nothing missing".
+  - (2) Names outside the `<kinds>` mapping add nothing. An empty `<kinds>` starts no container, because `playwright install` with no names installs the default set.
+  - (3) Each check uses one `prefetch/` child, made before the dry run, mounted by both runs and removed on every exit path, including "nothing to install".
+  - (4) The two runs get two named time limits through `docker_within` (`DOCKER_LIMIT` is 10 min), with `remove_container` on the fixed name before each run and after any failed ending.
+  - (5) The docs say each check downloads the `playwright` package, in the dry run and again in the install.
+- **Assumed:**
+  - The task text's "(none could be read)" means the driver could not parse round 1's labels. B-1 therefore names round 1's finding 1, that round's only block finding.
+  - `playwright` and `playwright-core` are published at the same version, so the `playwright-core` `latest` version is a valid `playwright@<version>`.
+- **Hedged:**
+  - Right after a release, `playwright@<v>` may briefly fail to resolve. The brief already counts that as an install failure (warning and back-off), so the design does not change.
+  - Runtime matters remain F's and T's, not reviewed here: `npx` on the remembered image's PATH (pl-runner has it at `/usr/local/bin/npx`, other GitHub runner images may not), a writable HOME for the chosen non-root `--user`, and the exact wording of the dry run's output in the targeted Playwright versions.
+- **Evidence:**
+  - Read: the amended brief (b681dae diff) and round 1's `handoff-A.md` and decisions.
+  - Read in part:
+    - `playwright_cache.rs`: module doc, `enabled`, `browser_name`, `PlaywrightCache` folders, `image`, `harvest`, `complete_installs`;
+    - `docker.rs`: `verify_package_cache`, `delete_cargo_evictions`, `verify_npm_cache`, `npm_verify_container`, `remove_container`, `remove_runner_folder`, `check_playwright_cache`, `make_readable`, `throwaway_run`, `DOCKER_LIMIT`, `docker`/`docker_within`;
+    - `package_cache.rs`: `no_runner_running`, `npm_verify_args`;
+    - `tests/playwright_cache.rs`: the stand-in Docker;
+    - `.github/runner/Dockerfile`.
+  - Checked that no code changed since e5695fa.
