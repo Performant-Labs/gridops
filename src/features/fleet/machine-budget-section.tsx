@@ -11,7 +11,7 @@ import { Input } from "~/components/ui/input";
 import { useRefreshInterval } from "~/lib/use-refresh-interval";
 import { setHostBudget } from "./admin-api";
 import { fleetErrorMessage, formatBytes, formatCores, formatMib, isForbidden } from "./fleet-ui";
-import { type BudgetDraft, type BudgetFigures, type ReportedFigures, budgetDraft, budgetRequest } from "./machine-budget";
+import { type BudgetDraft, type BudgetFigures, type ReportedFigures, budgetDraft, budgetRequest, pendingPreparesRequest } from "./machine-budget";
 import { listDomains } from "./query-api";
 
 /** Reported capacity of the machine's physical (root) domain, `null` where it has not reported a figure. */
@@ -20,7 +20,9 @@ function reportedFigures(capacity: { state: string; cpuMillis?: number | null; m
   return { cpuMillis: capacity.cpuMillis ?? null, memoryMib: capacity.memoryMib ?? null, diskBytes: capacity.diskBytes ?? null };
 }
 
-export function MachineBudgetSection({ hostId, budget, onSaved }: { hostId: string; budget: BudgetFigures; onSaved: () => Promise<unknown> | void }) {
+export function MachineBudgetSection({ hostId, budget, maxPendingPrepares, onSaved }: {
+  hostId: string; budget: BudgetFigures; maxPendingPrepares?: number; onSaved: () => Promise<unknown> | void;
+}) {
   const refetchInterval = useRefreshInterval(30_000);
   const domains = useQuery({
     queryKey: ["fleet", "domains", hostId],
@@ -46,7 +48,54 @@ export function MachineBudgetSection({ hostId, budget, onSaved }: { hostId: stri
         // Keyed by the stored budget, so a change made elsewhere replaces the form's figures.
         <BudgetForm budget={budget} hostId={hostId} key={JSON.stringify(budget)} onSaved={onSaved} reported={reported} />
       )}
+      {maxPendingPrepares === undefined ? null : (
+        <PendingPreparesForm current={maxPendingPrepares} hostId={hostId} key={maxPendingPrepares} onSaved={onSaved} />
+      )}
     </section>
+  );
+}
+
+/**
+ * How many runners the machine may hold prepared but not yet started (#318). Its agent runs one
+ * command at a time, so a runner's start waits behind any prepare taken before it.
+ */
+function PendingPreparesForm({ hostId, current, onSaved }: { hostId: string; current: number; onSaved: () => Promise<unknown> | void }) {
+  const [text, setText] = useState(String(current));
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    const outcome = pendingPreparesRequest(current, text);
+    if (!outcome.ok) { setError(outcome.error); return; }
+    setError(null);
+    setSaving(true);
+    try {
+      await setHostBudget(hostId, outcome.request);
+      toast.success("Runners preparing at once saved.");
+      await onSaved();
+    } catch (failure) {
+      setError(fleetErrorMessage(failure, "The setting wasn’t saved."));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form className="space-y-2 border-t border-border pt-3" data-testid="pending-prepares-form" onSubmit={(event) => void save(event)}>
+      <div className="max-w-xs space-y-1">
+        <label className="text-xs font-medium text-foreground" htmlFor="budget-pending-prepares">Runners preparing at once</label>
+        <Input id="budget-pending-prepares" inputMode="numeric" max="64" min="1" onChange={(event) => { setText(event.target.value); setError(null); }} step="1" type="number" value={text} />
+        <p className="text-xs text-muted-foreground">
+          How many runners may be prepared here before the earliest is started. The agent runs one command at a time, so a runner’s start waits behind any prepare taken first.
+          Keep 1 where preparing is slow; raise it where preparing takes a few seconds.
+        </p>
+      </div>
+      {error ? <p className="text-sm text-danger" role="alert">{error}</p> : null}
+      <Button disabled={saving || text.trim() === String(current)} size="sm" type="submit" variant="outline">
+        {saving ? <LoaderCircle className="animate-spin" /> : null}Save
+      </Button>
+    </form>
   );
 }
 

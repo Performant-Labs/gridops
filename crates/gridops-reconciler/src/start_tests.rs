@@ -409,6 +409,8 @@ pub(crate) struct GitHubRegistrations {
     pub(crate) conflict: AtomicBool,
     /// Registrations asked for, refused or not.
     pub(crate) asked: AtomicU64,
+    /// How long GitHub takes to answer a registration, in milliseconds.
+    pub(crate) delay_millis: AtomicU64,
     /// The name the online runner holds: the last one refused.
     held: Mutex<Option<String>>,
 }
@@ -451,6 +453,8 @@ async fn fake_github() -> Result<(String, GitHubRemovals, Arc<GitHubRegistration
                 let registrations = Arc::clone(&registering);
                 async move {
                     registrations.asked.fetch_add(1, Ordering::SeqCst);
+                    let delay = registrations.delay_millis.load(Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
                     if registrations.conflict.load(Ordering::SeqCst) {
                         *registrations
                             .held

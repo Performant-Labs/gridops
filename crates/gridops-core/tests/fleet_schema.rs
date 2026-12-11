@@ -189,7 +189,8 @@ fn exempt_from_definition_check(name: &str, also: &[&str]) -> bool {
 const CATEGORY_0050: &str = "category TEXT\n  CHECK (category IS NULL OR category IN ('test','build','check','deploy','other'))";
 
 /// The column clauses `ALTER TABLE ... ADD COLUMN` in 0050 (#197), 0053 and
-/// #310's migration append to a table's stored definition, in order.
+/// #310's migration, 0055 (#318) and 0056 (#316) append to a table's
+/// stored definition, in order.
 const ADDED_BY_0050: [(&str, &[&str]); 5] = [
     ("workflow_jobs", &[CATEGORY_0050]),
     (
@@ -212,10 +213,14 @@ const ADDED_BY_0050: [(&str, &[&str]); 5] = [
             "choose_last INTEGER NOT NULL DEFAULT 0 CHECK (NOT (choose_first AND choose_last))",
         ],
     ),
-    // #316, 0055: how many commands for a machine's placements were refused.
+    // 0055 (#318): a machine's cap on runners preparing at once. 0056 (#316):
+    // how many commands for a machine's placements were refused.
     (
         "fleet_hosts",
-        &["refused_command_count INTEGER NOT NULL DEFAULT 0"],
+        &[
+            "max_pending_prepares INTEGER CHECK (max_pending_prepares IS NULL OR max_pending_prepares >= 1)",
+            "refused_command_count INTEGER NOT NULL DEFAULT 0",
+        ],
     ),
 ];
 
@@ -355,10 +360,14 @@ const FLEET_ADDED_COLUMNS: AddedColumns = &[
         "fleet_observation_sessions",
         &[("contended_at", "INTEGER", None)],
     ),
-    // #316, 0055: no refused command for any existing machine.
+    // 0055 (#318): NULL keeps the default cap on runners preparing at once.
+    // 0056 (#316): no refused command for any existing machine.
     (
         "fleet_hosts",
-        &[("refused_command_count", "INTEGER", Some(0))],
+        &[
+            ("max_pending_prepares", "INTEGER", None),
+            ("refused_command_count", "INTEGER", Some(0)),
+        ],
     ),
 ];
 
@@ -1514,10 +1523,14 @@ async fn the_0048_rebuild_keeps_every_target_and_reference() -> Result<()> {
                 "fleet_observation_sessions",
                 &[("contended_at", "INTEGER", None)],
             ),
-            // #316, 0055.
+            // 0055 (#318): NULL keeps the default cap on runners preparing at once.
+            // 0056 (#316): no refused command for any existing machine.
             (
                 "fleet_hosts",
-                &[("refused_command_count", "INTEGER", Some(0))],
+                &[
+                    ("max_pending_prepares", "INTEGER", None),
+                    ("refused_command_count", "INTEGER", Some(0)),
+                ],
             ),
         ],
     )

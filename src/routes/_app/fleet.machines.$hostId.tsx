@@ -161,7 +161,7 @@ function MachineDetail({ host }: { host: HostItem }) {
         {host.counts.uncertainPlacementCount > 0 ? <UnconfirmedSection hostId={host.id} /> : null}
         {canOfferDelete(host) ? <DeleteSection host={host} /> : null}
         {approved && host.lifecycle !== "retired" ? (
-          <MachineBudgetSection budget={host.physicalBudget} hostId={host.id} onSaved={() => queryClient.invalidateQueries({ queryKey: ["fleet"] })} />
+          <MachineBudgetSection budget={host.physicalBudget} hostId={host.id} maxPendingPrepares={host.maxPendingPrepares} onSaved={() => queryClient.invalidateQueries({ queryKey: ["fleet"] })} />
         ) : null}
         {approved ? <GrantsSection hostId={host.id} /> : null}
         {approved ? <PlacementFailuresSection host={host} /> : null}

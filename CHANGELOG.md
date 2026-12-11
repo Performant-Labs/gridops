@@ -30,6 +30,12 @@ Known problems in the current release are in the README's
   those earlier placements wait: a database with 100,000 placements is caught
   up after 5 passes, the first right after the upgrade: about 2 minutes at
   the default 30 s interval.
+- Migration `0055` adds a nullable `max_pending_prepares` to fleet hosts: a
+  machine's cap on runners prepared but not yet started. It only adds a
+  column. Every machine starts at the default of 1, so a machine that took
+  several runners at once now prepares them one after another, each placed
+  once the previous one's start is issued; raise it per machine where
+  prepares are quick. (#318)
 
 ### Added
 
@@ -116,6 +122,21 @@ Known problems in the current release are in the README's
   every pass until they are cleaned, as before, so ones that are never
   cleaned (a start that never succeeded, a machine that never comes back)
   still add up. (#259)
+- **Runner starts no longer expire behind slow prepares on a fleet
+  machine.** The agent runs one command at a time and took the oldest first,
+  so on a machine whose prepares were slow (Io: 9 to 56 s to pull the runner
+  image) a start, allowed 30 s, waited behind the prepares queued before it
+  and was cancelled undelivered. Commands now go out earliest deadline
+  first; a machine holds at most one runner prepared but not yet started
+  unless raised (**Budget → Runners preparing at once**, or
+  `maxPendingPrepares`), and a runner over it waits with the reason
+  `machines_busy_preparing`; the reconciler issues a start within about a
+  second of the prepare's result, and after a failed registration waits
+  15 s before asking GitHub again; and a prepare pulls the image only when
+  the registry has a different one under the tag, using the copy on the
+  machine when the registry does not answer within 10 s. Every command that
+  expires undelivered is logged, recorded as a `fleet.command.undelivered`
+  event, and shown in fleet health on its machine. (#318)
 
 ## 0.2.0 - 2026-11-22
 

@@ -63,6 +63,8 @@ mod release_preflight;
 mod snapshot_retention_setting;
 #[path = "fleet_http/start_retry.rs"]
 mod start_retry;
+#[path = "fleet_http/start_starvation.rs"]
+mod start_starvation;
 #[path = "fleet_http/tart_outage.rs"]
 mod tart_outage;
 #[path = "fleet_http/token_access.rs"]

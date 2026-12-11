@@ -54,6 +54,110 @@ const START_WINDOW_MILLIS: i64 = 60_000;
 /// 30 s can outlast that authority and be refused, leaving the placement
 /// uncertain and the whole host reconciling.
 const START_COMMAND_DEADLINE_MILLIS: i64 = 30_000;
+/// How often [`start_worker`] looks for prepared runners to start (#318).
+/// A prepare's result moves its placement to `registering`; the start used
+/// to wait for the next pass, about 30 s, by when newer prepares were ahead
+/// of it on the machine's queue. A second keeps that wait short, and the
+/// read it repeats is of the few placements waiting for a start.
+pub(super) const START_WORKER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long [`start_worker`] leaves a placement after an attempt to register
+/// and start its runner failed (#318). The first attempt is made at once; a
+/// refusal that persists (a missing App permission, an outage, a secondary
+/// rate limit, a name GitHub still holds, #130) would otherwise be asked
+/// again every [`START_WORKER_INTERVAL`] until [`REGISTRATION_TIMEOUT_MILLIS`]
+/// gives the placement up, each time with a call against the installation's
+/// rate limit. Every pass still tries it as before, about every 30 s, so a
+/// refused placement is asked about four times a minute, not sixty.
+pub(super) const START_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The placements whose registration and start are under way in this
+/// process: [`start_prepared`] runs from [`start_worker`] and from every
+/// pass, and two of them working on one placement would register its runner
+/// upstream twice (an orphan runner, and `github_runner_id` overwritten).
+static STARTING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// One placement's claim on its start, given back when dropped.
+struct StartClaim(String);
+
+impl StartClaim {
+    /// The claim, unless another caller holds it.
+    fn take(placement: &Placement) -> Option<Self> {
+        let id = placement.id.to_string();
+        let mut claimed = STARTING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if claimed.contains(&id) {
+            return None;
+        }
+        claimed.push(id.clone());
+        Some(Self(id))
+    }
+}
+
+impl Drop for StartClaim {
+    fn drop(&mut self) {
+        STARTING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|id| *id != self.0);
+    }
+}
+
+/// When each `registering` placement's last attempt to register and start
+/// its runner failed, so [`start_worker`] waits [`START_RETRY_INTERVAL`]
+/// before asking again. An entry goes when its placement leaves
+/// `registering`, or when an attempt no longer fails.
+static REFUSED: std::sync::Mutex<std::collections::BTreeMap<String, tokio::time::Instant>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The placements [`REFUSED`] holds.
+struct RefusedStarts;
+
+impl RefusedStarts {
+    fn held()
+    -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, tokio::time::Instant>>
+    {
+        REFUSED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the placement's last attempt failed under
+    /// [`START_RETRY_INTERVAL`] ago.
+    fn waiting(placement: &Placement) -> bool {
+        Self::held()
+            .get(&placement.id.to_string())
+            .is_some_and(|at| at.elapsed() < START_RETRY_INTERVAL)
+    }
+
+    /// Notes that an attempt on the placement failed now.
+    fn refused(placement: &Placement) {
+        Self::held().insert(placement.id.to_string(), tokio::time::Instant::now());
+    }
+
+    /// Forgets the placement: it left `registering`, or its attempt did not fail.
+    fn clear(placement: &Placement) {
+        Self::held().remove(&placement.id.to_string());
+    }
+
+    /// Forgets every placement no longer among `registering`.
+    fn keep_only(registering: &[Placement]) {
+        let ids: std::collections::BTreeSet<String> = registering
+            .iter()
+            .map(|placement| placement.id.to_string())
+            .collect();
+        Self::held().retain(|id, _| ids.contains(id));
+    }
+}
+
+/// Whether a start step leaves a placement whose last attempt failed alone
+/// for [`START_RETRY_INTERVAL`] ([`start_worker`]'s step) or tries it again
+/// now (the pass's).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterRefusal {
+    Wait,
+    RetryNow,
+}
 
 /// The pool's platforms that are enabled for fleet execution.
 pub(super) async fn profiles(app: &Reconciler, pool_id: &str) -> Result<Vec<Profile>> {
@@ -274,15 +378,7 @@ pub(super) async fn tick(app: &Reconciler) -> Result<()> {
     service.admit_queued(&Principal::Reconciler, 100).await?;
     retire_superseded_intents(&app.database, &service).await?;
     expire_queued(app, &service).await?;
-    for placement in placement::placements(&app.database, &["registering"]).await? {
-        let attempt = register_and_start(app, &placement).await;
-        if let Err(error) = &attempt {
-            tracing::warn!(placement = %placement.id, error = ?error, "could not start fleet runner");
-        }
-        if let Err(error) = expire_registering(app, &placement, attempt.err().as_ref()).await {
-            tracing::warn!(placement = %placement.id, error = ?error, "could not give up fleet runner");
-        }
-    }
+    start_registering(app, AfterRefusal::RetryNow).await?;
     for placement in
         placement::placements(&app.database, &["starting", "running", "stopped"]).await?
     {
@@ -320,6 +416,89 @@ pub(super) async fn tick(app: &Reconciler) -> Result<()> {
         service.admit_queued(&Principal::Reconciler, 100).await?;
     }
     Ok(())
+}
+
+/// Starts prepared runners on its own short schedule
+/// ([`START_WORKER_INTERVAL`]), so a start goes out within about a second of
+/// its prepare's result instead of on the next pass (#318). `main` spawns it
+/// beside the other workers; the pass never waits for it.
+pub(super) async fn start_worker(app: Reconciler) {
+    loop {
+        if let Err(error) = start_prepared(&app).await {
+            tracing::warn!(error = ?error, "could not start prepared fleet runners");
+        }
+        tokio::time::sleep(START_WORKER_INTERVAL).await;
+    }
+}
+
+/// [`start_worker`]'s step: registers the runner of every prepared
+/// (`registering`) placement upstream and issues its start, or gives up one
+/// that could not be started in time ([`expire_registering`]). A placement
+/// whose last attempt failed is left for [`START_RETRY_INTERVAL`]; the pass
+/// runs the same step without that wait ([`start_registering`]).
+pub(super) async fn start_prepared(app: &Reconciler) -> Result<()> {
+    start_registering(app, AfterRefusal::Wait).await
+}
+
+/// Registers the runner of every prepared (`registering`) placement upstream
+/// and issues its start, or gives up one that could not be started in time
+/// ([`expire_registering`]). Run by [`start_worker`] and by every pass; each
+/// placement is claimed first ([`StartClaim`]) and read again under the
+/// claim, so a runner is registered once however the two meet. A failed
+/// attempt is noted ([`RefusedStarts`]) so the worker waits before the next
+/// (`after_refusal`); the note goes once the placement leaves `registering`.
+///
+/// A start issued frees the machine's room for another prepare (admission's
+/// cap on runners prepared but not started), so admission runs again then,
+/// and the next runner waiting for that machine is placed without waiting
+/// for the pass.
+async fn start_registering(app: &Reconciler, after_refusal: AfterRefusal) -> Result<()> {
+    let mut started = false;
+    let registering = placement::placements(&app.database, &["registering"]).await?;
+    RefusedStarts::keep_only(&registering);
+    for placement in registering {
+        if after_refusal == AfterRefusal::Wait && RefusedStarts::waiting(&placement) {
+            continue;
+        }
+        let Some(_claim) = StartClaim::take(&placement) else {
+            continue;
+        };
+        if placement_state(app, &placement).await?.as_deref() != Some("registering") {
+            RefusedStarts::clear(&placement);
+            continue;
+        }
+        let attempt = register_and_start(app, &placement).await;
+        let failed = attempt.is_err();
+        if let Err(error) = &attempt {
+            tracing::warn!(placement = %placement.id, error = ?error, "could not start fleet runner");
+        }
+        if let Err(error) = expire_registering(app, &placement, attempt.err().as_ref()).await {
+            tracing::warn!(placement = %placement.id, error = ?error, "could not give up fleet runner");
+        }
+        let left = placement_state(app, &placement).await?.as_deref() != Some("registering");
+        if failed && !left {
+            RefusedStarts::refused(&placement);
+        } else {
+            RefusedStarts::clear(&placement);
+        }
+        started |= left;
+    }
+    if started {
+        FleetService::new(app.database.clone())
+            .admit_queued(&Principal::Reconciler, 100)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The placement's state now, if it still exists.
+async fn placement_state(app: &Reconciler, placement: &Placement) -> Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT state FROM workload_placements WHERE id=?")
+            .bind(placement.id.to_string())
+            .fetch_optional(&app.database)
+            .await?,
+    )
 }
 
 /// Runners whose intent never found a host give up, so the pool can retry.

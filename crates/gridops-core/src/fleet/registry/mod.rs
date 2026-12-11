@@ -26,7 +26,7 @@ pub mod snapshot_retention;
 mod tests;
 pub mod unconfirmed;
 
-pub use commands::ResultDisposition;
+pub use commands::{COMMAND_UNDELIVERED_EVENT, ResultDisposition};
 pub use retire::RetirePolicy;
 
 use std::{fmt, sync::Arc};
@@ -231,22 +231,32 @@ impl From<super::ids::FleetIdParseError> for RegistryError {
 }
 
 /// Clone-cheap database/vault handles for registry workflows.
-/// The physical budget figures of a machine, as stored.
+/// The physical budget figures of a machine, as stored, and how many runners
+/// it may hold prepared but not yet started (#318): its own cap, or
+/// [`crate::fleet::admission::DEFAULT_MAX_PENDING_PREPARES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BudgetFigures {
     pub cpu_millis: i64,
     pub memory_mib: i64,
     pub disk_bytes: i64,
+    pub max_pending_prepares: i64,
 }
 
-/// A change to a machine's physical budget; a figure left `None` is kept.
+/// A change to a machine's physical budget or prepare cap; a figure left
+/// `None` is kept.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BudgetChange {
     pub cpu_millis: Option<u64>,
     pub memory_mib: Option<u64>,
     pub disk_bytes: Option<u64>,
+    pub max_pending_prepares: Option<u64>,
 }
+
+/// The most runners a machine's prepare cap may let it hold prepared but not
+/// yet started. Past a few, a start can wait behind several prepares, which
+/// is what the cap prevents; this only refuses a mistyped figure.
+pub const MAX_PENDING_PREPARES_LIMIT: u64 = 64;
 
 /// What one host may run for one CI target.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1022,17 +1032,33 @@ impl RegistryService {
         change: BudgetChange,
     ) -> Result<BudgetFigures, RegistryError> {
         let user_id = require_user(principal).map_err(|_| RegistryError::Forbidden)?;
-        if change.cpu_millis.is_none() && change.memory_mib.is_none() && change.disk_bytes.is_none()
+        if change.cpu_millis.is_none()
+            && change.memory_mib.is_none()
+            && change.disk_bytes.is_none()
+            && change.max_pending_prepares.is_none()
         {
             return Err(RegistryError::InvalidRequest("a budget figure is required"));
         }
+        let max_pending_prepares = change
+            .max_pending_prepares
+            .map(|wanted| {
+                if (1..=MAX_PENDING_PREPARES_LIMIT).contains(&wanted) {
+                    i64::try_from(wanted)
+                        .map_err(|_| RegistryError::InvalidRequest("prepare cap out of range"))
+                } else {
+                    Err(RegistryError::InvalidRequest(
+                        "a machine's prepare cap must be between 1 and 64",
+                    ))
+                }
+            })
+            .transpose()?;
         let mut tx = self.begin().await?;
         let now = self.clock.now_millis();
         ensure_system_admin(&mut tx, user_id).await?;
         let Some(row) = sqlx::query(
             "SELECT d.id,d.cpu_millis,d.memory_mib,d.disk_bytes,
                     o.cpu_millis AS reported_cpu,o.memory_mib AS reported_memory,
-                    o.disk_bytes AS reported_disk
+                    o.disk_bytes AS reported_disk,h.max_pending_prepares
                FROM fleet_hosts h
                JOIN host_resource_domains d ON d.host_id=h.id AND d.parent_domain_id IS NULL
                LEFT JOIN fleet_observed_domains o ON o.domain_id=d.id AND o.host_id=h.id
@@ -1046,10 +1072,13 @@ impl RegistryService {
         };
         let stored = |name: &str| row.get::<i64, _>(name);
         let reported = |name: &str| row.get::<Option<i64>, _>(name).unwrap_or(0);
+        let own_cap: Option<i64> = row.get("max_pending_prepares");
         let before = BudgetFigures {
             cpu_millis: stored("cpu_millis"),
             memory_mib: stored("memory_mib"),
             disk_bytes: stored("disk_bytes"),
+            max_pending_prepares: own_cap
+                .unwrap_or(crate::fleet::admission::DEFAULT_MAX_PENDING_PREPARES),
         };
         let choose = |wanted: Option<u64>, current: i64, reported: i64, what: &'static str| {
             let Some(wanted) = wanted else {
@@ -1091,8 +1120,20 @@ impl RegistryService {
                 reported("reported_disk"),
                 "the machine has not reported its disk",
             )?,
+            max_pending_prepares: max_pending_prepares.unwrap_or(before.max_pending_prepares),
         };
-        if after != before {
+        if let Some(cap) = max_pending_prepares
+            && own_cap != Some(cap)
+        {
+            sqlx::query("UPDATE fleet_hosts SET max_pending_prepares=? WHERE id=?")
+                .bind(cap)
+                .bind(host_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
+        let resized = (after.cpu_millis, after.memory_mib, after.disk_bytes)
+            != (before.cpu_millis, before.memory_mib, before.disk_bytes);
+        if resized {
             sqlx::query(
                 "UPDATE host_resource_domains SET cpu_millis=?,memory_mib=?,disk_bytes=?,
                    revision=revision+1 WHERE id=? AND host_id=?",
@@ -1104,6 +1145,8 @@ impl RegistryService {
             .bind(host_id.to_string())
             .execute(&mut *tx)
             .await?;
+        }
+        if after != before {
             audit_and_event(
                 &mut tx,
                 Some(principal),

@@ -441,13 +441,15 @@ pub(super) async fn backend_enabled(
     Ok(StatusCode::OK.into_response())
 }
 
-/// The room that may be filled on a machine. Each figure left out is kept.
+/// The room that may be filled on a machine, and how many runners it may
+/// hold prepared but not yet started (#318). Each figure left out is kept.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct BudgetBody {
     cpu_millis: Option<gridops_core::fleet::protocol::primitives::BrowserUint53>,
     memory_mib: Option<gridops_core::fleet::protocol::primitives::BrowserUint53>,
     disk_bytes: Option<gridops_core::fleet::protocol::primitives::BrowserUint53>,
+    max_pending_prepares: Option<gridops_core::fleet::protocol::primitives::BrowserUint53>,
 }
 
 #[derive(Serialize)]
@@ -470,6 +472,7 @@ pub(super) async fn set_budget(
                 cpu_millis: body.cpu_millis.map(|value| value.get()),
                 memory_mib: body.memory_mib.map(|value| value.get()),
                 disk_bytes: body.disk_bytes.map(|value| value.get()),
+                max_pending_prepares: body.max_pending_prepares.map(|value| value.get()),
             },
         )
         .await

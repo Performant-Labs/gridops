@@ -1,7 +1,7 @@
 //! The live half of the fleet health response (#201): what is true of each
 //! machine and of the queue right now, and the live areas of concern
 //! (offline, start gate, disk, unmatched jobs, oldest queued, uncertain
-//! placements).
+//! placements, commands expired undelivered).
 //!
 //! Everything a principal would gate is read through #197's fleet-wide reads
 //! with none: `gridops_core::fleet::registry::host_live_reads` (per-machine
@@ -18,7 +18,9 @@
 //! `(host_id, state)` index; a GitLab runner's job on the partial index of
 //! active GitLab jobs), its start failures and starts in the last hour (per
 //! host, on `fleet_events_host_kind_time_idx` and
-//! `host_commands_host_kind_issued_idx`), the GitLab jobs waiting for a
+//! `host_commands_host_kind_issued_idx`), its commands that expired
+//! undelivered in the last hour (per host, on
+//! `fleet_events_host_kind_time_idx`), the GitLab jobs waiting for a
 //! runner (`gridops_core::autoscaling::waiting_gitlab_jobs`, on the partial index of
 //! active GitLab jobs, #253), the oldest waiting job's name and repository
 //! (by id), and the pool names (a table of a few rows).
@@ -27,7 +29,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use gridops_core::disk;
 use gridops_core::fleet::failure::{PLACEMENT_FAILED_EVENT, PlacementFailureReason};
-use gridops_core::fleet::registry::host_live_reads;
+use gridops_core::fleet::registry::{COMMAND_UNDELIVERED_EVENT, host_live_reads};
 use gridops_core::fleet::start_health::is_start_failure;
 use gridops_core::fleet_health::{
     Concern, ConcernSubject, FleetLiveStats, HostLiveStats, JobCategory, OldestQueued, PoolQueue,
@@ -230,6 +232,41 @@ pub(crate) async fn collect_live(
                     since: failures.iter().copied().min(),
                 });
             }
+        }
+
+        // `undelivered-commands`: commands that expired on the machine's
+        // queue before the agent could be handed them, in the last hour
+        // (#318). The agent runs one command at a time, so a queue that does
+        // not clear starves the commands at its back: on Io, starts behind
+        // slow prepares.
+        let undelivered =
+            undelivered_since(db, &id, now - START_FAILURE_WINDOW_MILLIS, now).await?;
+        if let Some(since) = undelivered.iter().map(|(at, _)| *at).min() {
+            let count = undelivered.len();
+            let mut by_kind = BTreeMap::<&str, usize>::new();
+            for (_, kind) in &undelivered {
+                *by_kind.entry(command_noun(kind)).or_insert(0) += 1;
+            }
+            let kinds = by_kind
+                .iter()
+                .map(|(kind, n)| format!("{n} {kind}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let plural = if count == 1 { "" } else { "s" };
+            concerns.push(Concern {
+                key: format!("undelivered-commands:{id}"),
+                severity: Severity::Warning,
+                title: format!(
+                    "{name}: {count} command{plural} expired before delivery in the last hour"
+                ),
+                detail: format!(
+                    "{kinds}: the command{plural} waited on {name}'s queue past {} deadline while its agent ran earlier commands. A start lost this way fails its runner.",
+                    if count == 1 { "its" } else { "their" }
+                ),
+                subject: ConcernSubject::Host(id.clone()),
+                link: Some(machine.clone()),
+                since: Some(since),
+            });
         }
 
         // `host-offline`: a budgeted machine with no sample in five minutes.
@@ -575,6 +612,48 @@ async fn start_failures_since(
         })
         .map(|(created_at, _)| created_at)
         .collect())
+}
+
+/// The kinds of `host_id`'s commands that expired undelivered in
+/// `[from, to]`, with when: its `fleet.command.undelivered` events (#318). One
+/// bounded read on `fleet_events_host_kind_time_idx`.
+async fn undelivered_since(
+    db: &SqlitePool,
+    host_id: &str,
+    from: i64,
+    to: i64,
+) -> anyhow::Result<Vec<(i64, String)>> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT created_at,detail_json FROM fleet_events
+          WHERE host_id=? AND kind=? AND created_at>=? AND created_at<=?",
+    )
+    .bind(host_id)
+    .bind(COMMAND_UNDELIVERED_EVENT)
+    .bind(from)
+    .bind(to)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(created_at, detail_json)| {
+            let detail: Value = serde_json::from_str(&detail_json).unwrap_or_default();
+            let kind = detail
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            (created_at, kind)
+        })
+        .collect())
+}
+
+/// A command kind as the concern names it.
+fn command_noun(kind: &str) -> &str {
+    match kind {
+        "start_runner" => "start",
+        "prepare_environment" => "prepare",
+        other => other,
+    }
 }
 
 /// A wait as a person reads it, rounded down to its two largest units:
@@ -1610,5 +1689,62 @@ mod tests {
         assert_eq!(span_text(DAY), "1 d");
         assert_eq!(span_text(2 * DAY + 59 * MINUTE), "2 d");
         assert_eq!(span_text(-5 * SECOND), "0 s");
+    }
+
+    /// #318 item 6: commands a machine could not be handed before their
+    /// deadline (each recorded on it as a `fleet.command.undelivered` event
+    /// naming its kind) raise a concern on that machine, counting the last
+    /// hour's and naming their kinds, so starvation shows in fleet health
+    /// before it stalls CI. On 2026-12-10 Io lost 39 starts this way and
+    /// nothing said so. One older than the hour no longer counts, and a
+    /// machine with none has no such concern.
+    #[tokio::test]
+    async fn commands_that_expired_undelivered_in_the_last_hour_raise_a_concern_on_their_machine()
+    -> Result<()> {
+        let seeded = Seeded::new().await?;
+        let io = seeded.id("io")?;
+        for (kind, at) in [
+            ("start_runner", NOW - 5 * MINUTE),
+            ("start_runner", NOW - 20 * MINUTE),
+            ("inspect", NOW - 50 * MINUTE),
+            ("start_runner", NOW - 61 * MINUTE),
+        ] {
+            sqlx::query(
+                "INSERT INTO fleet_events (id,host_id,kind,detail_json,created_at)
+                 VALUES (?,?,'fleet.command.undelivered',?,?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&io)
+            .bind(serde_json::json!({ "kind": kind }).to_string())
+            .bind(at)
+            .execute(&seeded.db)
+            .await?;
+        }
+        let (_, _, concerns) = collect_live(&seeded.db, NOW).await?;
+        let key = format!("undelivered-commands:{io}");
+        let concern = concerns
+            .iter()
+            .find(|concern| concern.key == key)
+            .ok_or_else(|| anyhow::anyhow!("no {key} concern: {concerns:?}"))?;
+        assert!(
+            matches!(&concern.subject, ConcernSubject::Host(host) if *host == io),
+            "{concern:?}"
+        );
+        assert!(
+            concern.title.contains('3') && !concern.title.contains('4'),
+            "the hour's three, not the older one: {concern:?}"
+        );
+        for kind in ["start", "inspect"] {
+            assert!(concern.detail.contains(kind), "names {kind}: {concern:?}");
+        }
+        assert_eq!(
+            concerns
+                .iter()
+                .filter(|concern| concern.key.starts_with("undelivered-commands:"))
+                .count(),
+            1,
+            "only io lost commands: {concerns:?}"
+        );
+        seeded.close().await
     }
 }

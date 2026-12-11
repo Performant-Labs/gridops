@@ -39,6 +39,46 @@ to exactly what the machine reports, never above. Lowering it below what
 runners already use never stops a running job; nothing new is placed until
 there is room again.
 
+### How a machine takes its work
+
+The agent runs one command at a time: it asks GridOps for the next command,
+runs it to the end, reports the result, and asks again. Each command has a
+deadline, and one the agent can no longer be handed at least 5 seconds before
+it is cancelled undelivered. So that a short-lived command is not stuck behind
+long ones (#318):
+
+- **Delivery order.** The next command handed out is the one with the
+  earliest deadline, then the oldest. A runner's start (allowed 30 s), an
+  inspect (25 s) or a cleanup (55 s) goes out ahead of prepares (allowed 20
+  minutes) already waiting. A command the agent is running is never taken
+  back.
+- **Runners preparing at once.** A machine holds at most this many runners
+  prepared but not yet started, 1 unless set otherwise on the machine page
+  (**Budget → Runners preparing at once**) or with `maxPendingPrepares` in
+  `PUT /api/v1/fleet/hosts/{host_id}/budget`. A runner beyond it waits queued
+  with the reason `machines_busy_preparing` and is placed as soon as an
+  earlier one has its start issued. At 1, a start never waits behind
+  another runner's prepare; raise it on a machine whose prepares take only a
+  few seconds.
+- **Starting.** The reconciler issues a prepared runner's start within about
+  a second of the prepare's result, not on its next pass.
+- **The runner image.** A prepare pulls the image only when needed. An image
+  named by its digest (`…@sha256:…`) that is already on the machine is used
+  as it is. Otherwise the agent compares the digest the local copy was pulled
+  by (`docker image inspect`, `RepoDigests`) with the one the registry has
+  under the tag (`docker buildx imagetools inspect`, or
+  `docker manifest inspect -v` where buildx is not installed), and pulls only
+  when they differ, so a moved tag (`latest`, a rebuilt CI image) is still
+  picked up. When the registry does not answer within 10 seconds, the copy on
+  the machine is used; a pull with a copy to fall back on is given 3
+  minutes, after which the copy is used. With no copy on the machine the
+  image is pulled, as before.
+
+Every command cancelled this way is logged by the API and recorded on its
+machine as a `fleet.command.undelivered` event naming its `kind`. Fleet
+health shows the last hour's as the concern **commands expired before
+delivery** on that machine.
+
 ### The host GridOps runs on: the built-in runner host
 
 The machine GridOps itself runs on can start runners two ways, and they are

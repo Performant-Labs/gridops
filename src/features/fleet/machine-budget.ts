@@ -1,5 +1,5 @@
 /** The form behind a machine's physical budget: cores and GB in, the API's whole numbers out. */
-import type { BudgetRequest } from "./admin-contracts";
+import { type BudgetRequest, MAX_PENDING_PREPARES_LIMIT } from "./admin-contracts";
 
 const GIB = 1024 ** 3;
 
@@ -47,4 +47,17 @@ export function budgetRequest(current: BudgetFigures, draft: BudgetDraft, report
     request[figure.key] = wanted;
   }
   return Object.keys(request).length === 0 ? { ok: false, error: "Nothing to save." } : { ok: true, request };
+}
+
+/**
+ * The machine's prepare cap (#318): how many runners it may hold prepared but not yet started.
+ * `current` is what the server says is in force.
+ */
+export function pendingPreparesRequest(current: number, text: string): BudgetOutcome {
+  const entered = Number(text.trim());
+  if (text.trim() === "" || !Number.isInteger(entered) || entered < 1 || entered > MAX_PENDING_PREPARES_LIMIT) {
+    return { ok: false, error: `Runners preparing at once must be a whole number from 1 to ${MAX_PENDING_PREPARES_LIMIT}.` };
+  }
+  if (entered === current) return { ok: false, error: "Nothing to save." };
+  return { ok: true, request: { maxPendingPrepares: entered } };
 }
