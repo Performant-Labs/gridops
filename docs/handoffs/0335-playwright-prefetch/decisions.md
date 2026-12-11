@@ -53,3 +53,24 @@
     - `tests/playwright_cache.rs`: the stand-in Docker;
     - `.github/runner/Dockerfile`.
   - Checked that no code changed since e5695fa.
+
+## Phase 4 Tester (T, RED) - 2026-12-11T15:24:18+00:00
+- **Decided:** RED is valid (docs/handoffs/0335-playwright-prefetch/handoff-T-red.md). 12 tests are in one new file, `crates/gridops-host-agent/tests/playwright_prefetch.rs`, with its own stand-in `docker` that also plays Playwright's `npx`, and a loopback stand-in registry.
+  - The contract: `playwright_cache::prefetch_enabled`, and `playwright_cache::Prefetch` (`new`, `with_registry`, `with_warm_interval`, `Clone` with shared state). `docker::prefetch_playwright_browsers(&Prefetch)` is one round of the loop, answering `()`.
+  - The behaviour is pinned at the round level: the sightings, the decision and the check are observed through registry reads, `docker run` argv and the store. No pure helper (args builder, parser, kinds mapping) is made public for the tests, so F keeps its internal shape. Its behaviour is pinned through the argv and the store.
+  - Back-off is told apart from "not due yet" with a 1 ms daily interval. A failure must block even a due daily check.
+- **Assumed:**
+  - The dry run's output format is playwright-core 1.63.0's, captured by running its own `install --dry-run` locally with no download.
+  - "Retried no sooner than an hour later" covers every trigger, the daily check included. The tests do not fix whether a sighting during a back-off is kept for later.
+  - A missing runner image is a failure that backs off (A round 1, finding 5). Its log level is not fixed.
+  - A complete-looking folder from a failed install is not stored (A round 2, finding 3: "harvested only after a successful install").
+- **Hedged:**
+  - The test forbids `--network host` as well as `none`. "Network on" does not strictly forbid host, but host networking would expose the agent's loopback services.
+  - The bounded-body case uses 32 MiB, so any bound F picks below that passes.
+  - The time limits, `rm -f` after a timeout and non-loopback plain HTTP are left to A-dup and S. They cannot be observed without waiting for a limit or using a routable address.
+- **Evidence:**
+  - Compile RED in the worktree: 4 errors, all missing contract items.
+  - Stub v1 in a /tmp scratch copy: 12/12 fail on their own assertions. The first draft of the no-image test passed, so a positive control was added.
+  - Stub v2: 12/12 pass, 5 runs in a row.
+  - 26 mutations applied: the 25 harmful ones were all caught, and the one harmless form is explained in the handoff.
+  - The scratch copy shared the run's target dir and left a stale test binary. It was cleared with `cargo clean -p gridops-host-agent`, and the scratch was deleted.
