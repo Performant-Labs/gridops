@@ -65,3 +65,15 @@
   - T's tests: fleet_agent_commands 10/0, fleet_agent_outcomes 9/0, fleet_schema 17/0, dispatch 13/0, reconciler `uncertain` 4/0 (182/0 in full), core lib #3 and #4 2/0, fleet_http 170/0 (#12 and #13 ok).
   - Full workspace: green except two load flakes that pass alone.
   - Source facts are in evidence.md.
+
+## Phase 7 Verify GREEN + Tier 2 (T) - 2026-12-11
+- **Decided:**
+  - GREEN confirmed: fmt, clippy `-D warnings` and the full workspace suite pass with 0 failures; all 13 authored tests pass. Tier 2 is clean, so no BLOCK.
+  - No test was repaired; F flagged none as wrong, and none was.
+  - No additions to evidence.md.
+- **Assumed:**
+  - F's two load flakes are load-only: neither recurred in a full run.
+- **Hedged:**
+  - The frontend copy change was not built or linted (no `node_modules` in the worktree); reviewed by eye.
+- **Evidence:**
+  - Mutation spot-check: forcing `rebooted=false` in `cleanup_by_placement` fails the "looks again" test with `[true, false]` vs `[true, true]`; reverted, tree clean.
