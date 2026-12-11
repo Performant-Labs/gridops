@@ -100,3 +100,9 @@
 - **Assumed:** the `main.rs` loop and warning are covered by reading, since the binary has no tests.
 - **Hedged:** runtime behaviour against a real image (`npx`, `HOME`, real dry-run output) is not headlessly verifiable; failures degrade to a warning plus back-off.
 - **Evidence:** a mutation that removed `make_readable` before `harvest` made `a_newer_version_is_prefetched_and_the_next_prepare_copies_it` fail; reverted. `evidence.md` excerpts match the source verbatim.
+
+## A (Phase 7, anti-duplication gate)
+- **Decided:** PASS. F extended `PlaywrightCache` (prefetch.rs submodule), reused `harvest`, `make_readable`, `shared_folder`, `remove_runner_folder`, `remove_container`; the only shared-code edit is the spec'd `cache_container` refactor.
+- **Assumed:** the sibling `prefetch_container` (not `throwaway_run`) and the fresh registry client are deliberate per the brief; no reusable helper existed to extend.
+- **Hedged:** three warns (container-helper shape, client/version validation echoing `native.rs`, blocking stat) for O to weigh; none is a parallel path.
+- **Evidence:** read the diff base..head of docker.rs, main.rs, playwright_cache.rs and all of prefetch.rs; grepped for other store-writing code and HTTP clients.
