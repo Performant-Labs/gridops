@@ -721,8 +721,9 @@ its retention cleanup on each pass.
   its message carries the last attempt's error, `elapsed_ms` and
   `allowed_ms` hold the numbers, and its capacity is released. The pool then
   replaces the runner, and any registration already made upstream is removed
-  with it. Until then the reconciler retries the registration about every
-  second, and on every pass.
+  with it. The first attempt is made within about a second of the prepare's
+  result; after a failed attempt the reconciler waits 15 seconds before the
+  next, and also retries on every pass (about every 30 seconds).
 - Commands go to the agent earliest deadline first, then oldest, one at a
   time; a machine holds at most `maxPendingPrepares` runners prepared but not
   yet started (1 unless set with its budget), and a runner beyond it waits

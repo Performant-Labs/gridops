@@ -131,7 +131,8 @@ Known problems in the current release are in the README's
   unless raised (**Budget → Runners preparing at once**, or
   `maxPendingPrepares`), and a runner over it waits with the reason
   `machines_busy_preparing`; the reconciler issues a start within about a
-  second of the prepare's result; and a prepare pulls the image only when
+  second of the prepare's result, and after a failed registration waits
+  15 s before asking GitHub again; and a prepare pulls the image only when
   the registry has a different one under the tag, using the copy on the
   machine when the registry does not answer within 10 s. Every command that
   expires undelivered is logged, recorded as a `fleet.command.undelivered`

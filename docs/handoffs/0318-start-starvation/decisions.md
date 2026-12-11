@@ -105,3 +105,17 @@
 - **Verdict:** PASS. F extended `NEXT_DELIVERY`, `cancel_undeliverable` / `audit_and_event`, `admit_operation`, `set_host_budget`, `collect_live`, the reconciler worker pattern and `docker()`, and added no parallel path.
 - **Warns, no action required:** `StartClaim` is a keyed static claim beside `TartClaim` (a different shape, with no reusable keyed claim existing); `undelivered_since` is a separate read from `start_failures_since` because it reads another event kind; `PendingPreparesForm` is a separate form but uses the same budget endpoint.
 - **Handoff:** `handoff-A-dup.md`.
+
+## F (Phase 5, S rework: start retry wait)
+
+- **Decided:**
+  - `start_worker` leaves a placement whose last register-and-start attempt failed for `START_RETRY_INTERVAL` (15 s), noted per placement in an in-process `RefusedStarts` map beside `StartClaim`. The first attempt stays immediate (AC2).
+  - The pass runs the same step without the wait (`AfterRefusal::RetryNow`), as S asked ("each pass keeps retrying as before"), and its failures also restart the worker's wait.
+  - A note is cleared when the placement leaves `registering` (checked after the attempt, and by pruning to the step's `registering` read on every run) or when an attempt does not fail.
+  - `docs/fleet-api.md` now gives the real retry cadence; `docs/design/fleet-health.md` lists the `undelivered-commands:<host>` concern; the CHANGELOG entry names the wait.
+- **Assumed:**
+  - 15 s, not the pass's 30 s: a one-off GitHub error is retried within 15 s, and a persistent refusal costs about four calls a minute per placement (worker plus pass), not sixty. With the default prepare cap of 1, a machine has at most one placement `registering`, so the wait cannot starve another start.
+  - `start_prepared` (the worker's step, also called directly by T's tests) keeps the wait; only `tick` skips it.
+  - Only an `Err` from `register_and_start` starts the wait. An `Ok` with no start (no work authority) made no upstream call. GitLab's failed registration abandons the placement, so it is never retried here.
+- **Hedged:** the test S asked for (bounded call count while refused, start once cleared, in `start_latency_tests.rs`) is T's to write; F writes no tests.
+- **Evidence:** reconciler suite 176/176 passing; clippy (CI flags) and `cargo fmt --check` clean. Source facts in evidence.md.

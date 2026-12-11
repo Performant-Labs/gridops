@@ -73,3 +73,30 @@ Source facts the change and its tests rely on that live in unchanged code.
   **Source:** `crates/gridops-host-agent/src/docker.rs:2353`
   **Verbatim excerpt:**
   > .kill_on_drop(true)
+
+### F, S-rework round (start retry wait)
+
+- **Fact:** the pass that still retries a refused registration without the worker's wait runs every `reconcileIntervalSeconds`, 30 s unless set.
+  **Source:** `crates/gridops-reconciler/src/main.rs:526`
+  **Verbatim excerpt:**
+  > let interval = setting_i64(&reconciler.database, "reconcileIntervalSeconds", 30)
+
+- **Fact:** a GitLab registration that fails does not stay `registering` to be retried: `fleet_material` fails the runner and abandons the placement, and returns no error.
+  **Source:** `crates/gridops-reconciler/src/gitlab_lifecycle.rs:616-622`
+  **Verbatim excerpt:**
+  > let created = match register(app, &placement.pool_id, &connection, &placement.workload_id).await
+  > {
+  >     Ok(created) => created,
+  >     Err(error) => {
+  >         fail_unstarted(app, placement, &error.to_string()).await?;
+  >         return Ok(None);
+  >     }
+
+- **Fact:** `fail_unstarted` ends by abandoning the placement, so it leaves `registering` and its retry note is cleared.
+  **Source:** `crates/gridops-reconciler/src/gitlab_lifecycle.rs:725-729`
+  **Verbatim excerpt:**
+  > placement::abandon_unstarted(
+  >     &app.database,
+  >     placement.id,
+  >     &PlacementFailure::runner_removed_before_start("failed"),
+  > )
