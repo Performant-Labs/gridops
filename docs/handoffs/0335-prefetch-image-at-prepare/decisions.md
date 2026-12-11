@@ -86,3 +86,9 @@
   - `cargo test --workspace --locked` exited 0 with no FAILED.
   - `playwright_prefetch` 14/14.
   - Mutation probe in a `/tmp` copy: removing `remember_image` in `prepare` fails exactly the 3 new tests.
+
+## Phase 7 Anti-duplication gate (A) - 2026-12-11
+- **Decided:** PASS (docs/handoffs/0335-prefetch-image-at-prepare/handoff-A-dup.md). F extended `DockerRuntime::prepare` and `Prefetch::begin`/`State` as the brief named; there is no parallel path.
+- **Assumed:** repeating `remember_image` in Prepare and Start matches the sibling caches' pattern and the brief, so it is not duplication.
+- **Hedged:** none.
+- **Evidence:** diff 4d3ca8e..6b84849 read in full; `remember_image` callers grepped.
