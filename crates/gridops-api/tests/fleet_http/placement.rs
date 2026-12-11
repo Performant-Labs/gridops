@@ -40,7 +40,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct FakeDocker {
     pub(super) alive: AtomicBool,
-    bootstraps: Mutex<Vec<String>>,
+    pub(super) bootstraps: Mutex<Vec<String>>,
     pub(super) operations: Mutex<Vec<&'static str>>,
     /// How long each start takes, in milliseconds.
     pub(super) start_millis: AtomicU64,

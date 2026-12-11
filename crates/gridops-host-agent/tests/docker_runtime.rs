@@ -746,3 +746,54 @@ fn files_under(root: &Path) -> Result<Vec<std::path::PathBuf>> {
     }
     Ok(files)
 }
+
+/// #339 acceptance 4: material the server did send but that can't be used
+/// (not JSON, a kind GridOps never makes, a persistent runner's registration
+/// for an ephemeral runner) is still a non-retryable configuration failure,
+/// refused before any container exists. Only material that never arrived
+/// because GridOps's API couldn't answer is the control plane's.
+#[tokio::test]
+async fn material_that_arrived_but_is_invalid_is_still_a_configuration_failure() -> Result<()> {
+    const TEST: &str = "material_that_arrived_but_is_invalid_is_still_a_configuration_failure";
+    let Some(directory) = with_creates_recording_stand_in(TEST, "STAND_IN_DOCKER_BAD_MATERIAL")?
+    else {
+        return Ok(());
+    };
+    let runtime = DockerRuntime::new(None, None);
+    for (case, material) in [
+        ("not JSON", "not json".to_owned()),
+        (
+            "an unknown kind",
+            json!({"kind": "something_else"}).to_string(),
+        ),
+        (
+            "a persistent runner's registration for an ephemeral runner",
+            json!({
+                "kind": "github_registration", "token": "registration-token",
+                "url": "https://github.com/octo-org/app", "name": "runner",
+                "labels": ["self-hosted"], "group": null,
+            })
+            .to_string(),
+        ),
+    ] {
+        let mut request = github_start()?;
+        request.bootstrap = Some(Bootstrap(material));
+        let response = runtime.call(request).await;
+        ensure!(
+            matches!(
+                response,
+                HelperResponse::Failed {
+                    code: FailureCode::Configuration,
+                    retryable: false,
+                    ..
+                }
+            ),
+            "{case}: {response:?}"
+        );
+    }
+    ensure!(
+        !directory.join("create-0").exists(),
+        "a container was created for unusable material"
+    );
+    Ok(())
+}
