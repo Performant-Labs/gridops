@@ -94,3 +94,9 @@
   - `cargo test -p gridops-host-agent`: every suite passes. `playwright_prefetch` passed 12/12 in 4 runs in a row.
   - `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl` both exit 0.
   - The unchanged-code facts the change relies on are in evidence.md.
+
+## T (Phase 7, GREEN + Tier 2)
+- **Decided:** PASS. The suite is GREEN (playwright_prefetch 12/12, whole crate green), fmt and CI clippy clean; no test needed repair.
+- **Assumed:** the `main.rs` loop and warning are covered by reading, since the binary has no tests.
+- **Hedged:** runtime behaviour against a real image (`npx`, `HOME`, real dry-run output) is not headlessly verifiable; failures degrade to a warning plus back-off.
+- **Evidence:** a mutation that removed `make_readable` before `harvest` made `a_newer_version_is_prefetched_and_the_next_prepare_copies_it` fail; reverted. `evidence.md` excerpts match the source verbatim.
