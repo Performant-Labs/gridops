@@ -358,6 +358,7 @@ sudo systemctl enable --now gridops-host-agent
 | `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` | Size of the runner cache's action archives and stored tools above which the hourly pass evicts (default `10`). A value that is not a number of GB logs a warning and uses 10; it does not stop the agent. |
 | `GRIDOPS_AGENT_PLAYWRIGHT_CACHE` | `on` caches the Playwright browsers the machine's GitHub runner containers install, each verified by hash; unset or any other value leaves it off. See [Playwright browser cache](#playwright-browser-cache). |
 | `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB` | Size of the stored browsers above which the hourly pass evicts (default `10`). A value that is not a number of GB logs a warning and uses 10; it does not stop the agent. |
+| `GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH` | `on` installs the browsers of each new Playwright release into the Playwright browser cache before a job downloads them, of the kinds the cache already holds; unset or any other value leaves it off. Needs `GRIDOPS_AGENT_PLAYWRIGHT_CACHE=on`: without it, the agent logs a warning and does not prefetch. See [Prefetch of new Playwright releases](#prefetch-of-new-playwright-releases). |
 
 Native profiles use the image `native:actions-runner` and must be ephemeral.
 
@@ -1169,7 +1170,9 @@ stopped container that still waits for its cleanup keeps it).
 **The image's own browsers.** `pl-runner` sets `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright` and ships
 browsers there. With the cache on, the agent's `PLAYWRIGHT_BROWSERS_PATH=/gridops-playwright`
 overrides it and hides them. So the first job on a machine that needs one of those revisions
-downloads it once; after that it comes from the store.
+downloads it once; after that it comes from the store. With the
+[prefetch](#prefetch-of-new-playwright-releases) on, the agent installs a new release's browsers
+itself, so for a release it got to first no job downloads them.
 
 ### Layout
 
@@ -1182,6 +1185,8 @@ the systemd unit), on one file system, so every move inside it is a rename:
   the SHA-256 of the list that follows, then every folder, every file with its mode and SHA-256,
   and every link with the SHA-256 of its target. Its time is when the browser was harvested;
 - `runners/<environment id>/`: each runner's own folder;
+- `prefetch/<check>/`: the folder of a running [prefetch](#prefetch-of-new-playwright-releases)
+  check, the only one its container sees, removed when the check ends;
 - `staging/` and `removing/`: the agent's own work in progress, never counted or mounted.
 
 ### Turning it on
@@ -1201,10 +1206,95 @@ need the runner cache, and has its own hourly pass. A failure of the cache (a fo
 a copy that fails) is logged, and the runner starts without cached browsers; it never stops a runner
 from starting or being cleaned up.
 
+### Prefetch of new Playwright releases
+
+When a repository moves to a new Playwright release (Renovate moves to the newest), its browsers
+are new revisions the store lacks, and every job that starts before the first one is harvested
+downloads them, about 4 minutes each on a slow uplink. With `GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH=on`
+the agent installs a new release's browsers into the store itself, so the next runners' Prepare
+copies them like any other stored browser. It is off by default; with it off nothing changes.
+
+```sh
+sudo systemctl edit gridops-host-agent
+# [Service]
+# Environment=GRIDOPS_AGENT_PLAYWRIGHT_CACHE=on
+# Environment=GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH=on
+sudo systemctl daemon-reload && sudo systemctl restart gridops-host-agent
+```
+
+It needs the Playwright cache: with `GRIDOPS_AGENT_PLAYWRIGHT_CACHE` off, or the cache off because
+`GRIDOPS_AGENT_HELPER_SOCKET` is set, the agent logs a warning naming the setting and does not
+prefetch. Nothing in a job's container changes, and no workflow change is needed.
+
+**When.** A check runs when the agent starts, then once a day. While runners run, the agent also
+looks into their Playwright folders every 30 seconds. A `<browser>-<revision>` folder there that the
+store lacks, finished or not, is a job downloading a revision; the first time the agent sees a
+revision it runs a check at once rather than waiting for the day. Only the jobs that start before
+that check finishes still download it. Each revision triggers one check, however many runners show
+it. One check runs at a time: a revision seen while one runs starts no second.
+
+**What a check does and downloads.**
+
+1. It takes the kinds of browser the store already holds: `chromium` (for a stored `chromium` or
+   `chromium_headless_shell`), `firefox` and `webkit`. A machine whose jobs never used Firefox does
+   not get Firefox. `ffmpeg` and other builds add no kind. With none of the three in the store (a
+   machine whose jobs have not run Playwright yet), the check ends there.
+2. It reads the latest `playwright-core` version from the npm registry
+   (`https://registry.npmjs.org/playwright-core/latest`), the version only. A version is accepted
+   only if it is made of letters, digits, `.`, `-` and `+` and starts with a digit.
+3. It asks Playwright which browser revisions that version needs:
+   `npx --yes playwright@<version> install --dry-run <kinds>`, which downloads the `playwright`
+   npm package but no browser. Playwright resolves the revisions itself, so they are the ones that
+   image's jobs would install.
+4. If the store has every folder the dry run names, nothing is installed. Otherwise the same
+   container image runs `npx --yes playwright@<version> install <kinds>`, which downloads the
+   `playwright` package again (the container has no package cache) and the browsers of those kinds.
+5. The install goes through the same harvest as a runner's folder: read access first, then only
+   finished installs (`INSTALLATION_COMPLETE`), no absolute link or link out, no special file,
+   hashed into staging, manifest written, moved into the store. Then the check's folder is removed.
+
+Prefetched browsers are like harvested ones in every respect: the same manifest, hourly re-hash,
+30-day expiry, size limit and eviction.
+
+**The container.** Both runs use a throwaway container of the image of the last GitHub runner
+started with the cache since the agent started, never another image, and never pulled
+(`--pull=never`). The image needs `npx` on its `PATH`, as `pl-runner` has. The container has the
+network (Docker's default bridge, not `GRIDOPS_AGENT_DOCKER_NETWORK`), runs as the agent's own user
+(never root), with every capability dropped, no new privileges, a 2 GB memory limit, and a time limit
+of 5 minutes for the dry run and an hour for the install. Its one mount is its own fresh folder
+`playwright-cache/prefetch/<check>/`, at `/gridops-playwright`, named by
+`PLAYWRIGHT_BROWSERS_PATH`. It gets no Docker socket, no package cache, no other folder of the state
+directory, no credential, and no runner label, so the agent never takes it for a runner. It has one
+fixed name per machine (`gridops-playwright-prefetch-…`); a leftover of that name is removed before
+each run, and a run that times out or fails is removed with `docker rm -f`.
+
+Right after the agent starts it knows no runner image yet, so the start-time check logs a warning
+and is tried again an hour later: in practice the first prefetch runs an hour or more after the
+first GitHub runner has started.
+
+**Failures.** A failed registry read, a missing runner image, a container that fails to start, a
+failed dry run or install, a dry run whose output names no browser folder, or an install the harvest
+does not store, is logged as a warning with the reason. No check of any kind then runs for an hour.
+A failure never affects a runner's Prepare, Start or Cleanup, and a partial install is never stored.
+
+**Logs.** Every line starts `Playwright cache:`:
+
+- `prefetch on: …`, once at agent start;
+- `prefetch check (at agent start)`, `(daily)` or `(a runner is downloading chromium-1229, which the
+  store lacks)`, when a check starts;
+- `the store has every browser Playwright 1.64.0 pins (…), so nothing is installed`;
+- `prefetching Playwright 1.64.0's chromium-1229, chromium_headless_shell-1229 in <image>`, then
+  the harvest's own `harvested the browser … into the store` and
+  `prefetched Playwright 1.64.0's … into the store`;
+- `the store holds no Chromium, Firefox or WebKit build, so there is nothing to prefetch`;
+- at warn, `prefetch failed, so no check runs for an hour: <reason>`.
+
 ### Integrity and trust
 
-The browsers come from a job: what its `npx playwright install` wrote into the runner's folder. The
-manifest protects a stored browser against damage *after* it was harvested (a disk error, a truncated
+The browsers come from a job: what its `npx playwright install` wrote into the runner's folder. With
+the prefetch on, they may also come from the agent's own prefetch: what Playwright's official
+installer wrote, for the version the agent chose, in a container that sees nothing else; that is
+narrower trust than a job's, and it goes through the same harvest. The manifest protects a stored browser against damage *after* it was harvested (a disk error, a truncated
 file, a change by hand): such an entry is never copied to a runner again. It does not protect against
 a job that planted content in its own folder before the harvest; the next runners on the machine get
 that content. This is the same machine-level trust the [package cache](#trust) and the runner cache's
@@ -1235,7 +1325,9 @@ summary line for the pass.
 ### Disk use of the browser cache
 
 `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB` (default 10) limits `playwright-cache/store/`. Runners' own
-folders and the agent's staging are not counted and never cause an eviction. Over the limit, the pass
+folders, a prefetch check's folder and the agent's staging are not counted and never cause an
+eviction. While a prefetch installs, its folder holds one more copy of the browsers it installs
+(one release's set of the stored kinds), until the harvest has stored them and the folder is removed. Over the limit, the pass
 evicts the oldest-harvested browsers first until the store is under 90% of the limit (`over-cap`).
 It never deletes anything outside `playwright-cache/`.
 

@@ -41,7 +41,10 @@
 //! hash) and `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` (its size limit; default 10),
 //! `GRIDOPS_AGENT_PLAYWRIGHT_CACHE` (`on` caches the Playwright browsers this
 //! machine's GitHub runner containers install, verified by hash) and
-//! `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB` (its size limit; default 10).
+//! `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB` (its size limit; default 10), and
+//! `GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH` (`on`, with the Playwright cache on,
+//! installs the browsers of each new Playwright release into that cache
+//! before a job downloads them).
 
 use std::{
     env,
@@ -64,7 +67,7 @@ use gridops_host_agent::{
     logs::LogBuffer,
     native::NativeRuntime,
     package_cache::{self, PackageCache},
-    playwright_cache::{self, PlaywrightCache},
+    playwright_cache::{self, PlaywrightCache, Prefetch},
     runner_cache::{self, RunnerCache},
     runtime::HostRuntime,
     supervisor::{Stop, Supervisor},
@@ -226,6 +229,7 @@ async fn serve(journal: Journal) -> Result<ExitCode> {
     let package_cache = package_cache()?;
     let runner_cache = runner_cache();
     let playwright_cache = playwright_cache();
+    start_playwright_prefetch(playwright_cache.as_ref());
     let stop = match env::var("GRIDOPS_AGENT_HELPER_SOCKET") {
         #[cfg(unix)]
         Ok(socket) => {
@@ -613,6 +617,43 @@ async fn check_playwright_cache_hourly(cache: PlaywrightCache) {
                 cache.root().display()
             );
         }
+    }
+}
+
+/// The Playwright cache's prefetch (#335), when
+/// `GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH=on`: its loop is started on `cache`, the
+/// runtime's (so it shares the image the runtime's Starts remember). It needs
+/// the Playwright cache: with the cache off, including off because of
+/// `GRIDOPS_AGENT_HELPER_SOCKET`, it is logged and stays off.
+fn start_playwright_prefetch(cache: Option<&PlaywrightCache>) {
+    if !playwright_cache::prefetch_enabled(
+        env::var("GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH")
+            .ok()
+            .as_deref(),
+    ) {
+        return;
+    }
+    let Some(cache) = cache else {
+        tracing::warn!(
+            "GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH is on, but the prefetch needs the Playwright cache (GRIDOPS_AGENT_PLAYWRIGHT_CACHE=on, without GRIDOPS_AGENT_HELPER_SOCKET), so it stays off"
+        );
+        return;
+    };
+    tracing::info!(
+        "Playwright cache: prefetch on: the latest Playwright release is checked now, daily, and when a runner downloads a browser the cache lacks"
+    );
+    tokio::spawn(prefetch_playwright_browsers(Prefetch::new(cache.clone())));
+}
+
+/// Runs a round of the prefetch every [`playwright_cache::SIGHTING_INTERVAL`],
+/// the first at once, for as long as the agent runs. The round decides
+/// whether a check is due and logs its own failures.
+async fn prefetch_playwright_browsers(prefetch: Prefetch) {
+    let mut rounds = tokio::time::interval(playwright_cache::SIGHTING_INTERVAL);
+    rounds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        rounds.tick().await;
+        gridops_host_agent::docker::prefetch_playwright_browsers(&prefetch).await;
     }
 }
 

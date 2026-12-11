@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Context as _;
 use gridops_core::{
     fleet::{
         domain::{Architecture, RuntimeKind},
@@ -50,7 +51,7 @@ use crate::package_cache::{
     self, PackageCache,
     cargo::{self, Eviction},
 };
-use crate::playwright_cache::PlaywrightCache;
+use crate::playwright_cache::{self as playwright, PlaywrightCache, Prefetch};
 use crate::runner_cache::{self, RunnerCache};
 use crate::tree::{is_direct_child, is_real_dir, link_out_of, remove_tree};
 use crate::verified_tree::PassSummary;
@@ -797,9 +798,15 @@ async fn verify_npm_cache(
 /// The name of the `npm cache verify` container of the cache at `root`: the same on every pass,
 /// so a leftover one is found, and different for two agents sharing one Docker daemon.
 fn npm_verify_container(root: &Path) -> String {
+    cache_container("gridops-npm-verify-", root)
+}
+
+/// The fixed name of a cache's long-running container: `prefix`, then the first 6 bytes of the
+/// SHA-256 of the cache's `root`, in hexadecimal.
+fn cache_container(prefix: &str, root: &Path) -> String {
     use sha2::{Digest as _, Sha256};
     let digest = Sha256::digest(root.as_os_str().as_encoded_bytes());
-    let mut name = String::from("gridops-npm-verify-");
+    let mut name = String::from(prefix);
     for byte in digest.iter().take(6) {
         use std::fmt::Write as _;
         let _ = write!(name, "{byte:02x}");
@@ -1172,6 +1179,183 @@ async fn remove_stale_playwright_folders(cache: &PlaywrightCache) -> anyhow::Res
         remove_runner_folder(&leftover, image.as_deref(), "Playwright cache").await;
     }
     Ok(moved)
+}
+
+/// How long a prefetch's dry run may take: `npx` downloads the `playwright` package, then
+/// Playwright only resolves the folders.
+const PREFETCH_DRY_RUN_LIMIT: Duration = Duration::from_mins(5);
+/// How long a prefetch's install may take: every browser of the kinds the store holds, over a slow
+/// uplink (Io's ~2 MB/s takes about 4 minutes per browser set).
+const PREFETCH_INSTALL_LIMIT: Duration = Duration::from_hours(1);
+/// The prefetch container's memory limit.
+const PREFETCH_MEMORY: &str = "2g";
+/// The prefetch container's user when the agent itself runs as root: `nobody`.
+const PREFETCH_FALLBACK_USER: &str = "65534:65534";
+
+/// One round of the Playwright cache's prefetch (#335), which `main.rs` runs every
+/// [`playwright::SIGHTING_INTERVAL`] with `GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH=on`. When
+/// [`Prefetch`] decides a check is due (at agent start, daily, or on a runner downloading a
+/// revision the store lacks; never while one runs, never in the back-off), it runs the check to
+/// its end:
+/// - removes leftover `prefetch/` children of a check an agent stopped in;
+/// - takes the image of the last GitHub runner started with the cache (none: the check fails), and
+///   the kinds the store holds (none: nothing runs);
+/// - reads the latest `playwright-core` version from the npm registry;
+/// - in a fresh `prefetch/` child, runs Playwright's `install --dry-run` of that version in a
+///   hardened container of that image, and when the store lacks a folder it names, the install;
+/// - makes the install readable, harvests it into the store ([`PlaywrightCache::harvest`], the
+///   only code that writes the store) and removes the folder, whatever the outcome.
+///
+/// A failure is logged at warn and backs off; it is never answered, and no runner waits for it.
+pub async fn prefetch_playwright_browsers(prefetch: &Prefetch) {
+    let Some(check) = prefetch.begin() else {
+        return;
+    };
+    let outcome = prefetch_check(&check).await;
+    if let Err(error) = &outcome {
+        tracing::warn!(
+            "Playwright cache: prefetch failed, so no check runs for an hour: {error:#}"
+        );
+    }
+    check.finish(outcome.is_ok());
+}
+
+/// See [`prefetch_playwright_browsers`].
+async fn prefetch_check(check: &playwright::Check) -> anyhow::Result<()> {
+    let image = check.image();
+    for leftover in check.leftovers() {
+        remove_runner_folder(&leftover, image.as_deref(), "Playwright cache").await;
+    }
+    let image = image.context(
+        "no GitHub runner has started with the Playwright cache since the agent started, so there is no runner image to run the prefetch in",
+    )?;
+    let kinds = check.kinds();
+    if kinds.is_empty() {
+        tracing::info!(
+            "Playwright cache: the store holds no Chromium, Firefox or WebKit build, so there is nothing to prefetch"
+        );
+        return Ok(());
+    }
+    let version = check.latest_version().await?;
+    let folder = check.new_folder()?;
+    let outcome = prefetch_into(check, &folder, &image, &version, &kinds).await;
+    remove_runner_folder(&folder, Some(&image), "Playwright cache").await;
+    outcome
+}
+
+/// The check's two runs into its own `folder`, then the harvest.
+async fn prefetch_into(
+    check: &playwright::Check,
+    folder: &Path,
+    image: &str,
+    version: &playwright::Version,
+    kinds: &[&str],
+) -> anyhow::Result<()> {
+    let cache = check.cache();
+    let name = cache_container("gridops-playwright-prefetch-", cache.root());
+    let user = prefetch_user(folder);
+    let printed = prefetch_container(
+        &name,
+        &user,
+        &playwright::prefetch_args(folder, image, version, kinds, true),
+        PREFETCH_DRY_RUN_LIMIT,
+    )
+    .await
+    .with_context(|| format!("Playwright {version}'s install --dry-run failed"))?;
+    let pinned = playwright::pinned_folders(&printed)?;
+    let lacking = check.lacking(&pinned);
+    if lacking.is_empty() {
+        tracing::info!(
+            "Playwright cache: the store has every browser Playwright {version} pins ({}), so nothing is installed",
+            pinned.join(", ")
+        );
+        return Ok(());
+    }
+    tracing::info!(
+        "Playwright cache: prefetching Playwright {version}'s {} in {image}",
+        lacking.join(", ")
+    );
+    prefetch_container(
+        &name,
+        &user,
+        &playwright::prefetch_args(folder, image, version, kinds, false),
+        PREFETCH_INSTALL_LIMIT,
+    )
+    .await
+    .with_context(|| format!("Playwright {version}'s install failed"))?;
+    make_readable(folder, image, "Playwright cache").await;
+    cache
+        .harvest(folder)
+        .await
+        .context("harvesting the prefetched browsers")?;
+    let missing = check.lacking(&lacking);
+    anyhow::ensure!(
+        missing.is_empty(),
+        "the prefetched {} did not reach the store",
+        missing.join(", ")
+    );
+    tracing::info!(
+        "Playwright cache: prefetched Playwright {version}'s {} into the store",
+        lacking.join(", ")
+    );
+    Ok(())
+}
+
+/// One prefetch container, named `name`, with `args` from [`playwright::prefetch_args`], within
+/// `limit`; answers what it printed. A leftover of that name is removed first. A sibling of
+/// [`throwaway_run`] with the network on: removed when it ends, from an image already here, every
+/// capability dropped and none added, no new privileges, a non-root `user`, a memory limit, no
+/// runner label and only the mount in `args`. Any way it ends other than by its own success removes
+/// it with `docker rm -f`, since stopping the `docker run` client leaves the container running.
+async fn prefetch_container(
+    name: &str,
+    user: &str,
+    args: &[String],
+    limit: Duration,
+) -> anyhow::Result<String> {
+    remove_container(name)
+        .await
+        .with_context(|| format!("removing a leftover prefetch container {name}"))?;
+    let mut run = vec![
+        "run",
+        "--rm",
+        "--pull=never",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--user",
+        user,
+        "--memory",
+        PREFETCH_MEMORY,
+        "--entrypoint",
+        "npx",
+        "--name",
+        name,
+    ];
+    run.extend(args.iter().map(String::as_str));
+    let outcome = docker_within(limit, &run).await;
+    if outcome.is_err() {
+        // Still running when `docker` gave up waiting for it.
+        let _ = remove_container(name).await;
+    }
+    outcome
+}
+
+/// The prefetch container's user: the owner of the check's `folder`, the agent itself, so the
+/// install is the agent's to remove; `nobody` when the agent runs as root.
+#[cfg(unix)]
+fn prefetch_user(folder: &Path) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+    match std::fs::metadata(folder) {
+        Ok(metadata) if metadata.uid() != 0 => format!("{}:{}", metadata.uid(), metadata.gid()),
+        _ => PREFETCH_FALLBACK_USER.to_owned(),
+    }
+}
+
+#[cfg(not(unix))]
+fn prefetch_user(_folder: &Path) -> String {
+    PREFETCH_FALLBACK_USER.to_owned()
 }
 
 impl RuntimeHelper for DockerRuntime {
