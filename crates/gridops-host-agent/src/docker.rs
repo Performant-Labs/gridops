@@ -136,12 +136,10 @@ impl DockerRuntime {
             return failed(FailureCode::Configuration, false);
         }
         let image = String::from(prepare.image.clone());
-        // Pull every time, so a tag that moved (`latest`, a rebuilt CI image)
-        // is picked up. The copy already here serves if the registry can't be
-        // reached.
-        if docker(&["pull", &image]).await.is_err()
-            && docker(&["image", "inspect", &image]).await.is_err()
-        {
+        // Pulls only when the registry has another image under the tag, so a
+        // tag that moved (`latest`, a rebuilt CI image) is picked up; the
+        // copy already here serves if the registry can't be reached (#318).
+        if !ensure_image(&image).await {
             return failed(FailureCode::Dependency, true);
         }
         // A GitHub runner sharing the socket runs from a runner root whose `externals` links to
@@ -2200,9 +2198,155 @@ async fn sweep_externals_caches(cache_root: &Path, kept: &str) {
     }
 }
 
+/// How long the registry has to say which image a tag names before the
+/// copy here serves (#318). Asking takes a manifest request, well under a
+/// second on a working link; a registry out of reach hangs it.
+const REGISTRY_CHECK_LIMIT: Duration = Duration::from_secs(10);
+/// How long a pull may take while a copy of the image is here to fall back
+/// on, so a slow or stalled registry can't hold the prepare, and the starts
+/// queued behind it on the machine, for the ten minutes any `docker` call
+/// may take.
+const PULL_WITH_FALLBACK_LIMIT: Duration = Duration::from_mins(3);
+/// How long any other `docker` call may take.
+const DOCKER_LIMIT: Duration = Duration::from_mins(10);
+
+/// Makes `image` ready to run, pulling it only when needed (#318). Every
+/// prepare used to pull, which over Io's link took 9 to 56 s even when
+/// nothing had changed. Now:
+///
+/// - an image named by its digest that is here is used as it is: it can't
+///   have changed;
+/// - an image here whose digest (`RepoDigests`) is the one the registry has
+///   under the tag is used as it is;
+/// - with the registry out of reach ([`REGISTRY_CHECK_LIMIT`]), the copy
+///   here serves;
+/// - otherwise the image is pulled, within [`PULL_WITH_FALLBACK_LIMIT`]
+///   when a copy is here to fall back on, as before.
+///
+/// Answers whether an image is ready. The registry's digest comes from
+/// `docker buildx imagetools inspect`, or `docker manifest inspect -v` where
+/// buildx is missing, both through Docker's own registry credentials.
+async fn ensure_image(image: &str) -> bool {
+    let here = local_digests(image).await;
+    if let Some(digests) = &here {
+        if image.contains('@') {
+            return true;
+        }
+        match registry_digest(image).await {
+            RegistryDigest::Known(remote) if digests.contains(&remote) => return true,
+            RegistryDigest::Unreachable => {
+                tracing::warn!(
+                    image,
+                    "The registry did not answer within {}s; using the copy of the image here",
+                    REGISTRY_CHECK_LIMIT.as_secs()
+                );
+                return true;
+            }
+            RegistryDigest::Known(_) | RegistryDigest::Unknown => {}
+        }
+    }
+    let limit = if here.is_some() {
+        PULL_WITH_FALLBACK_LIMIT
+    } else {
+        DOCKER_LIMIT
+    };
+    match docker_within(limit, &["pull", image]).await {
+        Ok(_) => true,
+        Err(error) if here.is_some() => {
+            tracing::warn!(
+                image,
+                "Could not pull the image ({error:#}); using the copy here"
+            );
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// The digests the copy of `image` here was pulled by, `None` when there is
+/// no copy here. A copy built here, never pulled, has none.
+async fn local_digests(image: &str) -> Option<Vec<String>> {
+    let output = docker(&[
+        "image",
+        "inspect",
+        "--format",
+        "{{json .RepoDigests}}",
+        image,
+    ])
+    .await
+    .ok()?;
+    let references = serde_json::from_str::<Vec<String>>(&output).unwrap_or_default();
+    Some(
+        references
+            .iter()
+            .filter_map(|reference| reference.split_once('@'))
+            .map(|(_, digest)| digest.to_owned())
+            .collect(),
+    )
+}
+
+/// What the registry says a tag names.
+enum RegistryDigest {
+    /// The digest of the image, or of the index, under the tag.
+    Known(String),
+    /// The registry did not answer within [`REGISTRY_CHECK_LIMIT`].
+    Unreachable,
+    /// It answered, or the command failed, without a digest to compare.
+    Unknown,
+}
+
+async fn registry_digest(image: &str) -> RegistryDigest {
+    let timed_out = |error: &anyhow::Error| error.is::<tokio::time::error::Elapsed>();
+    match docker_within(
+        REGISTRY_CHECK_LIMIT,
+        &[
+            "buildx",
+            "imagetools",
+            "inspect",
+            "--format",
+            "{{json .Manifest}}",
+            image,
+        ],
+    )
+    .await
+    {
+        Ok(output) => {
+            return json_digest(&output, &["digest"])
+                .map_or(RegistryDigest::Unknown, RegistryDigest::Known);
+        }
+        Err(error) if timed_out(&error) => return RegistryDigest::Unreachable,
+        Err(_) => {}
+    }
+    // No buildx: the CLI's own manifest command. Its verbose form gives one
+    // platform's descriptor, or a list of them for a multi-platform tag,
+    // which names no digest to compare and so pulls, as before.
+    match docker_within(REGISTRY_CHECK_LIMIT, &["manifest", "inspect", "-v", image]).await {
+        Ok(output) => json_digest(&output, &["Descriptor", "digest"])
+            .map_or(RegistryDigest::Unknown, RegistryDigest::Known),
+        Err(error) if timed_out(&error) => RegistryDigest::Unreachable,
+        Err(_) => RegistryDigest::Unknown,
+    }
+}
+
+/// The `sha256:` digest at `path` in a JSON object.
+fn json_digest(output: &str, path: &[&str]) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(output).ok()?;
+    let digest = path
+        .iter()
+        .try_fold(&value, |value, key| value.get(key))?
+        .as_str()?;
+    digest.starts_with("sha256:").then(|| digest.to_owned())
+}
+
 async fn docker(args: &[&str]) -> anyhow::Result<String> {
+    docker_within(DOCKER_LIMIT, args).await
+}
+
+/// Runs `docker` with `args`, killing it after `limit`; the error is then a
+/// [`tokio::time::error::Elapsed`].
+async fn docker_within(limit: Duration, args: &[&str]) -> anyhow::Result<String> {
     let output = tokio::time::timeout(
-        Duration::from_mins(10),
+        limit,
         Command::new("docker")
             .args(args)
             .stdin(Stdio::null())

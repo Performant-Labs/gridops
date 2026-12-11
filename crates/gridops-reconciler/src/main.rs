@@ -509,6 +509,9 @@ async fn main() -> Result<()> {
     // schedule, for the same reason.
     tokio::spawn(gitlab_poll::worker(reconciler.clone()));
     tokio::spawn(watch_vm_slots(reconciler.clone()));
+    // A prepared runner's start can't wait for the next pass: by then newer
+    // prepares are ahead of it on its machine's queue (#318).
+    tokio::spawn(fleet::start_worker(reconciler.clone()));
     run_passes(reconciler).await;
     Ok(())
 }

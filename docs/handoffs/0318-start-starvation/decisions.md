@@ -60,3 +60,42 @@
     - A docker digest-check stub passes all four pull tests.
   - Lint: `cargo fmt --all` touched only test files; clippy (CI flags) on core, api and host-agent is clean; eslint on the test file is clean.
   - Read: the brief; `handoff-A.md`; `commands.rs`; `query_plan_tests.rs`; registry `tests.rs` (Fixture, `seed_history`); `admission.rs` (`admit_operation`, `candidates`); reconciler `fleet.rs`, `main.rs` and `start_tests.rs` (fake GitHub); `gitlab_lifecycle_tests.rs` (`Fleet`); `registration_cap_tests.rs`; `fleet_http.rs`, `placement.rs`, `start_retry.rs`, `budget.rs`, `inventory.rs` and `recovery.rs`; `health_live.rs`; host-agent `docker.rs` (`prepare`, `docker()`), `docker_runtime.rs` and `docker_gitlab.rs`; `admin-api.ts`, `admin-contracts.ts`, `fleet-profile-section.tsx` and `machine-budget.test.ts`; the `host_commands` and `fleet_events` schemas.
+
+## Phase 6 Feature (F) - 2026-12-11T02:05:00+00:00
+- **Decided:** I implemented all six design items against T's RED. All 12 of T's tests are GREEN (handoff-F.md).
+  - Delivery: `NEXT_DELIVERY` orders by `c.deadline_at,c.cursor`.
+  - Visibility:
+    - A pending command cancelled because its deadline came first writes `tracing::warn!` and a `fleet.command.undelivered` event (`COMMAND_UNDELIVERED_EVENT`) with `{kind, placement_id, allowed_ms, elapsed_ms, delivery_margin_ms}`.
+    - Fleet health raises `undelivered-commands:<host>`, a warning, from one bounded read on `fleet_events_host_kind_time_idx`.
+  - Cap:
+    - Migration 0055 adds a nullable `fleet_hosts.max_pending_prepares`.
+    - Admission's `busy_preparing` sits beside `domains_fit` and refuses with `machines_busy_preparing`. It counts placements in `preparing` or `registering` against the host's cap or `DEFAULT_MAX_PENDING_PREPARES = 1`.
+    - The cap is set through `set_host_budget` / `BudgetBody.maxPendingPrepares` (1 to 64), returned in the receipt and in the host read, and editable in a separate "Runners preparing at once" form.
+  - Start:
+    - `fleet::start_prepared` is the one step. It runs from the 1 s `fleet::start_worker` (spawned in `main`) and from `tick`.
+    - Each placement is claimed in-process (`StartClaim`, a static set of placement ids) and its state is re-read under the claim.
+    - Once a start is issued, the step runs `admit_queued`.
+  - Pull: `ensure_image` runs through `docker_within`, which `docker()` now wraps.
+    - A digest-pinned image already here, or a `RepoDigests` match against `buildx imagetools inspect` (falling back to `manifest inspect -v`), means no pull.
+    - A registry silent for 10 s means the local copy is used.
+    - Otherwise it pulls, with a 3 min limit when a copy is here to fall back on.
+  - The docs, OpenAPI and CHANGELOG are updated.
+- **Assumed:**
+  - Default 1 rather than a delivery hold: the agent polls right after posting a result (`supervisor.rs:503-511`), so a second queued prepare always wins the race against the start.
+  - The reconciler is one process, so an in-process claim is enough. It is a static, not a `Reconciler` field, because six test modules build `Reconciler` by struct literal.
+  - Implemented as one unit despite F's scope-cap guideline (21 production files): A passed it as one plan, and T's RED spans every item.
+- **Hedged:**
+  - The pull saving on Io is unmeasured.
+  - Which digest command Io's Docker supports is unverified. Either fallback pulls.
+  - A capped runner stays subject to the 10 min queue timeout.
+  - The cap's UI field has no wireframe; U should walk it.
+- **Evidence:**
+  - All runs used the build-env/process-guard wrapper.
+  - T's 12 tests pass (core 6/6 query_plan, API health 15/15, reconciler start_latency 2/2, agent docker_pull 4/4, fleet_http start_starvation 2/2, vitest 765/765).
+  - Full workspace: 10 expected failures, listed for T:
+    - seven place a second runner under the default cap;
+    - one pins the old starvation (`recovery::a_start_queued_behind_a_slow_one_expires_before_reaching_the_machine`);
+    - two are `fleet_schema` added-column lists.
+  - Every reconciler and host-agent test passes.
+  - clippy (CI flags), `cargo fmt`, `npm run lint` and `tsc` are clean.
+  - Source facts are in evidence.md.

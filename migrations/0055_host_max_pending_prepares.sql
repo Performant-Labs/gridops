@@ -1,0 +1,11 @@
+-- A machine's cap on runners prepared but not yet started (#318).
+--
+-- The agent runs one command at a time. On a machine whose prepares are slow
+-- (Io pulled its runner image over a slow link for 9 to 56 s), a runner's
+-- start, allowed 30 s, waited behind the prepares admitted after it and was
+-- cancelled undelivered. Admission now places no runner on a machine that
+-- already holds this many placements preparing or waiting for their start.
+-- NULL keeps the default (`admission::DEFAULT_MAX_PENDING_PREPARES`), so a
+-- machine nobody set gets it; an operator raises it per machine with its
+-- budget (`PUT /api/v1/fleet/hosts/{id}/budget`, `maxPendingPrepares`).
+ALTER TABLE fleet_hosts ADD COLUMN max_pending_prepares INTEGER CHECK (max_pending_prepares IS NULL OR max_pending_prepares >= 1);

@@ -171,6 +171,11 @@ pub enum HostReadV1 {
         /// Set while the machine is left out of new placements because it
         /// keeps failing to start runners; `None` when it takes new runners.
         start_gate: Option<StartGateReadV1>,
+        /// How many runners the machine may hold prepared but not yet
+        /// started (#318): its own cap, set with its budget, or the default.
+        /// Always sent; absent only from a read made before it existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_pending_prepares: Option<BrowserUint53>,
     },
     Target {
         id: HostId,

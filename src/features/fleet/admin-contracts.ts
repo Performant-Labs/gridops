@@ -14,14 +14,27 @@ export const lifecycleRequestSchema = z.strictObject({
 });
 export const backendEnabledRequestSchema = z.strictObject({ enabled: z.boolean() });
 
-/** Any of the three figures, each at least 1; the server also bounds them by what the machine reports. */
+/** The most runners a machine may be set to hold prepared but not yet started (#318). */
+export const MAX_PENDING_PREPARES_LIMIT = 64;
+const pendingPrepares = z.number().int().min(1).max(MAX_PENDING_PREPARES_LIMIT);
+
+/**
+ * Any of the three figures, each at least 1, and the machine's prepare cap (#318);
+ * the server also bounds the figures by what the machine reports.
+ */
 export const budgetRequestSchema = z.strictObject({
   cpuMillis: safeInteger.min(1).optional(),
   memoryMib: safeInteger.min(1).optional(),
   diskBytes: safeInteger.min(1).optional(),
+  maxPendingPrepares: pendingPrepares.optional(),
 }).refine((value) => Object.keys(value).length > 0, { message: "Set at least one budget figure." });
 export const budgetResultSchema = z.strictObject({
-  budget: z.strictObject({ cpuMillis: safeInteger, memoryMib: safeInteger, diskBytes: safeInteger }),
+  budget: z.strictObject({
+    cpuMillis: safeInteger,
+    memoryMib: safeInteger,
+    diskBytes: safeInteger,
+    maxPendingPrepares: pendingPrepares.optional(),
+  }),
 });
 export type BudgetRequest = z.infer<typeof budgetRequestSchema>;
 
