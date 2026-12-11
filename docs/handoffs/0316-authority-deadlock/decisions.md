@@ -105,3 +105,9 @@
 - **Assumed:** A pool whose every candidate is ineligible keeps the job as `over_capacity` (F's design). The two repaired tests now rely on it: `gh-pool` is the only candidate and keeps both jobs though it has no machine.
 - **Hedged:** The `classifier_cache_contract_tests` timing check failed once under full-workspace load and passes alone, as it did in T-red and F's runs. It is unrelated to this change.
 - **Evidence:** Full `cargo test --workspace --locked --no-fail-fast`: 1532 passed, 1 failed (the timing check). Fmt, clippy, `npm run lint` and `npm test` (764/764) pass. A mutation of `fleet_host_takes_new_work!` (never true) failed 8 of the new gating tests; the mutation was reverted.
+
+## Phase 7 Architecture Reviewer (A, anti-duplication) - 2026-12-11
+- **Decided:** PASS (docs/handoffs/0316-authority-deadlock/handoff-A-dup.md). F extended the named objects (`authorized_backends!`, `profile_selector_predicate`, the `unconfirmed_placements` SELECT, `HostLiveRead`, the `uncertain:<host>` concern, `QueuedJobCandidate`/`assign_queued_jobs`, `pool_platforms!`, `issue_command`). Rulings 11 to 14 hold.
+- **Assumed:** the new exported macros, `IssuedCommand`/`IssueRefusal` and migration 0055 are the objects the rulings call for, not parallel paths.
+- **Hedged:** admission's Rust `host_selector_matches` remains a separate expression of the selector rule (pre-existing, warn only).
+- **Evidence:** read the production diff `f260d68..ee240ca` in full (core, reconciler, API) and grepped the readers of `authority_expires_at` and `profile_host_selectors`.
