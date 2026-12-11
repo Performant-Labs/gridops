@@ -1333,7 +1333,7 @@ async fn approval_after_reconnect_uses_global_inventory_revision_and_current_seq
 
 #[tokio::test]
 async fn live_work_authority_from_a_silent_boot_is_superseded_not_quarantined() -> Result<()> {
-    // The 2026-11-25 Io lockout: the machine crashed and came back while its
+    // The 2026-11-25 lossy-host lockout: the machine crashed and came back while its
     // work authority still ran. A new boot proves the old one is gone.
     let (fixture, authenticated, handshake, _) = started_fixture().await?;
     sqlx::query("UPDATE fleet_hosts SET authority_expires_at=100000 WHERE id=?")

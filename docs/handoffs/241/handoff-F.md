@@ -57,7 +57,7 @@ $ npm run build
 > tsc --noEmit
 (exit 0)
 ```
-T's 10 RED tests (handoff-T-red.md table rows 1-11) all pass now, and the 3 guards still pass. A throwaway probe, deleted afterwards and never staged, rendered io's expanded detail. It showed CPU as three segments (used, reserved-unused, free) and memory as three (used, hatched `url(#resource-over-_r_6_)`, free), two `<pattern>`s with distinct ids and only `var(--…)` fills, and `aria-label`s "CPU: 9 cores reserved · 7.4 cores used of 22.8 cores" / "Memory: 18 GB reserved · 20.5 GB used of 64 GB". T-red's hedge (that the DOM test can't tell real segments from raw reserved + used) is answered by the chart's data: it is `resourceSegments(...)`, with `scale` as the axis domain.
+T's 10 RED tests (handoff-T-red.md table rows 1-11) all pass now, and the 3 guards still pass. A throwaway probe, deleted afterwards and never staged, rendered host-i's expanded detail. It showed CPU as three segments (used, reserved-unused, free) and memory as three (used, hatched `url(#resource-over-_r_6_)`, free), two `<pattern>`s with distinct ids and only `var(--…)` fills, and `aria-label`s "CPU: 9 cores reserved · 7.4 cores used of 22.8 cores" / "Memory: 18 GB reserved · 20.5 GB used of 64 GB". T-red's hedge (that the DOM test can't tell real segments from raw reserved + used) is answered by the chart's data: it is `resourceSegments(...)`, with `scale` as the axis domain.
 
 ## Evidence appendix
 `docs/handoffs/241/evidence.md` (8 entries: `RunStatusIcon` glyphs, the `StatusBadge` sr-only pattern, router-core's hash shape, the `useRouterState` precedent, the page test's non-empty-slot rule, the score component and oldest-queued schemas, and the live-strip chart structure).

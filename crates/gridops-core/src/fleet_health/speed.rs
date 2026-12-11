@@ -543,34 +543,31 @@ mod tests {
         assert_eq!(median(&[1, 2, 3, 4, 5, 6]), 4);
     }
 
-    /// Jupiter leans 40 of its 50 runs on one key at 1.5x, so the index is
+    /// Host-J leans 40 of its 50 runs on one key at 1.5x, so the index is
     /// exp(40 x ln 1.5 / 50) = 1.383, not the unweighted (1 x 1 x 1.5)^(1/3)
     /// = 1.145.
     #[tokio::test]
     async fn the_index_weights_each_key_by_its_run_count() -> Result<()> {
         let mut harness = Harness::new().await?;
         for (name, duration) in [("unit", 120_000_i64), ("lint", 60_000)] {
-            for host in ["io", "europa", "callisto"] {
+            for host in ["host-i", "host-e", "host-c"] {
                 harness.runs(host, 2_000, name, 6, duration).await?;
             }
         }
-        // The fleet runs "build" 100 times elsewhere, so Jupiter's 40 runs at
+        // The fleet runs "build" 100 times elsewhere, so Host-J's 40 runs at
         // 1.5x stay the minority its ratio is measured against.
-        for (host, runs) in [("io", 34), ("europa", 33), ("callisto", 33)] {
+        for (host, runs) in [("host-i", 34), ("host-e", 33), ("host-c", 33)] {
             harness.runs(host, 2_000, "build", runs, 300_000).await?;
         }
-        harness.runs("Jupiter", 2_000, "unit", 5, 120_000).await?;
-        harness.runs("Jupiter", 2_000, "lint", 5, 60_000).await?;
-        harness.runs("Jupiter", 2_000, "build", 40, 450_000).await?;
+        harness.runs("Host-J", 2_000, "unit", 5, 120_000).await?;
+        harness.runs("Host-J", 2_000, "lint", 5, 60_000).await?;
+        harness.runs("Host-J", 2_000, "build", 40, 450_000).await?;
         let results = harness.indexes().await?;
         let index = harness
-            .result(&results, "Jupiter", 2_000)?
+            .result(&results, "Host-J", 2_000)?
             .index
-            .ok_or_else(|| anyhow::anyhow!("Jupiter has no index"))?;
-        assert!(
-            (index - 1.383_2).abs() <= 0.01,
-            "Jupiter's index is {index}"
-        );
+            .ok_or_else(|| anyhow::anyhow!("Host-J has no index"))?;
+        assert!((index - 1.383_2).abs() <= 0.01, "Host-J's index is {index}");
         harness.close().await
     }
 
@@ -586,27 +583,24 @@ mod tests {
             ("deploy", 180_000, 1.6),
         ];
         for (name, typical, factor) in keys {
-            for host in ["io", "europa", "callisto"] {
+            for host in ["host-i", "host-e", "host-c"] {
                 harness.runs(host, 2_000, name, 6, typical).await?;
             }
             harness
-                .runs("Jupiter", 2_000, name, 6, (typical as f64 * factor) as i64)
+                .runs("Host-J", 2_000, name, 6, (typical as f64 * factor) as i64)
                 .await?;
         }
-        // europa at 4 CPUs shares only two keys with the fleet (which runs
+        // host-e at 4 CPUs shares only two keys with the fleet (which runs
         // neither of them anywhere else).
-        harness.runs("europa", 4_000, "docs", 6, 30_000).await?;
-        harness.runs("europa", 4_000, "rare", 6, 30_000).await?;
+        harness.runs("host-e", 4_000, "docs", 6, 30_000).await?;
+        harness.runs("host-e", 4_000, "rare", 6, 30_000).await?;
         let results = harness.indexes().await?;
-        let slow = harness.result(&results, "Jupiter", 2_000)?;
+        let slow = harness.result(&results, "Host-J", 2_000)?;
         let index = slow
             .index
-            .ok_or_else(|| anyhow::anyhow!("Jupiter has no index"))?;
+            .ok_or_else(|| anyhow::anyhow!("Host-J has no index"))?;
         // The geometric mean of the six ratios, all keys equal in weight.
-        assert!(
-            (index - 1.263_4).abs() <= 0.01,
-            "Jupiter's index is {index}"
-        );
+        assert!((index - 1.263_4).abs() <= 0.01, "Host-J's index is {index}");
         // Worst first, the 1.1x tie broken by key, the 1.0x key truncated out.
         let expected = ["deploy", "e2e", "build", "lint", "unit"];
         let top_keys = slow
@@ -636,7 +630,7 @@ mod tests {
             assert_eq!(key.host_runs, 6);
             assert_eq!(key.fleet_runs, 24);
         }
-        let few = harness.result(&results, "europa", 4_000)?;
+        let few = harness.result(&results, "host-e", 4_000)?;
         assert_eq!(few.index, None, "two keys give no index");
         assert!(few.top_keys.is_empty(), "nothing pushes up no index");
         harness.close().await
@@ -652,33 +646,33 @@ mod tests {
             ("build", 300_000),
             ("instant", 0),
         ] {
-            for host in ["io", "europa", "callisto"] {
+            for host in ["host-i", "host-e", "host-c"] {
                 harness.runs(host, 2_000, name, 6, duration).await?;
             }
         }
         // "unit" completes exactly at the window's start: inside. "lint"
         // exactly at its end: outside, at twice the fleet's median.
         harness
-            .runs_at("Jupiter", 2_000, "unit", 6, 120_000, NOW - DAY)
+            .runs_at("Host-J", 2_000, "unit", 6, 120_000, NOW - DAY)
             .await?;
         harness
-            .runs_at("Jupiter", 2_000, "lint", 6, 120_000, NOW)
+            .runs_at("Host-J", 2_000, "lint", 6, 120_000, NOW)
             .await?;
-        harness.runs("Jupiter", 2_000, "e2e", 6, 600_000).await?;
-        harness.runs("Jupiter", 2_000, "build", 6, 300_000).await?;
-        // "flash" records no time on Jupiter alone, "instant" nowhere: a
+        harness.runs("Host-J", 2_000, "e2e", 6, 600_000).await?;
+        harness.runs("Host-J", 2_000, "build", 6, 300_000).await?;
+        // "flash" records no time on Host-J alone, "instant" nowhere: a
         // median of no measurable time says nothing about speed, whichever
         // side of the division it is on.
-        harness.runs("io", 2_000, "flash", 6, 40_000).await?;
-        harness.runs("europa", 2_000, "flash", 6, 40_000).await?;
-        harness.runs("callisto", 2_000, "flash", 6, 40_000).await?;
-        harness.runs("Jupiter", 2_000, "flash", 6, 0).await?;
-        harness.runs("Jupiter", 2_000, "instant", 6, 0).await?;
+        harness.runs("host-i", 2_000, "flash", 6, 40_000).await?;
+        harness.runs("host-e", 2_000, "flash", 6, 40_000).await?;
+        harness.runs("host-c", 2_000, "flash", 6, 40_000).await?;
+        harness.runs("Host-J", 2_000, "flash", 6, 0).await?;
+        harness.runs("Host-J", 2_000, "instant", 6, 0).await?;
         let results = harness.indexes().await?;
         let index = harness
-            .result(&results, "Jupiter", 2_000)?
+            .result(&results, "Host-J", 2_000)?
             .index
-            .ok_or_else(|| anyhow::anyhow!("Jupiter has no index"))?;
+            .ok_or_else(|| anyhow::anyhow!("Host-J has no index"))?;
         assert!(
             (index - 1.0).abs() <= 0.01,
             "the boundary or the timeless key leaked in: {index}"
@@ -686,14 +680,14 @@ mod tests {
         harness.close().await
     }
 
-    /// Every key of Jupiter's runs at twice the fleet's median, so the index
+    /// Every key of Host-J's runs at twice the fleet's median, so the index
     /// is exactly 2.0 — and every way an earlier attempt could leak back in
     /// turns one key's median into the mean of its two durations, 1.5.
     #[tokio::test]
     async fn only_the_final_attempt_of_a_re_run_counts() -> Result<()> {
         let mut harness = Harness::new().await?;
         for (name, duration) in [("unit", 120_000_i64), ("lint", 60_000), ("e2e", 600_000)] {
-            for host in ["io", "europa", "callisto"] {
+            for host in ["host-i", "host-e", "host-c"] {
                 harness.runs(host, 2_000, name, 6, duration).await?;
             }
         }
@@ -702,10 +696,10 @@ mod tests {
         // jobs out.
         for run in 700..705 {
             harness
-                .attempt("Jupiter", "unit", run, 1, 120_000, NOW - 2 * HOUR)
+                .attempt("Host-J", "unit", run, 1, 120_000, NOW - 2 * HOUR)
                 .await?;
             harness
-                .attempt("Jupiter", "unit", run, 2, 240_000, NOW - 2 * HOUR)
+                .attempt("Host-J", "unit", run, 2, 240_000, NOW - 2 * HOUR)
                 .await?;
         }
         sqlx::query("UPDATE workflow_runs SET run_attempt=1 WHERE id BETWEEN 700 AND 704")
@@ -714,10 +708,10 @@ mod tests {
         // Five plain "lint" runs at 2x, plus five attempt 1 jobs of runs whose
         // row knows attempt 2 (900-904) but whose attempt 2 jobs are not
         // stored: the run row alone rules them out.
-        harness.runs("Jupiter", 2_000, "lint", 5, 120_000).await?;
+        harness.runs("Host-J", 2_000, "lint", 5, 120_000).await?;
         for run in 900..905 {
             harness
-                .attempt("Jupiter", "lint", run, 1, 60_000, NOW - 2 * HOUR)
+                .attempt("Host-J", "lint", run, 1, 60_000, NOW - 2 * HOUR)
                 .await?;
         }
         sqlx::query("UPDATE workflow_runs SET run_attempt=2 WHERE id BETWEEN 900 AND 904")
@@ -725,17 +719,17 @@ mod tests {
             .await?;
         // "e2e" at 2x, its fifth run with an attempt not known: unknown is not
         // earlier, so it counts, and without it the key misses the minimum.
-        harness.runs("Jupiter", 2_000, "e2e", 4, 1_200_000).await?;
-        harness.runs("Jupiter", 2_000, "e2e", 1, 1_200_000).await?;
+        harness.runs("Host-J", 2_000, "e2e", 4, 1_200_000).await?;
+        harness.runs("Host-J", 2_000, "e2e", 1, 1_200_000).await?;
         sqlx::query("UPDATE workflow_job_sync SET run_attempt=NULL WHERE job_id=?")
             .bind(harness.next_id - 1)
             .execute(&harness.db)
             .await?;
         let results = harness.indexes().await?;
         let index = harness
-            .result(&results, "Jupiter", 2_000)?
+            .result(&results, "Host-J", 2_000)?
             .index
-            .ok_or_else(|| anyhow::anyhow!("Jupiter has no index"))?;
+            .ok_or_else(|| anyhow::anyhow!("Host-J has no index"))?;
         assert!(
             (index - 2.0).abs() <= 0.01,
             "an earlier attempt ruled in, or an unknown one out: {index}"
@@ -743,7 +737,7 @@ mod tests {
         harness.close().await
     }
     /// Item 10: `topKeys` are the keys that push an index up, so only keys
-    /// slower than the fleet (a ratio above 1.0) are listed. Jupiter's index
+    /// slower than the fleet (a ratio above 1.0) are listed. Host-J's index
     /// comes from three keys at 1.2x, 1.0x and 0.8x; only the 1.2x one pushes
     /// it up.
     #[tokio::test]
@@ -754,17 +748,17 @@ mod tests {
             ("lint", 60_000, 1.0),
             ("clippy", 240_000, 0.8),
         ] {
-            for host in ["io", "europa", "callisto"] {
+            for host in ["host-i", "host-e", "host-c"] {
                 harness.runs(host, 2_000, name, 6, typical).await?;
             }
             harness
-                .runs("Jupiter", 2_000, name, 6, (typical as f64 * factor) as i64)
+                .runs("Host-J", 2_000, name, 6, (typical as f64 * factor) as i64)
                 .await?;
         }
         let results = harness.indexes().await?;
-        let jupiter = harness.result(&results, "Jupiter", 2_000)?;
-        assert!(jupiter.index.is_some(), "three keys give an index");
-        let top_keys: Vec<String> = jupiter.top_keys.iter().map(|key| key.key.clone()).collect();
+        let host_j = harness.result(&results, "Host-J", 2_000)?;
+        assert!(host_j.index.is_some(), "three keys give an index");
+        let top_keys: Vec<String> = host_j.top_keys.iter().map(|key| key.key.clone()).collect();
         assert_eq!(top_keys, [job_key("acme/app", "CI", "unit")]);
         harness.close().await
     }
@@ -875,7 +869,7 @@ mod tests {
     }
 
     /// Item 11: a job is counted once, on its newest runner row's newest
-    /// placement, as #191's rollup counts it. Jupiter's "unit" runners were
+    /// placement, as #191's rollup counts it. Host-J's "unit" runners were
     /// re-registered (two `runners` rows per runner id) and its "lint"
     /// runners have two placements each; read naively, each of those jobs
     /// counts twice, on the machine and in the fleet.
@@ -883,16 +877,14 @@ mod tests {
     async fn a_job_counts_once_whatever_duplicate_runner_or_placement_rows_it_has() -> Result<()> {
         let mut harness = Harness::new().await?;
         for (name, duration) in [("unit", 120_000_i64), ("lint", 60_000), ("e2e", 600_000)] {
-            for host in ["io", "europa", "callisto"] {
+            for host in ["host-i", "host-e", "host-c"] {
                 harness.runs(host, 2_000, name, 6, duration).await?;
             }
-            harness
-                .runs("Jupiter", 2_000, name, 6, 2 * duration)
-                .await?;
+            harness.runs("Host-J", 2_000, name, 6, 2 * duration).await?;
         }
-        let jupiter = harness.fleet.host("Jupiter")?.id.clone();
-        older_runner_rows(&harness.db, &jupiter, "unit").await?;
-        newer_placements(&harness.db, &jupiter, "lint").await?;
+        let host_j = harness.fleet.host("Host-J")?.id.clone();
+        older_runner_rows(&harness.db, &host_j, "unit").await?;
+        newer_placements(&harness.db, &host_j, "lint").await?;
         let duplicated: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM workload_placements WHERE id LIKE '%-old' OR id LIKE '%-g2'",
         )
@@ -901,7 +893,7 @@ mod tests {
         assert_eq!(duplicated, 12, "the seed made its duplicates");
 
         let results = harness.indexes().await?;
-        let result = harness.result(&results, "Jupiter", 2_000)?;
+        let result = harness.result(&results, "Host-J", 2_000)?;
         let runs: Vec<(String, u32, u32)> = result
             .top_keys
             .iter()
@@ -929,7 +921,7 @@ mod tests {
             ("lint", 60_000),
             ("build", 600_000),
         ] {
-            for (host, factor) in [("io", 1), ("europa", 1), ("callisto", 2)] {
+            for (host, factor) in [("host-i", 1), ("host-e", 1), ("host-c", 2)] {
                 let host_id = harness.fleet.host(host)?.id.clone();
                 for run in 0..5_i64 {
                     let id = harness.next_id;
@@ -955,7 +947,7 @@ mod tests {
             (9_002, "nameless"),
             (9_003, "pathless"),
         ] {
-            let host_id = harness.fleet.host("callisto")?.id.clone();
+            let host_id = harness.fleet.host("host-c")?.id.clone();
             let mut job = JobSeed::completed(
                 id,
                 "lint",
@@ -977,7 +969,7 @@ mod tests {
         sqlx::query("UPDATE gitlab_jobs SET project_path=NULL WHERE job_id=9003")
             .execute(&harness.db)
             .await?;
-        // Every callisto job also seen through the group connection.
+        // Every host-c job also seen through the group connection.
         sqlx::query(
             "INSERT INTO gitlab_connections (id,name,base_url,scope_kind,scope_id,scope_path,access_token_key,webhook_secret_key,created_at,updated_at)
              VALUES ('group-connection','group','https://gitlab.test','group',2,'acme','group.token','group.webhook',1,1)",
@@ -993,15 +985,15 @@ mod tests {
         .await?;
 
         let results = harness.indexes().await?;
-        let callisto = harness.result(&results, "callisto", 2_000)?;
-        let index = callisto
+        let host_c = harness.result(&results, "host-c", 2_000)?;
+        let index = host_c
             .index
-            .ok_or_else(|| anyhow::anyhow!("callisto has no index: {callisto:?}"))?;
+            .ok_or_else(|| anyhow::anyhow!("host-c has no index: {host_c:?}"))?;
         assert!(
             (index - 2.0).abs() < 1e-9,
-            "callisto runs at half speed: {index}"
+            "host-c runs at half speed: {index}"
         );
-        let keys: Vec<(String, u32, u32)> = callisto
+        let keys: Vec<(String, u32, u32)> = host_c
             .top_keys
             .iter()
             .map(|key| (key.key.clone(), key.host_runs, key.fleet_runs))
@@ -1018,8 +1010,12 @@ mod tests {
             .collect();
         expected.sort();
         assert_eq!(keys, expected, "(key, machine runs, fleet runs)");
-        let io = harness.result(&results, "io", 2_000)?;
-        assert_eq!(io.index, Some(1.0), "io runs at the fleet median: {io:?}");
+        let host_i = harness.result(&results, "host-i", 2_000)?;
+        assert_eq!(
+            host_i.index,
+            Some(1.0),
+            "host-i runs at the fleet median: {host_i:?}"
+        );
         harness.close().await
     }
 
@@ -1108,15 +1104,15 @@ mod tests {
 
     /// #253 review: a GitLab key never equals a GitHub key, though a GitLab
     /// job name may hold " / ": GitLab project `acme/app`'s job `k1 / x` is
-    /// not GitHub repository `acme/app`'s workflow `k1` job `x`. callisto
+    /// not GitHub repository `acme/app`'s workflow `k1` job `x`. host-c
     /// runs only the GitLab jobs, the rest of the fleet only the GitHub ones,
-    /// so callisto shares no key with the fleet and has no index.
+    /// so host-c shares no key with the fleet and has no index.
     #[tokio::test]
     async fn a_gitlab_key_never_equals_a_github_key() -> Result<()> {
         let mut harness = Harness::new().await?;
         let names = ["k1 / x", "k2 / x", "k3 / x"];
-        gitlab_runs(&mut harness, "callisto", &names, 5, 240_000).await?;
-        for host in ["io", "europa"] {
+        gitlab_runs(&mut harness, "host-c", &names, 5, 240_000).await?;
+        for host in ["host-i", "host-e"] {
             let host_id = harness.fleet.host(host)?.id.clone();
             let mut jobs = Vec::new();
             for workflow in ["k1", "k2", "k3"] {
@@ -1139,51 +1135,53 @@ mod tests {
             testdata::insert_jobs(&harness.db, &harness.fleet, &jobs).await?;
         }
         let results = harness.indexes().await?;
-        let callisto = harness.result(&results, "callisto", 2_000)?;
-        assert_eq!(
-            callisto.index, None,
-            "no key shared with GitHub: {callisto:?}"
-        );
+        let host_c = harness.result(&results, "host-c", 2_000)?;
+        assert_eq!(host_c.index, None, "no key shared with GitHub: {host_c:?}");
         harness.close().await
     }
 
     /// #253 review: two GitLab instances never share a key, though their
-    /// projects have the same path: callisto runs `acme/app`'s jobs on
+    /// projects have the same path: host-c runs `acme/app`'s jobs on
     /// another instance than the rest of the fleet, so it has no index.
     #[tokio::test]
     async fn gitlab_instances_never_share_a_key() -> Result<()> {
         let mut harness = Harness::new().await?;
         let names = ["unit", "lint", "build"];
-        gitlab_runs(&mut harness, "callisto", &names, 5, 240_000).await?;
-        gitlab_runs(&mut harness, "io", &names, 5, 120_000).await?;
-        gitlab_runs(&mut harness, "europa", &names, 5, 120_000).await?;
-        other_instance(&harness, "callisto", true).await?;
+        gitlab_runs(&mut harness, "host-c", &names, 5, 240_000).await?;
+        gitlab_runs(&mut harness, "host-i", &names, 5, 120_000).await?;
+        gitlab_runs(&mut harness, "host-e", &names, 5, 120_000).await?;
+        other_instance(&harness, "host-c", true).await?;
         let results = harness.indexes().await?;
-        let callisto = harness.result(&results, "callisto", 2_000)?;
+        let host_c = harness.result(&results, "host-c", 2_000)?;
+        assert_eq!(host_c.index, None, "another instance's keys: {host_c:?}");
+        let host_i = harness.result(&results, "host-i", 2_000)?;
         assert_eq!(
-            callisto.index, None,
-            "another instance's keys: {callisto:?}"
+            host_i.index,
+            Some(1.0),
+            "host-i's fleet is host-e alone: {host_i:?}"
         );
-        let io = harness.result(&results, "io", 2_000)?;
-        assert_eq!(io.index, Some(1.0), "io's fleet is europa alone: {io:?}");
         harness.close().await
     }
 
     /// #253 review: a GitLab job's runner is the one with its
-    /// `gitlab_runner_id` on the job's own instance: callisto's runners are
+    /// `gitlab_runner_id` on the job's own instance: host-c's runners are
     /// registered on another instance than its jobs', so its jobs have no
     /// machine and are not speed samples.
     #[tokio::test]
     async fn a_gitlab_job_runs_on_a_runner_of_its_own_instance() -> Result<()> {
         let mut harness = Harness::new().await?;
         let names = ["unit", "lint", "build"];
-        for (host, duration) in [("callisto", 240_000), ("io", 120_000), ("europa", 120_000)] {
+        for (host, duration) in [
+            ("host-c", 240_000),
+            ("host-i", 120_000),
+            ("host-e", 120_000),
+        ] {
             gitlab_runs(&mut harness, host, &names, 5, duration).await?;
         }
-        other_instance(&harness, "callisto", false).await?;
+        other_instance(&harness, "host-c", false).await?;
         let results = harness.indexes().await?;
-        let callisto = harness.result(&results, "callisto", 2_000);
-        assert!(callisto.is_err(), "callisto ran nothing: {results:?}");
+        let host_c = harness.result(&results, "host-c", 2_000);
+        assert!(host_c.is_err(), "host-c ran nothing: {results:?}");
         harness.close().await
     }
 
@@ -1195,57 +1193,57 @@ mod tests {
     async fn only_runs_on_a_fleet_machine_while_it_existed_count() -> Result<()> {
         let mut harness = Harness::new().await?;
         for key in ["k1", "k2", "k3"] {
-            harness.runs("io", 2_000, key, 5, 100_000).await?;
-            harness.runs("Jupiter", 2_000, key, 5, 100_000).await?;
-            // callisto is slow at every key, then revoked.
-            harness.runs("callisto", 2_000, key, 5, 400_000).await?;
-            // europa, retired an hour after these runs, is twice as slow.
-            harness.runs("europa", 2_000, key, 5, 200_000).await?;
+            harness.runs("host-i", 2_000, key, 5, 100_000).await?;
+            harness.runs("Host-J", 2_000, key, 5, 100_000).await?;
+            // host-c is slow at every key, then revoked.
+            harness.runs("host-c", 2_000, key, 5, 400_000).await?;
+            // host-e, retired an hour after these runs, is twice as slow.
+            harness.runs("host-e", 2_000, key, 5, 200_000).await?;
         }
-        let (callisto, europa, io) = (
-            harness.fleet.host("callisto")?.id.clone(),
-            harness.fleet.host("europa")?.id.clone(),
-            harness.fleet.host("io")?.id.clone(),
+        let (host_c, host_e, host_i) = (
+            harness.fleet.host("host-c")?.id.clone(),
+            harness.fleet.host("host-e")?.id.clone(),
+            harness.fleet.host("host-i")?.id.clone(),
         );
         sqlx::query(
             "UPDATE fleet_hosts SET enrollment_state='revoked',lifecycle_state='retired',
                     retired_at=?1 WHERE id=?2",
         )
         .bind(NOW - HOUR)
-        .bind(&callisto)
+        .bind(&host_c)
         .execute(&harness.db)
         .await?;
         sqlx::query("UPDATE fleet_hosts SET lifecycle_state='retired',retired_at=? WHERE id=?")
             .bind(NOW - HOUR)
-            .bind(&europa)
+            .bind(&host_e)
             .execute(&harness.db)
             .await?;
-        // A run io "completed" before io existed is not io's.
+        // A run host-i "completed" before host-i existed is not host-i's.
         harness
-            .runs_at("io", 2_000, "k1", 1, 900_000, NOW - 20 * HOUR)
+            .runs_at("host-i", 2_000, "k1", 1, 900_000, NOW - 20 * HOUR)
             .await?;
         sqlx::query("UPDATE fleet_hosts SET created_at=? WHERE id=?")
             .bind(NOW - 10 * HOUR)
-            .bind(&io)
+            .bind(&host_i)
             .execute(&harness.db)
             .await?;
         let results = harness.indexes().await?;
         assert!(
-            results.iter().all(|result| result.host_id != callisto),
+            results.iter().all(|result| result.host_id != host_c),
             "a revoked machine has no index: {results:?}"
         );
-        // Each key: io and Jupiter at 100 s, europa at 200 s; the fleet
-        // median over those 15 runs is 100 s, so europa's index is 2.0
-        // (callisto's runs would make it 150 s, and the index 1.33).
-        let europa_result = harness.result(&results, "europa", 2_000)?;
+        // Each key: host-i and Host-J at 100 s, host-e at 200 s; the fleet
+        // median over those 15 runs is 100 s, so host-e's index is 2.0
+        // (host-c's runs would make it 150 s, and the index 1.33).
+        let host_e_result = harness.result(&results, "host-e", 2_000)?;
         assert!(
-            europa_result
+            host_e_result
                 .index
                 .is_some_and(|index| (index - 2.0).abs() < 1e-9),
-            "europa {:?}",
-            europa_result.index
+            "host-e {:?}",
+            host_e_result.index
         );
-        let fleet_runs: Vec<(String, u32)> = europa_result
+        let fleet_runs: Vec<(String, u32)> = host_e_result
             .top_keys
             .iter()
             .map(|key| (key.key.clone(), key.fleet_runs))
@@ -1253,7 +1251,7 @@ mod tests {
         assert_eq!(fleet_runs.len(), 3, "{fleet_runs:?}");
         assert!(
             fleet_runs.iter().all(|(_, runs)| *runs == 15),
-            "neither callisto's runs nor the one before io existed count: {fleet_runs:?}"
+            "neither host-c's runs nor the one before host-i existed count: {fleet_runs:?}"
         );
         harness.close().await
     }

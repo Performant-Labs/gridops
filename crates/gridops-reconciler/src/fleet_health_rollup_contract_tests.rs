@@ -149,17 +149,17 @@ fn job(
 
 /// The seed every row test uses, and the rows it must give for `H`.
 async fn seed(harness: &Harness) -> Result<Vec<Row>> {
-    let io = harness.id("io")?;
-    let jupiter = harness.id("Jupiter")?;
-    let europa = harness.id("europa")?;
-    let callisto = harness.id("callisto")?;
+    let host_i = harness.id("host-i")?;
+    let host_j = harness.id("Host-J")?;
+    let host_e = harness.id("host-e")?;
+    let host_c = harness.id("host-c")?;
     let pool = harness.fleet.pool_id.clone();
     let mut jobs = vec![
-        // io, test: one success and one failing test (not an infra failure).
+        // host-i, test: one success and one failing test (not an infra failure).
         job(
             1,
             "unit tests",
-            Some(&io),
+            Some(&host_i),
             Some(JobCategory::Test),
             10 * MINUTE,
             MINUTE,
@@ -169,7 +169,7 @@ async fn seed(harness: &Harness) -> Result<Vec<Row>> {
             let mut failing = job(
                 2,
                 "unit tests",
-                Some(&io),
+                Some(&host_i),
                 Some(JobCategory::Test),
                 12 * MINUTE,
                 20_000,
@@ -178,12 +178,12 @@ async fn seed(harness: &Harness) -> Result<Vec<Row>> {
             failing.conclusion = Some("failure".to_owned());
             failing
         },
-        // Jupiter, build: the placement failed, an infrastructure failure.
+        // Host-J, build: the placement failed, an infrastructure failure.
         {
             let mut failed = job(
                 3,
                 "docker image",
-                Some(&jupiter),
+                Some(&host_j),
                 Some(JobCategory::Build),
                 30 * MINUTE,
                 5_000,
@@ -203,12 +203,12 @@ async fn seed(harness: &Harness) -> Result<Vec<Row>> {
             MINUTE,
             4 * MINUTE,
         ),
-        // europa, check: one completes 1 ms before the hour ends, one exactly
+        // host-e, check: one completes 1 ms before the hour ends, one exactly
         // at the next hour (that one is not in H).
         job(
             5,
             "lint",
-            Some(&europa),
+            Some(&host_e),
             Some(JobCategory::Check),
             58 * MINUTE,
             MINUTE,
@@ -217,21 +217,21 @@ async fn seed(harness: &Harness) -> Result<Vec<Row>> {
         job(
             6,
             "lint",
-            Some(&europa),
+            Some(&host_e),
             Some(JobCategory::Check),
             58 * MINUTE,
             MINUTE,
             MINUTE,
         ),
-        // io, category not set yet: counted as other.
-        job(9, "misc", Some(&io), None, 50 * MINUTE, 10_000, MINUTE),
+        // host-i, category not set yet: counted as other.
+        job(9, "misc", Some(&host_i), None, 50 * MINUTE, 10_000, MINUTE),
     ];
-    // A re-run on callisto: attempt 1 failed, attempt 2 passed. Only the
+    // A re-run on host-c: attempt 1 failed, attempt 2 passed. Only the
     // final attempt counts.
     let mut first = job(
         7,
         "e2e",
-        Some(&callisto),
+        Some(&host_c),
         Some(JobCategory::Test),
         5 * MINUTE,
         MINUTE,
@@ -243,7 +243,7 @@ async fn seed(harness: &Harness) -> Result<Vec<Row>> {
     let mut second = job(
         8,
         "e2e",
-        Some(&callisto),
+        Some(&host_c),
         Some(JobCategory::Test),
         22 * MINUTE,
         30_000,
@@ -252,11 +252,11 @@ async fn seed(harness: &Harness) -> Result<Vec<Row>> {
     second.run_id = 700;
     second.run_attempt = 2;
     jobs.extend([first, second]);
-    // A GitLab job on io.
+    // A GitLab job on host-i.
     let mut gitlab = job(
         10,
         "build",
-        Some(&io),
+        Some(&host_i),
         Some(JobCategory::Build),
         5 * MINUTE,
         MINUTE,
@@ -291,7 +291,7 @@ async fn seed(harness: &Harness) -> Result<Vec<Row>> {
     // 20–40, 40+ min, lower bound inclusive.
     let mut expected = vec![
         row(
-            &io,
+            &host_i,
             &pool,
             "test",
             (2, 1, 0),
@@ -301,7 +301,7 @@ async fn seed(harness: &Harness) -> Result<Vec<Row>> {
             &[5, 4],
         ),
         row(
-            &io,
+            &host_i,
             &pool,
             "build",
             (1, 1, 0),
@@ -310,9 +310,18 @@ async fn seed(harness: &Harness) -> Result<Vec<Row>> {
             &[3],
             &[6],
         ),
-        row(&io, &pool, "other", (1, 1, 0), 60_000, 120_000, &[1], &[3]),
         row(
-            &jupiter,
+            &host_i,
+            &pool,
+            "other",
+            (1, 1, 0),
+            60_000,
+            120_000,
+            &[1],
+            &[3],
+        ),
+        row(
+            &host_j,
             &pool,
             "build",
             (1, 0, 1),
@@ -332,7 +341,7 @@ async fn seed(harness: &Harness) -> Result<Vec<Row>> {
             &[4],
         ),
         row(
-            &europa,
+            &host_e,
             &pool,
             "check",
             (1, 1, 0),
@@ -342,7 +351,7 @@ async fn seed(harness: &Harness) -> Result<Vec<Row>> {
             &[2],
         ),
         row(
-            &callisto,
+            &host_c,
             &pool,
             "test",
             (1, 1, 0),
@@ -407,11 +416,11 @@ async fn a_pass_rolls_up_a_listed_hour_and_catches_up_the_last_7_days() -> Resul
     let expected = seed(&harness).await?;
     // A job of three days ago, which only the catch-up reaches.
     let old_hour = NOW - 3 * 24 * HOUR;
-    let io = harness.id("io")?;
+    let host_i = harness.id("host-i")?;
     let mut old = JobSeed::completed(
         100,
         "unit tests",
-        Some(&io),
+        Some(&host_i),
         old_hour + MINUTE,
         old_hour + 2 * MINUTE,
         old_hour + 3 * MINUTE,
@@ -443,7 +452,7 @@ async fn a_pass_rolls_up_a_listed_hour_and_catches_up_the_last_7_days() -> Resul
             .iter()
             .map(|row| (row.host_id.as_str(), row.job_count))
             .collect::<Vec<_>>(),
-        [(io.as_str(), 1)]
+        [(host_i.as_str(), 1)]
     );
     // Nothing older than 7 days, and no unfinished hour.
     let outside: i64 = sqlx::query_scalar(

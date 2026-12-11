@@ -3,7 +3,7 @@
 //! The manager's own health must answer inside the two seconds compose gives
 //! it, but the agent's health runs `tart --version`, `tart list`, `df` and
 //! `ps` on the Mac and crosses the tailnet, so it routinely takes longer than
-//! one second (1–6 s from Mars, and much longer while the Mac is busy). Asking
+//! one second (1–6 s from the control-plane host, and much longer while the Mac is busy). Asking
 //! the agent afresh with a one-second limit on every check therefore reported
 //! a healthy agent as unavailable on nearly every check.
 //!

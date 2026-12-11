@@ -2,7 +2,7 @@
 
 ## What is already fixed (do not redo)
 
-PR #155 (c575130) made `GitHubClient::generate_jit_config` (`crates/gridops-core/src/github.rs`) handle the 409: it looks the name up, removes an offline, idle same-named registration and asks again once. It never removes an online or busy runner. That works whether or not `runners.github_runner_id` was recorded, because the lookup is by name. Tests: `crates/gridops-reconciler/src/jit_conflict_tests.rs` (`an_offline_leftover_registration_is_replaced`, `a_live_runner_under_the_name_is_never_removed`). On prod (Mars), there were 0 409 warnings after deploy, and 0 placements are in `registering` today (checked 2026-11-22).
+PR #155 (c575130) made `GitHubClient::generate_jit_config` (`crates/gridops-core/src/github.rs`) handle the 409: it looks the name up, removes an offline, idle same-named registration and asks again once. It never removes an online or busy runner. That works whether or not `runners.github_runner_id` was recorded, because the lookup is by name. Tests: `crates/gridops-reconciler/src/jit_conflict_tests.rs` (`an_offline_leftover_registration_is_replaced`, `a_live_runner_under_the_name_is_never_removed`). On prod, there were 0 409 warnings after deploy, and 0 placements are in `registering` today (checked 2026-11-22).
 
 ## What is still missing (this story)
 

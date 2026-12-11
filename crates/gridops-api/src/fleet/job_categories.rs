@@ -694,13 +694,13 @@ mod tests {
     async fn the_preview_counts_what_the_classifier_classifies() -> Result<()> {
         let harness = Harness::new().await?;
         let fleet = testdata::seed_fleet(&harness.database).await?;
-        let io = fleet.host("io")?.id.clone();
+        let host_i = fleet.host("host-i")?.id.clone();
         let now = gridops_core::now_millis();
         let job = |id: i64, name: &str, workflow: &str, labels: &[String]| {
             let mut seed = JobSeed::completed(
                 id,
                 name,
-                Some(&io),
+                Some(&host_i),
                 now - 60_000,
                 now - 50_000,
                 now - 40_000,

@@ -14,7 +14,7 @@ None.
 **[NV-8]** Registration-point claims: `fleet/mod.rs` router ends in a `/api/v1/fleet/{*path}` catch-all; `reconcile()` sequences `fleet::tick`/`cleanup_retention`; `db.rs` has `SLOW_STATEMENT = 100 ms` with `.log_slow_statements(...)`; `navigation.ts` is a `NavGroup[]` array — the cited files.
 **[NV-9]** `webhooks/gitlab.rs` "already reads" `build_name` and `project.path_with_namespace`, and the GitLab job API exposes `name` and project path to the poll — the corresponding source excerpts.
 **[NV-10]** `axum` behavior: "specific route matched first regardless of order" vs the trailing catch-all — axum routing documentation/source.
-**[NV-11]** The Mars recipe (`VACUUM INTO` via throwaway nginx container, ~93 s at 1.5 GB, last run 2026-11-15) — the project memory entry itself; the brief itself flags it as not dry-run.
+**[NV-11]** The production recipe (`VACUUM INTO` via throwaway nginx container, ~93 s at 1.5 GB, last run 2026-11-15) — the project memory entry itself; the brief itself flags it as not dry-run.
 
 ### WARN findings
 **[W-1]** Single-story scope is very large (migration + schema changes to live GitLab ingestion path, guard script, ~13 contract-test files, source-trait refactor, principal-free registry read, two throwaway PRs, a 2.9 GB DB timing run). Consider explicitly sequencing the riskiest verifications (migration timing, D-3(f)) early in the plan so failure doesn't strand the rest.

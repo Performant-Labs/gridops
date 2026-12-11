@@ -8,7 +8,7 @@ The issue body follows, verbatim; it is the spec. It was amended after architect
 
 ## Problem
 
-Third slice of making a slow-uplink machine (Io: lossy, about 2 MB/s) usable for CI, after #297 (Git cache) and #298 (npm and Cargo package cache). Each GitHub runner container still downloads, in every job:
+Third slice of making a slow-uplink machine (the lossy host: lossy, about 2 MB/s) usable for CI, after #297 (Git cache) and #298 (npm and Cargo package cache). Each GitHub runner container still downloads, in every job:
 
 - **Every action it uses.** aftersight's CI uses `actions/checkout@v5` and `actions/setup-node@v5` in 13 jobs each, plus `actions/upload-artifact@v7`. The runner fetches each action's tarball from GitHub per job.
 - **Tool versions.** `actions/setup-node` downloads the requested Node release (about 30 MB) into the runner's tool cache, which is empty in a fresh container.
@@ -24,7 +24,7 @@ All of it is opt-in with one agent setting, `GRIDOPS_AGENT_RUNNER_CACHE=on`. Uns
 - The runner reads `<dir>/<owner>_<repo>/<sha>.tar.gz` from the directory named by `ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE` instead of downloading that action at that commit. The agent mounts `<state dir>/runner-cache/actions` **read-only** at `/gridops-runner-cache/actions` and sets the variable. Jobs cannot write to it.
 - **What gets cached:** when the agent cleans up a runner, it reads the actions that runner looked up from the runner's worker log: `_diag/Worker_*.log` lines `Check if action archive '<owner>/<repo>@<sha>' already exists in cache directory '<dir>'`, read with `docker cp` before the container is removed. The worker writes this Info trace on every archive-cache lookup, hit or miss, whenever `ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE` names an existing folder (actions/runner `ActionManager.cs`; the `Download action repository` line goes only to the job log, which is deleted after upload, so it is not used). The line carries the resolved owner and repository, the name the cache path is built from, and it covers actions nested in composite actions. Each `<owner>/<repo>@<sha>` not yet cached is queued.
 - **How it is built, so its content is verified by construction:** the agent fetches exactly that commit with git (`git fetch --depth=1 https://github.com/<owner>/<repo>.git <sha>` into a scratch bare repository, anonymously; public actions only, a private one is skipped and logged). Git checks every object against its hash and the commit against `<sha>`. The agent then writes `git archive --format=tar.gz --prefix=<owner>-<repo>-<sha>/ <sha>`, the layout GitHub's tarball has, to a temporary file, records its SHA-256 in `<sha>.tar.gz.sha256`, and renames both into place. A fetch or archive failure leaves nothing behind.
-- **Verify on use:** before it creates each runner container, the agent checks the SHA-256 of every archive against its `.sha256` file. A mismatched, unreadable or unrecorded archive is deleted and requeued, so the runner then downloads that action from GitHub itself. Check a size-and-mtime fast path only if the full check is measured to cost more than 1 second per start on Io; otherwise always hash fully. Log every eviction at info.
+- **Verify on use:** before it creates each runner container, the agent checks the SHA-256 of every archive against its `.sha256` file. A mismatched, unreadable or unrecorded archive is deleted and requeued, so the runner then downloads that action from GitHub itself. Check a size-and-mtime fast path only if the full check is measured to cost more than 1 second per start on the lossy host; otherwise always hash fully. Log every eviction at info.
 
 ### 2. Tool cache (`RUNNER_TOOL_CACHE`)
 
@@ -51,7 +51,7 @@ The integrity pass for #298's package cache (npm `cache verify`, Cargo `.crate` 
 ### Not in this slice (and why)
 
 - **Docker images:** pulled images already stay on the host, and the agent's prepare reuses them. A pull-through registry mirror adds a service and a second trust path for little gain on a host that keeps its images. Document only.
-- **Pinned binaries a workflow downloads itself:** the seam is in each workflow (for example `NEXTEST_URL` in Holler's install script, which already checks a pinned SHA-256). Holler's Io jobs run on Holler's own native runners, not GridOps containers, so the agent cannot serve them. Document only.
+- **Pinned binaries a workflow downloads itself:** the seam is in each workflow (for example `NEXTEST_URL` in Holler's install script, which already checks a pinned SHA-256). Holler's lossy-host jobs run on Holler's own native runners, not GridOps containers, so the agent cannot serve them. Document only.
 
 ### Engineering rules (from the architecture review)
 

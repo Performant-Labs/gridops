@@ -13,13 +13,13 @@ Rounds 1 and 2 are kept unchanged below, under "Rounds 1 and 2". F reported noth
 | Test | Pins | Tier | Why this tier |
 |---|---|---|---|
 | `tests/app-shell-nav.test.ts` (new, 5 cases, live) | S finding 1: on `/fleet/health`, `/fleet`, `/fleet/machines/abc`, `/queued-jobs` and `/` exactly one sidebar link has `aria-current="page"` and exactly one has `data-status="active"`, and it is the right one. Machines is current on `/fleet/machines/abc`, Health only on `/fleet/health`. | integration (jsdom, real `AppShell` under a memory-history router) | `navigation.test.ts` covers the pure `isActivePath`, but the defect was in the router's own attributes on the rendered link, which only a render reaches. There is no Playwright suite. |
-| `speed_contract_tests.rs::a_week_of_50000_jobs_finds_the_slow_machine_with_no_statement_over_100_ms` (#193, `#[ignore = "contract: #193"]`) | Spec section 7: #193's index read runs on `testdata::build_week` (50,400 jobs) under `speed_check::check`. Jupiter's jobs are made 1.5 times slower, so the positive assertions are that Jupiter's index is above 1.2 and the other three machines' are below 1.1 and below Jupiter's, at both runner sizes (2 and 3 CPUs). | integration (SQLite) | The statement-time rule needs a real database at volume. |
-| `health_live_contract_tests.rs::the_live_read_over_a_week_of_jobs_counts_the_running_and_queued_with_no_slow_statement` (#201, `#[ignore = "contract: #201"]`) | Spec section 7: #201's `collect_live` runs on `build_week` plus 7 running jobs (on io and Jupiter) and 40 queued ones, under `speed_check::check`. `running_total` is 7, `queued_total` is 40, each category map sums to its total (NULL counted as other), and io's running count is 5. | integration (SQLite) | Same. |
+| `speed_contract_tests.rs::a_week_of_50000_jobs_finds_the_slow_machine_with_no_statement_over_100_ms` (#193, `#[ignore = "contract: #193"]`) | Spec section 7: #193's index read runs on `testdata::build_week` (50,400 jobs) under `speed_check::check`. Host-J's jobs are made 1.5 times slower, so the positive assertions are that Host-J's index is above 1.2 and the other three machines' are below 1.1 and below Host-J's, at both runner sizes (2 and 3 CPUs). | integration (SQLite) | The statement-time rule needs a real database at volume. |
+| `health_live_contract_tests.rs::the_live_read_over_a_week_of_jobs_counts_the_running_and_queued_with_no_slow_statement` (#201, `#[ignore = "contract: #201"]`) | Spec section 7: #201's `collect_live` runs on `build_week` plus 7 running jobs (on host-i and Host-J) and 40 queued ones, under `speed_check::check`. `running_total` is 7, `queued_total` is 40, each category map sums to its total (NULL counted as other), and host-i's running count is 5. | integration (SQLite) | Same. |
 
 Design notes:
 - **The 100 ms rule has a positive assertion in each Rust test**, so it fails against the stub once unmarked (an empty stub passes a "no slow statement" check).
-- **#193's thresholds are loose on purpose.** The fleet median includes Jupiter's own runs, so the real index is about 1.4 (about 0.92 for the others); a median over "the rest of the fleet" would give 1.5 and 1.0. Both definitions satisfy "above 1.2, below 1.1".
-- **The UPDATE that slows Jupiter is guarded** by `rows_affected() > 10_000`, so a silent no-op cannot make the test vacuous.
+- **#193's thresholds are loose on purpose.** The fleet median includes Host-J's own runs, so the real index is about 1.4 (about 0.92 for the others); a median over "the rest of the fleet" would give 1.5 and 1.0. Both definitions satisfy "above 1.2, below 1.1".
+- **The UPDATE that slows Host-J is guarded** by `rows_affected() > 10_000`, so a silent no-op cannot make the test vacuous.
 - **Time:** each test builds a week once, about 8 s, so the speed-check set is now five `build_week` callers: about 45 s of the 60 s budget, run in parallel binaries in CI. If #193 or #201 find it tight, a smaller week is the lever.
 
 ## GREEN confirmation
@@ -42,7 +42,7 @@ The 14 failures are all `gridops-manager` tests with `path must be shorter than 
 
 **Spot-check that the new tests pin behavior.**
 - **Nav test, F's fix reverted** (`app-shell.tsx` restored from `HEAD~1`, then put back; the diff of `src` is clean afterwards): 1 of 5 fails, `/fleet/health`, with `what a screen reader announces: expected [ '/fleet', '/fleet/health' ] to deeply equal [ '/fleet/health' ]`. The other four pass, as they should: the prefix problem only affects a path that sits under another item's.
-- **#193 test, run with `-- --ignored` against the stub:** fails at `Error: no speed result for Jupiter at 2000`, after the week, the UPDATE guard (over 10,000 rows) and the `speed_check` wrapper all ran. Right reason: the stub returns no results.
+- **#193 test, run with `-- --ignored` against the stub:** fails at `Error: no speed result for Host-J at 2000`, after the week, the UPDATE guard (over 10,000 rows) and the `speed_check` wrapper all ran. Right reason: the stub returns no results.
 - **#201 test, run with `-- --ignored` against the stub:** fails with `assertion left == right failed: the seeded running jobs, no finished one, left: 0, right: 7`. Right reason: the stub reports an empty fleet.
 - The 47 earlier contract tests are unchanged since round 2's marker-removal proof (61 of 61 non-environmental failures against the stubs).
 
@@ -68,7 +68,7 @@ None.
 
 ## Advisory notes
 - **Environmental:** the 14 manager `SUN_LEN` failures (above).
-- **Still O's, not verifiable here:** the Mars-copy timing, the two live guard test PRs (cut after this round), the required check, the #190/#194/#201 comments, the #204 reminder.
+- **Still O's, not verifiable here:** the production-copy timing, the two live guard test PRs (cut after this round), the required check, the #190/#194/#201 comments, the #204 reminder.
 - **The U stage did not run.** S's headless walk is the only real-browser look; the nav defect it found is now covered by a test.
 
 ---
@@ -170,7 +170,7 @@ None. The suite is GREEN apart from the 14 environmental `gridops-manager` SUN_L
 
 1. **Coverage hole (carried from RED, not a pass):** no test renders `/fleet/health` end to end with every placeholder card, and there is no Playwright suite. U must walk the live page, including the Overview Health tile and the nav highlight (F fixed `isActivePath` so Machines and Health are not both active; no test pins the Machines highlight on `/fleet/health`, but the existing navigation tests pass).
 2. The two vacuously-green contract tests above stay as wave-1 guards.
-3. Still O's (needs push or production access): the guard's live sample PRs, and the speed measurement on a copy of the Mars database.
+3. Still O's (needs push or production access): the guard's live sample PRs, and the speed measurement on a copy of the production database.
 4. The speed-check set measured about 8.8 s per `build_week` binary; three `build_week` callers plus the 10k backfill should stay under the 60 s CI budget.
 
 ---
@@ -212,6 +212,6 @@ All round-1 criteria stand. B-2 is backed by the four page tests. B-1 was met by
 None.
 
 ## Advisory notes
-- Still O's, as before: the guard's two sample PRs (W-1), the Mars-copy timing (W-2), and the #204 reminder to move `FakeFleetHealthSource` behind `test-support` (W-5).
+- Still O's, as before: the guard's two sample PRs (W-1), the production-copy timing (W-2), and the #204 reminder to move `FakeFleetHealthSource` behind `test-support` (W-5).
 - The page test passes against placeholders only by design: it asserts slots, not text (warn 28).
 - U must walk `/fleet/health` live: no Playwright suite exists, so this surface is a coverage hole for headless checks.

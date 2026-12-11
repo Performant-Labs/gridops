@@ -207,7 +207,7 @@ async fn a_new_pool_stores_its_choice_returns_it_and_audits_it_but_never_both() 
 async fn an_edit_keeps_a_choice_it_leaves_out_and_refuses_both_after_merging() -> Result<()> {
     let f = Fixture::new().await?;
     seed_pool(&f).await?;
-    let id = create(&f, "linux-io", &json!({"chooseFirst": true})).await?;
+    let id = create(&f, "linux-host-i", &json!({"chooseFirst": true})).await?;
     let detail = read(&f, &id).await?;
     let version = detail["configurationVersion"].clone();
 

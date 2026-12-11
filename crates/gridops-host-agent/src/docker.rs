@@ -1189,7 +1189,7 @@ async fn remove_stale_playwright_folders(cache: &PlaywrightCache) -> anyhow::Res
 /// Playwright only resolves the folders.
 const PREFETCH_DRY_RUN_LIMIT: Duration = Duration::from_mins(5);
 /// How long a prefetch's install may take: every browser of the kinds the store holds, over a slow
-/// uplink (Io's ~2 MB/s takes about 4 minutes per browser set).
+/// uplink (the lossy host's ~2 MB/s takes about 4 minutes per browser set).
 const PREFETCH_INSTALL_LIMIT: Duration = Duration::from_hours(1);
 /// The prefetch container's memory limit.
 const PREFETCH_MEMORY: &str = "2g";
@@ -2413,7 +2413,7 @@ const PULL_WITH_FALLBACK_LIMIT: Duration = Duration::from_mins(3);
 const DOCKER_LIMIT: Duration = Duration::from_mins(10);
 
 /// Makes `image` ready to run, pulling it only when needed (#318). Every
-/// prepare used to pull, which over Io's link took 9 to 56 s even when
+/// prepare used to pull, which over the lossy host's link took 9 to 56 s even when
 /// nothing had changed. Now:
 ///
 /// - an image named by its digest that is here is used as it is: it can't

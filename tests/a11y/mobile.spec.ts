@@ -29,7 +29,7 @@ const WIDTHS = [360, 390] as const;
 const THEMES: Theme[] = ["light", "dark"];
 
 const POOL = "/runner-pools/0f000004-0000-4000-8000-000000000001";
-const IO = "/fleet/machines/0f000001-0000-4000-8000-000000000001";
+const HOST_I = "/fleet/machines/0f000001-0000-4000-8000-000000000001";
 
 /** `close` stands in for Escape, for a dialog that ignores it on purpose (a secret shown once). */
 type State = { name: string; act: (page: Page) => Promise<void>; close?: (page: Page) => Promise<void> };
@@ -108,13 +108,13 @@ const busyOverview: EditAnswer = (path, body) => {
   const at = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000).toISOString();
   overview.slo.failures = [{ reason: "failure", count: 12 }, { reason: "startup_failure", count: 3 }, { reason: "timed_out", count: 2 }, { reason: "action_required", count: 1 }];
   overview.machines = { windowDays: 7, items: [
-    { id: IO.split("/").pop(), name: "io", os: "linux", architecture: "x64", jobs: 42, succeeded: 40, failed: 2, medianSeconds: 312, relativePercent: 82, comparedJobs: 17, fastest: true },
-    { id: "0f000001-0000-4000-8000-000000000002", name: "callisto", os: "macos", architecture: "arm64", jobs: 2, succeeded: 2, failed: 0, medianSeconds: 540, relativePercent: null, comparedJobs: 0, fastest: false },
+    { id: HOST_I.split("/").pop(), name: "host-i", os: "linux", architecture: "x64", jobs: 42, succeeded: 40, failed: 2, medianSeconds: 312, relativePercent: 82, comparedJobs: 17, fastest: true },
+    { id: "0f000001-0000-4000-8000-000000000002", name: "host-c", os: "macos", architecture: "arm64", jobs: 2, succeeded: 2, failed: 0, medianSeconds: 540, relativePercent: null, comparedJobs: 0, fastest: false },
   ] };
   overview.activity = [
-    { id: "activity-1", level: "error", event: "runner_start_failed", message: "The runner on callisto did not register with GitHub within 5 minutes; the machine was left out of new placements.", runnerId: "0f000003-0000-4000-8000-000000000001", poolId: null, createdAt: at(4) },
+    { id: "activity-1", level: "error", event: "runner_start_failed", message: "The runner on host-c did not register with GitHub within 5 minutes; the machine was left out of new placements.", runnerId: "0f000003-0000-4000-8000-000000000001", poolId: null, createdAt: at(4) },
     { id: "activity-2", level: "warning", event: "pool_scaled", message: "linux-docker asked for 3 runners for 3 queued jobs but the fleet has room for 2.", runnerId: null, poolId: POOL.split("/").pop(), createdAt: at(12) },
-    { id: "activity-3", level: "info", event: "runner_assigned", message: "unit tests in acme/app (CI) went to io.", runnerId: null, poolId: null, createdAt: at(30) },
+    { id: "activity-3", level: "info", event: "runner_assigned", message: "unit tests in acme/app (CI) went to host-i.", runnerId: null, poolId: null, createdAt: at(30) },
   ];
   return overview;
 };
@@ -148,19 +148,19 @@ const confirmation = (name: string | RegExp): State["act"] => async (page) => {
 const pathOf = (path: string) => path.split("?")[0] ?? path;
 const at = (minutesAgo: number) => new Date(Date.parse("2026-11-26T20:15:00Z") - minutesAgo * 60_000).toISOString();
 
-/** A made-up machine name long enough to wrap (#272); the recorded one, "io", is too short to show a cut. */
-const LONG_MACHINE = "io-build-and-test-machine-in-the-second-rack";
+/** A made-up machine name long enough to wrap (#272); the recorded one, "host-i", is too short to show a cut. */
+const LONG_MACHINE = "host-i-build-and-test-machine-in-the-second-rack";
 const AGENT_LINE = `runner 0a000004 failed to pull ghcr.io/acme/very-long-image-name-used-by-the-integration-suite:${"0123456789abcdef".repeat(4)}; retrying in 30s`;
 
 /** The machine's page with a long name and agent log lines that need wrapping (#272). Made up. */
 const longMachine: EditAnswer = (path, body) => {
   const pathname = pathOf(path);
-  if (pathname === `/api/v1${IO.replace("/fleet/machines", "/fleet/hosts")}`) {
+  if (pathname === `/api/v1${HOST_I.replace("/fleet/machines", "/fleet/hosts")}`) {
     const host = body as { item: { name: string } };
     host.item.name = LONG_MACHINE;
     return host;
   }
-  if (pathname === `/api/v1${IO.replace("/fleet/machines", "/fleet/hosts")}/logs`) {
+  if (pathname === `/api/v1${HOST_I.replace("/fleet/machines", "/fleet/hosts")}/logs`) {
     const levels = ["error", "warn", "info"] as const;
     return { items: levels.map((level, index) => ({ id: index + 1, loggedAt: Date.parse(at(index + 1)), level, target: "gridops_host_agent::runner", message: AGENT_LINE })) };
   }
@@ -259,7 +259,7 @@ const liveLogs: EditAnswer = (path, body) => {
       id: "a11y-log-1", runnerId: "0a000004-0000-4000-8000-0000000ea602", name: "testdata-runner-1000960002", status: "online", busy: false,
       containerId: null, updatedAt: at(2), poolName: "linux-docker", repository: "acme/infrastructure-terraform-modules-for-every-environment",
       kind: "archive", jobId: 960002, runId: 960002, jobName: LONG_JOB, jobStatus: "completed", jobConclusion: "failure", runNumber: 960002,
-      workflowName: LONG_WORKFLOW, machine: { id: IO.split("/").pop(), name: LONG_MACHINE, os: "linux", architecture: "x64", runtime: "docker" },
+      workflowName: LONG_WORKFLOW, machine: { id: HOST_I.split("/").pop(), name: LONG_MACHINE, os: "linux", architecture: "x64", runtime: "docker" },
     };
     return { authenticated: true, items: [item], page: 1, perPage: 25, total: 1 };
   }
@@ -310,7 +310,7 @@ export const SCREENS: Screen[] = [
     name: "machine speed explained",
     act: async (page) => {
       await expect(page.getByText("Pin the flaky snapshot test's clock to a fixed time zone so it passes in CI")).toBeVisible();
-      await expect(page.getByText("The runner on callisto did not register with GitHub")).toBeVisible();
+      await expect(page.getByText("The runner on host-c did not register with GitHub")).toBeVisible();
       await expect(page.getByText("12 failed")).toBeVisible();
       await expect(page.getByText("Takes 82% of the usual time, compared on 17 jobs")).toBeVisible();
       await expect(page.getByText("Needs 3 successful jobs that also ran on another machine")).toBeVisible();
@@ -323,8 +323,8 @@ export const SCREENS: Screen[] = [
     await expect(page.getByText(START_GATE)).toBeVisible();
     await expect(page.getByText("5 failed in the last hour").first()).toBeVisible();
   } }] },
-  { issue: 272, route: "_app/fleet.machines.$hostId.tsx", path: IO, ready: heading("io"), states: [{ name: "agent log open", act: dialog("Agent log") }] },
-  { issue: 272, route: "_app/fleet.machines.$hostId.tsx", path: IO, ready: heading(LONG_MACHINE), variant: "long", edit: longMachine, states: [{ name: "agent log open", act: async (page) => {
+  { issue: 272, route: "_app/fleet.machines.$hostId.tsx", path: HOST_I, ready: heading("host-i"), states: [{ name: "agent log open", act: dialog("Agent log") }] },
+  { issue: 272, route: "_app/fleet.machines.$hostId.tsx", path: HOST_I, ready: heading(LONG_MACHINE), variant: "long", edit: longMachine, states: [{ name: "agent log open", act: async (page) => {
     await dialog("Agent log")(page);
     await expect(page.getByRole("dialog").getByText(AGENT_LINE).first()).toBeVisible();
   } }] },

@@ -37,7 +37,7 @@ Part of epic #136. Found by #143's live end-to-end run against gitlab.com (check
 
 ## Constraints
 
-- No deploy. Nothing GitLab ships to Mars until epic #136 closes.
+- No deploy. Nothing GitLab ships to production until epic #136 closes.
 - Rust builds share this Mac: keep `CARGO_BUILD_JOBS=2` and `RUST_TEST_THREADS=2` (`.claude/settings.local.json`).
 - No token in any error, log line, event, audit row or test output.
 

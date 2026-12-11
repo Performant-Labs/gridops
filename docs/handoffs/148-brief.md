@@ -43,7 +43,7 @@ Where these differ from the issue text, these win. The contract lives on master;
 
 - Six other wave-1 sessions edit nearby files in parallel (#146 client, #138 API, #139 lifecycle, #147 host agent, #140 webhooks, #142 Tart, #141 UI). Keep the diff to the files above plus tests, plus the D18 local copy `crates/gridops-core/src/gitlab/jobs.rs` and its `pub mod jobs;` line in `gitlab/mod.rs` if #140 has not landed it (an agreed addition, not a change to existing contract types).
 - Tests seed `gitlab_jobs` rows directly; the poll tests use `FakeGitLab` (`with_job`, `with_group_project`, `fail_next`). Tests that need two connections isolated must give them different base URLs (the fake records no credential identity).
-- No deploy. Mars production stays at `80e6f1b`.
+- No deploy. Production stays at `80e6f1b`.
 
 ## Done when
 

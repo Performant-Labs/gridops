@@ -41,7 +41,7 @@ No test was wrong: F flagged none, and I changed no test in this phase.
 - AC2 (GitHub only, GitLab none): PASS, `a_github_runner_gets_...` and `a_gitlab_runner_never_gets_the_package_cache`.
 - AC3 (missing folders created at 0755; missing/unwritable state dir refuses the Start): PASS, `a_cached_start_creates_missing_folders_and_refuses_without_a_usable_state_dir`.
 - AC4 (hourly check empties only when over the limit and no runner runs, whole-tree size, privileged emptying): PASS, `the_cache_is_emptied_only_when_over_the_limit_and_no_runner_runs`, `the_hourly_check_empties_a_full_cache_only_when_no_runner_runs`.
-- AC5 (two concurrent jobs share the Cargo home): PASS, `two_cargo_fetches_sharing_the_runner_cargo_home_both_succeed` (real cargo, offline registry). The Io cold/warm `npm ci` measurement is the operator's rollout step.
+- AC5 (two concurrent jobs share the Cargo home): PASS, `two_cargo_fetches_sharing_the_runner_cargo_home_both_succeed` (real cargo, offline registry). The lossy-host cold/warm `npm ci` measurement is the operator's rollout step.
 - AC7 (docs): present in the diff.
 
 ## Blocking issues

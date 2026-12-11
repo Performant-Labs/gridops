@@ -8,7 +8,7 @@ use gridops_host_agent::{
 };
 use tokio::sync::oneshot;
 
-use super::{inventory::control_plane, *};
+use super::{inventory::control_plane, placement::eventually, *};
 
 async fn agent(f: &Fixture) -> Result<(Supervisor, Journal)> {
     let journal =
@@ -47,20 +47,14 @@ async fn enrolled_agent_reports_inventory_and_stops_cleanly() -> Result<()> {
             })
             .await
     });
-    let mut inventory = None;
-    for _ in 0..100 {
-        inventory = sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT last_inventory_at FROM fleet_hosts WHERE id=?",
-        )
-        .bind(&host)
-        .fetch_one(&f.database)
-        .await?;
-        if inventory.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(inventory.is_some(), "agent never submitted inventory");
+    eventually("the agent's inventory", || async {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT last_inventory_at FROM fleet_hosts WHERE id=?")
+            .bind(&host)
+            .fetch_one(&f.database)
+            .await
+            .map_err(Into::into)
+    })
+    .await?;
     let (enrollment, domains): (String, i64) = sqlx::query_as(
         "SELECT enrollment_state,(SELECT COUNT(*) FROM fleet_observed_domains WHERE host_id=?) FROM fleet_hosts WHERE id=?",
     )
@@ -90,20 +84,16 @@ async fn enrolled_agent_reports_inventory_and_stops_cleanly() -> Result<()> {
             })
             .await
     });
-    let mut sessions = 0;
-    for _ in 0..100 {
-        sessions = sqlx::query_scalar::<_, i64>(
+    eventually("two observation sessions", || async {
+        let sessions = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM fleet_observation_sessions WHERE host_id=?",
         )
         .bind(&host)
         .fetch_one(&f.database)
         .await?;
-        if sessions == 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(sessions, 2);
+        Ok((sessions == 2).then_some(()))
+    })
+    .await?;
     let integrity: String =
         sqlx::query_scalar("SELECT integrity_state FROM fleet_hosts WHERE id=?")
             .bind(&host)
@@ -186,20 +176,16 @@ async fn agent_completes_a_requested_credential_rotation() -> Result<()> {
         .send()
         .await?;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
-    let mut generation = 1;
-    for _ in 0..100 {
-        generation = journal
+    eventually("the agent's rotated credential", || async {
+        let generation = journal
             .identity()
             .await?
             .context("identity")?
             .credential_generation
             .get();
-        if generation == 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(generation, 2, "agent never rotated its credential");
+        Ok((generation == 2).then_some(()))
+    })
+    .await?;
     let phase: String =
         sqlx::query_scalar("SELECT phase FROM host_credential_rotations WHERE host_id=?")
             .bind(&host)
@@ -253,8 +239,7 @@ async fn agent_ships_its_log_lines() -> Result<()> {
             })
             .await
     });
-    let mut items = Vec::new();
-    for _ in 0..200 {
+    let items = eventually("two log items", || async {
         let body: Value = f
             .client
             .get(f.url(&format!("/hosts/{host}/logs")))
@@ -263,12 +248,10 @@ async fn agent_ships_its_log_lines() -> Result<()> {
             .await?
             .json()
             .await?;
-        items = body["items"].as_array().cloned().unwrap_or_default();
-        if items.len() >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        let items = body["items"].as_array().cloned().unwrap_or_default();
+        Ok((items.len() >= 2).then_some(items))
+    })
+    .await?;
     let messages: Vec<&str> = items
         .iter()
         .filter_map(|item| item["message"].as_str())

@@ -157,10 +157,10 @@ describe("item 4: the machine table's no-data bar titles", () => {
     expect(bar(macBook.id, emptyReason.key).getAttribute("title")).toBe(`${emptyReason.label}: not enough data`);
 
     // A scored bar keeps its score.
-    const io = hostByName(data, "io");
-    const [scored] = io.components;
-    if (!scored || scored.score === null) throw new Error("io's first component has a score");
-    expect(bar(io.id, scored.key).getAttribute("title")).toBe(`${scored.label}: ${scored.score}`);
+    const hostI = hostByName(data, "host-i");
+    const [scored] = hostI.components;
+    if (!scored || scored.score === null) throw new Error("host-i's first component has a score");
+    expect(bar(hostI.id, scored.key).getAttribute("title")).toBe(`${scored.label}: ${scored.score}`);
   });
 });
 
@@ -216,13 +216,13 @@ describe("item 5: CPU and memory as stacked bars", () => {
   it("draws each resource as one row of stacked, non-overlapping segments", async () => {
     vi.stubGlobal("ResizeObserver", SizedResizeObserver);
     const data = fixture();
-    const io = hostByName(data, "io");
-    // io's memory is used past its reservation (21000 of 18432 MiB), the case that hid reserved.
-    expect(io.live?.memoryUsedMib).toBeGreaterThan(io.live?.memoryReservedMib ?? Infinity);
+    const hostI = hostByName(data, "host-i");
+    // host-i's memory is used past its reservation (21000 of 18432 MiB), the case that hid reserved.
+    expect(hostI.live?.memoryUsedMib).toBeGreaterThan(hostI.live?.memoryReservedMib ?? Infinity);
     await render(createElement(MachineScoreTable, { data, window: "24h" }));
-    await click(one<HTMLButtonElement>("button[aria-expanded]", one(`#machine-${io.id}`)));
+    await click(one<HTMLButtonElement>("button[aria-expanded]", one(`#machine-${hostI.id}`)));
     await settle();
-    const now = one('section[aria-label="Now"]', one(`[data-machine-detail="${io.id}"]`));
+    const now = one('section[aria-label="Now"]', one(`[data-machine-detail="${hostI.id}"]`));
 
     // One bar row per resource (CPU, memory), whether the charts are one or two.
     const barRows = all(".recharts-wrapper", now).flatMap((chart) => {

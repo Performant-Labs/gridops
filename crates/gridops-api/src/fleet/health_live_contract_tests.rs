@@ -111,39 +111,39 @@ fn assert_readable(concern: &Concern) {
 #[tokio::test]
 async fn a_machine_silent_for_6_minutes_is_offline_since_its_last_sample() -> Result<()> {
     let seeded = Seeded::new().await?;
-    let io = seeded.id("io")?;
-    let jupiter = seeded.id("Jupiter")?;
-    // io's newest sample is 6 minutes old; Jupiter's is 4 min 59 s old.
+    let host_i = seeded.id("host-i")?;
+    let host_j = seeded.id("Host-J")?;
+    // host-i's newest sample is 6 minutes old; Host-J's is 4 min 59 s old.
     let last = NOW - 6 * MINUTE;
     sqlx::query("DELETE FROM host_samples WHERE host_id IN (?,?)")
-        .bind(&io)
-        .bind(&jupiter)
+        .bind(&host_i)
+        .bind(&host_j)
         .execute(&seeded.db)
         .await?;
-    seeded.sample("io", last - MINUTE, 50 * GIB).await?;
-    seeded.sample("io", last, 50 * GIB).await?;
+    seeded.sample("host-i", last - MINUTE, 50 * GIB).await?;
+    seeded.sample("host-i", last, 50 * GIB).await?;
     seeded
-        .sample("Jupiter", NOW - 5 * MINUTE + SECOND, 50 * GIB)
+        .sample("Host-J", NOW - 5 * MINUTE + SECOND, 50 * GIB)
         .await?;
 
     let (_, hosts, concerns) = collect_live(&seeded.db, NOW).await?;
-    let offline = find(&concerns, &format!("host-offline:{io}"))
-        .with_context(|| format!("io is offline: {concerns:?}"))?;
+    let offline = find(&concerns, &format!("host-offline:{host_i}"))
+        .with_context(|| format!("host-i is offline: {concerns:?}"))?;
     assert_eq!(offline.severity, Severity::Critical);
     assert_eq!(offline.since, Some(last), "since is the last sample");
-    assert_eq!(offline.subject, ConcernSubject::Host(io.clone()));
+    assert_eq!(offline.subject, ConcernSubject::Host(host_i.clone()));
     assert_readable(offline);
     assert_eq!(
         keys_starting(&concerns, "host-offline:"),
-        [format!("host-offline:{io}")],
-        "Jupiter (4 min 59 s) and the budget-0 machine are not offline"
+        [format!("host-offline:{host_i}")],
+        "Host-J (4 min 59 s) and the budget-0 machine are not offline"
     );
     let stats = |id: &str| hosts.iter().find(|stats| stats.host_id == id);
-    let io_stats = stats(&io).context("io has live stats")?;
-    assert!(!io_stats.online);
-    assert_eq!(io_stats.last_seen_at, Some(last));
-    let jupiter_stats = stats(&jupiter).context("Jupiter has live stats")?;
-    assert!(jupiter_stats.online);
+    let host_i_stats = stats(&host_i).context("host-i has live stats")?;
+    assert!(!host_i_stats.online);
+    assert_eq!(host_i_stats.last_seen_at, Some(last));
+    let host_j_stats = stats(&host_j).context("Host-J has live stats")?;
+    assert!(host_j_stats.online);
     seeded.close().await
 }
 
@@ -159,22 +159,22 @@ async fn a_machine_with_no_cpu_budget_never_raises_host_offline() -> Result<()> 
     seeded
         .sample("MacBookPro", NOW - 60 * MINUTE, 50 * GIB)
         .await?;
-    // The control: io (budgeted) silent just as long is offline in the same
+    // The control: host-i (budgeted) silent just as long is offline in the same
     // call, so an empty concern list can't pass this test.
-    let io = seeded.id("io")?;
+    let host_i = seeded.id("host-i")?;
     sqlx::query("DELETE FROM host_samples WHERE host_id = ?")
-        .bind(&io)
+        .bind(&host_i)
         .execute(&seeded.db)
         .await?;
-    seeded.sample("io", NOW - 60 * MINUTE, 50 * GIB).await?;
+    seeded.sample("host-i", NOW - 60 * MINUTE, 50 * GIB).await?;
     let concerns = seeded.concerns().await?;
     assert!(
         find(&concerns, &format!("host-offline:{laptop_id}")).is_none(),
         "{concerns:?}"
     );
     assert!(
-        find(&concerns, &format!("host-offline:{io}")).is_some(),
-        "io, budgeted and silent 60 min, is offline: {concerns:?}"
+        find(&concerns, &format!("host-offline:{host_i}")).is_some(),
+        "host-i, budgeted and silent 60 min, is offline: {concerns:?}"
     );
     seeded.close().await
 }
@@ -182,12 +182,12 @@ async fn a_machine_with_no_cpu_budget_never_raises_host_offline() -> Result<()> 
 #[tokio::test]
 async fn three_start_failures_set_the_start_gate_concern_and_two_do_not() -> Result<()> {
     let seeded = Seeded::new().await?;
-    let europa = seeded.fleet.host("europa")?.clone();
-    let callisto = seeded.fleet.host("callisto")?.clone();
+    let host_e = seeded.fleet.host("host-e")?.clone();
+    let host_c = seeded.fleet.host("host-c")?.clone();
     for minutes in [3, 6, 9] {
         testdata::insert_placement_failure(
             &seeded.db,
-            &europa,
+            &host_e,
             NOW - minutes * MINUTE,
             PlacementFailureReason::StartDeadlineExpired,
             None,
@@ -197,7 +197,7 @@ async fn three_start_failures_set_the_start_gate_concern_and_two_do_not() -> Res
     for minutes in [3, 6] {
         testdata::insert_placement_failure(
             &seeded.db,
-            &callisto,
+            &host_c,
             NOW - minutes * MINUTE,
             PlacementFailureReason::StartDeadlineExpired,
             None,
@@ -205,14 +205,14 @@ async fn three_start_failures_set_the_start_gate_concern_and_two_do_not() -> Res
         .await?;
     }
     let (_, hosts, concerns) = collect_live(&seeded.db, NOW).await?;
-    let gate = find(&concerns, &format!("start-gate:{}", europa.id))
-        .with_context(|| format!("europa is gated: {concerns:?}"))?;
+    let gate = find(&concerns, &format!("start-gate:{}", host_e.id))
+        .with_context(|| format!("host-e is gated: {concerns:?}"))?;
     assert_eq!(gate.severity, Severity::Warning);
     assert_readable(gate);
     assert_eq!(
         keys_starting(&concerns, "start-gate:"),
-        [format!("start-gate:{}", europa.id)],
-        "two failures on callisto are not a gate"
+        [format!("start-gate:{}", host_e.id)],
+        "two failures on host-c are not a gate"
     );
     let failures = |id: &str| {
         hosts
@@ -220,8 +220,8 @@ async fn three_start_failures_set_the_start_gate_concern_and_two_do_not() -> Res
             .find(|stats| stats.host_id == id)
             .map(|stats| stats.start_failures_last_hour)
     };
-    assert_eq!(failures(&europa.id), Some(3));
-    assert_eq!(failures(&callisto.id), Some(2));
+    assert_eq!(failures(&host_e.id), Some(3));
+    assert_eq!(failures(&host_c.id), Some(2));
     seeded.close().await
 }
 
@@ -237,10 +237,10 @@ async fn the_root_disk_alarm_follows_disk_alarm_for_at_each_threshold() -> Resul
         (10 * GIB, None),
     ] {
         let seeded = Seeded::new().await?;
-        let io = seeded.id("io")?;
-        seeded.sample("io", NOW - 10 * SECOND, free).await?;
+        let host_i = seeded.id("host-i")?;
+        seeded.sample("host-i", NOW - 10 * SECOND, free).await?;
         let concerns = seeded.concerns().await?;
-        let disk = find(&concerns, &format!("disk:{io}"));
+        let disk = find(&concerns, &format!("disk:{host_i}"));
         assert_eq!(
             disk.map(|concern| concern.severity),
             expected,
@@ -252,7 +252,7 @@ async fn the_root_disk_alarm_follows_disk_alarm_for_at_each_threshold() -> Resul
         assert_eq!(
             keys_starting(&concerns, "disk:").len(),
             usize::from(expected.is_some()),
-            "only io's disk is low"
+            "only host-i's disk is low"
         );
         seeded.close().await?;
     }
@@ -321,12 +321,12 @@ async fn the_oldest_queued_job_warns_over_5_minutes_and_is_critical_over_10() ->
 #[tokio::test]
 async fn a_machine_with_an_uncertain_placement_is_a_warning() -> Result<()> {
     let seeded = Seeded::new().await?;
-    let europa = seeded.id("europa")?;
-    let callisto = seeded.id("callisto")?;
+    let host_e = seeded.id("host-e")?;
+    let host_c = seeded.id("host-c")?;
     let mut uncertain = JobSeed::completed(
         1,
         "unit tests",
-        Some(&europa),
+        Some(&host_e),
         NOW - 9 * MINUTE,
         NOW - 8 * MINUTE,
         NOW - MINUTE,
@@ -335,20 +335,20 @@ async fn a_machine_with_an_uncertain_placement_is_a_warning() -> Result<()> {
     let stopped = JobSeed::completed(
         2,
         "unit tests",
-        Some(&callisto),
+        Some(&host_c),
         NOW - 9 * MINUTE,
         NOW - 8 * MINUTE,
         NOW - MINUTE,
     );
     testdata::insert_jobs(&seeded.db, &seeded.fleet, &[uncertain, stopped]).await?;
     let concerns = seeded.concerns().await?;
-    let concern = find(&concerns, &format!("uncertain:{europa}"))
-        .with_context(|| format!("europa has an uncertain placement: {concerns:?}"))?;
+    let concern = find(&concerns, &format!("uncertain:{host_e}"))
+        .with_context(|| format!("host-e has an uncertain placement: {concerns:?}"))?;
     assert_eq!(concern.severity, Severity::Warning);
     assert_readable(concern);
     assert_eq!(
         keys_starting(&concerns, "uncertain:"),
-        [format!("uncertain:{europa}")],
+        [format!("uncertain:{host_e}")],
         "a stopped placement is not uncertain"
     );
     seeded.close().await
@@ -357,24 +357,24 @@ async fn a_machine_with_an_uncertain_placement_is_a_warning() -> Result<()> {
 #[tokio::test]
 async fn the_running_counts_by_category_add_up_to_the_runners_running_now() -> Result<()> {
     let seeded = Seeded::new().await?;
-    let io = seeded.id("io")?;
-    let jupiter = seeded.id("Jupiter")?;
+    let host_i = seeded.id("host-i")?;
+    let host_j = seeded.id("Host-J")?;
     let running = |id: i64, name: &str, host: &str, category: Option<JobCategory>| {
         let mut job = JobSeed::running(id, name, Some(host), NOW - 3 * MINUTE, NOW - 2 * MINUTE);
         job.category = category;
         job
     };
     let jobs = [
-        running(1, "unit tests", &io, Some(JobCategory::Test)),
-        running(2, "e2e", &io, Some(JobCategory::Test)),
-        running(3, "docker image", &io, Some(JobCategory::Build)),
-        running(4, "misc", &jupiter, None),
-        running(5, "lint", &jupiter, Some(JobCategory::Check)),
+        running(1, "unit tests", &host_i, Some(JobCategory::Test)),
+        running(2, "e2e", &host_i, Some(JobCategory::Test)),
+        running(3, "docker image", &host_i, Some(JobCategory::Build)),
+        running(4, "misc", &host_j, None),
+        running(5, "lint", &host_j, Some(JobCategory::Check)),
         // Finished: its runner is not running anything now.
         JobSeed::completed(
             6,
             "unit tests",
-            Some(&jupiter),
+            Some(&host_j),
             NOW - 9 * MINUTE,
             NOW - 8 * MINUTE,
             NOW - MINUTE,
@@ -399,11 +399,11 @@ async fn the_running_counts_by_category_add_up_to_the_runners_running_now() -> R
             .collect()
     };
     assert_eq!(
-        by_host(&io),
+        by_host(&host_i),
         BTreeMap::from([(JobCategory::Test, 2), (JobCategory::Build, 1)])
     );
     assert_eq!(
-        by_host(&jupiter),
+        by_host(&host_j),
         BTreeMap::from([(JobCategory::Check, 1), (JobCategory::Other, 1)]),
         "NULL is counted as other"
     );
@@ -442,8 +442,8 @@ async fn the_live_read_over_a_week_of_jobs_counts_the_running_and_queued_with_no
     let db = gridops_core::connect_database_path(&directory.join("db.sqlite")).await?;
     let week = testdata::build_week(&db, NOW).await?;
     assert!(week.jobs >= 50_000, "{} jobs", week.jobs);
-    let io = week.fleet.host("io")?.id.clone();
-    let jupiter = week.fleet.host("Jupiter")?.id.clone();
+    let host_i = week.fleet.host("host-i")?.id.clone();
+    let host_j = week.fleet.host("Host-J")?.id.clone();
 
     let mut jobs = Vec::new();
     let mut next_id = 1_000_000;
@@ -460,13 +460,13 @@ async fn the_live_read_over_a_week_of_jobs_counts_the_running_and_queued_with_no
         job
     };
     for _ in 0..3 {
-        jobs.push(running("unit tests", &io, Some(JobCategory::Test)));
+        jobs.push(running("unit tests", &host_i, Some(JobCategory::Test)));
     }
     for _ in 0..2 {
-        jobs.push(running("docker image", &io, Some(JobCategory::Build)));
+        jobs.push(running("docker image", &host_i, Some(JobCategory::Build)));
     }
-    jobs.push(running("lint", &jupiter, Some(JobCategory::Check)));
-    jobs.push(running("misc", &jupiter, None));
+    jobs.push(running("lint", &host_j, Some(JobCategory::Check)));
+    jobs.push(running("misc", &host_j, None));
     // 40 waiting for a runner for under 3 minutes: 20 test, 10 build, 10 uncategorized.
     for index in 0..40_i64 {
         let mut job = JobSeed::queued(
@@ -500,12 +500,12 @@ async fn the_live_read_over_a_week_of_jobs_counts_the_running_and_queued_with_no
         fleet.queued_total,
         "NULL is counted as other, so the categories add up to the total"
     );
-    let io_running: u32 = hosts
+    let host_i_running: u32 = hosts
         .iter()
-        .filter(|stats| stats.host_id == io)
+        .filter(|stats| stats.host_id == host_i)
         .flat_map(|stats| stats.running_by_category.values())
         .sum();
-    assert_eq!(io_running, 5, "io's five running jobs");
+    assert_eq!(host_i_running, 5, "host-i's five running jobs");
     db.close().await;
     std::fs::remove_dir_all(directory)?;
     Ok(())

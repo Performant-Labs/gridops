@@ -2778,14 +2778,14 @@ mod live_plan_tests {
             std::env::temp_dir().join(format!("gridops-live-counts-{}", uuid::Uuid::new_v4()));
         let pool = crate::connect_database_path(&directory.join("db.sqlite")).await?;
         let fleet = testdata::seed_fleet(&pool).await?;
-        let io = fleet.host("io")?.id.clone();
+        let host_i = fleet.host("host-i")?.id.clone();
         let jobs: Vec<JobSeed> = (0..PLACEMENT_STATES.len() * ALLOCATION_STATES.len())
             .map(|index| {
                 let at = 1_000_000 + i64::try_from(index).unwrap_or_default() * 60_000;
                 JobSeed::completed(
                     i64::try_from(index).unwrap_or_default() + 1,
                     "unit tests",
-                    Some(&io),
+                    Some(&host_i),
                     at,
                     at + 1_000,
                     at + 30_000,
@@ -2795,7 +2795,7 @@ mod live_plan_tests {
         testdata::insert_jobs(&pool, &fleet, &jobs).await?;
         let placements: Vec<String> =
             sqlx::query_scalar("SELECT id FROM workload_placements WHERE host_id=? ORDER BY id")
-                .bind(&io)
+                .bind(&host_i)
                 .fetch_all(&pool)
                 .await?;
         assert_eq!(placements.len(), jobs.len());
@@ -2850,7 +2850,7 @@ mod live_plan_tests {
                 super::CountScope::Host,
             )
             .await?;
-            if host.id == io {
+            if host.id == host_i {
                 // Six running; 4 × 12 holding an unreleased allocation; six
                 // uncertain plus the eleven others holding an uncertain one.
                 assert_eq!(

@@ -13,9 +13,9 @@
 - **Assumed:**
   - With no `survey.md`, the brief's "Notes for the implementor" are the Reuse map.
   - The operator started this run knowing #316 is blocked. The run was set up five minutes after #316 stopped, but that is not confirmed.
-  - The API and the reconciler are separate processes, from `compose.yaml` and the separate `main` functions. The deployed topology on Mars was not checked.
+  - The API and the reconciler are separate processes, from `compose.yaml` and the separate `main` functions. The deployed topology in production was not checked.
 - **Hedged:**
-  - Item 4's saving: a `docker pull` of an unchanged tag already fetches only the manifest. Where Io's 9–56 s goes was not measured.
+  - Item 4's saving: a `docker pull` of an unchanged tag already fetches only the manifest. Where the lossy host's 9–56 s goes was not measured.
   - Item 3: a capped intent is still subject to `QUEUE_TIMEOUT_MILLIS` (10 min), so AC3's "not lost" depends on prepares clearing within it.
   - The start worker's read of `registering` placements through `placement::placements` (`json_each` IN) is assumed to use `workload_placements_state_idx`. A plan test should pin it.
 - **Evidence:**
@@ -40,7 +40,7 @@
 - **Assumed:**
   - A per-host cap through the budget seam (A's recommendation) rather than per profile. The tests pin it, because they have to name a configuration path.
   - "Prepares that have not yet started" may count `preparing` only, or `preparing` and `registering`. Test 6 passes with either.
-  - The Io end-to-end test (prepares 7.5 s, starts allowed 7 s, the test playing the reconciler) stands in for production's 30 s start and 9–56 s prepares.
+  - The lossy-host end-to-end test (prepares 7.5 s, starts allowed 7 s, the test playing the reconciler) stands in for production's 30 s start and 9–56 s prepares.
 - **Hedged:**
   - The default cap is F's choice, but test 7 runs with it. Its prepares outlast a start, so the default must stop a second prepare from being queued while a start is due: an effective 1 counting unstarted placements, or a delivery hold. A small default may break existing tests that place several runners on one machine at once; F lists them and T repairs them at GREEN.
   - If `tick` stops issuing starts, the pass-driven reconciler tests need repair at GREEN. A shared claim avoids that.
@@ -85,8 +85,8 @@
   - The reconciler is one process, so an in-process claim is enough. It is a static, not a `Reconciler` field, because six test modules build `Reconciler` by struct literal.
   - Implemented as one unit despite F's scope-cap guideline (21 production files): A passed it as one plan, and T's RED spans every item.
 - **Hedged:**
-  - The pull saving on Io is unmeasured.
-  - Which digest command Io's Docker supports is unverified. Either fallback pulls.
+  - The pull saving on the lossy host is unmeasured.
+  - Which digest command the lossy host's Docker supports is unverified. Either fallback pulls.
   - A capped runner stays subject to the 10 min queue timeout.
   - The cap's UI field has no wireframe; U should walk it.
 - **Evidence:**

@@ -32,7 +32,7 @@ Two more views assume every pool is a GitHub pool, and one pool-list count is of
 
 ## Constraints
 
-- No deploy. Nothing GitLab ships to Mars until epic #136 is done.
+- No deploy. Nothing GitLab ships to production until epic #136 is done.
 - Rust builds share this Mac: keep `CARGO_BUILD_JOBS=2` and `RUST_TEST_THREADS=2` (`.claude/settings.local.json`).
 - Do not change the pool list/detail behaviour #159 shipped, the pool forms or the Targets picker.
 

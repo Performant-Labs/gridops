@@ -20,7 +20,7 @@ A returned **PASS** on the plan (Phase 3, round 4, `handoff-A.md`), with 0 block
 | · `tells a member the page is for administrators, with no sections` | new | A 403 shows "Administrators only" (the design doc's wording) and no slots | | |
 | · `shows a failure with Retry, and renders the sections once a retry succeeds` | new | A 500 shows no slots and not "Administrators only". Retry fetches again, and the slots appear. | | |
 | `score_contract_tests.rs::no_score_is_ever_outside_0_to_100_on_1000_seeded_inputs` (#192, still marked) | strengthened | Over the 1,000 inputs, at least one component clamps to 0, at least one to 100, and at least one set combines into a score | unit | Same property test. It now has a control: the inputs run past both ends of every table, so a correct engine must hit both clamps. |
-| `health_live_contract_tests.rs::a_machine_with_no_cpu_budget_never_raises_host_offline` (#201, still marked) | strengthened | In the same `collect_live` call, io (budgeted, silent 60 min) is `host-offline` while the budget-0 laptop (silent 60 min) is not | integration (SQLite) | Same test with a control, so an empty concern list fails it |
+| `health_live_contract_tests.rs::a_machine_with_no_cpu_budget_never_raises_host_offline` (#201, still marked) | strengthened | In the same `collect_live` call, host-i (budgeted, silent 60 min) is `host-offline` while the budget-0 laptop (silent 60 min) is not | integration (SQLite) | Same test with a control, so an empty concern list fails it |
 | `tests/fleet-health-195-frame.contract.test.ts` "the remembered window" (#195, still marked) | repaired | Uses `installMemoryStorage()` (`tests/fixtures/memory-storage.ts`). Checks that the documented key `gridops.fleetHealth.window` is written. The storage-failure leg now stores a *valid* `7d` before `getItem` throws. | unit (jsdom) | Same test. See "Why the #195 test was repaired". |
 | `health_wiring_tests.rs` | doc comment only (W-4) | Says `?window=` is ignored until #194, so a bad window gets 200 today, and that the published 400 is #194's contract test. A test pinning today's 200 would break when #194 lands, and #194 can't edit this #197 file, so it is a comment, not a test. | | |
 
@@ -62,7 +62,7 @@ A returned **PASS** on the plan (Phase 3, round 4, `handoff-A.md`), with 0 block
   - **47 of 47 Rust contract tests fail, and no unrelated test fails.** Each failure is an assertion on stub output, for example:
     - `window=30d: {"concerns":…` (a 200 where 400 is due);
     - `{"error":"Job category rules arrive with #199."}`;
-    - `io, budgeted and silent 60 min, is offline: []`;
+    - `host-i, budgeted and silent 60 min, is offline: []`;
     - `no component clamped to 0 on inputs past the 0 end`;
     - `recompiled at +1 ms`;
     - `unit (1/4)`.
@@ -87,7 +87,7 @@ A returned **PASS** on the plan (Phase 3, round 4, `handoff-A.md`), with 0 block
 
 ## Not for T (carried for F or O)
 
-- **W-1 and W-2** (the guard's live sample PRs, and the timing on the Mars database copy) still need a push or production ssh. They are O's before merge.
+- **W-1 and W-2** (the guard's live sample PRs, and the timing on the production database copy) still need a push or production ssh. They are O's before merge.
 - **W-3** (state the speed-check limits as a non-goal for rollup authors) is a design-doc wording change, so it is F's. The "Limits:" sentence is already there.
 - **W-5** (`FakeFleetHealthSource` behind `test-support` when #204 lands) is an issue comment for O.
 - **This round changes `tests/fleet-health-195-frame.contract.test.ts`, a contract test file.** Per the brief, the guard's two sample PRs must be cut from a head after this change.

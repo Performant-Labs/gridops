@@ -10,11 +10,11 @@ The issue body follows; it is the spec. Its Design and Acceptance criteria were 
 
 One unconfirmed (`uncertain`) placement withdraws its host's work authority, and the withdrawn authority then blocks the command that would resolve it. It is a deadlock. Combined with queue assignment, it stalled all `self-hosted-linux` CI for about 80 minutes on 2026-12-10.
 
-**What happened on Io (2026-12-10, times MST):**
+**What happened on the lossy host (2026-12-10, times MST):**
 - Placement `5dfb0b3f`'s `cleanup` was issued at 11:12:09 AM. The agent restarted (a planned swap) at 11:12:13, and the command ended `uncertain`. The placement became `uncertain`. Its container is gone (the runner exited at 11:11:43).
-- Io's epoch did **not** change: the host and the placement are both at epoch 3. (An earlier reading blamed a stale epoch; that was wrong.)
-- From then on, Io placed nothing. linux-io had 0 busy runners, so it claimed every queued job, and `linux` never scaled.
-- The operator set linux-io to max 0 at 12:33 PM so jobs could flow to `linux`.
+- The lossy host's epoch did **not** change: the host and the placement are both at epoch 3. (An earlier reading blamed a stale epoch; that was wrong.)
+- From then on, the lossy host placed nothing. linux-host-i had 0 busy runners, so it claimed every queued job, and `linux` never scaled.
+- The operator set linux-host-i to max 0 at 12:33 PM so jobs could flow to `linux`.
 
 **The loop:**
 1. `registry/inventory.rs` `reconciled()` is false while any placement on the host is `uncertain`. So the heartbeat (around `inventory.rs:326`) never moves the session from `reconciling` to `ready`.
@@ -54,7 +54,7 @@ One unconfirmed (`uncertain`) placement withdraws its host's work authority, and
 6. **Stale epoch.** `recover_host` and re-enrollment bump `fleet_hosts.epoch` without settling the host's placements (`registry/mod.rs:589`). `reconciled()` counts uncertain placements of any epoch, while `issue_command` requires `p.host_epoch=h.epoch`. F confirms with a test whether such a placement is stranded.
    - If it is, a cleanup for it must be deliverable, with the same rule as design 1: release only on the `Cleaned` proof.
    - If no delivered command can address an old-epoch placement, **stop and report it** in the handoff for O. Don't add a release without proof, and don't leave the host's new work blocked forever without saying so.
-7. Placements stranded before the fix (`5dfb0b3f` on Io) clear after a server deploy, with no manual step and no agent upgrade: their cleanup is now issued and delivered, and the agent's `cleaned` answer settles them.
+7. Placements stranded before the fix (`5dfb0b3f` on the lossy host) clear after a server deploy, with no manual step and no agent upgrade: their cleanup is now issued and delivered, and the agent's `cleaned` answer settles them.
 
 ## Acceptance criteria
 

@@ -17,9 +17,9 @@ Eleven-plus wave-1 issues will be done in parallel by weaker agents, each in its
 - `CARGO_BUILD_JOBS=2` and `RUST_TEST_THREADS=2` are set in `.claude/settings.local.json`. Prefer `-p <crate>` runs while iterating; run the full suite once at the end.
 - Disk is tight (about 29 GB free). Don't leave large scratch files around.
 
-## The Mars database timing check
+## The production database timing check
 
-"The migration applies to a copy of the Mars database in under a minute" needs a real copy. Get it read-only: on Mars (`ssh deploy@5.189.148.42`), use `VACUUM INTO` into a file under `/tmp` on the host via a throwaway container (see the project memory: `docker run --rm -v gridops_gridops-data:/data nginx:alpine` + `apk add sqlite`; `VACUUM INTO` took about 93 s last time, on 2026-11-15, when the DB was about 1.5 GB; #197 gives 2.9 GB now, so expect longer. The recipe is quoted from the project memory and has not been dry-run for this story), `scp` it to the Mac scratch area (the session's scratchpad directory, not the worktree, so it can't be committed), delete the remote copy, apply all migrations up to and including the new one with the project's normal migration path, and record the wall time (and the Mac's `uptime` load at the time) in the pipeline result and in the PR description's Done-when list, next to that item. Delete the local copy afterwards, and delete both the remote `/tmp` copy and the local copy even when a step fails (the `VACUUM INTO`, the `scp` or the migration run), before reporting the failure. Never write to the live DB, never restart a Mars service. If Mars is unreachable, say so in the result rather than skipping silently.
+"The migration applies to a copy of the production database in under a minute" needs a real copy. Get it read-only: in production (`ssh deploy@<production-host>`), use `VACUUM INTO` into a file under `/tmp` on the host via a throwaway container (see the project memory: `docker run --rm -v gridops_gridops-data:/data nginx:alpine` + `apk add sqlite`; `VACUUM INTO` took about 93 s last time, on 2026-11-15, when the DB was about 1.5 GB; #197 gives 2.9 GB now, so expect longer. The recipe is quoted from the project memory and has not been dry-run for this story), `scp` it to the Mac scratch area (the session's scratchpad directory, not the worktree, so it can't be committed), delete the remote copy, apply all migrations up to and including the new one with the project's normal migration path, and record the wall time (and the Mac's `uptime` load at the time) in the pipeline result and in the PR description's Done-when list, next to that item. Delete the local copy afterwards, and delete both the remote `/tmp` copy and the local copy even when a step fails (the `VACUUM INTO`, the `scp` or the migration run), before reporting the failure. Never write to the live DB, never restart a production service. If production is unreachable, say so in the result rather than skipping silently.
 
 ## Guard check test PRs
 
@@ -34,7 +34,7 @@ The issues stay the spec; these are copies so the brief can be judged on its own
 
 ### #197's own "Done when" (this story)
 
-- The migration applies to a copy of the Mars database (2.9 GB) in under a minute.
+- The migration applies to a copy of the production database (2.9 GB) in under a minute.
 - A test deserializes the UI fixture into the Rust types, so the doc, types, OpenAPI and fixture can't drift apart.
 - `GET /api/v1/fleet/health` returns the fixture, and `/fleet/health` renders it with every placeholder card.
 - The full workspace checks pass: `npm run check:rust`, `npm run test:rust`, `npm run lint`, `npm run typecheck`, `npm test` and `npm run validate:openapi`.
@@ -70,7 +70,7 @@ Items marked *(not a test)* need real data or a human and stay as Done-when item
 
 **#193 (speed index):**
 - Tests: a machine running every key at 1.5× gets 1.5 (±0.01); keys under the 5-run minimum are ignored; fewer than 3 keys gives "not enough data"; the same machine at two runner sizes gets two indexes; each shard suffix form normalizes.
-- *(not a test)* Run against a copy of the Mars DB (ask in the issue for one if you don't have access); quote the 7-day indexes for `io` and `Jupiter` in the PR.
+- *(not a test)* Run against a copy of the production DB (ask in the issue for one if you don't have access); quote the 7-day indexes for `host-i` and `Host-J` in the PR.
 
 **#194 (endpoint):**
 - Handler tests against the fake source: the response equals the OpenAPI example (compare parsed JSON), for each window.
@@ -94,7 +94,7 @@ Items marked *(not a test)* need real data or a human and stay as Done-when item
 - Tests with a seeded DB fire each concern rule at its threshold and not just below it.
 - The per-category running counts add up to the runners running now.
 - Offline: a machine whose last sample is 6 minutes old is offline with the right `since`; a machine with budget 0 never raises `host-offline`.
-- *(not a test)* Timing: on a copy of the Mars DB the function takes under 50 ms (quote the number).
+- *(not a test)* Timing: on a copy of the production DB the function takes under 50 ms (quote the number).
 
 **#202 (machine score table and detail):**
 - Vitest: worst-first sorting, the speed-index text per runner size, expanding a row, the `#machine-<host>` deep link expanding the right row, and the per-category table matching the fixture.
@@ -201,7 +201,7 @@ CHANGELOG entry. The design doc `docs/design/fleet-health.md` is the main doc de
 
 ## Source material read
 
-Read in full: GitHub issues #197, #198, #190, #191, #192, #193, #194, #195, #199, #200, #201, #202, #203, #204 (`gh issue view`, 2026-11-22); `src/lib/navigation.ts`; `crates/gridops-core/src/lib.rs`; `.claude/settings.local.json`; `~/Projects/gridops/.cargo/config.toml`; the project memory entries on Mars DB access and deploys; `vitest.config.ts` (brief amendment, round 1); the `tests/` directory listing (brief amendment, round 1: existing frontend tests are flat `tests/*.test.ts` files).
+Read in full: GitHub issues #197, #198, #190, #191, #192, #193, #194, #195, #199, #200, #201, #202, #203, #204 (`gh issue view`, 2026-11-22); `src/lib/navigation.ts`; `crates/gridops-core/src/lib.rs`; `.claude/settings.local.json`; `~/Projects/gridops/.cargo/config.toml`; the project memory entries on production DB access and deploys; `vitest.config.ts` (brief amendment, round 1); the `tests/` directory listing (brief amendment, round 1: existing frontend tests are flat `tests/*.test.ts` files).
 
 Read in part (the sections relevant to the findings): `migrations/0047_gitlab.sql` (the `gitlab_jobs` table and indexes), `migrations/0001_initial.sql` (`workflow_jobs` columns and indexes), `crates/gridops-reconciler/src/main.rs` (`run_pass`, `reconcile`, `cleanup_retention`), `crates/gridops-api/src/fleet/mod.rs` (module lines and `router()`), `crates/gridops-api/src/main.rs` (router merge and settings routes), `crates/gridops-core/src/db.rs` (slow-statement logging), `src/routes/settings.general.tsx` (imports and sections), `.github/workflows/ci.yml` (job names), the `migrations/` listing.
 

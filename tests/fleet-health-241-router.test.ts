@@ -30,12 +30,12 @@ const hostByName = (data: FleetHealth, name: string) => {
 describe("the page's machine expansion", () => {
   it("opens a deep-linked machine on load, and the detail slot names it", async () => {
     const data = fixture();
-    const callisto = hostByName(data, "callisto");
-    await renderHealthPageAt(`/fleet/health#machine-${callisto.id}`, data);
+    const hostC = hostByName(data, "host-c");
+    await renderHealthPageAt(`/fleet/health#machine-${hostC.id}`, data);
 
-    expect(one("button[aria-expanded]", one(`#machine-${callisto.id}`)).getAttribute("aria-expanded")).toBe("true");
-    expect(details()).toEqual([callisto.id]);
-    expect(slot().textContent).toContain(callisto.name);
+    expect(one("button[aria-expanded]", one(`#machine-${hostC.id}`)).getAttribute("aria-expanded")).toBe("true");
+    expect(details()).toEqual([hostC.id]);
+    expect(slot().textContent).toContain(hostC.name);
     expect(slot().textContent).not.toContain(PROMPT);
   });
 

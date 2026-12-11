@@ -669,7 +669,7 @@ mod tests {
     async fn one_pass_classifies_at_most_its_batch_budget() -> anyhow::Result<()> {
         let _serial = testdata::CLASSIFIER_TEST_LOCK.lock().await;
         let (directory, db, fleet) = database("backfill-cap").await?;
-        let io = fleet.host("io")?.id.clone();
+        let host_i = fleet.host("host-i")?.id.clone();
         let now = now_millis();
         let budget = i64::try_from(MAX)? * BATCH;
         let total = budget + 300;
@@ -679,7 +679,7 @@ mod tests {
                 let mut job = JobSeed::completed(
                     id + 1,
                     "unit tests",
-                    Some(&io),
+                    Some(&host_i),
                     completed - 120_000,
                     completed - 60_000,
                     completed,
@@ -716,14 +716,20 @@ mod tests {
     async fn a_rule_change_moves_queued_and_running_jobs() -> anyhow::Result<()> {
         let _serial = testdata::CLASSIFIER_TEST_LOCK.lock().await;
         let (directory, db, fleet) = database("backfill-open").await?;
-        let io = fleet.host("io")?.id.clone();
+        let host_i = fleet.host("host-i")?.id.clone();
         let now = now_millis();
         testdata::insert_jobs(
             &db,
             &fleet,
             &[
                 JobSeed::queued(1, "notify slack", now - MINUTE),
-                JobSeed::running(2, "notify slack", Some(&io), now - 2 * MINUTE, now - MINUTE),
+                JobSeed::running(
+                    2,
+                    "notify slack",
+                    Some(&host_i),
+                    now - 2 * MINUTE,
+                    now - MINUTE,
+                ),
             ],
         )
         .await?;
@@ -752,7 +758,7 @@ mod tests {
     async fn the_settle_pass_moves_jobs_written_with_the_old_rules() -> anyhow::Result<()> {
         let _serial = testdata::CLASSIFIER_TEST_LOCK.lock().await;
         let (directory, db, fleet) = database("backfill-settle").await?;
-        let io = fleet.host("io")?.id.clone();
+        let host_i = fleet.host("host-i")?.id.clone();
         let now = now_millis();
         run_pass(&db, now).await?;
         add_rule(&db, 4, "deploy", "job_name", "notify", now).await?;
@@ -762,7 +768,7 @@ mod tests {
         let mut stale = JobSeed::completed(
             1,
             "notify slack",
-            Some(&io),
+            Some(&host_i),
             applied - 3 * MINUTE,
             applied - 2 * MINUTE,
             applied,
@@ -788,13 +794,13 @@ mod tests {
     async fn a_pathless_gitlab_job_classifies_with_its_project_path() -> anyhow::Result<()> {
         let _serial = testdata::CLASSIFIER_TEST_LOCK.lock().await;
         let (directory, db, fleet) = database("backfill-gitlab-path").await?;
-        let io = fleet.host("io")?.id.clone();
+        let host_i = fleet.host("host-i")?.id.clone();
         let now = now_millis();
         add_rule(&db, 4, "deploy", "repository", "^acme/app$", now).await?;
         let mut job = JobSeed::completed(
             9,
             "notify slack",
-            Some(&io),
+            Some(&host_i),
             now - 3 * MINUTE,
             now - 2 * MINUTE,
             now - MINUTE,
@@ -838,14 +844,14 @@ mod tests {
     -> anyhow::Result<()> {
         let _serial = testdata::CLASSIFIER_TEST_LOCK.lock().await;
         let (directory, db, fleet) = database("backfill-path-grace").await?;
-        let io = fleet.host("io")?.id.clone();
+        let host_i = fleet.host("host-i")?.id.clone();
         let now = now_millis();
         add_rule(&db, 4, "deploy", "repository", "^team/", now).await?;
         let seed = |id: i64, name: &str| {
             let mut job = JobSeed::completed(
                 id,
                 name,
-                Some(&io),
+                Some(&host_i),
                 now - 3 * MINUTE,
                 now - 2 * MINUTE,
                 now - MINUTE,
@@ -913,12 +919,12 @@ mod tests {
     {
         let _serial = testdata::CLASSIFIER_TEST_LOCK.lock().await;
         let (directory, db, fleet) = database("backfill-path-none").await?;
-        let io = fleet.host("io")?.id.clone();
+        let host_i = fleet.host("host-i")?.id.clone();
         let now = now_millis();
         let mut job = JobSeed::completed(
             1,
             "notify slack",
-            Some(&io),
+            Some(&host_i),
             now - 3 * MINUTE,
             now - 2 * MINUTE,
             now - MINUTE,

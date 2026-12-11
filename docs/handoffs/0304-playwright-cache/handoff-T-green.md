@@ -54,5 +54,5 @@ None for F's production code. The one open item (AC6's clippy command) is not ca
 ## Advisory notes
 - **AC6 clippy decision for O/S/the operator:** the literal command fails on the toolchain's new lint in code this change does not touch (T-red saw the same two host-agent sites on clean code). Either fix them in a separate small change or accept "clean with that one lint allowed" for this story. The change's own files are clean.
 - `main.rs` (`max_gb`, off with `GRIDOPS_AGENT_HELPER_SOCKET`, the hourly task) has no tests, as on #297-#299; S should read it.
-- Lock fairness ("at most one entry's copy") is documented, not tested or measured on Io's disk.
+- Lock fairness ("at most one entry's copy") is documented, not tested or measured on the lossy host's disk.
 - No UI surface: U is N/A.
