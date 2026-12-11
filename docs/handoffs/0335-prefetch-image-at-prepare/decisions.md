@@ -1,0 +1,36 @@
+# Decision journal: #335 Run the skipped start-time Playwright prefetch at the first Prepare that names the runner image
+
+## Phase 3 Architecture (A, up-front plan review) - 2026-12-11T16:49:31+00:00
+- **Decided:** PASS. No block findings and 3 warn findings, 2 of them rulings (docs/handoffs/0335-prefetch-image-at-prepare/handoff-A.md).
+  - (1) The "no image" decision lives in `Prefetch::begin()`, the decision layer of `prefetch.rs`, which needs no Docker.
+    - `Check::finish(bool)` keeps its contract; there is no third outcome.
+    - One explicit `State` flag ("awaiting image"). `due` stays `None` and `not_before` is untouched.
+    - One `info` line on the first waiting round, then silence.
+    - The check runs at the first round with the image known, with the reason `the runner image is now known`.
+    - Every check kind is gated on a known image. Leftover removal stays inside the check, so it waits for the image.
+    - `prefetch_check`'s `image.context` stays as an unreachable defensive failure, with updated text.
+    - No channel from `DockerRuntime` to `Prefetch`.
+  - (2) Prepare calls `cache.remember_image(&image)` inside the existing GitHub-only Playwright block of `DockerRuntime::prepare` (`docker.rs:172-178`), before `fill_runner_folder`.
+    - No new block or helper, and no GitLab remember.
+    - Start keeps its remember and overwrites the value with what it ran.
+    - The package and runner caches are unchanged.
+  - (3) A doc and comment sweep where "the last runner started" and "at agent start" are stated: `playwright_cache.rs`, `prefetch.rs`, `docker.rs`, `main.rs` (including the startup log "checked now"), and five spots in the `docs/fleet-agent.md` prefetch section (When, The container, the warning paragraph, Failures' "a missing runner image", Logs).
+- **Assumed:**
+  - With no `survey.md`, the objects the brief names serve as the Reuse map.
+  - The remembered image is never cleared, so once `begin()` gates on it, `prefetch_check`'s no-image branch cannot be reached. This was checked by reading every `remember_image` and `image()` site; no clearing exists.
+  - Remembering the Prepare's tag (instead of Start's resolved image ID for a runner sharing the socket) is safe, because the prefetch runs `--pull=never` and the tag is local after `ensure_image`. The hourly pass and the removal after a failed Start also read the image, and they get it sooner. This is judged benign, not tested.
+- **Hedged:**
+  - Ruling 1 picks the explicit flag over "`due` stays `None`" alone, because the single info line needs memory that the skip was already logged. F may name the field differently.
+  - What the reason reads when the image is already known at the very first round (a Prepare within the first 30 s) is left at `at agent start`, a cosmetic choice.
+  - Sightings made while waiting are consumed into `sighted` and do not re-trigger later. The image-known check covers them, since every check prefetches the latest release.
+- **Evidence:**
+  - Read in full: `crates/gridops-host-agent/src/playwright_cache/prefetch.rs`.
+  - Read in part:
+    - `docker.rs`: `DockerRuntime` and `prepare`/`start_runner`, `add_package_cache`, `add_runner_cache`, the Playwright cache impl block, `check_playwright_cache`, `remove_runner_folder`, `prefetch_playwright_browsers`, `prefetch_check`, `prefetch_into`, `--pull=never`, `ensure_image`;
+    - `playwright_cache.rs` (`PlaywrightCache`, `remember_image`, `image`);
+    - `main.rs` (`start_playwright_prefetch`, the round loop, the runtime wiring);
+    - `tests/playwright_prefetch.rs` (`Machine`, the helpers, `a_failed_registry_read_is_logged_and_backs_off`, `with_no_runner_image_yet_the_check_starts_no_container_and_backs_off`);
+    - `docs/fleet-agent.md` `:1209-1290`;
+    - issue #335 (Rules, Acceptance 7).
+  - Searched for: every `remember_image` and `.image()` site in `src/`, and the tests that pin `docs/fleet-agent.md`.
+  - Format precedent: `docs/handoffs/0327-warm-private-mirrors/handoff-A.md` and its `decisions.md`.
