@@ -77,3 +77,12 @@
   - The frontend copy change was not built or linted (no `node_modules` in the worktree); reviewed by eye.
 - **Evidence:**
   - Mutation spot-check: forcing `rebooted=false` in `cleanup_by_placement` fails the "looks again" test with `[true, false]` vs `[true, true]`; reverted, tree clean.
+
+## Phase 7 Anti-duplication gate (A) - 2026-12-11
+- **Decided:**
+  - PASS: F extended the existing `cleanup` kind, `evidence_matches`, `issue_command`, `interrupted_start` and the handshake pattern. No parallel path.
+  - Two warns recorded and not blocking: `rebooted_since_start` repeats the boot comparison of `rebooted_since`; docker `interrupted_start` branches its retry budget on the operation.
+- **Assumed:**
+  - No survey.md exists, so A's own handoff-A.md rulings 1 to 4 served as the Reuse map.
+- **Evidence:**
+  - Diff 467e5f6..3eabf37 read for core protocol, placement, handshake, host-agent dispatch, docker, journal, reconciler `finish` and migration 0057.
