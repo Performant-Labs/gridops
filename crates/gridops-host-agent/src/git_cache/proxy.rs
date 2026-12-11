@@ -13,7 +13,8 @@
 //! at debug.
 //!
 //! The proxy's client also makes the warm-up's listing of a repository's
-//! refs ([`Proxy::list`], #323), with no credential.
+//! refs ([`Proxy::list`], #323), with no credential, or with the GitHub
+//! App's token the warm-up passes it (#327), which the proxy never keeps.
 
 use std::{
     collections::HashMap,
@@ -33,7 +34,7 @@ use hyper::{
     header::{self, HeaderName, HeaderValue},
     http::request::Parts,
 };
-use secrecy::SecretString;
+use secrecy::{ExposeSecret as _, SecretString};
 use sha2::{Digest as _, Sha256};
 use tokio::{io::AsyncReadExt as _, io::AsyncWriteExt as _, sync::mpsc};
 
@@ -106,7 +107,8 @@ pub(super) enum Unlisted {
     /// GitHub refused a request with no credential (401 or 404): the
     /// repository is private, or gone. A 403 is not one: GitHub also answers
     /// 403 to a request over its rate limit, so it is [`Unlisted::Failed`]
-    /// and backs off.
+    /// and backs off. A refusal of the App's token is not one either
+    /// (#327): it backs off as a failure.
     Refused(StatusCode),
     /// Anything else: GitHub unreachable or slow, an answer cut short or
     /// one the cache cannot read.
@@ -305,21 +307,37 @@ impl Proxy {
 
     /// The refs of `mirror`'s repository whose names start with one of
     /// `prefixes`, as GitHub lists them now, `(name, object id)`: for a
-    /// warm-up (#323), with no credential, as git asks (`info/refs`, then a
-    /// protocol v2 `ls-refs` naming the prefixes). At most
-    /// [`LIST_TIMEOUT`].
+    /// warm-up (#323), as git asks (`info/refs`, then a protocol v2
+    /// `ls-refs` naming the prefixes), with no credential, or with the whole
+    /// `Authorization` value of the GitHub App's token, `credential`, as a
+    /// sensitive header (#327). A yes to it is never remembered for a job.
+    /// At most [`LIST_TIMEOUT`].
     pub(super) async fn list(
         &self,
         mirror: &Mirror,
         prefixes: &[&str],
+        credential: Option<&SecretString>,
     ) -> Result<Vec<(String, String)>, Unlisted> {
-        tokio::time::timeout(LIST_TIMEOUT, self.listing(mirror, prefixes))
-            .await
-            .map_err(|_| {
-                Unlisted::Failed(anyhow::anyhow!(
-                    "GitHub listed no refs within {LIST_TIMEOUT:?}"
-                ))
-            })?
+        let credential = credential
+            .map(|credential| {
+                let mut value =
+                    HeaderValue::from_str(credential.expose_secret()).map_err(|_| {
+                        Unlisted::Failed(anyhow::anyhow!("the App's token is not a header value"))
+                    })?;
+                value.set_sensitive(true);
+                Ok(value)
+            })
+            .transpose()?;
+        tokio::time::timeout(
+            LIST_TIMEOUT,
+            self.listing(mirror, prefixes, credential.as_ref()),
+        )
+        .await
+        .map_err(|_| {
+            Unlisted::Failed(anyhow::anyhow!(
+                "GitHub listed no refs within {LIST_TIMEOUT:?}"
+            ))
+        })?
     }
 
     /// [`Proxy::list`]'s requests.
@@ -327,18 +345,24 @@ impl Proxy {
         &self,
         mirror: &Mirror,
         prefixes: &[&str],
+        credential: Option<&HeaderValue>,
     ) -> Result<Vec<(String, String)>, Unlisted> {
         let failed = |error: reqwest::Error| Unlisted::Failed(error.without_url().into());
+        let credentialed = |request: reqwest::RequestBuilder| match credential {
+            Some(credential) => request.header(header::AUTHORIZATION, credential.clone()),
+            None => request,
+        };
         let base = format!("{}/{}/{}.git", self.upstream, mirror.owner, mirror.repo);
-        let advertised = self
-            .client
-            .get(format!("{base}/info/refs?service=git-upload-pack"))
-            .header("git-protocol", "version=2")
-            .header(header::USER_AGENT, CACHE_AGENT)
-            .send()
-            .await
-            .map_err(failed)?;
-        listable(advertised.status())?;
+        let advertised = credentialed(
+            self.client
+                .get(format!("{base}/info/refs?service=git-upload-pack"))
+                .header("git-protocol", "version=2")
+                .header(header::USER_AGENT, CACHE_AGENT),
+        )
+        .send()
+        .await
+        .map_err(failed)?;
+        listable_with(advertised.status(), credential.is_some())?;
         let advertisement = limited(advertised, MAX_LISTING).await.map_err(failed)?;
         if !advertisement
             .windows(b"version 2".len())
@@ -348,18 +372,19 @@ impl Proxy {
                 "GitHub did not answer in protocol v2"
             )));
         }
-        let answer = self
-            .client
-            .post(format!("{base}/git-upload-pack"))
-            .header("git-protocol", "version=2")
-            .header(header::USER_AGENT, CACHE_AGENT)
-            .header(header::CONTENT_TYPE, UPLOAD_PACK_REQUEST)
-            .header(header::ACCEPT, UPLOAD_PACK_RESULT)
-            .body(protocol::ls_refs(prefixes))
-            .send()
-            .await
-            .map_err(failed)?;
-        listable(answer.status())?;
+        let answer = credentialed(
+            self.client
+                .post(format!("{base}/git-upload-pack"))
+                .header("git-protocol", "version=2")
+                .header(header::USER_AGENT, CACHE_AGENT)
+                .header(header::CONTENT_TYPE, UPLOAD_PACK_REQUEST)
+                .header(header::ACCEPT, UPLOAD_PACK_RESULT)
+                .body(protocol::ls_refs(prefixes)),
+        )
+        .send()
+        .await
+        .map_err(failed)?;
+        listable_with(answer.status(), credential.is_some())?;
         let listing = limited(answer, MAX_LISTING).await.map_err(failed)?;
         protocol::listed(&listing)
             .ok_or_else(|| Unlisted::Failed(anyhow::anyhow!("GitHub's listing could not be read")))
@@ -451,9 +476,9 @@ impl Proxy {
     }
 }
 
-/// Whether GitHub's answer to a warm-up's listing request, `status`, is one
-/// to read: a refusal (401, 404) and any other failure, a 403 included, are
-/// not.
+/// Whether GitHub's answer to a warm-up's listing request with no
+/// credential, `status`, is one to read: a refusal (401, 404) and any other
+/// failure, a 403 included, are not.
 fn listable(status: StatusCode) -> Result<(), Unlisted> {
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND) {
         return Err(Unlisted::Refused(status));
@@ -464,6 +489,20 @@ fn listable(status: StatusCode) -> Result<(), Unlisted> {
         )));
     }
     Ok(())
+}
+
+/// [`listable`], for a listing request that carried the GitHub App's token
+/// when `credentialed` (#327). Then every answer but a success is a failure
+/// that backs off and names the status, a refusal (401, 403, 404) included:
+/// the repository is warmed again later, never skipped until the agent
+/// restarts.
+fn listable_with(status: StatusCode, credentialed: bool) -> Result<(), Unlisted> {
+    if credentialed && !status.is_success() {
+        return Err(Unlisted::Failed(anyhow::anyhow!(
+            "GitHub answered {status} to the App's token"
+        )));
+    }
+    listable(status)
 }
 
 /// `response`'s body, read to its end, or its first `max` bytes and more.

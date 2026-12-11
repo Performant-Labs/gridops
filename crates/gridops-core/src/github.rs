@@ -1,9 +1,13 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use anyhow::{Context, Result, bail};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::{Method, StatusCode};
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
@@ -62,12 +66,13 @@ impl GitHubClient {
     }
 
     fn api_request(&self, method: Method, path: &str, token: &str) -> reqwest::RequestBuilder {
-        let base = self.config.github_api_url().as_str().trim_end_matches('/');
-        self.http
-            .request(method, format!("{base}{path}"))
-            .bearer_auth(token)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", API_VERSION)
+        api_request(
+            &self.http,
+            self.config.github_api_url().as_str(),
+            method,
+            path,
+            token,
+        )
     }
 
     async fn send(
@@ -403,10 +408,93 @@ impl GitHubClient {
     }
 }
 
+/// A request to GitHub's REST API at `base` (`https://api.github.com`, or a
+/// GitHub Enterprise's), with `token` as its bearer and the headers GitHub
+/// asks for.
+fn api_request(
+    http: &reqwest::Client,
+    base: &str,
+    method: Method,
+    path: &str,
+    token: &str,
+) -> reqwest::RequestBuilder {
+    let base = base.trim_end_matches('/');
+    http.request(method, format!("{base}{path}"))
+        .bearer_auth(token)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", API_VERSION)
+}
+
 #[derive(Deserialize)]
 struct InstallationToken {
     token: String,
     expires_at: String,
+}
+
+/// An installation token [`mint_installation_token`] got, and when GitHub
+/// said it expires.
+pub struct MintedToken {
+    pub token: SecretString,
+    pub expires_at: SystemTime,
+}
+
+/// Mints a token of the App `app_id`'s installation `installation_id`, signed
+/// with the App's `private_key` (PEM), asking for what `body` names (its
+/// `permissions`, its `repositories`): for a caller with no manager
+/// [`Config`], such as the host agent's Git cache (#327). `http` is the
+/// caller's client, with its user agent and trust roots; `api_url` the API's
+/// base. Nothing is cached: the caller holds the token. An error never holds
+/// the key, the JWT or the token.
+pub async fn mint_installation_token(
+    http: &reqwest::Client,
+    api_url: &str,
+    app_id: &str,
+    private_key: &SecretString,
+    installation_id: i64,
+    body: &Value,
+) -> Result<MintedToken> {
+    let jwt = SecretString::from(app_jwt(app_id, private_key.expose_secret())?);
+    let response = api_request(
+        http,
+        api_url,
+        Method::POST,
+        &format!("/app/installations/{installation_id}/access_tokens"),
+        jwt.expose_secret(),
+    )
+    .json(body)
+    .send()
+    .await
+    .map_err(reqwest::Error::without_url)?;
+    drop(jwt);
+    let status = response.status();
+    if !status.is_success() {
+        let details = response.text().await.unwrap_or_default();
+        bail!(
+            "GitHub API request failed ({status}): {}",
+            details.chars().take(500).collect::<String>()
+        );
+    }
+    let InstallationToken { token, expires_at } = response
+        .json()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("invalid GitHub response")?;
+    let token = SecretString::from(token);
+    let expires_at = chrono::DateTime::parse_from_rfc3339(&expires_at)
+        .context("GitHub gave the token an expiry that is not a time")?;
+    let expires_at = u64::try_from(expires_at.timestamp())
+        .ok()
+        .and_then(|seconds| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds)))
+        .context("GitHub gave the token an expiry before 1970")?;
+    Ok(MintedToken { token, expires_at })
+}
+
+/// Whether `private_key` is one an App's JWT can be signed with: an RSA
+/// private key in PEM form. An error never holds the key.
+pub fn check_app_key(private_key: &SecretString) -> Result<()> {
+    app_jwt("0", private_key.expose_secret())
+        .map(drop)
+        .map_err(|_| anyhow::anyhow!("it is not an RSA private key in PEM form"))
 }
 
 fn app_jwt(app_id: &str, private_key: &str) -> Result<String> {

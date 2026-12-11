@@ -349,6 +349,9 @@ sudo systemctl enable --now gridops-host-agent
 | `GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS` | The longest, in whole seconds, a job's fetch waits for the Git cache to fetch what it lacks from GitHub (default 60, at most 3600). Past it the job's fetch goes to GitHub and the cache's fetch carries on in the background. `0`: a fetch the mirror can't answer at once goes to GitHub at once. See [Git cache](#git-cache). |
 | `GRIDOPS_AGENT_GIT_CACHE_WARM_INTERVAL_SECS` | How often, in whole seconds, the Git cache warms each mirror a job used recently (default 180, plus up to a quarter more at random). `0` turns the warm-up off. |
 | `GRIDOPS_AGENT_GIT_CACHE_WARM_WINDOW_SECS` | How long, in whole seconds, after a job last used a mirror the Git cache keeps warming it (default 3600). `0` turns the warm-up off. |
+| `GRIDOPS_AGENT_GIT_CACHE_APP_ID` | The id of a GitHub App whose token the Git cache's warm-up reads private repositories with. Set it with the next two, or none of them: unset, the warm-up warms public repositories only. See [Warm private repositories](#warm-private-repositories-with-a-github-app). |
+| `GRIDOPS_AGENT_GIT_CACHE_APP_INSTALLATION_ID` | The id of that App's installation whose token the warm-up uses (one installation per machine). |
+| `GRIDOPS_AGENT_GIT_CACHE_APP_KEY_FILE` | The path of that App's private key (PEM), read once when the agent starts. A path outside the state directory and every job mount, such as `%d/gridops-git-cache-app-key` with systemd's `LoadCredential=`; never the key itself. |
 | `GRIDOPS_AGENT_PACKAGE_CACHE` | `on` shares an npm and Cargo cache between the machine's GitHub runner containers; unset or any other value leaves it off. See [Package cache](#package-cache). |
 | `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB` | Size of the package cache above which the agent empties it when no runner runs (default `30`). |
 | `GRIDOPS_AGENT_RUNNER_CACHE` | `on` caches action archives and tool versions for the machine's GitHub runner containers, each verified by hash; unset or any other value leaves it off. See [Runner cache](#runner-cache). |
@@ -598,12 +601,18 @@ reads it (see [Security](#security)):
   warm-up that fails backs off: the next waits twice as long after each
   failure after the first, up to 30 minutes, and a warm-up that succeeds
   goes back to the interval. A warm-up does not count as a use of the
-  mirror, for the window or for eviction. **It uses no credential** (see
-  [Security](#security)), so it warms only repositories GitHub serves without
-  one: a private repository is listed once, refused, logged once and not
-  warmed again until the agent restarts (a 401 or 404; a 403, which GitHub
-  also gives a request over its rate limit, backs off like any failure). Its
-  jobs still get the limit.
+  mirror, for the window or for eviction. **Without a GitHub App it uses no
+  credential** (see [Security](#security)), so it warms only repositories
+  GitHub serves without one: a private repository is listed once, refused,
+  logged once and not warmed again until the agent restarts (a 401 or 404; a
+  403, which GitHub also gives a request over its rate limit, backs off like
+  any failure). Its jobs still get the limit. **With a GitHub App**
+  ([below](#warm-private-repositories-with-a-github-app)), every warm-up's
+  listing and fetch carry the App's token, so private repositories jobs used
+  are warmed too; a 401, 403 or 404 to the token backs off like any failure
+  and is tried again, never skipped until a restart. The warm-up still warms
+  only the mirrors jobs used within the window: the App never adds a
+  repository, and never serves a job.
 - **Pull request refs.** Checkout fetches `refs/pull/<n>/merge` by its commit,
   so the cache fetches that commit into the mirror on the first miss, like any
   other. GitHub recomputes the merge commit when the base moves; the new one is
@@ -648,7 +657,14 @@ are logged too:
   0.4s (<n> in a row, <n> since the agent started); the next warm-up in
   <s>s: <error>` (warning), and, once per repository, `Git cache: GitHub
   refuses to list acme/widgets without a credential (401 Unauthorized), so
-  its mirror is not warmed until the agent restarts; …` (info);
+  its mirror is not warmed until the agent restarts; …` (info, without a
+  GitHub App only). With the App, a refusal of its token is that warning,
+  its error `GitHub answered 404 Not Found to the App's token`, and a token
+  that cannot be minted is too, its error `cannot mint the GitHub App's
+  token: GitHub API request failed (<status>): …`. The agent logs `Git
+  cache: warm-ups read private repositories with a token of GitHub App
+  <id>, installation <id>, held in memory` (info) when the cache starts with
+  the App;
 
 - `Git cache: verified the history in the mirror of acme/widgets in 2.4s`
   (info), once a check passes;
@@ -668,9 +684,9 @@ are logged too:
 
 ### Security
 
-- **The cache holds no GitHub credential.** `actions/checkout` sends the job's
-  token as an `Authorization` header, and the cache uses that header and
-  nothing else. Before it serves from a mirror, it asks GitHub whether the
+- **The cache holds no GitHub credential to serve a job.** `actions/checkout`
+  sends the job's token as an `Authorization` header, and the cache serves a
+  job with that header and nothing else. Before it serves from a mirror, it asks GitHub whether the
   header can read the repository (`GET info/refs`). A refusal (401, 403 or
   404) is passed back to the job as GitHub gave it. A positive answer is
   remembered for 5 minutes, keyed by a SHA-256 digest of the header and the
@@ -682,7 +698,19 @@ are logged too:
   outlast the request, which itself goes to GitHub). It reaches a `git fetch`
   only through that process's environment, never its arguments or a file, and
   it is never logged. A mirror's check uses no header: it reads only the
-  mirror. A warm-up uses no header either: no job's token is kept for it.
+  mirror. A warm-up never uses a job's header: no job's token is kept for it.
+- **The GitHub App's token, when one is configured, is the warm-up's
+  alone.** Without the App settings the warm-up uses no credential. With
+  them, the agent mints a token of the App's installation that may only read
+  contents (`contents: read`, asked for on every mint), holds it in memory
+  only, and renews it before it expires. It reaches the warm-up's listing as
+  a request header and its `git fetch` only through that process's
+  environment, as a job's header does: never a URL, a file, a mirror's
+  config, a credential helper, a child's arguments, a log line or anything a
+  job container is given. The part of the cache that serves jobs never sees
+  it, and a job's own token still decides what the job may read. The App's
+  key is read once, at start, from the file
+  `GRIDOPS_AGENT_GIT_CACHE_APP_KEY_FILE` names.
 - Listen on a bridge address the runners reach, never on `0.0.0.0`. Any
   address you listen on makes the agent a `github.com` proxy for everything
   that can reach it.
@@ -723,6 +751,52 @@ cache, as it does when the cache can't start at all.
   change with their next job.
 - With `GRIDOPS_AGENT_HELPER_SOCKET` set, the cache does not start (the agent
   logs a warning).
+
+### Warm private repositories with a GitHub App
+
+Without it, the warm-up warms public repositories only. To warm the private
+repositories jobs check out on this machine as well, give the agent a GitHub
+App installed on them:
+
+1. Create a GitHub App (or use one) with the repository permission
+   **Contents: Read-only** and nothing else it needs here. Install it on the
+   repositories, or the organisation, whose checkouts this machine's jobs
+   make, and note the App's id and the installation's id (the number at the
+   end of the installation's settings URL).
+2. Generate a private key for the App and put it where only root can read
+   it, outside the agent's state directory and every job mount:
+   `/etc/gridops-agent/git-cache-app-key.pem`, owned by root, mode `0400`.
+3. Add the three settings with a drop-in. systemd's `LoadCredential=` copies
+   the key into the service's private credentials directory (`%d`), which
+   only the agent's user can read and no job container is given, so the
+   agent's user never needs to read the root-only file:
+
+   ```sh
+   sudo systemctl edit gridops-host-agent
+   # [Service]
+   # LoadCredential=gridops-git-cache-app-key:/etc/gridops-agent/git-cache-app-key.pem
+   # Environment=GRIDOPS_AGENT_GIT_CACHE_APP_ID=123456
+   # Environment=GRIDOPS_AGENT_GIT_CACHE_APP_INSTALLATION_ID=7890123
+   # Environment=GRIDOPS_AGENT_GIT_CACHE_APP_KEY_FILE=%d/gridops-git-cache-app-key
+   sudo systemctl daemon-reload && sudo systemctl restart gridops-host-agent
+   ```
+
+   On macOS, keep the key in a file of its own, mode `0600`, outside the
+   state directory, and set the three variables in the LaunchAgent.
+
+The settings are all or nothing. None set: the warm-up warms public
+repositories only, and nothing is logged. Only some set, an id that is not a
+whole number, or a key file that cannot be read or holds no RSA private key:
+the agent logs a warning naming the setting (never the key) and runs the
+cache without the App. It never stops the agent.
+
+- The token is of one installation. A repository it does not reach gets 404
+  to every warm-up, which backs off (up to every 30 minutes) and logs a
+  warning each time; the job's own checkout is unaffected.
+- **Not on a machine granted native trust.** Native jobs run as the agent's
+  user on the host, so they can read whatever the agent can, the App's key
+  included. Configure the App only on machines whose jobs all run in
+  containers.
 
 ### Disk use and upkeep
 

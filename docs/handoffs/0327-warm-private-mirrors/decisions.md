@@ -45,3 +45,21 @@
   - GREEN path: a probe of the stand-in's controls passed, including a JWT signed by `jsonwebtoken` as core's `app_jwt` signs one. A throwaway prototype of rulings 2 to 6 gave 44/44 on three runs.
   - 8 prototype mutations were each caught: no caching, no renewal, the Refused path, the no-credential fallback, a logged token, extra permissions, a silent key warning, a lenient id.
   - Scratch was under `/tmp` and has been removed. The worktree's sources were touched and rebuilt, because the run's shared target dir uses workspace-relative dep-info and judges freshness by mtime.
+
+## Phase 6 Implementation (F) - 2026-12-11
+- **Decided:** GREEN (docs/handoffs/0327-warm-private-mirrors/handoff-F.md): `git_cache` suite 44/44 on two runs, lib 38/38, core tests green, workspace clippy and rustfmt clean.
+  - Ruling 1: one Config-free `gridops_core::github::mint_installation_token` (plus `check_app_key`, `MintedToken`), built on the existing `app_jwt`, `InstallationToken` and the API headers, which moved into a free `api_request` that `GitHubClient::api_request` now calls. `GitHubClient`'s own mint methods are not routed through it (optional; left alone so the manager's paths do not change).
+  - Ruling 2: new private `git_cache/app.rs` with `App`, `app_settings` and the holder `Token`. `start` gives `Option<Arc<Token>>` to `warm::run` only. `Proxy::list` and `Store::warm` take `Option<&SecretString>`; no new listing or fetch function; the listing never calls `remember`.
+  - Ruling 3: the header is `Basic base64(x-access-token:<token>)`, built inside `Token`. The listing sets it as a sensitive reqwest header; the fetch uses the existing `http.extraheader` env path.
+  - Ruling 4: `listable` is unchanged so `listable_tests` stay as they are. `listable_with(status, credentialed)` is a thin wrapper: when a credential was sent, any non-success becomes `Failed` naming the status; without one it is `listable`. A failed mint is `Outcome::Failed`, with no listing.
+  - Ruling 5: on demand, renewed when less than 5 minutes are left, under a `tokio::sync::Mutex` held across the mint, bounded to 60 s, always asking for `{"permissions":{"contents":"read"}}`.
+  - Ruling 6: settings `GRIDOPS_AGENT_GIT_CACHE_APP_ID`, `…_APP_INSTALLATION_ID` and `…_APP_KEY_FILE`, read in `main.rs` through `app_settings`. `Config::with_app` and `Config::with_app_api` (default `https://api.github.com`). The mint client trusts `upstream_ca`.
+- **Assumed:**
+  - Blank settings count as unset (as `seconds_setting` treats them), so three blank settings are silent.
+  - Ids must parse as `u64`, and the installation id must also fit `i64` (core's type).
+  - The key check signs a throwaway JWT with core's `app_jwt`, so a PEM that wraps junk is refused at start, not at the first mint.
+- **Hedged:**
+  - The scope cap (more than ~6 files) was weighed and not applied. It is one feature whose single test suite cannot be split without leaving tests RED, and A's plan fixed the files. 8 production files plus docs.
+  - `maintenance.rs` had a doc-comment edit ("with no credential" dropped). A's finding 8 did not list it, but the statement became false with the App.
+  - No commented `LoadCredential` example was added to the systemd unit (finding 8, optional). The docs carry the drop-in instead.
+- **Evidence:** the outputs are in the handoff's Tier 1 section. The facts in unchanged code are in `evidence.md`.

@@ -26,13 +26,18 @@
 //!   unchanged, so a stale or empty cache gives the same result as none.
 //! - The agent stores no GitHub credential: a job's header lives in memory
 //!   for its request, reaches a `git fetch` only through that child's
-//!   environment, and is never logged.
+//!   environment, and is never logged. With a GitHub App configured
+//!   ([`app_settings`], #327), the warm-up alone also holds, in memory, a
+//!   token of the App that may only read contents ([`app`]); it passes it
+//!   on the same way, and never to serve a job.
 //!
 //! Mirrors are configured at start, tidied hourly and evicted, least
 //! recently used first, above the size limit ([`maintenance`]). The mirrors
-//! jobs used recently are warmed every few minutes, with no credential, so
-//! a job's wait finds little to fetch ([`warm`]).
+//! jobs used recently are warmed every few minutes, so a job's wait finds
+//! little to fetch ([`warm`]): with no credential (public repositories
+//! only), or, with the App, with its token.
 
+mod app;
 mod maintenance;
 mod protocol;
 mod proxy;
@@ -63,6 +68,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
+pub use app::{App, app_settings};
 pub(crate) use store::git;
 pub use store::mirror_path;
 
@@ -72,6 +78,8 @@ const CONTAINER_CA: &str = "/etc/gridops-git-cache/ca.pem";
 const CA_FILE: &str = "ca.pem";
 /// The only upstream in production.
 const GITHUB: &str = "https://github.com";
+/// The API the GitHub App's token is minted at in production (#327).
+const GITHUB_API: &str = "https://api.github.com";
 /// The one host a runner may tunnel to.
 const GITHUB_HOST: &str = "github.com";
 /// A GiB, the unit of `GRIDOPS_AGENT_GIT_CACHE_MAX_GB`.
@@ -119,6 +127,10 @@ pub struct Config {
     request_refresh_limit: Duration,
     warm_interval: Duration,
     warm_window: Duration,
+    /// The GitHub App the warm-up reads private repositories with (#327).
+    app: Option<App>,
+    /// Where the App's token is minted.
+    app_api: String,
 }
 
 impl Config {
@@ -139,6 +151,8 @@ impl Config {
             request_refresh_limit: DEFAULT_REQUEST_REFRESH_LIMIT,
             warm_interval: DEFAULT_WARM_INTERVAL,
             warm_window: DEFAULT_WARM_WINDOW,
+            app: None,
+            app_api: GITHUB_API.to_owned(),
         }
     }
 
@@ -205,6 +219,25 @@ impl Config {
     #[must_use]
     pub fn with_warm_window(mut self, window: Duration) -> Self {
         self.warm_window = window;
+        self
+    }
+
+    /// The GitHub App the warm-up reads private repositories with, from
+    /// [`app_settings`] (#327). Only the warm-up holds its token, in memory;
+    /// a job's own header still decides what the job may read. Without it,
+    /// the warm-up uses no credential.
+    #[must_use]
+    pub fn with_app(mut self, app: App) -> Self {
+        self.app = Some(app);
+        self
+    }
+
+    /// Another API than `https://api.github.com` to mint the App's token at
+    /// (`POST {base_url}/app/installations/<id>/access_tokens`), trusted as
+    /// the upstream is ([`Config::with_upstream`]). For tests.
+    #[must_use]
+    pub fn with_app_api(mut self, base_url: impl Into<String>) -> Self {
+        self.app_api = base_url.into();
         self
     }
 }
@@ -316,12 +349,28 @@ pub async fn start(config: Config) -> Result<Handle> {
         Arc::clone(&store),
     )?);
     if warming {
+        // The App's token is the warm-up's alone: no other part of the
+        // cache is given it (#327).
+        let token = match config.app {
+            Some(app) => {
+                let token = app::Token::new(app, &config.app_api, config.upstream_ca.as_deref())?;
+                tracing::info!(
+                    "Git cache: warm-ups read private repositories with a token of {}, held in memory",
+                    token.describe()
+                );
+                Some(Arc::new(token))
+            }
+            None => None,
+        };
         tokio::spawn(warm::run(
             Arc::clone(&store),
             Arc::clone(&proxy),
+            token,
             config.warm_interval,
             config.warm_window,
         ));
+    } else if config.app.is_some() {
+        tracing::info!("Git cache: the warm-up is off, so the GitHub App is not used");
     }
     let handle = Handle {
         listen: config.listen,
