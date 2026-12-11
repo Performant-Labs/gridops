@@ -1,0 +1,26 @@
+# Decision journal: #327 Warm private Git cache mirrors with an in-memory GitHub App token
+
+## Phase 3 Architecture (A, up-front plan review) - 2026-12-11T09:52:43+00:00
+- **Decided:** PASS: no block findings, 8 warn findings, 6 of them rulings (docs/handoffs/0327-warm-private-mirrors/handoff-A.md).
+  - (1) Minting reuses `gridops_core::github`. One Config-free `pub` function there mints an installation token with `app_jwt`, the existing headers and `InstallationToken`. Routing `GitHubClient`'s two mint methods through it is optional. The agent gets no `jsonwebtoken` dependency, no second JWT signer, and no `GitHubClient` or `Config`.
+  - (2) A private `git_cache` module owns the token holder, which is passed only to `warm::run` and is never a field of `Store`, `Proxy`, `Serving` or `Handle`. `Proxy::list` and `Store::warm` take an `Option<&SecretString>` parameter, the whole `Authorization` value. The warmed set stays `job_uses()`. The warm-up never calls `remember`.
+  - (3) The header reaches `git` only through `fetch`'s existing `http.extraheader` environment path, and reaches the listing as a sensitive reqwest header. Its form is `Basic base64("x-access-token:<token>")`. It never goes into a URL (`FETCH_HEAD`), a credential helper, askpass or arguments.
+  - (4) `listable` stays the one classifier: with a credential, every non-success is `Failed` and names the status. App mode is decided at start. With the App, the warm-up never takes the `Refused` path, and a failed mint is a backed-off failure, never a retry without the token. Without the App, #326 and #324 are unchanged.
+  - (5) Renewal is on demand, 5 min before expiry (core's margin), one mint at a time under a tokio mutex, each mint bounded. Every mint asks for `contents: read` explicitly. One installation is named by a setting; several installations are a follow-up.
+  - (6) The settings are `GRIDOPS_AGENT_GIT_CACHE_APP_*`, and the key is given as a file path. A helper modelled on `seconds_setting` parses them: none set means silent, partial or invalid means a warning, then the cache runs without the App. They reach the cache through `Config::with_app`. The API URL has a const default and a test override, and trusts `upstream_ca`.
+  - (7) Key delivery on Linux is systemd `LoadCredential=` with `%d/<name>`, because the agent runs as `gridops-agent`. The docs carry the caveat about native trust.
+  - (8) A documentation and comment sweep of every "no credential" statement.
+- **Assumed:**
+  - With no `survey.md`, the brief, the code it names and the `gridops-core` minter found here serve as the Reuse map.
+  - The brief's spec text is issue #327 as the brief quotes it. It was not compared with the live issue.
+  - GitHub's git HTTP accepts an installation token as `Basic base64("x-access-token:<token>")`, the form `actions/checkout` uses. This was not checked against GitHub.
+- **Hedged:**
+  - Ruling 1 lets F choose whether `GitHubClient`'s existing mint methods are routed through the new function. Routing them would touch manager paths whose tests fake `access_tokens` (`gridops-api/tests/control_plane_contracts.rs:588`, `gridops-reconciler/src/start_tests.rs:444`).
+  - Finding 7, native trust: a native job runs as the agent's user, so it can read the key. This is documented as a caveat; the operator ruling about storage is not reopened. Whether the agent refuses a key under the state directory is left to S.
+  - A single installation means repositories outside it back off for good, up to the 30-minute cap, and log a warning on each attempt.
+- **Evidence:**
+  - Read in full: `git_cache/warm.rs`, `git_cache/mod.rs` and `git_cache/proxy.rs`.
+  - Read in part: `git_cache/store.rs` (`Store`, `warm`, `refresh`, `fetch`, `command`, `git`), `gridops-core/src/github.rs` (client, the mint methods, `app_jwt`), `gridops-core/src/config.rs` (`from_env`), `gridops-host-agent/src/main.rs` (module doc, `start_git_cache`), `deploy/systemd/gridops-host-agent.service`, and `docs/fleet-agent.md` (Settings, Git cache warm-up, logs, Security, Run as a service).
+  - Read in tests: `tests/git_cache.rs` (module doc, `credential()`, the #321 scans, the #324 refusal test, the fixture's `with_upstream`).
+  - Searched for: `jsonwebtoken`, `app_jwt`, `EncodingKey` and `access_tokens` across the crates; the callers of `Proxy::list` and `Store::warm`; the `rsa` dev-dependency precedent in `gridops-api` and `gridops-reconciler`.
+  - Format precedent: `docs/handoffs/0331-cleanup-by-placement/handoff-A.md` (PASS with rulings).
