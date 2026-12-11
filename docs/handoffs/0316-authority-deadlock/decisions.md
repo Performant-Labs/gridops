@@ -97,3 +97,11 @@
   - `cargo test --workspace --no-fail-fast` leaves four test-only failures for T, listed in handoff-F: `fleet_schema` ×2 (the 0055 column isn't in the expected added-columns lists) and `gitlab_pool_fleet` ×2 (they pin the pre-#316 ownership of a pool with no eligible host).
   - `cargo fmt --check` and clippy `-D warnings` pass. So do `npm run lint` and `npm test` (764/764).
   - Read: `dispatch.rs` (cleanup ownership), `journal.rs` (`placement_environment`), `protocol/agent.rs` (`validate_binding`), `0022_fleet_foundation.sql` (the `host_commands` FKs), `commands.rs` (`NEXT_DELIVERY`, `UNDELIVERABLE`, `UNRECEIVED`, `apply_to_placement`) and `webhooks.rs` (`scale_for_queued_job`).
+
+## Phase 7 Tester (T, GREEN) - 2026-12-11
+- **Decided:** The suite is GREEN. T repaired the four tests F flagged, all test-only; no production file was touched (docs/handoffs/0316-authority-deadlock/handoff-T-green.md).
+  - `fleet_schema.rs`: the 0055 column `fleet_hosts.refused_command_count` is added to `FLEET_ADDED_COLUMNS`, to the inline added-columns list of the 0046 upgrade test, and to `ADDED_BY_0050` (so the byte-for-byte definition comparison strips it).
+  - `gitlab_pool_fleet.rs` (two tests): `gl-pool` is unlinked from `conn-project` in them. They count a pool's own GitHub and GitLab jobs (#181); with `gl-pool` linked, the machine-less `gh-pool` correctly passed the GitLab job on to it (#316 design 4), and `fleet_queue_eligibility.rs` already pins that fall-through.
+- **Assumed:** A pool whose every candidate is ineligible keeps the job as `over_capacity` (F's design). The two repaired tests now rely on it: `gh-pool` is the only candidate and keeps both jobs though it has no machine.
+- **Hedged:** The `classifier_cache_contract_tests` timing check failed once under full-workspace load and passes alone, as it did in T-red and F's runs. It is unrelated to this change.
+- **Evidence:** Full `cargo test --workspace --locked --no-fail-fast`: 1532 passed, 1 failed (the timing check). Fmt, clippy, `npm run lint` and `npm test` (764/764) pass. A mutation of `fleet_host_takes_new_work!` (never true) failed 8 of the new gating tests; the mutation was reverted.
