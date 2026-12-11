@@ -63,3 +63,9 @@
   - `maintenance.rs` had a doc-comment edit ("with no credential" dropped). A's finding 8 did not list it, but the statement became false with the App.
   - No commented `LoadCredential` example was added to the systemd unit (finding 8, optional). The docs carry the drop-in instead.
 - **Evidence:** the outputs are in the handoff's Tier 1 section. The facts in unchanged code are in `evidence.md`.
+
+## Phase 7 Verify GREEN (T) - 2026-12-11
+- **Decided:** PASS. The suite T authored is GREEN with no edit (git_cache 44/44, lib 38/38, workspace tests, clippy and rustfmt clean). No blocking Tier 2 issue; U is N/A (no UI).
+- **Assumed:** F's unpinned items (60 s mint bound, mint mutex, sensitive header) are verified by reading and left to A-dup.
+- **Hedged:** none.
+- **Evidence:** a temporary mutation (the listing sent no credential) failed 5 of the 7 new tests and was reverted; no `jsonwebtoken` or second `app_jwt` in the host agent. Details in handoff-T-green.md.
