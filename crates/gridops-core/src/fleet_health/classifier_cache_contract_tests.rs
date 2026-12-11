@@ -181,6 +181,19 @@ async fn a_gitlab_job_event_stores_the_expected_category() -> Result<()> {
 #[tokio::test]
 async fn classifying_inside_a_gitlab_write_transaction_holds_the_lock_briefly() -> Result<()> {
     let _serial = testdata::CLASSIFIER_TEST_LOCK.lock().await;
+    // Each attempt on a fresh database with its rules saved two minutes
+    // later than the last attempt's, so each recompiles inside its
+    // transaction: a stall of a loaded runner fails one, a classifier too
+    // slow fails all (`speed_check::confirmed`).
+    let mut attempt = 0;
+    speed_check::confirmed(|| {
+        attempt += 1;
+        classify_inside_a_gitlab_write_transaction(attempt)
+    })
+    .await
+}
+
+async fn classify_inside_a_gitlab_write_transaction(attempt: i64) -> Result<()> {
     let (directory, db) = database().await?;
     sqlx::query("INSERT INTO gitlab_connections (id,name,base_url,scope_kind,scope_id,scope_path,access_token_key,webhook_secret_key,created_at,updated_at) VALUES ('gl','gl','https://gitlab.example.test','project',7,'team/app','gl.token','gl.webhook',1,1)")
         .execute(&db)
@@ -188,7 +201,7 @@ async fn classifying_inside_a_gitlab_write_transaction_holds_the_lock_briefly() 
     // Past the minute of any earlier test's check through the process-wide
     // cache, so the cache must look at the rules again, inside the write
     // transaction below.
-    let now = crate::now_millis() + 2 * MINUTE;
+    let now = crate::now_millis() + 2 * attempt * MINUTE;
     // 200 more rules after the defaults, saved at `now`: 199 that match
     // nothing and one that is the only match for this test's job names. A
     // cache that did not recompile classifies those jobs `other`, and the

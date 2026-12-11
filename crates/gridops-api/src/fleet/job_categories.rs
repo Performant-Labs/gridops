@@ -790,6 +790,17 @@ mod tests {
     /// (the run fields resolved in batches on top).
     #[tokio::test]
     async fn the_preview_stays_under_the_slow_statement_limit_on_a_week_of_jobs() -> Result<()> {
+        // Each attempt from a fresh setup and a cold cache: a stall of a
+        // loaded runner fails one, work too slow fails all
+        // (`speed_check::confirmed`).
+        gridops_core::fleet_health::speed_check::confirmed(
+            the_preview_stays_under_the_slow_statement_limit_on_a_week_of_jobs_attempt,
+        )
+        .await
+    }
+
+    async fn the_preview_stays_under_the_slow_statement_limit_on_a_week_of_jobs_attempt()
+    -> Result<()> {
         let harness = Harness::new().await?;
         let hour = 3_600_000;
         let end = gridops_core::now_millis() / hour * hour;

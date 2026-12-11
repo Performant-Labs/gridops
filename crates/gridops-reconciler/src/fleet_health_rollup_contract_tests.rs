@@ -459,6 +459,13 @@ async fn a_pass_rolls_up_a_listed_hour_and_catches_up_the_last_7_days() -> Resul
 
 #[tokio::test]
 async fn seven_days_of_50000_jobs_roll_up_with_no_long_write_transaction() -> Result<()> {
+    // Each attempt from a fresh setup: a stall of a loaded runner fails one,
+    // work too slow fails all (`speed_check::confirmed`).
+    speed_check::confirmed(attempt_seven_days_of_50000_jobs_roll_up_with_no_long_write_transaction)
+        .await
+}
+
+async fn attempt_seven_days_of_50000_jobs_roll_up_with_no_long_write_transaction() -> Result<()> {
     let directory =
         std::env::temp_dir().join(format!("gridops-job-rollup-week-{}", uuid::Uuid::new_v4()));
     let db = connect_database_path(&directory.join("gridops.sqlite")).await?;

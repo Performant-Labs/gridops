@@ -583,6 +583,12 @@ mod tests {
     /// 50 ms (#179).
     #[tokio::test]
     async fn the_synthetic_week_catches_up_in_a_few_passes() -> Result<()> {
+        // Each attempt on its own fresh week: a stall of a loaded runner
+        // fails one, work too slow fails all (`speed_check::confirmed`).
+        gridops_core::fleet_health::speed_check::confirmed(catch_up_the_synthetic_week).await
+    }
+
+    async fn catch_up_the_synthetic_week() -> Result<()> {
         let directory = std::env::temp_dir().join(format!(
             "gridops-job-rollup-catch-up-{}",
             uuid::Uuid::new_v4()
