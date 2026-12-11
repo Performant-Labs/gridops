@@ -704,13 +704,21 @@ impl Store {
     }
 
     /// Fetches into `mirror` those of `tips` it lacks, for a warm-up
-    /// (#323): with no credential, under its locks as a job's refresh is,
-    /// at depth 1 while it is shallow and incrementally once it is whole.
+    /// (#323): with no credential, or with the whole `Authorization` value
+    /// of the GitHub App's token, `credential`, which reaches `git` as a
+    /// job's header does, through that one command's environment, and is
+    /// not kept (#327); under its locks as a job's refresh is, at depth 1
+    /// while it is shallow and incrementally once it is whole.
     /// Only when no refresh runs: a warm-up never queues behind one. A job
     /// that needs a refresh meanwhile waits on the warm-up as on any
     /// refresh, at most the request limit. A mirror that is gone is not
     /// made again.
-    pub(super) async fn warm(&self, mirror: &Mirror, tips: &[String]) -> Result<Warmed> {
+    pub(super) async fn warm(
+        &self,
+        mirror: &Mirror,
+        tips: &[String],
+        credential: Option<&SecretString>,
+    ) -> Result<Warmed> {
         let locks = self.locks(&mirror.path);
         let Ok(refreshing) = Arc::clone(&locks.refresh).try_lock_owned() else {
             return Ok(Warmed::Busy);
@@ -731,7 +739,7 @@ impl Store {
         if missing.is_empty() {
             return Ok(Warmed::Current);
         }
-        self.refresh(mirror, &missing, false, None, By::Warm)
+        self.refresh(mirror, &missing, false, credential, By::Warm)
             .await?;
         drop(held);
         drop(refreshing);
@@ -1115,8 +1123,8 @@ impl Store {
     /// Fetches `objects` of `mirror`'s repository from GitHub into the
     /// repository at `git_dir` (the mirror, or a rebuild's new one), each to
     /// its own want ref, with `depth` (`--depth=1`, `--unshallow`, or none
-    /// for whole history). The job's header reaches `git` only through its
-    /// environment.
+    /// for whole history). The job's header, or the warm-up's App token
+    /// (#327), reaches `git` only through its environment.
     async fn fetch(
         &self,
         git_dir: &Path,

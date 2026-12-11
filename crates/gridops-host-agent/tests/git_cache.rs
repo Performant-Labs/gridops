@@ -31,6 +31,14 @@
 //! cache's own requests ([`GitHub::outage`]);
 //! and serve a repository to a request with no credential, as GitHub serves
 //! a public one ([`GitHub::publish`]).
+//!
+//! For #327 it can also play a GitHub App installed on both repositories
+//! ([`StandInApp`]), whose key each test generates: a token endpoint under
+//! `/api` that checks the JWT it is sent against the key's public half and
+//! the `contents: read` the request asks for, then mints a token that reads
+//! both repositories until it expires. A test can make that endpoint fail,
+//! shorten the tokens' life, and refuse the App's tokens with a status of
+//! its choosing.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -128,6 +136,19 @@ const ONE_RUN: Duration = Duration::from_millis(150);
 /// The stall limit the stall test sets (`Config::with_stall_limit`): far
 /// below [`SOON`], while the request-path limit stays at its 60 s default.
 const STALL_LIMIT: Duration = Duration::from_secs(2);
+/// #327: the stand-in GitHub App's id, and its one installation's.
+const APP_ID: &str = "3270";
+const INSTALLATION_ID: &str = "32701";
+/// #327: the App's settings, as `docs/fleet-agent.md` documents them.
+const APP_ID_SETTING: &str = "GRIDOPS_AGENT_GIT_CACHE_APP_ID";
+const APP_INSTALLATION_SETTING: &str = "GRIDOPS_AGENT_GIT_CACHE_APP_INSTALLATION_ID";
+const APP_KEY_SETTING: &str = "GRIDOPS_AGENT_GIT_CACHE_APP_KEY_FILE";
+/// #327: how long a token the stand-in App mints lasts, as GitHub's do,
+/// unless a test sets [`SHORT_TOKEN`].
+const APP_TOKEN_LIFETIME: Duration = Duration::from_hours(1);
+/// #327: a token's life in the renewal test: longer than any one warm-up
+/// takes, short enough to run out while the test runs.
+const SHORT_TOKEN: Duration = Duration::from_secs(5);
 
 /// `actions/checkout`'s fetch for `fetch-depth: 0`, after `fetch`.
 const FULL: [&str; 5] = [
@@ -291,6 +312,8 @@ struct Seen {
     job: bool,
     /// GitHub cut its answer short ([`Cut`]).
     reset: bool,
+    /// What followed `basic` in its `Authorization`, if anything did.
+    credential: Option<String>,
 }
 
 impl Seen {
@@ -340,6 +363,98 @@ struct GitHub {
     /// While set, GitHub cuts short its answer to every request of the
     /// cache's own ([`Cut`]): an outage the jobs' requests do not see.
     outage: AtomicBool,
+    /// #327: the GitHub App, when the test gave the cache one.
+    app: Option<StandInApp>,
+}
+
+/// #327: the stand-in's GitHub App, installed on every repository it
+/// serves: the public half of the App's key, what its token endpoint was
+/// sent and minted, and what the test makes it do.
+struct StandInApp {
+    key: rsa::RsaPublicKey,
+    /// How long the next token it mints lasts.
+    lifetime: Mutex<Duration>,
+    minted: Mutex<Vec<Minted>>,
+    /// When each request to the token endpoint came, whatever its answer.
+    attempts: Mutex<Vec<Instant>>,
+    /// Every JWT the token endpoint was sent.
+    jwts: Mutex<Vec<String>>,
+    /// Why the token endpoint turned a request down, each time.
+    rejected: Mutex<Vec<String>>,
+    /// While set, the token endpoint answers this status and mints nothing.
+    failing: Mutex<Option<u16>>,
+    /// While set, a request carrying one of its tokens gets this status.
+    refusing: Mutex<Option<u16>>,
+    /// When a request carrying one of its tokens got `refusing`, and which.
+    refused: Mutex<Vec<(Instant, u16)>>,
+    /// When a request carried one of its tokens past its expiry.
+    expired: Mutex<Vec<Instant>>,
+}
+
+/// A token the stand-in App minted.
+struct Minted {
+    token: String,
+    expires: chrono::DateTime<chrono::Utc>,
+}
+
+impl StandInApp {
+    fn new(key: rsa::RsaPublicKey) -> Self {
+        Self {
+            key,
+            lifetime: Mutex::new(APP_TOKEN_LIFETIME),
+            minted: Mutex::new(Vec::new()),
+            attempts: Mutex::new(Vec::new()),
+            jwts: Mutex::new(Vec::new()),
+            rejected: Mutex::new(Vec::new()),
+            failing: Mutex::new(None),
+            refusing: Mutex::new(None),
+            refused: Mutex::new(Vec::new()),
+            expired: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Checks `jwt` as GitHub checks an App's: RS256, signed with the App's
+    /// key, issued by the App, current, and expiring within ten minutes.
+    fn verify(&self, jwt: &str) -> Result<()> {
+        use rsa::signature::Verifier as _;
+        let decode = |part: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(part);
+        let mut parts = jwt.split('.');
+        let (Some(header), Some(claims), Some(signature), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            anyhow::bail!("it is not three dot-separated parts");
+        };
+        let decoded: serde_json::Value = serde_json::from_slice(&decode(header)?)?;
+        ensure!(decoded["alg"] == "RS256", "its alg is {}", decoded["alg"]);
+        let signature = rsa::pkcs1v15::Signature::try_from(decode(signature)?.as_slice())?;
+        rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(self.key.clone())
+            .verify(format!("{header}.{claims}").as_bytes(), &signature)
+            .context("it is not signed with the App's key")?;
+        let claims: serde_json::Value = serde_json::from_slice(&decode(claims)?)?;
+        let issuer = match &claims["iss"] {
+            serde_json::Value::String(issuer) => issuer.clone(),
+            serde_json::Value::Number(issuer) => issuer.to_string(),
+            other => anyhow::bail!("its iss is {other}"),
+        };
+        ensure!(
+            issuer == APP_ID,
+            "its iss is {issuer}, not the App's id {APP_ID}"
+        );
+        let now = chrono::Utc::now().timestamp();
+        let issued = claims["iat"].as_i64().context("it has no iat")?;
+        let expires = claims["exp"].as_i64().context("it has no exp")?;
+        ensure!(
+            issued <= now + 5,
+            "it was issued {}s from now",
+            issued - now
+        );
+        ensure!(
+            expires > now && expires <= now + 10 * 60,
+            "it expires {}s from now, not within GitHub's ten minutes",
+            expires - now
+        );
+        Ok(())
+    }
 }
 
 /// What the stand-in GitHub does with one of the cache's own fetches of the
@@ -520,6 +635,163 @@ impl GitHub {
             .count()
     }
 
+    /// #327: the stand-in's App; an error when the test gave it none.
+    fn app(&self) -> Result<&StandInApp> {
+        self.app.as_ref().context("the stand-in GitHub has no App")
+    }
+
+    /// #327: the expiry of the App's token whose header value is `basic`
+    /// and `credential`, when it is one the App minted.
+    fn app_token(&self, credential: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        let app = self.app.as_ref()?;
+        lock(&app.minted)
+            .iter()
+            .find(|minted| self::credential(&minted.token) == credential)
+            .map(|minted| minted.expires)
+    }
+
+    /// #327: how many tokens the App minted.
+    fn mints(&self) -> usize {
+        self.app.as_ref().map_or(0, |app| lock(&app.minted).len())
+    }
+
+    /// #327: what `credential` is, for a message, never the credential.
+    fn describe(&self, credential: Option<&str>) -> &'static str {
+        match credential {
+            None => "no credential",
+            Some(credential) if self.app_token(credential).is_some() => "the App's token",
+            Some(credential) if self.readers.contains_key(credential) => "a job's token",
+            Some(_) => "a credential the stand-in does not know",
+        }
+    }
+
+    /// #327: each request of the cache's own for `acme/<repo>` after
+    /// GitHub's `mark`th request: when it came and its credential.
+    fn own_requests(&self, repo: &str, mark: usize) -> Vec<(Instant, Option<String>)> {
+        let prefix = format!("/{OWNER}/{repo}");
+        lock(&self.seen)
+            .get(mark..)
+            .unwrap_or_default()
+            .iter()
+            .filter(|seen| !seen.job && seen.path.starts_with(&prefix))
+            .map(|seen| (seen.at, seen.credential.clone()))
+            .collect()
+    }
+
+    /// #327: the warm-up runs ([`runs`]) the App's token was refused with
+    /// `status` in, from the App's `mark`th refusal on.
+    fn refused_runs(&self, status: u16, mark: usize) -> Vec<Instant> {
+        let Some(app) = &self.app else {
+            return Vec::new();
+        };
+        let refused: Vec<Instant> = lock(&app.refused)
+            .get(mark..)
+            .unwrap_or_default()
+            .iter()
+            .filter(|(_, refused)| *refused == status)
+            .map(|(at, _)| *at)
+            .collect();
+        runs(&refused)
+    }
+
+    /// #327: what the App's token endpoint was asked and did, for a
+    /// message when a warm-up with its token did not happen.
+    fn app_report(&self) -> String {
+        self.app.as_ref().map_or_else(
+            || "the stand-in GitHub has no App".to_owned(),
+            |app| {
+                let mut reasons: Vec<String> = Vec::new();
+                for reason in lock(&app.rejected).iter() {
+                    if !reasons.contains(reason) {
+                        reasons.push(reason.clone());
+                    }
+                }
+                format!(
+                    "the stand-in App's token endpoint was asked {} time(s) and minted {} token(s); it turned requests down because: {reasons:?}",
+                    lock(&app.attempts).len(),
+                    lock(&app.minted).len(),
+                )
+            },
+        )
+    }
+
+    /// #327: the App's token endpoint's answer to `parts` and `body`:
+    /// `POST /api/app/installations/<installation>/access_tokens` with a
+    /// User-Agent (GitHub's API requires one), the App's current JWT and a
+    /// body asking for `contents: read`, and no more, mints a token for the
+    /// lifetime the test set; anything else is turned down, and why is kept.
+    fn mint(
+        &self,
+        parts: &hyper::http::request::Parts,
+        body: &[u8],
+    ) -> Result<Response<Full<Bytes>>> {
+        let Some(app) = &self.app else {
+            return text(404, "Not Found");
+        };
+        lock(&app.attempts).push(Instant::now());
+        let reject = |status: u16, why: String| {
+            lock(&app.rejected).push(why);
+            text(status, "The stand-in GitHub App turned the request down.")
+        };
+        let expected = format!("/api/app/installations/{INSTALLATION_ID}/access_tokens");
+        if parts.method != hyper::Method::POST || parts.uri.path() != expected {
+            return reject(
+                404,
+                format!("{} {}, not POST {expected}", parts.method, parts.uri.path()),
+            );
+        }
+        if let Some(status) = *lock(&app.failing) {
+            return text(
+                status,
+                "The stand-in GitHub App's token endpoint is failing.",
+            );
+        }
+        let header = |name: &str| {
+            parts
+                .headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+        };
+        if header("user-agent").is_none_or(str::is_empty) {
+            return reject(403, "no User-Agent, which GitHub's API requires".to_owned());
+        }
+        let Some(jwt) = header("authorization")
+            .and_then(|value| value.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, jwt)| jwt.trim().to_owned())
+        else {
+            return reject(401, "no Bearer JWT".to_owned());
+        };
+        lock(&app.jwts).push(jwt.clone());
+        if let Err(why) = app.verify(&jwt) {
+            return reject(401, format!("the JWT: {why:#}"));
+        }
+        let asked: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        if asked.get("permissions") != Some(&serde_json::json!({ "contents": "read" })) {
+            return reject(
+                422,
+                format!("the body {asked} does not ask for contents: read alone"),
+            );
+        }
+        let token = format!("ghs_0327AppToken{}", uuid::Uuid::new_v4().simple());
+        let lifetime = chrono::TimeDelta::from_std(*lock(&app.lifetime))?;
+        let expires = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now() + lifetime, 0);
+        lock(&app.minted).push(Minted {
+            token: token.clone(),
+            expires,
+        });
+        let answer = serde_json::json!({
+            "token": token,
+            "expires_at": expires.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "permissions": { "contents": "read" },
+            "repository_selection": "all",
+        });
+        Ok(Response::builder()
+            .status(201)
+            .header("content-type", "application/json; charset=utf-8")
+            .body(Full::from(answer.to_string()))?)
+    }
+
     /// GitHub's answer to `request`; `None` to cut it short ([`Cut`]).
     async fn answer(&self, request: Request<Incoming>) -> Result<Option<Response<Full<Bytes>>>> {
         let (parts, body) = request.into_parts();
@@ -532,9 +804,18 @@ impl GitHub {
                 .map(str::to_owned)
         };
         let path = parts.uri.path().to_owned();
+        if path.starts_with("/api/") {
+            return self.mint(&parts, &body).map(Some);
+        }
         let gzip = header("content-encoding").is_some_and(|encoding| encoding.contains("gzip"));
         let job = header("user-agent").is_some_and(|agent| agent.contains(JOB_MARK));
         let outage = !job && self.outage.load(Ordering::Acquire);
+        let credential = header("authorization").and_then(|value| {
+            value
+                .split_once(' ')
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
+                .map(|(_, credential)| credential.trim().to_owned())
+        });
         let seen = |reset| Seen {
             path: path.clone(),
             body: body.to_vec(),
@@ -543,6 +824,7 @@ impl GitHub {
             at: Instant::now(),
             job,
             reset,
+            credential: credential.clone(),
         };
         let wanted = |sha: &str| seen(false).fetches(sha);
         let slow = lock(&self.slow).clone().filter(|sha| wanted(sha));
@@ -563,28 +845,37 @@ impl GitHub {
             return text(404, "Not Found").map(Some);
         };
         let repo = repo.trim_end_matches(".git");
-        let credential = header("authorization").and_then(|value| {
-            value
-                .split_once(' ')
-                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
-                .map(|(_, credential)| credential.trim().to_owned())
-        });
         let name = format!("{owner}/{repo}");
         let public = lock(&self.public).contains(&name);
-        match credential.map(|credential| self.readers.get(&credential)) {
-            None if public => {}
-            None | Some(None) => {
-                return Ok(Some(
-                    Response::builder()
-                        .status(401)
-                        .header("www-authenticate", "Basic realm=\"GitHub\"")
-                        .body(Full::from("Unauthorized"))?,
-                ));
+        let app_token = credential
+            .as_deref()
+            .and_then(|credential| self.app_token(credential));
+        if let (Some(app), Some(expires)) = (&self.app, app_token) {
+            // The App is installed on every repository the stand-in serves.
+            if chrono::Utc::now() >= expires {
+                lock(&app.expired).push(Instant::now());
+                return unauthorized().map(Some);
             }
-            Some(Some(repositories)) if !public && !repositories.contains(&name) => {
-                return text(404, "Repository not found.").map(Some);
+            let refusing = *lock(&app.refusing);
+            if let Some(status) = refusing {
+                lock(&app.refused).push((Instant::now(), status));
+                if status == 401 {
+                    return unauthorized().map(Some);
+                }
+                return text(status, "The stand-in GitHub refuses the App's token.").map(Some);
             }
-            Some(Some(_)) => {}
+        } else {
+            match credential
+                .as_ref()
+                .map(|credential| self.readers.get(credential))
+            {
+                None if public => {}
+                None | Some(None) => return unauthorized().map(Some),
+                Some(Some(repositories)) if !public && !repositories.contains(&name) => {
+                    return text(404, "Repository not found.").map(Some);
+                }
+                Some(Some(_)) => {}
+            }
         }
         if slow.is_some() {
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -676,6 +967,23 @@ impl GitHub {
 
 fn text(status: u16, body: &'static str) -> Result<Response<Full<Bytes>>> {
     Ok(Response::builder().status(status).body(Full::from(body))?)
+}
+
+/// GitHub's answer to a credential it does not take, or to none.
+fn unauthorized() -> Result<Response<Full<Bytes>>> {
+    Ok(Response::builder()
+        .status(401)
+        .header("www-authenticate", "Basic realm=\"GitHub\"")
+        .body(Full::from("Unauthorized"))?)
+}
+
+/// #327: a fresh RSA key, 2048 bits and PKCS #1 PEM, as GitHub gives an
+/// App's.
+fn app_key() -> Result<(rsa::RsaPrivateKey, String)> {
+    use rsa::pkcs1::EncodeRsaPrivateKey as _;
+    let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)?;
+    let pem = key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)?.to_string();
+    Ok((key, pem))
 }
 
 /// A TLS acceptor for `127.0.0.1`, and the PEM of the CA that signed it.
@@ -901,11 +1209,18 @@ struct Fixture {
     commits: Vec<String>,
     /// `acme/secret`'s one commit.
     secret: String,
+    /// `acme/secret`, for a test that pushes to it (#327).
+    secret_repository: Repository,
     root: PathBuf,
     cache: git_cache::Handle,
     environment: Vec<(String, String)>,
     /// The stand-in GitHub's base URL, for a request that skips the cache.
     upstream: String,
+    /// #327: the folder holding the App's key file, outside the cache root,
+    /// when the cache has the App.
+    app_dir: Option<PathBuf>,
+    /// #327: the App's key, PEM, when the cache has the App.
+    app_key: Option<String>,
 }
 
 async fn fixture(run: Run) -> Result<Fixture> {
@@ -915,6 +1230,26 @@ async fn fixture(run: Run) -> Result<Fixture> {
 /// [`fixture`], its cache configured by `configure` as well.
 async fn fixture_with(
     run: Run,
+    configure: impl FnOnce(git_cache::Config) -> git_cache::Config,
+) -> Result<Fixture> {
+    build(run, false, configure).await
+}
+
+/// #327: [`fixture_with`], the cache given the stand-in's GitHub App as
+/// the agent gives it one: its settings read by `git_cache::app_settings`,
+/// the key a file of its own (0600, in a 0700 folder outside the state
+/// directory), and the App's API at the stand-in's `/api`.
+async fn app_fixture(
+    run: Run,
+    configure: impl FnOnce(git_cache::Config) -> git_cache::Config,
+) -> Result<Fixture> {
+    build(run, true, configure).await
+}
+
+/// The fixture, with the App when `with_app`.
+async fn build(
+    run: Run,
+    with_app: bool,
     configure: impl FnOnce(git_cache::Config) -> git_cache::Config,
 ) -> Result<Fixture> {
     fs::create_dir_all(run.dir.join("home"))?;
@@ -928,6 +1263,7 @@ async fn fixture_with(
     let secret = commit(&run, &secret_repository, "classified").await?;
 
     let both = vec![format!("{OWNER}/{WIDGETS}"), format!("{OWNER}/{SECRET}")];
+    let key = if with_app { Some(app_key()?) } else { None };
     let github = Arc::new(GitHub {
         projects,
         git: run.git.clone(),
@@ -942,6 +1278,9 @@ async fn fixture_with(
         stall: Mutex::new(None),
         releases: tokio::sync::watch::Sender::new(0),
         outage: AtomicBool::new(false),
+        app: key
+            .as_ref()
+            .map(|(key, _)| StandInApp::new(key.to_public_key())),
     });
     let (acceptor, github_ca) = tls()?;
     let base = serve(Arc::clone(&github), acceptor).await?;
@@ -953,11 +1292,26 @@ async fn fixture_with(
     fs::create_dir(&state)?;
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
     let root = state.join("git-cache");
-    let cache = git_cache::start(configure(
-        git_cache::Config::new(root.clone(), "127.0.0.1:0".parse()?)
-            .with_upstream(&base, Some(github_ca_file)),
-    ))
-    .await?;
+    let mut config = git_cache::Config::new(root.clone(), "127.0.0.1:0".parse()?)
+        .with_upstream(&base, Some(github_ca_file));
+    let mut app_dir = None;
+    if let Some((_, pem)) = &key {
+        let dir = run.dir.join("app");
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let file = dir.join("key.pem");
+        fs::write(&file, pem)?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+        let app = git_cache::app_settings(
+            Some(APP_ID),
+            Some(INSTALLATION_ID),
+            Some(file.to_str().context("the key file's path is not UTF-8")?),
+        )
+        .context("the cache took no App from settings naming a readable RSA key")?;
+        config = config.with_app(app).with_app_api(format!("{base}/api"));
+        app_dir = Some(dir);
+    }
+    let cache = git_cache::start(configure(config)).await?;
     let environment = runner_environment(&cache.runner_args())?;
     Ok(Fixture {
         run,
@@ -965,10 +1319,13 @@ async fn fixture_with(
         widgets,
         commits,
         secret,
+        secret_repository,
         root,
         cache,
         environment,
         upstream: base,
+        app_dir,
+        app_key: key.map(|(_, pem)| pem),
     })
 }
 
@@ -1086,7 +1443,12 @@ impl Fixture {
 
     /// Whether `acme/widgets`' mirror holds the commit `sha`.
     async fn mirror_has(&self, sha: &str) -> Result<bool> {
-        let mut command = git(&self.run, &self.mirror(WIDGETS));
+        self.mirror_of_has(WIDGETS, sha).await
+    }
+
+    /// Whether `acme/<repo>`'s mirror holds the commit `sha`.
+    async fn mirror_of_has(&self, repo: &str, sha: &str) -> Result<bool> {
+        let mut command = git(&self.run, &self.mirror(repo));
         command.args(["cat-file", "-e", &format!("{sha}^{{commit}}")]);
         Ok(output(command).await?.status.success())
     }
@@ -1094,8 +1456,20 @@ impl Fixture {
     /// Waits, at most `bound`, until `acme/widgets`' mirror holds `sha`; an
     /// error saying `what` otherwise.
     async fn until_mirror_has(&self, sha: &str, bound: Duration, what: &str) -> Result<()> {
+        self.until_mirror_of_has(WIDGETS, sha, bound, what).await
+    }
+
+    /// Waits, at most `bound`, until `acme/<repo>`'s mirror holds `sha`; an
+    /// error saying `what` otherwise.
+    async fn until_mirror_of_has(
+        &self,
+        repo: &str,
+        sha: &str,
+        bound: Duration,
+        what: &str,
+    ) -> Result<()> {
         let deadline = Instant::now() + bound;
-        while !self.mirror_has(sha).await? {
+        while !self.mirror_of_has(repo, sha).await? {
             ensure!(Instant::now() < deadline, "{what} within {bound:?}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -3865,5 +4239,560 @@ async fn a_refresh_asks_github_over_protocol_v2_for_the_wanted_commit_only() -> 
             "the refresh is not a fetch of the want ref alone with no tags: `git {call}`"
         );
     }
+    Ok(())
+}
+
+/// #327: jobs fetch a commit of `acme/widgets` and of `acme/secret` through
+/// the cache with [`ADMIN`], so the warm-up warms both mirrors; answers how
+/// many requests GitHub had got by then.
+async fn jobs_use_both(fixture: &Fixture) -> Result<usize> {
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &fixture.commits[1], false).await?;
+    let job = fixture.client(ADMIN, SECRET).await?;
+    fixture.fetched(&job, &fixture.secret, false).await?;
+    Ok(lock(&fixture.github.seen).len())
+}
+
+/// #327: pushes a commit to `main` of `acme/widgets` and of `acme/secret`,
+/// neither public, and waits until a warm-up has fetched each into its
+/// mirror; answers the two commits.
+async fn warmed_both(fixture: &Fixture) -> Result<(String, String)> {
+    let widgets = commit(&fixture.run, &fixture.widgets, "two").await?;
+    let secret = commit(&fixture.run, &fixture.secret_repository, "declassified").await?;
+    for (repo, sha) in [(WIDGETS, &widgets), (SECRET, &secret)] {
+        fixture
+            .until_mirror_of_has(
+                repo,
+                sha,
+                SOON,
+                &format!(
+                    "no warm-up fetched main's new head into the mirror of private {OWNER}/{repo}"
+                ),
+            )
+            .await
+            .with_context(|| fixture.github.app_report())?;
+    }
+    Ok((widgets, secret))
+}
+
+/// #327 AC2, modelled on #321's scan: no token the App minted (as sent, or
+/// as the header's base64), no JWT the cache signed and no line of the
+/// App's key is in a file under the test's directory, its key's own folder
+/// aside (the cache root, the jobs' checkouts and the git commands the
+/// cache ran, `git-calls`, among them), in a mirror's `config --local
+/// --list` or `remote -v`, in what a runner is given or in a log line; and
+/// no mirror's config, runner argument or log line has an extra header or
+/// a credential helper.
+async fn nothing_leaked(fixture: &Fixture, captured: &Captured) -> Result<()> {
+    let app = fixture.github.app()?;
+    let mut secrets: Vec<String> = lock(&app.minted)
+        .iter()
+        .flat_map(|minted| [minted.token.clone(), credential(&minted.token)])
+        .collect();
+    ensure!(
+        !secrets.is_empty(),
+        "the App minted no token, so there is nothing to look for"
+    );
+    secrets.extend(lock(&app.jwts).iter().cloned());
+    let key = fixture.app_key.as_deref().context("the cache has no App")?;
+    secrets.extend(
+        key.lines()
+            .filter(|line| !line.starts_with("-----"))
+            .take(3)
+            .map(str::to_owned),
+    );
+    let app_dir = fixture.app_dir.as_deref().context("the cache has no App")?;
+
+    settled_files_under(&fixture.root).await?;
+    for file in walk(&fixture.run.dir)?.0 {
+        if file.starts_with(app_dir) {
+            continue;
+        }
+        let Some(bytes) = read_unless_gone(&file)? else {
+            continue;
+        };
+        for secret in &secrets {
+            ensure!(
+                !contains(&bytes, secret.as_bytes()),
+                "an App token, a JWT or a line of the App's key is in {}",
+                file.display()
+            );
+        }
+    }
+    let mut scanned = 0;
+    for repo in [WIDGETS, SECRET] {
+        let mirror = fixture.mirror(repo);
+        if !mirror.join("HEAD").is_file() {
+            continue;
+        }
+        scanned += 1;
+        let config = run_git(&fixture.run, &mirror, &["config", "--local", "--list"]).await?;
+        let remotes = run_git(&fixture.run, &mirror, &["remote", "-v"]).await?;
+        for key in ["credential.", "extraheader"] {
+            ensure!(
+                !config.to_lowercase().contains(key),
+                "the mirror of {OWNER}/{repo} configures `{key}`:\n{config}"
+            );
+        }
+        for secret in &secrets {
+            ensure!(
+                !config.contains(secret.as_str()) && !remotes.contains(secret.as_str()),
+                "an App token, a JWT or a line of the App's key is in the config or remotes of the mirror of {OWNER}/{repo}"
+            );
+        }
+    }
+    ensure!(scanned > 0, "there is no mirror to scan");
+    let runner = fixture.cache.runner_args().join("\n");
+    for key in ["credential.", "extraheader"] {
+        ensure!(
+            !runner.to_lowercase().contains(key),
+            "a runner is given `{key}`: {runner}"
+        );
+    }
+    let lines = captured.lines();
+    for secret in &secrets {
+        ensure!(
+            !runner.contains(secret.as_str()),
+            "an App token, a JWT or a line of the App's key is in what a runner is given"
+        );
+        ensure!(
+            !lines.contains(secret.as_str()),
+            "an App token, a JWT or a line of the App's key is in the log:\n{lines}"
+        );
+    }
+    for key in ["extraheader", "credential.helper"] {
+        ensure!(
+            !lines.to_lowercase().contains(key),
+            "a log line names `{key}`:\n{lines}"
+        );
+    }
+    Ok(())
+}
+
+/// #327 AC1: with the App, a warm-up of a private repository a job used
+/// within the window fetches the tips its mirror lacks with the App's
+/// token. Neither `acme/widgets` nor `acme/secret` is public, so GitHub
+/// refuses both a request with no credential (after which #326 stops
+/// warming them). Every request of the cache's own for them after the jobs'
+/// fetches carries the App's token: never none, never a job's. The two
+/// mirrors' warm-ups share one token, held between warm-ups rather than
+/// minted for each (it lasts an hour). A job's own token still decides what
+/// the job reads: [`READER`] gets GitHub's 404 for `acme/secret`'s warmed
+/// commit.
+#[tokio::test]
+async fn a_private_repository_a_job_used_is_warmed_with_the_app_token() -> Result<()> {
+    let Some(run) = rerun("a_private_repository_a_job_used_is_warmed_with_the_app_token")? else {
+        return Ok(());
+    };
+    let fixture = app_fixture(run, |config| config.with_warm_interval(WARM)).await?;
+    let mark = jobs_use_both(&fixture).await?;
+    let (_, secret) = warmed_both(&fixture).await?;
+    // More warm-ups, each with the token already minted.
+    tokio::time::sleep(WARM * 4).await;
+
+    for repo in [WIDGETS, SECRET] {
+        let own = fixture.github.own_requests(repo, mark);
+        ensure!(
+            !own.is_empty(),
+            "the cache sent GitHub nothing of its own for {OWNER}/{repo}"
+        );
+        for (_, credential) in &own {
+            ensure!(
+                credential
+                    .as_deref()
+                    .is_some_and(|credential| fixture.github.app_token(credential).is_some()),
+                "a warm-up request for {OWNER}/{repo} carried {}, not the App's token",
+                fixture.github.describe(credential.as_deref())
+            );
+        }
+    }
+    let mints = fixture.github.mints();
+    ensure!(
+        mints == 1,
+        "the warm-ups of two mirrors minted {mints} App token(s), not one held while it lasts"
+    );
+    let (status, _) = fixture
+        .upload_pack(READER, SECRET, &secret, Encoding::Identity)
+        .await?;
+    ensure!(
+        status == 404,
+        "a job whose token cannot read {OWNER}/{SECRET} got {status} for its warmed commit, not GitHub's 404"
+    );
+    Ok(())
+}
+
+/// #327 AC2: after warm-ups of two private mirrors with the App's token,
+/// the token, the JWT it was minted with and the App's key are nowhere a
+/// job or the disk could keep them ([`nothing_leaked`]).
+#[tokio::test]
+async fn no_app_token_or_key_reaches_a_file_a_mirrors_config_a_runner_or_a_log_line() -> Result<()>
+{
+    let Some(run) =
+        rerun("no_app_token_or_key_reaches_a_file_a_mirrors_config_a_runner_or_a_log_line")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = app_fixture(run, |config| config.with_warm_interval(WARM)).await?;
+    jobs_use_both(&fixture).await?;
+    warmed_both(&fixture).await?;
+    nothing_leaked(&fixture, &captured).await
+}
+
+/// #327 AC3: a 401, 403 or 404 to a warm-up with the App's token backs off
+/// as a failure and is retried, never skipped until the agent restarts as a
+/// refusal of no credential is (#326); each is a warning that names the
+/// repository and the status; and nothing leaks. For each status in turn:
+/// while GitHub refuses the App's tokens with it, the gaps between refused
+/// warm-ups of `acme/widgets` grow (the one after the third in a row is at
+/// least three intervals; with no backoff it is at most two); once GitHub
+/// takes the token again, a warm-up fetches the commit pushed meanwhile.
+/// Then the scan of AC2 ([`nothing_leaked`]).
+#[tokio::test]
+async fn a_401_403_or_404_to_the_app_token_backs_off_is_retried_and_leaks_nothing() -> Result<()> {
+    let Some(run) =
+        rerun("a_401_403_or_404_to_the_app_token_backs_off_is_retried_and_leaks_nothing")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = app_fixture(run, |config| config.with_warm_interval(WARM)).await?;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &fixture.commits[1], false).await?;
+    let app = fixture.github.app()?;
+
+    for status in [401_u16, 403, 404] {
+        let mark = lock(&app.refused).len();
+        *lock(&app.refusing) = Some(status);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let refused = loop {
+            let refused = fixture.github.refused_runs(status, mark);
+            if refused.len() >= 4 {
+                break refused;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "{} warm-up(s) of {OWNER}/{WIDGETS} with the App's token were refused with {status} in 30s; expected 4. {}",
+                refused.len(),
+                fixture.github.app_report()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let gaps: Vec<Duration> = refused
+            .windows(2)
+            .map(|pair| pair[1].duration_since(pair[0]))
+            .collect();
+        ensure!(
+            gaps[2] >= WARM * 3,
+            "the warm-up after the third {status} in a row came {:?} after it, the gaps {gaps:?} for a {WARM:?} interval: no backoff",
+            gaps[2]
+        );
+        captured
+            .warning(
+                &format!("naming {OWNER}/{WIDGETS} and the {status}"),
+                |line| line.contains(&format!("{OWNER}/{WIDGETS}")) && names_status(line, status),
+            )
+            .await?;
+
+        let new = commit(&fixture.run, &fixture.widgets, &format!("after {status}")).await?;
+        *lock(&app.refusing) = None;
+        fixture
+            .until_mirror_has(
+                &new,
+                Duration::from_secs(40),
+                &format!(
+                    "no warm-up succeeded once GitHub took the App's token again after {status}"
+                ),
+            )
+            .await?;
+    }
+    nothing_leaked(&fixture, &captured).await
+}
+
+/// Whether the log `line` names the HTTP `status` after its timestamp, as a
+/// number of its own (not part of a longer one, a duration or a time).
+fn names_status(line: &str, status: u16) -> bool {
+    let code = status.to_string();
+    let message = line.split_once(' ').map_or(line, |(_, message)| message);
+    message.match_indices(&code).any(|(at, _)| {
+        let before = message[..at].chars().next_back();
+        let after = message[at + code.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_digit() || c == '.')
+            && !after.is_some_and(|c| c.is_ascii_digit())
+    })
+}
+
+/// #327: the App's token is renewed before it expires. Here the stand-in's
+/// tokens last [`SHORT_TOKEN`] (GitHub's an hour), and an expired one is
+/// refused. A warm-up fetches a commit pushed while the first token is
+/// current; once that token has expired, a warm-up fetches one pushed then,
+/// with a newer token; and no request ever carries a token past its expiry.
+#[tokio::test]
+async fn the_app_token_is_renewed_before_it_expires() -> Result<()> {
+    let Some(run) = rerun("the_app_token_is_renewed_before_it_expires")? else {
+        return Ok(());
+    };
+    let fixture = app_fixture(run, |config| config.with_warm_interval(WARM)).await?;
+    let app = fixture.github.app()?;
+    *lock(&app.lifetime) = SHORT_TOKEN;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &fixture.commits[1], false).await?;
+
+    let first = commit(&fixture.run, &fixture.widgets, "two").await?;
+    fixture
+        .until_mirror_has(
+            &first,
+            SOON,
+            "no warm-up fetched main's new head into the private mirror with the App's first token",
+        )
+        .await
+        .with_context(|| fixture.github.app_report())?;
+    let expires = lock(&app.minted)
+        .first()
+        .map(|minted| minted.expires)
+        .context("the App minted no token")?;
+    let left = (expires - chrono::Utc::now()).to_std().unwrap_or_default();
+    tokio::time::sleep(left + Duration::from_secs(1)).await;
+
+    let second = commit(&fixture.run, &fixture.widgets, "three").await?;
+    fixture
+        .until_mirror_has(
+            &second,
+            SOON,
+            "no warm-up fetched main's new head once the App's first token had expired",
+        )
+        .await
+        .with_context(|| fixture.github.app_report())?;
+    let mints = fixture.github.mints();
+    ensure!(
+        mints >= 2,
+        "the App minted {mints} token(s) though the first expired while the test ran"
+    );
+    let expired = lock(&app.expired).len();
+    ensure!(
+        expired == 0,
+        "{expired} request(s) of the cache's own carried an App token past its expiry"
+    );
+    Ok(())
+}
+
+/// #327 (handoff-A ruling 4): a warm-up whose token cannot be minted backs
+/// off as a failure, and never goes to GitHub without the token instead
+/// (GitHub would refuse that, and #326 would then stop warming the
+/// repository until the agent restarts). While the token endpoint answers
+/// 500, the gaps between attempts to mint grow and the cache sends GitHub
+/// nothing of its own for `acme/widgets`; once a token can be minted, a
+/// warm-up fetches the commit pushed meanwhile.
+#[tokio::test]
+async fn a_failed_mint_backs_off_and_no_warm_up_goes_without_the_token() -> Result<()> {
+    let Some(run) = rerun("a_failed_mint_backs_off_and_no_warm_up_goes_without_the_token")? else {
+        return Ok(());
+    };
+    let fixture = app_fixture(run, |config| config.with_warm_interval(WARM)).await?;
+    let app = fixture.github.app()?;
+    *lock(&app.failing) = Some(500);
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &fixture.commits[1], false).await?;
+    let mark = lock(&fixture.github.seen).len();
+    let tried = lock(&app.attempts).len();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let attempts = loop {
+        let attempts = runs(lock(&app.attempts).get(tried..).unwrap_or_default());
+        if attempts.len() >= 4 {
+            break attempts;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "{} warm-up(s) of {OWNER}/{WIDGETS} asked the App's token endpoint in 30s while it failed; expected 4",
+            attempts.len()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let gaps: Vec<Duration> = attempts
+        .windows(2)
+        .map(|pair| pair[1].duration_since(pair[0]))
+        .collect();
+    ensure!(
+        gaps[2] >= WARM * 3,
+        "the attempt to mint after the third failure in a row came {:?} after it, the gaps {gaps:?} for a {WARM:?} interval: no backoff",
+        gaps[2]
+    );
+    let without = fixture.github.own_requests(WIDGETS, mark);
+    ensure!(
+        without.is_empty(),
+        "while no App token could be minted, the cache sent GitHub {} request(s) of its own for {OWNER}/{WIDGETS}, the first with {}",
+        without.len(),
+        fixture.github.describe(
+            without
+                .first()
+                .and_then(|(_, credential)| credential.as_deref())
+        )
+    );
+
+    let new = commit(&fixture.run, &fixture.widgets, "two").await?;
+    *lock(&app.failing) = None;
+    fixture
+        .until_mirror_has(
+            &new,
+            Duration::from_secs(40),
+            "no warm-up succeeded once the App's token could be minted again",
+        )
+        .await
+        .with_context(|| fixture.github.app_report())
+}
+
+/// #327: the App's settings (`GRIDOPS_AGENT_GIT_CACHE_APP_ID`,
+/// `…_APP_INSTALLATION_ID` and `…_APP_KEY_FILE`, read through
+/// `git_cache::app_settings`) are all or nothing. None set: no App, and
+/// nothing logged, so the cache warms as before (#326). All set, the key
+/// file an RSA key: the App, with no warning. Anything else (one missing,
+/// an id that is not a number, a key file that is missing or holds no RSA
+/// key): no App, and a warning naming the setting at fault, never the key
+/// file's content. No line ever holds the key. It never stops the agent.
+/// It reruns in a process of its own, as the end-to-end tests do, so its
+/// log holds only what `app_settings` logs (tracing's level and interest
+/// caches are process-wide, so a subscriber scoped to one test's thread
+/// misses events while other tests run).
+#[test]
+fn the_app_settings_are_all_or_nothing_and_a_wrong_one_is_named_never_the_key() -> Result<()> {
+    let Some(run) =
+        rerun("the_app_settings_are_all_or_nothing_and_a_wrong_one_is_named_never_the_key")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    app_settings_cases(&run.dir, &captured)
+}
+
+/// The cases of the test above, its files in `dir`, its log `captured`.
+fn app_settings_cases(dir: &Path, captured: &Captured) -> Result<()> {
+    const NOT_A_KEY: &str = "ghs_0327NotAKeyButASecretAllTheSame";
+    let (_, pem) = app_key()?;
+    let key_line = pem
+        .lines()
+        .nth(1)
+        .context("the key's PEM has no body")?
+        .to_owned();
+    let key_file = dir.join("key.pem");
+    fs::write(&key_file, &pem)?;
+    let not_a_key = dir.join("not-a-key.pem");
+    fs::write(&not_a_key, format!("{NOT_A_KEY}\n"))?;
+    let missing = dir.join("missing.pem");
+    let path = |file: &Path| {
+        file.to_str()
+            .map(str::to_owned)
+            .context("a path is not UTF-8")
+    };
+    let (key_file, not_a_key, missing) = (path(&key_file)?, path(&not_a_key)?, path(&missing)?);
+    // Whether `app_settings` gives an App, and what it logged.
+    let settings = |id: Option<&str>, installation: Option<&str>, file: Option<&str>| {
+        let mark = lock(&captured.0).len();
+        let app = git_cache::app_settings(id, installation, file).is_some();
+        let log =
+            String::from_utf8_lossy(lock(&captured.0).get(mark..).unwrap_or_default()).into_owned();
+        (app, log)
+    };
+
+    let (app, log) = settings(None, None, None);
+    ensure!(!app, "no App setting gave an App");
+    ensure!(log.is_empty(), "no App setting logged:\n{log}");
+    let (app, log) = settings(Some(APP_ID), Some(INSTALLATION_ID), Some(&key_file));
+    ensure!(
+        app,
+        "the three App settings, the key an RSA key, gave no App; it logged:\n{log}"
+    );
+    ensure!(
+        !log.contains(" WARN "),
+        "the three App settings warned:\n{log}"
+    );
+    ensure!(
+        !log.contains(&key_line),
+        "a line of the App's key is in the log:\n{log}"
+    );
+
+    for (id, installation, file, named, case) in [
+        (
+            Some(APP_ID),
+            Some(INSTALLATION_ID),
+            None,
+            APP_KEY_SETTING,
+            "no key file",
+        ),
+        (
+            None,
+            Some(INSTALLATION_ID),
+            Some(key_file.as_str()),
+            APP_ID_SETTING,
+            "no App id",
+        ),
+        (
+            Some(APP_ID),
+            None,
+            Some(key_file.as_str()),
+            APP_INSTALLATION_SETTING,
+            "no installation",
+        ),
+        (
+            Some("twelve"),
+            Some(INSTALLATION_ID),
+            Some(key_file.as_str()),
+            APP_ID_SETTING,
+            "an App id that is not a number",
+        ),
+        (
+            Some(APP_ID),
+            Some("six"),
+            Some(key_file.as_str()),
+            APP_INSTALLATION_SETTING,
+            "an installation id that is not a number",
+        ),
+        (
+            Some(APP_ID),
+            Some(INSTALLATION_ID),
+            Some(missing.as_str()),
+            APP_KEY_SETTING,
+            "a key file that is not there",
+        ),
+        (
+            Some(APP_ID),
+            Some(INSTALLATION_ID),
+            Some(not_a_key.as_str()),
+            APP_KEY_SETTING,
+            "a key file that holds no RSA key",
+        ),
+    ] {
+        let (app, log) = settings(id, installation, file);
+        ensure!(!app, "{case}: the App settings gave an App");
+        ensure!(
+            log.lines()
+                .any(|line| line.contains(" WARN ") && line.contains(named)),
+            "{case}: no warning names {named}; the log:\n{log}"
+        );
+        ensure!(
+            !log.contains(NOT_A_KEY) && !log.contains(&key_line),
+            "{case}: the key file's content is in the log:\n{log}"
+        );
+    }
+    Ok(())
+}
+
+/// #327: `docs/fleet-agent.md`'s settings table has a row for each of the
+/// App's settings, and the docs say how the key reaches the agent on Linux
+/// (systemd's `LoadCredential=`, handoff-A finding 7).
+#[test]
+fn the_app_settings_and_the_keys_source_are_documented() -> Result<()> {
+    const DOC: &str = include_str!("../../../docs/fleet-agent.md");
+    for name in [APP_ID_SETTING, APP_INSTALLATION_SETTING, APP_KEY_SETTING] {
+        ensure!(
+            DOC.lines()
+                .any(|line| line.starts_with(&format!("| `{name}` |"))),
+            "docs/fleet-agent.md's settings table has no row for {name}"
+        );
+    }
+    ensure!(
+        DOC.contains("LoadCredential="),
+        "docs/fleet-agent.md does not say how the App's key reaches the agent (systemd's LoadCredential=)"
+    );
     Ok(())
 }

@@ -27,7 +27,13 @@
 //! 60), `GRIDOPS_AGENT_GIT_CACHE_WARM_INTERVAL_SECS` and
 //! `GRIDOPS_AGENT_GIT_CACHE_WARM_WINDOW_SECS` (how often the mirrors jobs
 //! used within the window are warmed, default 180, and the window, default
-//! 3600; 0 turns the warm-up off), `GRIDOPS_AGENT_PACKAGE_CACHE` (`on` shares an npm and Cargo
+//! 3600; 0 turns the warm-up off), `GRIDOPS_AGENT_GIT_CACHE_APP_ID`,
+//! `GRIDOPS_AGENT_GIT_CACHE_APP_INSTALLATION_ID` and
+//! `GRIDOPS_AGENT_GIT_CACHE_APP_KEY_FILE` (all or none: a GitHub App, its
+//! installation and the path of its private key, with which the warm-up
+//! reads private repositories through a `contents: read` token held in
+//! memory; without them it warms public repositories only),
+//! `GRIDOPS_AGENT_PACKAGE_CACHE` (`on` shares an npm and Cargo
 //! cache between this machine's GitHub runner containers) and
 //! `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB` (the size above which it is emptied;
 //! default 30), `GRIDOPS_AGENT_RUNNER_CACHE` (`on` caches action archives and
@@ -394,7 +400,7 @@ async fn start_git_cache() -> Option<git_cache::Handle> {
     let seconds = |name: &str, default| {
         git_cache::seconds_setting(name, env::var(name).ok().as_deref(), default)
     };
-    let config = git_cache::Config::new(root, listen)
+    let mut config = git_cache::Config::new(root, listen)
         .with_max_bytes(max_bytes)
         .with_request_refresh_limit(seconds(
             "GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS",
@@ -408,6 +414,14 @@ async fn start_git_cache() -> Option<git_cache::Handle> {
             "GRIDOPS_AGENT_GIT_CACHE_WARM_WINDOW_SECS",
             git_cache::DEFAULT_WARM_WINDOW,
         ));
+    let setting = |name: &str| env::var(name).ok();
+    if let Some(app) = git_cache::app_settings(
+        setting("GRIDOPS_AGENT_GIT_CACHE_APP_ID").as_deref(),
+        setting("GRIDOPS_AGENT_GIT_CACHE_APP_INSTALLATION_ID").as_deref(),
+        setting("GRIDOPS_AGENT_GIT_CACHE_APP_KEY_FILE").as_deref(),
+    ) {
+        config = config.with_app(app);
+    }
     match git_cache::start(config).await {
         Ok(cache) => Some(cache),
         Err(error) => {

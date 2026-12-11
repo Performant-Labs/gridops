@@ -10,11 +10,18 @@
 //! while the mirror is shallow, incrementally once it is whole, each under
 //! its want ref, as a job's refresh is.
 //!
-//! - **No credential.** The cache holds none, and a job's token is never kept
-//!   for a warm-up, so a warm-up reads only what GitHub serves without one
-//!   (public repositories). A repository GitHub refuses (401, 404) is
-//!   logged once and not warmed again until the agent restarts; a 403, which
-//!   GitHub also gives a request over its rate limit, backs off as a failure.
+//! - **No credential, unless a GitHub App is configured.** A job's token is
+//!   never kept for a warm-up. Without the App, a warm-up reads only what
+//!   GitHub serves without a credential (public repositories): a repository
+//!   GitHub refuses (401, 404) is logged once and not warmed again until the
+//!   agent restarts; a 403, which GitHub also gives a request over its rate
+//!   limit, backs off as a failure.
+//! - **With the App (#327)**, every warm-up's listing and fetch carry the
+//!   App's token, held in memory and renewed before it expires
+//!   ([`super::app`]); never no credential, never a job's. Any refusal of
+//!   the token (401, 403, 404) is a failure that backs off and names the
+//!   status, and so is a token that cannot be minted: the warm-up never
+//!   goes to GitHub without it instead.
 //! - **Failures back off**: after the n-th in a row, the next warm-up of that
 //!   mirror waits the interval doubled n - 1 times, up to [`BACKOFF_CAP`];
 //!   one that succeeds resets the wait to the interval.
@@ -40,6 +47,7 @@ use rand::RngExt as _;
 use tokio::sync::mpsc;
 
 use super::{
+    app::Token,
     proxy::{Proxy, Unlisted},
     store::{Mirror, Store, Warmed},
 };
@@ -86,10 +94,12 @@ enum Outcome {
 }
 
 /// Warms the mirrors jobs used within `window`, every `interval`, for as
-/// long as the agent runs.
+/// long as the agent runs: with the GitHub App's `token` when there is one
+/// (#327), with no credential otherwise.
 pub(super) async fn run(
     store: Arc<Store>,
     proxy: Arc<Proxy>,
+    token: Option<Arc<Token>>,
     interval: Duration,
     window: Duration,
 ) {
@@ -100,7 +110,9 @@ pub(super) async fn run(
     let mut mirrors: HashMap<PathBuf, Warmth> = HashMap::new();
     loop {
         tokio::select! {
-            _ = ticks.tick() => start_due(&store, &proxy, interval, &mut mirrors, &ended),
+            _ = ticks.tick() => {
+                start_due(&store, &proxy, token.as_ref(), interval, &mut mirrors, &ended);
+            }
             Some(ending) = endings.recv() => {
                 end(&store, interval, window, &mut mirrors, ending);
             }
@@ -113,6 +125,7 @@ pub(super) async fn run(
 fn start_due(
     store: &Arc<Store>,
     proxy: &Arc<Proxy>,
+    token: Option<&Arc<Token>>,
     interval: Duration,
     mirrors: &mut HashMap<PathBuf, Warmth>,
     ended: &mpsc::UnboundedSender<Ending>,
@@ -140,6 +153,7 @@ fn start_due(
         tokio::spawn(warm(
             Arc::clone(store),
             Arc::clone(proxy),
+            token.cloned(),
             mirror.clone(),
             wants.clone(),
             warmth.branches.keys().cloned().collect(),
@@ -150,17 +164,36 @@ fn start_due(
 
 /// One warm-up of `mirror`: GitHub's listing, then the tips the mirror
 /// lacks of `HEAD`, of the branches whose tip is one of `wants` (what jobs
-/// asked for within the window) and of the `tracked` branches.
+/// asked for within the window) and of the `tracked` branches. With the
+/// App's `token`, both carry its header, got first; a warm-up that cannot
+/// get it fails.
 async fn warm(
     store: Arc<Store>,
     proxy: Arc<Proxy>,
+    token: Option<Arc<Token>>,
     mirror: Mirror,
     wants: HashSet<String>,
     tracked: HashSet<String>,
     ended: mpsc::UnboundedSender<Ending>,
 ) {
     let began = Instant::now();
-    let (outcome, matched) = match proxy.list(&mirror, &LISTED).await {
+    let credential = match &token {
+        Some(token) => match token.header().await {
+            Ok(header) => Some(header),
+            Err(error) => {
+                let _ = ended.send(Ending {
+                    mirror,
+                    outcome: Outcome::Failed(error),
+                    matched: Vec::new(),
+                    took: began.elapsed(),
+                });
+                return;
+            }
+        },
+        None => None,
+    };
+    let listed = proxy.list(&mirror, &LISTED, credential.as_ref()).await;
+    let (outcome, matched) = match listed {
         Err(Unlisted::Refused(status)) => (Outcome::Refused(status), Vec::new()),
         Err(Unlisted::Failed(error)) => (Outcome::Failed(error), Vec::new()),
         Ok(refs) => {
@@ -176,13 +209,14 @@ async fn warm(
                     tips.push(id.clone());
                 }
             }
-            let outcome = match store.warm(&mirror, &tips).await {
+            let outcome = match store.warm(&mirror, &tips, credential.as_ref()).await {
                 Ok(warmed) => Outcome::Warmed(warmed),
                 Err(error) => Outcome::Failed(error),
             };
             (outcome, matched)
         }
     };
+    drop(credential);
     let _ = ended.send(Ending {
         mirror,
         outcome,
@@ -222,7 +256,7 @@ fn end(
         Outcome::Refused(status) => {
             warmth.refused = true;
             tracing::info!(
-                "Git cache: GitHub refuses to list {name} without a credential ({status}), so its mirror is not warmed until the agent restarts; the cache holds no token to warm it with"
+                "Git cache: GitHub refuses to list {name} without a credential ({status}), so its mirror is not warmed until the agent restarts; a GitHub App's settings would let the warm-up read it"
             );
         }
         Outcome::Failed(error) => {
