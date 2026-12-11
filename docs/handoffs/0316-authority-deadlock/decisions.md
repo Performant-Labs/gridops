@@ -26,3 +26,27 @@
   - Read in other crates: `gridops-reconciler/src/fleet.rs` (`tick`, `follow`, `finish`, `expire_registering`); `gridops-host-agent/src/supervisor.rs` (the heartbeat and poll loops); `dispatch.rs` (cleanup ownership); `docker.rs` (`missing`, `cleaned`); `gridops-api/src/fleet/health_live.rs` (the `uncertain:<host>` concern); `gridops-api/src/webhooks.rs` `scale_for_queued_job`.
   - Searched for: callers of `issue_command` and `host_has_authority`; writers of `local_absence_proven_at`; counter and metrics facilities (none); uses of `profile_host_selectors`.
   - Read: the #310 `handoff-A.md` and `decisions.md` for the conventions.
+
+## Phase 3 Architecture (A, up-front plan review, round 2) - 2026-12-11T00:59:37+00:00
+- **Decided:** PASS: no block findings and 7 warn rulings (docs/handoffs/0316-authority-deadlock/handoff-A.md; round 1 is preserved below it, so the brief's references to findings 3 to 10 stay valid).
+  - Both round-1 BLOCKs are resolved:
+    - B-1 by option 1b: settle only on `Cleaned { local_absence }` through `apply_to_placement` → `release`.
+    - B-2 by option 2B: one grant, so `issue_command`, `poll_commands`, the agent poll and `validate_against` pass unchanged, and an explicit new-work predicate covers every insert path (admission's prepare and `issue_command`'s start).
+  - Warn rulings:
+    - (11) Fleet health's `uncertain:<host>` cannot call the admin-gated `unconfirmed_placements` from the principal-free `collect_live`. Move its SELECT into a principal-free helper that `host_live_reads` also calls. This corrects round 1's finding 6.
+    - (12) Queue eligibility is per (job, pool) over the platforms that match the job: an `eligible` column on `pool_platforms!` rows, and `authorized_backends!` correlated on a profile alias.
+    - (13) The new-work predicate is one `#[macro_export]` SQL macro in `fleet::targets`. `reconciled()` does not keep a second copy, and `diagnose` gets its own step for it.
+    - (14) Apply the predicate inside `issue_command`'s IMMEDIATE transaction for `StartRunner`, and keep it in `host_has_authority`.
+    - (15) `poll_commands` is "may resolve". Already-pending new work is delivered within its deadline, which matches today's 30 s window. `authorize_output` and handshake liveness are added to the sweep.
+    - (16) The refusal count's table must be named; it is written in `issue_command`'s transaction and grows once per pass on a host with no authority.
+    - (17) F chooses between dropping the uncertain clause from `reconciled()` and changing the grant, and states which.
+- **Assumed:**
+  - The driver could not read the earlier BLOCK findings. B-1 and B-2 are the two items of round 1's `### BLOCK findings`, in order.
+  - Without `survey.md`, the brief's Design and Notes serve as the Reuse map.
+- **Hedged:**
+  - Ruling 12's per-platform eligibility covers mixed-platform pools. AC5 tests only single-platform pools, so T may add a mixed-pool case.
+  - It is not verified that the agent's journal survives `recover_host` or re-enrollment. Design 6 leaves that to F's test or to a stop-and-report.
+- **Evidence:**
+  - Read: the amended brief and round 1's handoff-A.
+  - Read in the relevant part: `fleet/registry/inventory.rs` (heartbeat, `reconciled`, `work_authority`); `fleet/registry/commands.rs` (`poll_commands`, `NEXT_DELIVERY`, `UNDELIVERABLE`, `apply_to_placement`, `release`, `settle_unreceived`, `cancel_undeliverable`); `fleet/placement.rs` (`host_has_authority`, `issue_command`); `fleet/admission.rs` (`diagnose`, `candidates`, `host_selector_matches`, the insert sites); `fleet/targets.rs` (`authorized_backends!`, `pool_blocked_hosts`, `choose_platform`); `fleet/registry/queries.rs` (`profile_selector_predicate`, `host_live_reads`); `fleet/registry/unconfirmed.rs`; `fleet/registry/output.rs:285-310`; `fleet/registry/handshake.rs:160-200`; `fleet/protocol/agent.rs` (`validate_against`); `autoscaling.rs` (the macros, both candidate queries, `QueuedJobCandidate`, `assign_queued_jobs`); `fleet/retry.rs`; `gridops-reconciler/src/fleet.rs` (`tick`, `register_and_start`, `follow`, `finish`); `gridops-host-agent/src/supervisor.rs` (the heartbeat grant and poll gate); `docker.rs:1290-1310`; `gridops-api/src/fleet/health_live.rs` (the module contract and the uncertain concern).
+  - Searched for: every reader of `authority_expires_at`; every `INSERT INTO host_commands` and `INSERT INTO workload_placements`; writers of `state='uncertain'`; readers of the observation-session state; `macro_rules!` and `#[macro_export]` sites; module order in `fleet/mod.rs`.
