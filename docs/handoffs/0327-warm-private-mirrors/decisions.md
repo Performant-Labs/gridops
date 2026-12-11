@@ -24,3 +24,24 @@
   - Read in tests: `tests/git_cache.rs` (module doc, `credential()`, the #321 scans, the #324 refusal test, the fixture's `with_upstream`).
   - Searched for: `jsonwebtoken`, `app_jwt`, `EncodingKey` and `access_tokens` across the crates; the callers of `Proxy::list` and `Store::warm`; the `rsa` dev-dependency precedent in `gridops-api` and `gridops-reconciler`.
   - Format precedent: `docs/handoffs/0331-cleanup-by-placement/handoff-A.md` (PASS with rulings).
+
+## Phase 4 Tests RED (T) - 2026-12-11
+- **Decided:** RED valid (docs/handoffs/0327-warm-private-mirrors/handoff-T-red.md). 7 new tests in `crates/gridops-host-agent/tests/git_cache.rs`: 5 e2e (AC1 warm-up with the App token, plus one shared mint and the scope check; AC2 leak scan; AC3 401/403/404 back off and retry; renewal; failed mint backs off with no credential-less fallback) and 2 unit (the settings helper; the docs).
+  - Contract pinned, following A's example names: `git_cache::app_settings(app_id, installation_id, key_file: Option<&str>) -> Option<App>` (sync), `Config::with_app(App)`, `Config::with_app_api(base_url)`, and the settings `GRIDOPS_AGENT_GIT_CACHE_APP_ID`, `…_APP_INSTALLATION_ID` and `…_APP_KEY_FILE`.
+  - Mint checks follow GitHub's: a User-Agent; an RS256 JWT with the App's `iss` and `exp` at most 10 min away; a body whose `permissions` is exactly `{"contents":"read"}`. Header form: `Basic base64(x-access-token:<token>)`.
+  - Test-only dev-dependencies: `chrono` and `rsa 0.9` (`getrandom`). No `jsonwebtoken` in the agent's manifest. `Cargo.lock` gains two dependency edges and no new packages.
+  - The settings test reruns in its own process, because a thread-scoped tracing subscriber is unreliable while other tests run in parallel (tracing-core's `has_just_one`).
+- **Assumed:**
+  - Blank settings are not pinned either way; only unset is pinned as silent.
+  - The App id and installation id are whole numbers, as GitHub's are.
+  - "Renewed before it expires" is pinned as never using a token past its `expires_at`, plus at least one renewal, rather than as A's 5-minute margin itself. Any margin passes.
+  - Exactly one mint for two mirrors over several warm-ups with a 1 h token reads "held only in memory", together with ruling 5's shared mint.
+- **Hedged:**
+  - Not pinned: ruling 1's floor and `set_sensitive(true)` (structural; A-dup at Phase 7), the mint's 60 s bound (no hung endpoint simulated), and refusing a key under the state directory (finding 7, for S). A mutation removing `set_sensitive` passes, because nothing logs header values.
+  - The AC3 warning check matches the status as a standalone number after the log line's timestamp, so a timestamp such as `.403Z` cannot satisfy it.
+- **Evidence:**
+  - Compile RED on the worktree: `cargo test -p gridops-host-agent --locked --test git_cache --no-run` gives only E0425 `app_settings` ×2 and E0599 `with_app`.
+  - Behavioural RED on a stubbed scratch copy: 37 passed, 7 failed, each on its own assertion; clippy (all targets) and rustfmt clean.
+  - GREEN path: a probe of the stand-in's controls passed, including a JWT signed by `jsonwebtoken` as core's `app_jwt` signs one. A throwaway prototype of rulings 2 to 6 gave 44/44 on three runs.
+  - 8 prototype mutations were each caught: no caching, no renewal, the Refused path, the no-credential fallback, a logged token, extra permissions, a silent key warning, a lenient id.
+  - Scratch was under `/tmp` and has been removed. The worktree's sources were touched and rebuilt, because the run's shared target dir uses workspace-relative dep-info and judges freshness by mtime.

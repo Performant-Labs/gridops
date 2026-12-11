@@ -29,5 +29,11 @@ tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 
+[dev-dependencies]
+# #327: the stand-in GitHub App's `expires_at`, and the RSA key generated for
+# each test, whose public half checks the JWTs the cache signs.
+chrono.workspace = true
+rsa = { version = "0.9", features = ["getrandom"] }
+
 [lints]
 workspace = true
