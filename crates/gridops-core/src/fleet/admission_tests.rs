@@ -3973,3 +3973,32 @@ async fn a_cleanup_by_placement_is_issued_only_to_an_agent_that_declared_it() ->
     assert_eq!(refused().await?, 1);
     database.close().await
 }
+
+/// The capacity count admission runs inside its write transaction reads a pool's intents through
+/// the index, never by scanning every intent: the scan held the write lock long enough to time out
+/// the API's writes (503).
+#[tokio::test]
+async fn the_capacity_count_reads_the_pools_intents_through_the_index() -> Result<()> {
+    let database = Database::ready().await?;
+    let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN QUERY PLAN {}",
+        super::MANAGED_RUNNER_COUNT
+    )))
+    .bind("pool")
+    .fetch_all(&database.pool)
+    .await?
+    .iter()
+    .map(|row| row.get::<String, _>("detail"))
+    .collect();
+    database.close().await?;
+    assert!(
+        plan.iter().any(|step| step.starts_with("SEARCH i USING")
+            && step.contains("workload_intents_pool_kind_idx")),
+        "the intents are searched through workload_intents_pool_kind_idx: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.starts_with("SCAN")),
+        "no table is scanned: {plan:?}"
+    );
+    Ok(())
+}
