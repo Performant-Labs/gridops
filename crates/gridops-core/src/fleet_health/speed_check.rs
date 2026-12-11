@@ -1262,31 +1262,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn confirmed_fails_work_too_slow_on_every_attempt() {
+    async fn confirmed_fails_work_too_slow_on_every_attempt() -> anyhow::Result<()> {
         let mut runs = 0;
         let outcome: anyhow::Result<()> = confirmed(|| {
             runs += 1;
             async { Err(too_slow()) }
         })
         .await;
-        let error = format!("{:#}", outcome.expect_err("too slow every time"));
+        let Err(error) = outcome else {
+            anyhow::bail!("work too slow on every attempt passed");
+        };
+        let error = format!("{error:#}");
         assert_eq!(runs, CONFIRM_ATTEMPTS);
         assert!(error.contains("all 3 attempts"), "{error}");
         assert!(error.contains("761 ms"), "{error}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn confirmed_returns_the_works_own_error_at_once() {
+    async fn confirmed_returns_the_works_own_error_at_once() -> anyhow::Result<()> {
         let mut runs = 0;
         let outcome: anyhow::Result<()> = confirmed(|| {
             runs += 1;
             async { Err(anyhow::anyhow!("the rollup lost a row")) }
         })
         .await;
+        let Err(error) = outcome else {
+            anyhow::bail!("the work's own error was lost");
+        };
         assert_eq!(runs, 1);
-        assert_eq!(
-            format!("{:#}", outcome.expect_err("its error")),
-            "the rollup lost a row"
-        );
+        assert_eq!(format!("{error:#}"), "the rollup lost a row");
+        Ok(())
     }
 }
