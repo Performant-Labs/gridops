@@ -46,3 +46,22 @@
   - Results: core commands 9/1, outcomes 8/1, schema 15/2, lib 445/3, reconciler 180/2, host-agent dispatch 8/5 (other binaries green), fleet_http 168/2.
   - Today's failures: `unknown variant cleanup_placement` and `unknown field cleans_by_placement`. Interface-only stub (`/tmp`, removed): each test fails on its behavioural assertion, listed in the handoff.
   - Mutation: removing `CleanupPlacement` from the stale-epoch exemption fails #3 with `Refused(StaleEpoch)`.
+
+## Phase 6 Implementation (F) - 2026-12-11T08:30:00+00:00
+- **Decided:**
+  - Implemented A's rulings 1 to 4 as T pinned them: `AgentOperation::CleanupPlacement` (`{"kind":"cleanup_placement"}`, stored as `cleanup`); an optional identity on `Cleaned` and both claims, with an `evidence_matches` arm for the placement form; `HandshakeRequest.cleans_by_placement`, written to `fleet_hosts` (migration 0057) by every new session; the gate inside `issue_command`'s transaction (`IssueRefusal::CleanupByPlacementUnsupported`), with the stale-epoch exemption extended; and a silent pre-check in `finish`.
+  - The agent resolves the placement in `Dispatcher::cleanup_by_placement`. A bound runner is used as it is. Otherwise `interrupted_start` is asked again each time, with `rebooted` from the newest start in the environment (`Journal::rebooted_since_start`). If no environment is journaled, the answer is absence. The helper only sees the unchanged `Cleanup`, and its `Cleaned` must name the object it was asked to clean.
+  - Docker's lookup for a cleanup by placement makes 3 attempts with 5 s per call, chosen from the request's operation. Start recovery is unchanged.
+  - `docker::cleaned` takes an optional identity. It stays the single constructor.
+  - The user-facing text in the two docs, the health detail and the UI waiting reason now says that a newer agent's cleanup settles an unconfirmed start, and that an older agent's placement still needs the repair.
+- **Assumed:**
+  - The needed agent is named "built with #331 (the first release after v0.2.0)", because no version number is chosen yet.
+  - The host-agent lib test `cleanup_removes_the_work_folder…`, which failed once in the full parallel run, is a load flake. It passes alone three times and is untouched by this change's code paths (`Cleanup` with a known identity, through `cleaned(Some(..))`).
+- **Hedged:**
+  - The frontend string change was not built or linted.
+  - The Docker lookup's 5 s cap per call could answer unknown on a heavily loaded daemon. The reconciler asks again a minute later, and nothing is released meanwhile.
+- **Evidence:**
+  - fmt clean, and clippy `-D warnings` exits 0.
+  - T's tests: fleet_agent_commands 10/0, fleet_agent_outcomes 9/0, fleet_schema 17/0, dispatch 13/0, reconciler `uncertain` 4/0 (182/0 in full), core lib #3 and #4 2/0, fleet_http 170/0 (#12 and #13 ok).
+  - Full workspace: green except two load flakes that pass alone.
+  - Source facts are in evidence.md.

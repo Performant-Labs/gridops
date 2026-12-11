@@ -334,7 +334,9 @@ pub(crate) async fn collect_live(
         // `uncertain`: the machine has placements in state `uncertain`. It
         // keeps its work authority, so the reconciler's cleanup reaches the
         // agent, but takes no new work until the agent's proof settles them
-        // (#316). The detail names them, for the repair on the machine page.
+        // (#316). A start that was never confirmed is cleaned by placement
+        // where the agent can (#331). The detail names them, for the repair
+        // on the machine page an older agent's placements still need.
         let uncertain = u32::try_from(read.counts.uncertain_placement_count.get())?;
         if uncertain > 0 {
             let plural = |one: &str, many: &str| {
@@ -354,8 +356,9 @@ pub(crate) async fn collect_live(
                 detail: format!(
                     "{} on {name} {} uncertain: GridOps can't tell whether {} runner {} running. \
                      {name} takes no new work until {} settled: by the agent's cleanup \
-                     proving the runner gone or, for a placement whose start was never \
-                     confirmed, by a repair on the machine page: {}.",
+                     proving the runner gone (for a start that was never confirmed, on an \
+                     agent recent enough to clean by placement) or by a repair on the \
+                     machine page: {}.",
                     plural("1 placement", "{n} placements"),
                     plural("is", "are"),
                     plural("its", "their"),

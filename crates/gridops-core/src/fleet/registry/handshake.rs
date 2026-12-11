@@ -303,12 +303,16 @@ impl RegistryService {
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "UPDATE fleet_hosts SET agent_session_id=?,boot_id=?,agent_version=?,authority_incarnation=?,
-                authority_expires_at=NULL,inventory_complete=0,last_inventory_at=NULL,updated_at=? WHERE id=?",
+            "UPDATE fleet_hosts SET agent_session_id=?,boot_id=?,agent_version=?,cleans_by_placement=?,
+                authority_incarnation=?,authority_expires_at=NULL,inventory_complete=0,last_inventory_at=NULL,
+                updated_at=? WHERE id=?",
         )
         .bind(&session_id)
         .bind(request.boot_id.as_str())
         .bind(request.agent_version.as_str())
+        // Every new session writes it, so an agent replaced by an older one
+        // stops receiving the cleanup by placement (#331).
+        .bind(request.cleans_by_placement)
         .bind(incarnation.to_string())
         .bind(now)
         .bind(host_id.to_string())

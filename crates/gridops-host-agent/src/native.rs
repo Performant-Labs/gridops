@@ -171,7 +171,7 @@ impl RuntimeHelper for NativeRuntime {
                 if let Some(id) = request.environment_id {
                     let _ = tokio::fs::remove_dir_all(self.environment(&id.to_string())).await;
                 }
-                crate::docker::cleaned(expected_resource)
+                crate::docker::cleaned(Some(expected_resource))
             }
             _ => failed(FailureCode::Unsupported, false),
         }

@@ -116,6 +116,7 @@ pub(crate) const fn kind(operation: &AgentOperation) -> &'static str {
         AgentOperation::Drain { .. } => "drain",
         AgentOperation::Stop { .. } => "stop",
         AgentOperation::Cleanup { .. } => "cleanup",
+        AgentOperation::CleanupPlacement => "cleanup_placement",
         AgentOperation::UpgradeAgent { .. } => "upgrade_agent",
         AgentOperation::ExecuteSandbox { .. } => "execute_sandbox",
         AgentOperation::SandboxFile { .. } => "sandbox_file",
@@ -166,6 +167,7 @@ const fn doing(operation: &AgentOperation) -> &'static str {
             ..
         } => "stopping a runner and cancelling its job",
         AgentOperation::Cleanup { .. } => "removing a runner",
+        AgentOperation::CleanupPlacement => "removing what an unconfirmed start left",
         AgentOperation::UpgradeAgent { .. } => "agent upgrade requested",
         AgentOperation::ExecuteSandbox { .. } => "running a fix sandbox command",
         AgentOperation::SandboxFile { .. } => "fix sandbox file operation",
@@ -181,6 +183,7 @@ const fn done(operation: &AgentOperation) -> &'static str {
         AgentOperation::Drain { .. } => "runner draining",
         AgentOperation::Stop { .. } => "runner stopped",
         AgentOperation::Cleanup { .. } => "runner removed",
+        AgentOperation::CleanupPlacement => "nothing of the placement is left",
         _ => "command done",
     }
 }

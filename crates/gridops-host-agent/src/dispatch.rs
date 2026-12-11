@@ -5,6 +5,11 @@
 //! the helper sees it. A valid command is still refused when it names a
 //! resource this agent didn't create for that placement, so a server bug or a
 //! stale command can't reach another workload.
+//!
+//! A cleanup addressed by placement (#331) names no resource: the server sent
+//! it for a start it never saw confirmed. The dispatcher resolves the
+//! resource from the journal and, when no runner was bound, from the runtime,
+//! and hands the helper an ordinary cleanup of exactly that resource.
 
 use gridops_core::fleet::{
     domain::{ExecutionOs, RuntimeKind},
@@ -289,6 +294,9 @@ impl<H: RuntimeHelper> Dispatcher<H> {
                 }
                 _ => return Ok(refused(FailureCode::Permission)),
             },
+            (AgentOperation::CleanupPlacement, Some(_)) => {
+                return self.cleanup_by_placement(envelope, owned).await;
+            }
             (AgentOperation::InspectHost | AgentOperation::DrainHost, None) => {
                 return Ok(outcome(
                     self.helper.call(self.request(None, operation, None)).await,
@@ -313,6 +321,63 @@ impl<H: RuntimeHelper> Dispatcher<H> {
                     .bind_local_identity(environment.id, local_identity)
                     .await?;
             }
+        }
+        Ok(outcome(response))
+    }
+
+    /// Cleans whatever the journal binds to the command's placement, and
+    /// answers `Cleaned` only once it is gone or proven never to have existed
+    /// (#331).
+    ///
+    /// - A runner the start bound is cleaned as a cleanup naming it would be.
+    /// - With an environment but no runner bound, the runtime is asked for
+    ///   the runner by the environment, every time: an `unknown` journaled by
+    ///   an earlier recovery sticks to that start, and the runtime may answer
+    ///   now. What it finds is bound, then cleaned; if it finds nothing, no
+    ///   runner of the placement exists. If it can't tell, nothing is claimed.
+    /// - With no environment journaled, nothing of the placement exists: a
+    ///   prepare journals its environment before anything runs, and a prepare
+    ///   never starts anything.
+    async fn cleanup_by_placement(
+        &self,
+        envelope: &AgentCommandEnvelope,
+        owned: Option<Environment>,
+    ) -> anyhow::Result<CommandOutcome> {
+        let Some(environment) = owned else {
+            return Ok(outcome(crate::docker::cleaned(None)));
+        };
+        let identity = if let Some(identity) = environment.local_identity.clone() {
+            identity
+        } else {
+            let rebooted = self.journal.rebooted_since_start(environment.id).await?;
+            let request = self.request(Some(&environment), &envelope.operation, None);
+            match self.helper.interrupted_start(request, rebooted).await {
+                StartRemains::Runner(identity) => {
+                    self.journal
+                        .bind_local_identity(environment.id, &identity)
+                        .await?;
+                    identity
+                }
+                StartRemains::Nothing => return Ok(outcome(crate::docker::cleaned(None))),
+                StartRemains::Unknown => return Ok(unknown()),
+            }
+        };
+        let cleanup = AgentOperation::Cleanup {
+            expected_resource: identity.clone(),
+        };
+        let response = self
+            .helper
+            .call(self.request(Some(&environment), &cleanup, None))
+            .await;
+        // The helper's `Cleaned` must be of the runner it was asked to clean:
+        // the placement form's own check accepts any one object.
+        if let HelperResponse::Succeeded { evidence } = &response
+            && !matches!(
+                evidence.as_ref(),
+                SuccessEvidence::Cleaned { local_identity: Some(cleaned), .. } if *cleaned == identity
+            )
+        {
+            return Ok(unknown());
         }
         Ok(outcome(response))
     }

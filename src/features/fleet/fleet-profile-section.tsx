@@ -95,7 +95,7 @@ export function FleetExecutionSection({ poolId, dockerImage, builtinHostEnabled 
 const waitingReason: Record<string, string> = {
   no_active_machine: "No machine is approved and active.",
   machines_offline: "No active machine is online.",
-  uncertain_placements: "Every online machine has a placement GridOps can’t confirm, so it takes no new runners until each is settled: by the agent’s cleanup, or, for a runner whose start was never confirmed, by a repair on the machine page. Open a machine to see which.",
+  uncertain_placements: "Every online machine has a placement GridOps can’t confirm, so it takes no new runners until each is settled: by the agent’s cleanup (for a runner whose start was never confirmed, only on an agent recent enough to clean by placement), or by a repair on the machine page. Open a machine to see which.",
   target_not_granted: "No online machine is approved for this repository.",
   no_matching_backend: "No approved machine has a runtime of this kind, OS and architecture.",
   backend_disabled: "The matching runtime is switched off on every machine.",

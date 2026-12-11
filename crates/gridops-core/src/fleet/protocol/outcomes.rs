@@ -79,10 +79,16 @@ pub struct DiagnosticReference {
 /// Agent claims are deliberately named as claims.  Durable absence and
 /// delayed-start proof is established by the server journal, not by parsing
 /// this object or by the boolean fields alone.
+///
+/// `resource` is absent only in the answer to a cleanup by placement for
+/// which nothing of the placement existed (#331): no identity is made up.
+/// The key is then left out, so a claim that names one is unchanged on the
+/// wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalAbsenceClaim {
-    pub resource: LocalResourceIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<LocalResourceIdentity>,
     pub observed_at: WireTimestamp,
     pub evidence: DiagnosticReference,
 }
@@ -90,7 +96,9 @@ pub struct LocalAbsenceClaim {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DelayedStartExclusionClaim {
-    pub resource: LocalResourceIdentity,
+    /// Absent exactly when [`LocalAbsenceClaim::resource`] is (#331).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<LocalResourceIdentity>,
     pub excluded_at: WireTimestamp,
     pub evidence: DiagnosticReference,
 }
@@ -165,8 +173,12 @@ pub enum SuccessEvidence {
     Stopped {
         local_identity: LocalResourceIdentity,
     },
+    /// `local_identity` and both claims' `resource` name the same object, or
+    /// are all absent: the latter only for a cleanup by placement that found
+    /// nothing of the placement (#331).
     Cleaned {
-        local_identity: LocalResourceIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_identity: Option<LocalResourceIdentity>,
         local_absence: LocalAbsenceClaim,
         delayed_start_exclusion: DelayedStartExclusionClaim,
     },
@@ -345,8 +357,21 @@ fn evidence_matches(command: &AgentCommandEnvelope, evidence: &SuccessEvidence) 
                 delayed_start_exclusion,
             },
         ) => {
-            expected_resource == local_identity
+            local_identity.as_ref() == Some(expected_resource)
                 && local_absence.resource == *local_identity
+                && delayed_start_exclusion.resource == *local_identity
+        }
+        // The removed object, or none when nothing of the placement existed;
+        // the result's scope binds either to the placement and generation.
+        (
+            AgentOperation::CleanupPlacement,
+            SuccessEvidence::Cleaned {
+                local_identity,
+                local_absence,
+                delayed_start_exclusion,
+            },
+        ) => {
+            local_absence.resource == *local_identity
                 && delayed_start_exclusion.resource == *local_identity
         }
         (

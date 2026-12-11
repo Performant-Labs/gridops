@@ -91,6 +91,13 @@ pub struct HandshakeRequest {
     /// them. Older agents leave it out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) results_flushed: bool,
+    /// The agent answers a cleanup addressed by placement
+    /// (`AgentOperation::CleanupPlacement`, #331). The server sends that form
+    /// only to a session that declared this. Older agents leave it out, and
+    /// an older server refuses a handshake that carries it, so the server
+    /// deploys first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) cleans_by_placement: bool,
 }
 
 impl HandshakeRequest {
@@ -110,6 +117,7 @@ impl HandshakeRequest {
             agent_version,
             expected_host_epoch,
             results_flushed: false,
+            cleans_by_placement: false,
         }
     }
 
@@ -118,6 +126,13 @@ impl HandshakeRequest {
     #[must_use]
     pub const fn with_results_flushed(mut self) -> Self {
         self.results_flushed = true;
+        self
+    }
+
+    /// Declares that the agent answers a cleanup addressed by placement.
+    #[must_use]
+    pub const fn with_cleans_by_placement(mut self) -> Self {
+        self.cleans_by_placement = true;
         self
     }
 }

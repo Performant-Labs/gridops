@@ -94,6 +94,11 @@ pub trait RuntimeHelper: Send + Sync {
     /// What a start in the request's environment launched before the agent
     /// stopped part way through it. `rebooted` says the host has booted since
     /// the agent received the start, so no process it spawned still runs.
+    ///
+    /// A cleanup by placement asks it too, for an environment with no runner
+    /// bound, and asks again each time rather than trust an earlier answer
+    /// (#331); the request's operation is then `CleanupPlacement`, and a
+    /// runtime may answer it sooner. Through the `SocketHelper` it is unknown.
     fn interrupted_start(
         &self,
         _request: HelperRequest,
