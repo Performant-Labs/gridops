@@ -1,12 +1,12 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Spec audit report: #363 host I/O pressure (S, cycle 2)</title>
+<title>Spec audit report: #363 host I/O pressure (S, cycle 3)</title>
 <style>
   :root { --bad:#b42318; --ok:#067647; --warn:#b54708; --line:#d0d5dd; --bg:#f9fafb; }
   body { font: 15px/1.5 system-ui, sans-serif; margin: 0; color: #101828; background: #fff; }
-  header.banner { padding: 20px 28px; background: #fffaeb; border-bottom: 4px solid var(--warn); }
-  header.banner h1 { margin: 0 0 6px; font-size: 34px; color: var(--warn); letter-spacing: .02em; }
+  header.banner { padding: 20px 28px; background: #ecfdf3; border-bottom: 4px solid var(--ok); }
+  header.banner h1 { margin: 0 0 6px; font-size: 34px; color: var(--ok); letter-spacing: .02em; }
   header.banner p { margin: 4px 0; max-width: 980px; }
   .pill { display: inline-block; padding: 1px 10px; border-radius: 999px; font-weight: 700; font-size: 13px; margin-right: 6px; }
   .pill.ok { background: #ecfdf3; color: var(--ok); border: 1px solid #abefc6; }
@@ -35,11 +35,12 @@
 </style></head>
 <body>
 <header class="banner">
-  <h1>REWORK <small>(test only)</small></h1>
-  <p><span class="pill ok">Screens: PASS</span><span class="pill warn">Tests: one duplicate to delete</span></p>
-  <p><b>The cut-off problem from cycle 1 is fixed.</b> On the Machines page the new &ldquo;I/O pressure&rdquo; and &ldquo;Disk I/O&rdquo; values now wrap and read in full at 360, 768 and 1280 px, with two disks and with the eight-disk maximum, and the full text is the row&rsquo;s hover text. Nothing else on the page changed.</p>
-  <p><b>The one thing to change:</b> the new browser test file has a case (&ldquo;a desktop with eight disks&rdquo;) that cannot fail unless another case in the same file also fails. Delete it. No production code changes, and the screens below stay as they are.</p>
-  <p>Reference: the same page built from commit b1972f3 (before the change). Live: the head of the branch. Rendered in headless Chromium from the repo&rsquo;s recorded API fixtures (see the handoff for the method and its two deviations). Per-viewport pixel counts are in the Numbers table.</p>
+  <h1>PASS <small>(cycle 3)</small></h1>
+  <p><span class="pill ok">Screens: PASS</span><span class="pill ok">Tests: PASS</span><span class="pill ok">Spec: PASS</span></p>
+  <p><b>Nothing on screen changed since cycle 2.</b> The one thing cycle 2 asked for, deleting the duplicate browser-test case &ldquo;a desktop with eight disks&rdquo;, is done, and it was the only change since (one test file; no production, Rust, migration, protocol, fixture or docs file). The pictures and numbers below were taken from the production code the branch still has, byte for byte, so they stand.</p>
+  <p>On the Machines page the new &ldquo;I/O pressure&rdquo; and &ldquo;Disk I/O&rdquo; values wrap and read in full at 360, 768 and 1280 px, with two disks and with the eight-disk maximum, and the full text is the row&rsquo;s hover text. The Fleet health line and concern card read in full at all three widths (cycle 1 images).</p>
+  <p>Re-checked this cycle in a real headless browser: the two remaining test cases pass on the head (2 of 2) and fail on the pre-fix page (2 of 2) for the right reason (&ldquo;needs 248px of 159px&rdquo;, &ldquo;needs 390px of 159px&rdquo; at 1280; &ldquo;needs 1723px of 632px&rdquo; at 768).</p>
+  <p>Reference: the same page built from commit b1972f3 (before the change). Live: the head of the branch. Rendered in headless Chromium from the repo&rsquo;s recorded API fixtures (see the handoff for the method and its deviations). Per-viewport pixel counts are in the Numbers table.</p>
 </header>
 <nav><a href="#diffs">What I see different</a><a href="#numbers">Numbers</a><a href="#comparators">Comparators</a><a href="#sections">Per-section table</a><a href="#rework">Recommendations</a></nav>
 <main>
@@ -50,11 +51,11 @@
   <li><b>Machines page, phone (360 px):</b> the same two rows, two lines each, 84 px added. Unchanged from cycle 1 in how it reads.</li>
   <li><b>An older agent (no I/O reading):</b> one new row &ldquo;I/O pressure: Unknown&rdquo; (34 px) and no &ldquo;Disk I/O&rdquo; row. It has no hover text, like the other &ldquo;Unknown&rdquo; rows.</li>
   <li><b>Hover text:</b> both rows now carry their full text as the hover text (in cycle 1 they had none).</li>
-  <li><b>Fleet health page:</b> not re-rendered this cycle, because the only production file that changed since cycle 1 is the Machines page. The cycle 1 comparators below still stand: the new &ldquo;I/O pressure&rdquo; line under &ldquo;Disk free&rdquo; and the concern card read in full at all three widths.</li>
+  <li><b>Fleet health page:</b> not re-rendered this cycle, because the only production file that changed since cycle 1 is the Machines page (and nothing in production changed in cycle 3). The cycle 1 comparators below still stand: the new &ldquo;I/O pressure&rdquo; line under &ldquo;Disk free&rdquo; and the concern card read in full at all three widths.</li>
   <li><b>Everything else:</b> no visible difference at any width. With the new rows hidden by script, the live page equals the reference exactly at 768 and 360 px, and differs by 10 faint pixels at 1280 px. Those 10 come from the hiding itself, not from the page (see the note under Numbers).</li>
 </ul>
 
-<h2 id="numbers">Numbers per viewport (Machines page, cycle 2)</h2>
+<h2 id="numbers">Numbers per viewport (Machines page, measured in cycle 2, still valid in cycle 3)</h2>
 <p class="hint">&ldquo;Whole-page delta&rdquo; counts every pixel that differs when the live page (two disks, loaded) and the reference are laid on top of each other, with no tolerance (the same count as ImageMagick <code>compare -metric AE</code>). All three are well under the 2% line. The delta is the new rows plus whatever moves down because of them; &ldquo;with new rows hidden&rdquo; shows nothing else differs. Page heights are tall on purpose, because the app scrolls inside its own panel.</p>
 <table>
 <thead><tr><th>Page</th><th>Viewport</th><th>Pixels different (whole page)</th><th>Whole-page delta</th><th>With the new rows hidden</th><th>Height added to the group (two disks / eight disks / unknown)</th></tr></thead>
@@ -173,9 +174,11 @@
 </tbody></table>
 
 <h2 id="rework">Recommendations</h2>
+<p>None required: the verdict is PASS, so there is no rework and no sub-issue to open.</p>
 <ol>
-  <li><b>Test only, same branch <code>ab/352-in-session</code>.</b> In <code>tests/a11y/machine-io-rows.spec.ts</code>, delete the case &ldquo;a desktop with eight disks&rdquo; (1280 px, eight disks) from <code>CASES</code>. It re-proves what the other two cases already prove: it fails only when &ldquo;a desktop with two disks&rdquo; (same width, same wrapping rule) or &ldquo;a tablet with eight disks&rdquo; (same data) also fails. The two that stay catch every real regression I tried: wrapping removed (both fail), wrapping limited to wide screens (the tablet case fails), the hover text dropped (both fail), the disk list cut short (the tablet case fails). Operator decision needed: none. No production file changes, so this report&rsquo;s screens stand.</li>
-  <li><b>Advisory, non-blocking.</b> The concern&rsquo;s text writes &ldquo;5.00%&rdquo;, &ldquo;78.00%&rdquo; and &ldquo;13.0 ms&rdquo;, where the two screens write &ldquo;5%&rdquo;, &ldquo;78%&rdquo; and &ldquo;13 ms&rdquo;. Worth one consistent format when that file is next touched.</li>
+  <li><b>Done in cycle 3.</b> The duplicate case &ldquo;a desktop with eight disks&rdquo; is gone from <code>tests/a11y/machine-io-rows.spec.ts</code>; the two cases that stay (a desktop with two disks, a tablet with eight) still catch every regression I tried (wrapping removed, wrapping limited to wide screens or to narrow ones, hover text dropped, disk list cut short).</li>
+  <li><b>Advisory, non-blocking, carried over.</b> The concern&rsquo;s text writes &ldquo;5.00%&rdquo;, &ldquo;78.00%&rdquo; and &ldquo;13.0 ms&rdquo;, where the two screens write &ldquo;5%&rdquo;, &ldquo;78%&rdquo; and &ldquo;13 ms&rdquo;. Worth one consistent format when that file is next touched.</li>
+  <li><b>For the pull request (O&rsquo;s step).</b> The body must close #363 and #352 and carry the sentence &ldquo;Upgrade GridOps before its agents: an older GridOps refuses a sample from a newer agent.&rdquo;</li>
 </ol>
 </main>
 <script>

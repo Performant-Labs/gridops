@@ -142,3 +142,9 @@
 - **Assumed:** The rulings of handoff-A.md still stand the map (no survey.md).
 - **Hedged:** none.
 - **Evidence:** git diff --name-only 6907c79..HEAD outside docs/handoffs lists that one spec; its diff only removes a case and edits a comment.
+
+## Phase 10 Spec Auditor (S), cycle 3 - 2026-12-12
+- **Decided:** PASS. The only change since my cycle 2 verdict is T's removal of the duplicate case "a desktop with eight disks" from `tests/a11y/machine-io-rows.spec.ts` (plus a comment); the production tree is byte-identical to the one I rendered and audited in cycle 2, so no new capture was taken and the cycle 2 and cycle 1 renders stand. The HTML report's banner and recommendations were updated to PASS.
+- **Assumed:** Not returning CANNOT-AUDIT for the missing Chrome MCP tools and ImageMagick stays acceptable, as in cycles 1 and 2 and the earlier UI audits; the operator may overrule it. Re-capturing unchanged code would add no information.
+- **Hedged:** The Chromium revision is the cached 1248, where Playwright 1.65.1 wants 1255. The loaded state is injected into the recorded fixtures, not read from a live agent.
+- **Evidence:** `git diff 74c456c..HEAD` over `src`, `crates`, `migrations`, `docs/design`, `docs/openapi`, `docs/fleet-agent.md`, `CHANGELOG.md` is empty. Built from `git archive HEAD` in a scratch copy, the spec passes 2 of 2 on the head; with the component from 6c1608c it fails 2 of 2 ("I/O pressure: needs 248px of 159px", "Disk I/O: needs 390px of 159px" at 1280, "Disk I/O: needs 1723px of 632px" at 768). The scratch copy and script were removed.
