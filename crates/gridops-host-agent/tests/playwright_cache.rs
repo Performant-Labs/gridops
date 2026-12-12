@@ -1927,3 +1927,61 @@ async fn with_the_runner_cache_too_a_runner_gets_both_and_cleanup_clears_both_fo
     }
     Ok(())
 }
+
+/// #357: an entry the pass must evict but cannot move aside (here `evicted` is a file, so the
+/// folder for evictions cannot be made) stays in the store with its files whole, loses its
+/// manifest so no new runner mounts it, and the next pass that can move it takes it out.
+#[tokio::test]
+async fn an_entry_that_cannot_be_moved_aside_is_not_mounted_and_is_evicted_next_pass() -> Result<()>
+{
+    let Some(directory) =
+        stand_in("an_entry_that_cannot_be_moved_aside_is_not_mounted_and_is_evicted_next_pass")?
+    else {
+        return Ok(());
+    };
+    let state = directory.join("state");
+    let name = "chromium-1228";
+    harvest_through_cleanup(&directory, &state, |folder| {
+        write_browser(folder, name, 64 * 1024, true)?;
+        Ok(())
+    })
+    .await?;
+    let entry = store_entry(&state, name);
+    let (entry_identity, nodes) = (identity(&entry)?, tree(&entry)?);
+    set_mtime(&store_manifest(&state, name), ago(days(31))?)?;
+    let blocker = playwright_root(&state).join("evicted");
+    fs::write(&blocker, "not a folder")?;
+
+    docker::check_playwright_cache(&cache(&state, PLENTY))
+        .await
+        .map_err(|error| anyhow!("the first pass: {error:?}"))?;
+    ensure!(
+        fs::symlink_metadata(store_manifest(&state, name)).is_err(),
+        "{name} expired: its manifest must go even when its folder cannot be moved aside: {:?}",
+        names_in(&store(&state))
+    );
+    ensure!(
+        identity(&entry).ok() == Some(entry_identity) && tree(&entry)? == nodes,
+        "{name} could not be moved aside, so its folder must stay whole in the store: {:?}",
+        names_in(&store(&state))
+    );
+    let runtime = cached_runtime(&state);
+    let started = runtime.call(github_start(new_environment()?)?).await;
+    ensure!(is_succeeded(&started), "start: {started:?}");
+    let created = take_created(&directory);
+    ensure!(
+        !created.iter().any(|arg| arg.contains(name)),
+        "an entry with no manifest must not be mounted into a new runner: {created:?}"
+    );
+
+    fs::remove_file(&blocker)?;
+    docker::check_playwright_cache(&cache(&state, PLENTY))
+        .await
+        .map_err(|error| anyhow!("the second pass: {error:?}"))?;
+    ensure!(
+        fs::symlink_metadata(&entry).is_err(),
+        "once it can be moved aside, the next pass must take {name} out of the store: {:?}",
+        names_in(&store(&state))
+    );
+    Ok(())
+}
