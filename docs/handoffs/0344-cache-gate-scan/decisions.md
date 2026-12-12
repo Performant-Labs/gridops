@@ -104,3 +104,9 @@
 ## A (anti-duplication gate, Phase 7) -- 2026-12-12
 - Verdict PASS: F extended `installation_token` (shared `app_credentials`), `GitHubClient` (status-aware GET and mint), `collect_live`, `Concern` / `ConcernSubject::Fleet`, and `docs/fleet-agent.md`. No parallel path.
 - Warns only: `agent.rs` `repository_token` keeps a pre-existing third copy of credential resolution; a local percent-encoder where the workspace has `url`.
+
+## F (Phase 6 rework after S, REFUSED-TEST-ONLY) -- 2026-12-12
+- **Decided:** no production change. Every S finding asks only for a test. The parse guards (`cache_gate.rs:27,32,215,277`) and the could-not-scan keep-findings behaviour (`cache_gate_scan.rs:330-351`, which never deletes findings) are already in place. Reported `done: false, testOnly: true` so T adds the three tests.
+- **Assumed:** O keeps "could not scan keeps the last findings and their `first_seen_at`", as F decided in round 1.
+- **Hedged:** if O wants an unreadable day to clear findings instead, change the behaviour and its test together and say so in the PR.
+- **Evidence:** read `cache_gate.rs` (the guard constants and where they are enforced) and `record_unscanned`, which only upserts `cache_gate_scans`.

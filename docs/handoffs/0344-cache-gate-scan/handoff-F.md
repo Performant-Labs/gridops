@@ -4,6 +4,20 @@
 **Branch:** feat/344-cache-gate-scan (on 7d2c812, T's RED)
 **Issue:** #344 (part (a); the PR says "Part of #344", not "Closes")
 
+## Round after S REWORK (REFUSED-TEST-ONLY, #2830): no production change
+
+S labelled its REWORK test-only. The run sent it to F because the evidence names `crates/gridops-reconciler/src/cache_gate_scan_tests.rs`, a test module that happens to sit under `src/`. I checked each finding against production code. None needs a production change, so I changed nothing and am reporting `done: false, testOnly: true` so the run hands the findings to T.
+
+- **Finding 1 (core parse guards untested).** Both guards are in production and work:
+  - the file-size limit: `crates/gridops-core/src/cache_gate.rs:27` (`MAX_FILE_BYTES = 1024 * 1024`), enforced at `:215`;
+  - the alias-expansion limit: `:32` (`MAX_ALIAS_NODES = 100_000`), enforced at `:277`, with its message at `:226`.
+
+  Only tests are missing, and those are T's to write: (a) `MAX_FILE_BYTES + 1` gives one `ParseError` and a sibling file is still checked; (b) a nested-alias bomb gives one `ParseError` while a small anchor and alias workflow is still checked.
+- **Finding 2 (could-not-scan keeps findings and `first_seen_at`).** This behaviour is in production. `record_unscanned` (`crates/gridops-reconciler/src/cache_gate_scan.rs:330-351`) only upserts the `cache_gate_scans` row and never touches the findings table. The finding rows and their `first_seen_at` therefore survive an unreadable scan, and the next readable scan keeps `first_seen_at`. Only the three-scan test is missing; it is T's to write. I am keeping the behaviour as decided, because it backs the amendment's rule that `since` persists while a finding persists. If O wants an unreadable day to clear findings, that is a product change, and the behaviour and the test should change together.
+- **S's advisories** (oldest-`scanned_at` ordering after a rate-limit stop, A's warnings 5 and 6, the two reads in `collect_live`, the `repository_token` copy, the local percent-encoder, the PR-body wording, the open `<cache>` slot) do not block, and none is in this round's findings. I left them as they are for O.
+- **Tier 1:** no production file changed this round, so the previous round's self-check below still holds. S re-ran it and reproduced it: core 9, reconciler 7, api `health_live` 25, migration count, fmt, clippy.
+
+
 **Architecture changed:** yes. There is a new core module (`gridops_core::cache_gate`), a new reconciler worker (`cache_gate_scan`), new public `GitHubClient` methods and a public `GitHubAnswer` type, and migration 0060's two tables. A planned all of these in round 2; they are new boundaries, so A should look at them again.
 
 ## What was done
