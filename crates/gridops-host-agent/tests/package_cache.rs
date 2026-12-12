@@ -220,9 +220,10 @@ fn stand_in(test: &str) -> Result<Option<PathBuf>> {
     }
     // The runtime runs `docker` from PATH, which a test can't change for its own process, so it
     // reruns itself with the stand-in first.
-    let directory =
-        std::env::temp_dir().join(format!("gridops-package-cache-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&directory)?;
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-package-cache-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let script = directory.join("docker");
     fs::write(&script, STAND_IN)?;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
@@ -242,7 +243,6 @@ fn stand_in(test: &str) -> Result<Option<PathBuf>> {
     let calls = fs::read_to_string(directory.join("calls")).unwrap_or_default();
     let unsupported = fs::read_to_string(directory.join("unsupported")).unwrap_or_default();
     make_writable(&directory);
-    fs::remove_dir_all(&directory)?;
     ensure!(
         output.status.success(),
         "{test} failed with the stand-in Docker\n--- stdout\n{}\n--- stderr\n{}\n--- docker calls\n{calls}\n--- docker calls the stand-in could not answer\n{unsupported}",
@@ -872,12 +872,13 @@ async fn the_hourly_check_empties_a_full_cache_only_when_no_runner_runs() -> Res
 /// local registry, so no network is needed.
 #[test]
 fn two_cargo_fetches_sharing_the_runner_cargo_home_both_succeed() -> Result<()> {
-    let scratch =
-        std::env::temp_dir().join(format!("gridops-cargo-share-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&scratch)?;
+    let scratch_temp = tempfile::Builder::new()
+        .prefix("gridops-cargo-share-")
+        .tempdir()?;
+    let scratch = scratch_temp.path().to_path_buf();
     let result = concurrent_fetches(&scratch);
+    // Cargo leaves read-only files; the folder is removed when `scratch_temp` drops.
     make_writable(&scratch);
-    fs::remove_dir_all(&scratch)?;
     result
 }
 
@@ -1027,11 +1028,11 @@ fn concurrent_fetches(scratch: &Path) -> Result<()> {
 /// and `registry/src` alike.
 const INDEX: &str = "index.crates.io-1949cf8c6b5b557f";
 
-/// A fresh folder under the system's temp folder.
-fn scratch(prefix: &str) -> Result<PathBuf> {
-    let folder = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&folder)?;
-    Ok(folder)
+/// A fresh folder under the system's temp folder, removed when it is dropped.
+fn scratch(prefix: &str) -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()?)
 }
 
 fn sha256_hex(bytes: &[u8]) -> Result<String> {
@@ -1187,10 +1188,10 @@ fn sorted(evictions: &[Eviction]) -> Vec<(PathBuf, Reason, u64)> {
 /// with the bytes it frees; the decision itself deletes nothing.
 #[test]
 fn a_crate_that_does_not_match_its_index_checksum_is_evicted_with_its_source() -> Result<()> {
-    let home = scratch("gridops-crate-check")?;
-    let result = crate_check(&home);
-    make_writable(&home);
-    fs::remove_dir_all(&home)?;
+    let home_temp = scratch("gridops-crate-check")?;
+    let home = home_temp.path();
+    let result = crate_check(home);
+    make_writable(home);
     result
 }
 
@@ -1290,10 +1291,10 @@ fn crate_check(home: &Path) -> Result<()> {
 /// Every eviction is a path of plain components under the Cargo home, none of them a link.
 #[test]
 fn an_orphaned_source_is_evicted_and_links_are_never_followed() -> Result<()> {
-    let scratch = scratch("gridops-crate-links")?;
-    let result = untrusted_tree(&scratch);
-    make_writable(&scratch);
-    fs::remove_dir_all(&scratch)?;
+    let scratch_temp = scratch("gridops-crate-links")?;
+    let scratch = scratch_temp.path();
+    let result = untrusted_tree(scratch);
+    make_writable(scratch);
     result
 }
 
@@ -2131,7 +2132,8 @@ async fn a_start_that_waits_before_npm_verify_begins_still_gets_the_lock_within_
 /// link leads to crates that would fail their check.
 #[test]
 fn a_cargo_home_replaced_by_a_link_is_never_walked() -> Result<()> {
-    let scratch_dir = scratch("gridops-crate-link")?;
+    let scratch_temp = scratch("gridops-crate-link")?;
+    let scratch_dir = scratch_temp.path();
     let result = (|| -> Result<()> {
         let target = scratch_dir.join("elsewhere");
         write_crate(&target, "serde", "1.0.200", b"not the registry bytes")?;
@@ -2149,7 +2151,6 @@ fn a_cargo_home_replaced_by_a_link_is_never_walked() -> Result<()> {
         );
         Ok(())
     })();
-    make_writable(&scratch_dir);
-    fs::remove_dir_all(&scratch_dir)?;
+    make_writable(scratch_dir);
     result
 }

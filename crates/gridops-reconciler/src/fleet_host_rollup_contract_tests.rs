@@ -86,21 +86,24 @@ fn row_for<'a>(rows: &'a [Row], host_id: &str) -> Result<&'a Row> {
 }
 
 struct Harness {
-    directory: std::path::PathBuf,
     db: SqlitePool,
     fleet: SeededFleet,
+    // Last, so the folder is removed after everything that uses it is dropped.
+    _temp: tempfile::TempDir,
 }
 
 impl Harness {
     async fn new() -> Result<Self> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-host-rollup-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-host-rollup-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let fleet = testdata::seed_fleet(&db).await?;
         Ok(Self {
-            directory,
             db,
             fleet,
+            _temp: directory_temp,
         })
     }
 
@@ -129,7 +132,6 @@ impl Harness {
 
     async fn finish(self) -> Result<()> {
         self.db.close().await;
-        std::fs::remove_dir_all(self.directory)?;
         Ok(())
     }
 }
@@ -361,8 +363,10 @@ async fn seven_days_of_samples_for_5_machines_roll_up_with_no_long_write_transac
 
 async fn attempt_seven_days_of_samples_for_5_machines_roll_up_with_no_long_write_transaction()
 -> Result<()> {
-    let directory =
-        std::env::temp_dir().join(format!("gridops-host-rollup-week-{}", uuid::Uuid::new_v4()));
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-host-rollup-week-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
     let week = testdata::build_week(&db, NOW).await?;
     assert_eq!(week.samples, 5 * 7 * 24 * 120, "one sample every 30 s");
@@ -380,6 +384,5 @@ async fn attempt_seven_days_of_samples_for_5_machines_roll_up_with_no_long_write
     assert_eq!(rows, 5 * 7 * 24, "a row per machine per hour");
     assert_eq!(online, 5 * 7 * 24 * 60, "every minute has a sample");
     db.close().await;
-    std::fs::remove_dir_all(directory)?;
     Ok(())
 }

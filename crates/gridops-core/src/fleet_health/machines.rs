@@ -160,8 +160,6 @@ mod tests {
     //! #262: the rule on its own, against real rows (the SQL) and in memory
     //! (the span).
 
-    use std::path::PathBuf;
-
     use anyhow::Result;
 
     use super::{HOUR_MILLIS, Life};
@@ -208,9 +206,10 @@ mod tests {
     /// deleted.
     #[tokio::test]
     async fn the_sql_rules_pick_the_rows_the_design_names() -> Result<()> {
-        let directory: PathBuf =
-            std::env::temp_dir().join(format!("gridops-machines-{}", uuid::Uuid::new_v4()));
-        let db = connect_database_path(&directory.join("db.sqlite")).await?;
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-machines-")
+            .tempdir()?;
+        let db = connect_database_path(&directory.path().join("db.sqlite")).await?;
         for (id, enrollment, lifecycle, created, retired, deleted) in [
             ("active", "approved", "active", 1, None, None),
             ("new", "approved", "active", T, None, None),
@@ -291,7 +290,7 @@ mod tests {
             "at T: retired at T is gone, created at T is there"
         );
         db.close().await;
-        std::fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 
@@ -300,9 +299,10 @@ mod tests {
     /// a revoked machine, and keeps the active row of the same name.
     #[tokio::test]
     async fn the_live_machine_list_leaves_out_retired_and_revoked_rows() -> Result<()> {
-        let directory: PathBuf =
-            std::env::temp_dir().join(format!("gridops-machines-live-{}", uuid::Uuid::new_v4()));
-        let db = connect_database_path(&directory.join("db.sqlite")).await?;
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-machines-live-")
+            .tempdir()?;
+        let db = connect_database_path(&directory.path().join("db.sqlite")).await?;
         let fleet = crate::fleet_health::testdata::seed_fleet(&db).await?;
         let host_c = fleet.host("host-c")?.id.clone();
         let host_e = fleet.host("host-e")?.id.clone();
@@ -340,7 +340,7 @@ mod tests {
         });
         assert_eq!(names, expected);
         db.close().await;
-        std::fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 }

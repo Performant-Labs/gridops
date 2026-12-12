@@ -19,7 +19,7 @@ use gridops_core::gitlab::{
     GitLabApi, GitLabCredentials, GitLabError, Job, JobStatus, Scope, ScopeKind,
 };
 use secrecy::ExposeSecret as _;
-use std::{fs, time::Instant};
+use std::time::Instant;
 
 const BASE_A: &str = "https://gitlab-a.example.test";
 const BASE_B: &str = "https://gitlab-b.example.test";
@@ -30,7 +30,8 @@ const BASE_Z: &str = "https://gitlab-z.example.test";
 struct Harness {
     app: Reconciler,
     fake: FakeGitLab,
-    directory: std::path::PathBuf,
+    // Last, so the folder is removed after everything that uses it is dropped.
+    _temp: tempfile::TempDir,
 }
 
 impl Harness {
@@ -43,8 +44,10 @@ impl Harness {
     ///
     /// Then `extra`.
     async fn new(extra: &str) -> Result<Self> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-gitlab-poll-test-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-gitlab-poll-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             r#"
@@ -88,7 +91,7 @@ impl Harness {
         Ok(Self {
             app,
             fake,
-            directory,
+            _temp: directory_temp,
         })
     }
 
@@ -98,7 +101,6 @@ impl Harness {
 
     async fn finish(self) -> Result<()> {
         self.app.database.close().await;
-        fs::remove_dir_all(self.directory)?;
         Ok(())
     }
 

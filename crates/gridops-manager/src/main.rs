@@ -3030,8 +3030,10 @@ mod tests {
 
     #[test]
     fn runners_share_the_host_docker_socket_only_when_configured() -> Result<()> {
-        let manager_socket =
-            std::env::temp_dir().join(format!("gridops-socket-test-{}", uuid::Uuid::new_v4()));
+        let manager_socket_temp = tempfile::Builder::new()
+            .prefix("gridops-socket-test-")
+            .tempdir()?;
+        let manager_socket = manager_socket_temp.path().join("docker.sock");
         std::fs::write(&manager_socket, "")?;
         let group_id = std::fs::metadata(&manager_socket)?.gid();
 
@@ -3059,7 +3061,6 @@ mod tests {
             .is_err()
         );
 
-        std::fs::remove_file(manager_socket)?;
         Ok(())
     }
 
@@ -3237,9 +3238,11 @@ mod tests {
     #[test]
     fn runner_exit_status_survives_the_login_shells_logout() -> Result<(), ManagerError> {
         // Ubuntu's ~/.bash_logout, as GitHub's runner image ships it.
-        let home =
-            std::env::temp_dir().join(format!("gridops-runner-home-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&home).map_err(|error| ManagerError::Internal(error.into()))?;
+        let home_temp = tempfile::Builder::new()
+            .prefix("gridops-runner-home-")
+            .tempdir()
+            .map_err(|error| ManagerError::Internal(error.into()))?;
+        let home = home_temp.path().to_path_buf();
         std::fs::write(
             home.join(".bash_logout"),
             "if [ \"$SHLVL\" = 1 ]; then\n    [ -x /usr/bin/clear_console ] && /usr/bin/clear_console -q\nfi\n",
@@ -3261,15 +3264,20 @@ mod tests {
                 .map_err(|error| ManagerError::Internal(error.into()))
         };
         let (succeeded, failed) = (exit_code(0)?, exit_code(3)?);
-        std::fs::remove_dir_all(&home).map_err(|error| ManagerError::Internal(error.into()))?;
+        home_temp
+            .close()
+            .map_err(|error| ManagerError::Internal(error.into()))?;
         assert_eq!((succeeded, failed), (Some(0), Some(3)));
         Ok(())
     }
 
     #[test]
     fn job_console_pages_are_forwarded_to_runner_stdout() -> Result<(), ManagerError> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-runner-log-test-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-runner-log-test-")
+            .tempdir()
+            .map_err(|error| ManagerError::Internal(error.into()))?;
+        let directory = directory_temp.path().to_path_buf();
         std::fs::create_dir_all(directory.join("_diag/pages"))
             .map_err(|error| ManagerError::Internal(error.into()))?;
         let script = instrumented_runner_script(
@@ -3284,7 +3292,8 @@ mod tests {
             .env_remove("GRIDOPS_RUNNER_ROOT")
             .output()
             .map_err(|error| ManagerError::Internal(error.into()))?;
-        std::fs::remove_dir_all(&directory)
+        directory_temp
+            .close()
             .map_err(|error| ManagerError::Internal(error.into()))?;
         assert!(output.status.success());
         let stdout = String::from_utf8_lossy(&output.stdout);

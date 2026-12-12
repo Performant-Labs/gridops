@@ -15,7 +15,7 @@
 //! The column lists are the contract (`docs/design/fleet-health.md`); the
 //! wave-1 contract tests use these exact names.
 
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
 use anyhow::Result;
 use sqlx::{
@@ -30,20 +30,21 @@ static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 const FLEET_HEALTH_MIGRATION: i64 = 50;
 
 struct Database {
-    directory: PathBuf,
     pool: SqlitePool,
+    /// Removed on drop, after everything that uses it.
+    directory: tempfile::TempDir,
 }
 
 impl Database {
     async fn at(version: Option<i64>) -> Result<Self> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-fleet-health-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&directory)?;
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-fleet-health-")
+            .tempdir()?;
         let pool = SqlitePoolOptions::new()
             .max_connections(2)
             .connect_with(
                 SqliteConnectOptions::new()
-                    .filename(directory.join("health.sqlite"))
+                    .filename(directory.path().join("health.sqlite"))
                     .create_if_missing(true)
                     .foreign_keys(true)
                     .journal_mode(SqliteJournalMode::Wal)
@@ -54,12 +55,12 @@ impl Database {
             Some(version) => MIGRATOR.run_to(version, &pool).await?,
             None => MIGRATOR.run(&pool).await?,
         }
-        Ok(Self { directory, pool })
+        Ok(Self { pool, directory })
     }
 
     async fn close(self) -> Result<()> {
         self.pool.close().await;
-        std::fs::remove_dir_all(self.directory)?;
+        self.directory.close()?;
         Ok(())
     }
 }

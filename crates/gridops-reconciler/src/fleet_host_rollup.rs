@@ -202,8 +202,10 @@ mod tests {
         };
         const NOW: i64 = 1_800_000_000_000;
         const GRACE: i64 = 15 * MINUTE;
-        let directory =
-            std::env::temp_dir().join(format!("gridops-host-rollup-own-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-host-rollup-own-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let fleet = testdata::seed_fleet(&db).await?;
         let host_i = fleet.host("host-i")?;
@@ -250,7 +252,6 @@ mod tests {
         );
 
         db.close().await;
-        std::fs::remove_dir_all(directory)?;
         Ok(())
     }
 
@@ -264,10 +265,10 @@ mod tests {
             fleet_health::testdata::{self, SampleSeed},
         };
         const NOW: i64 = 1_800_000_000_000;
-        let directory = std::env::temp_dir().join(format!(
-            "gridops-host-rollup-budget-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-host-rollup-budget-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let fleet = testdata::seed_fleet(&db).await?;
         let host_i = fleet.host("host-i")?;
@@ -314,7 +315,6 @@ mod tests {
             "caught up to the hour before the one in its grace"
         );
         db.close().await;
-        std::fs::remove_dir_all(directory)?;
         Ok(())
     }
 }

@@ -8,7 +8,7 @@
 //! nothing else: not a pool that uses the provider, and not a value an
 //! operator typed.
 
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
 use anyhow::Result;
 use sqlx::{
@@ -25,12 +25,12 @@ const BEFORE: i64 = 43;
 const DEFAULT_DOCKER: &str = "ghcr.io/actions/actions-runner:latest";
 const DEFAULT_TART: &str = "gridops-macos-tahoe-base";
 
-async fn database() -> Result<(SqlitePool, PathBuf)> {
-    let directory =
-        std::env::temp_dir().join(format!("gridops-pool-images-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&directory)?;
+async fn database() -> Result<(SqlitePool, tempfile::TempDir)> {
+    let directory = tempfile::Builder::new()
+        .prefix("gridops-pool-images-")
+        .tempdir()?;
     let options = SqliteConnectOptions::new()
-        .filename(directory.join("test.sqlite"))
+        .filename(directory.path().join("test.sqlite"))
         .create_if_missing(true)
         .foreign_keys(true)
         .journal_mode(SqliteJournalMode::Wal)
@@ -89,7 +89,7 @@ async fn images(db: &SqlitePool, id: &str) -> Result<(String, String, String, i6
 
 #[tokio::test]
 async fn upgrading_clears_only_the_default_image_of_a_provider_a_pool_does_not_use() -> Result<()> {
-    let (db, directory) = database().await?;
+    let (db, _directory) = database().await?;
     seed(
         &db,
         "docker-only",
@@ -225,7 +225,6 @@ async fn upgrading_clears_only_the_default_image_of_a_provider_a_pool_does_not_u
         .await?;
     assert_eq!(applied, reapplied);
     db.close().await;
-    let _ = std::fs::remove_dir_all(directory);
     Ok(())
 }
 
@@ -236,7 +235,7 @@ async fn upgrading_clears_only_the_default_image_of_a_provider_a_pool_does_not_u
 const CUSTOM_DOCKER: &str = "ghcr.io/acme/actions-runner:2";
 const CUSTOM_TART: &str = "acme-tahoe-base";
 
-async fn migrated() -> Result<(SqlitePool, PathBuf)> {
+async fn migrated() -> Result<(SqlitePool, tempfile::TempDir)> {
     let (db, directory) = database().await?;
     MIGRATOR.run(&db).await?;
     Ok((db, directory))
@@ -244,7 +243,7 @@ async fn migrated() -> Result<(SqlitePool, PathBuf)> {
 
 #[tokio::test]
 async fn startup_clears_a_custom_default_only_from_a_provider_a_pool_does_not_use() -> Result<()> {
-    let (db, directory) = migrated().await?;
+    let (db, _directory) = migrated().await?;
     // Carries the custom defaults on the provider it does not use.
     seed(
         &db,
@@ -413,13 +412,12 @@ async fn startup_clears_a_custom_default_only_from_a_provider_a_pool_does_not_us
         expect("runner:acme", "runner:acme", "")
     );
     db.close().await;
-    let _ = std::fs::remove_dir_all(directory);
     Ok(())
 }
 
 #[tokio::test]
 async fn startup_clears_nothing_when_a_default_is_set_empty() -> Result<()> {
-    let (db, directory) = migrated().await?;
+    let (db, _directory) = migrated().await?;
     seed(
         &db,
         "docker-only",
@@ -436,6 +434,5 @@ async fn startup_clears_nothing_when_a_default_is_set_empty() -> Result<()> {
         "an empty default matches the pools that already store none"
     );
     db.close().await;
-    let _ = std::fs::remove_dir_all(directory);
     Ok(())
 }

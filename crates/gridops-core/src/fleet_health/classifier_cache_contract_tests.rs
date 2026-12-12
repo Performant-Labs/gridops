@@ -33,16 +33,17 @@ use crate::{
 
 const MINUTE: i64 = 60_000;
 
-async fn database() -> Result<(std::path::PathBuf, SqlitePool)> {
-    let directory =
-        std::env::temp_dir().join(format!("gridops-classifier-{}", uuid::Uuid::new_v4()));
-    let db = crate::connect_database_path(&directory.join("db.sqlite")).await?;
+async fn database() -> Result<(tempfile::TempDir, SqlitePool)> {
+    let directory = tempfile::Builder::new()
+        .prefix("gridops-classifier-")
+        .tempdir()?;
+    let db = crate::connect_database_path(&directory.path().join("db.sqlite")).await?;
     Ok((directory, db))
 }
 
-async fn close(directory: std::path::PathBuf, db: SqlitePool) -> Result<()> {
+async fn close(directory: tempfile::TempDir, db: SqlitePool) -> Result<()> {
     db.close().await;
-    std::fs::remove_dir_all(directory)?;
+    directory.close()?;
     Ok(())
 }
 

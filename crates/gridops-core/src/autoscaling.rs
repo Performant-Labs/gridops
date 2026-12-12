@@ -1344,7 +1344,6 @@ pub async fn next_runner_repository(
 mod tests {
     use super::*;
     use crate::connect_database_path;
-    use std::fs;
 
     fn github(id: i64) -> QueuedJobKey {
         QueuedJobKey::Github(id)
@@ -1553,10 +1552,10 @@ mod tests {
 
     #[tokio::test]
     async fn provisioning_chooses_the_provider_with_an_unfilled_queue() -> anyhow::Result<()> {
-        let directory = std::env::temp_dir().join(format!(
-            "gridops-provider-placement-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-provider-placement-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         sqlx::raw_sql(
             r#"
@@ -1596,15 +1595,17 @@ mod tests {
         );
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
 
     #[tokio::test]
     async fn a_platform_job_is_owned_by_any_pool_of_that_platform_not_just_ones_that_list_the_label()
     -> anyhow::Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-linux-label-test-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-linux-label-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         // 'plain' never lists self-hosted-linux and 'mac' is Tart only.
         sqlx::raw_sql(
@@ -1634,7 +1635,7 @@ mod tests {
         assert_eq!(assigned_queued_jobs(&database, "mac").await?, 1);
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
 
@@ -1683,16 +1684,16 @@ mod tests {
         );
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 
     #[tokio::test]
     async fn jobs_left_queued_in_a_finished_run_dont_count() -> anyhow::Result<()> {
-        let directory = std::env::temp_dir().join(format!(
-            "gridops-finished-run-queue-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-finished-run-queue-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         // Run 21 finished but GitHub still lists its old job 32 as queued.
         sqlx::raw_sql(
@@ -1727,18 +1728,17 @@ mod tests {
         assert_eq!((capacities[0].queued, capacities[0].prioritised), (1, 0));
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
 
     /// A database with one organization, repositories 10 and 11, and `extra`
     /// (pools, runners and jobs) applied on top.
-    async fn ownership_fixture(extra: &str) -> anyhow::Result<(std::path::PathBuf, SqlitePool)> {
-        let directory = std::env::temp_dir().join(format!(
-            "gridops-capacity-ownership-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
+    async fn ownership_fixture(extra: &str) -> anyhow::Result<(tempfile::TempDir, SqlitePool)> {
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-capacity-ownership-test-")
+            .tempdir()?;
+        let database = connect_database_path(&directory.path().join("gridops.sqlite")).await?;
         sqlx::raw_sql(
             r#"
             INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
@@ -1834,7 +1834,7 @@ mod tests {
         assert_eq!(owned(&database, "newer").await?, vec![100, 101, 102]);
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 
@@ -1885,7 +1885,7 @@ mod tests {
         assert_eq!(owned(&database, "light").await?, vec![3]);
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 
@@ -1924,7 +1924,7 @@ mod tests {
         assert_eq!(owned(&database, "older").await?, vec![102]);
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 
@@ -1974,7 +1974,7 @@ mod tests {
         assert_eq!(owned(&database, "newer").await?, vec![101, 102]);
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 
@@ -1993,7 +1993,7 @@ mod tests {
         assert_eq!(owned(&database, "newer").await?, Vec::<i64>::new());
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 
@@ -2023,7 +2023,7 @@ mod tests {
         assert_eq!(owned(&database, "newer").await?, vec![102, 103, 104, 105]);
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 
@@ -2044,7 +2044,7 @@ mod tests {
         assert_eq!(owned(&database, "newer").await?, Vec::<i64>::new());
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 
@@ -2066,7 +2066,7 @@ mod tests {
         assert_eq!(owned(&database, "org").await?, vec![102, 103]);
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 
@@ -2115,7 +2115,7 @@ mod tests {
         assert_eq!(owned(&database, "last").await?, vec![102, 103, 104]);
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 
@@ -2143,7 +2143,7 @@ mod tests {
         assert_eq!(owned(&database, "org").await?, Vec::<i64>::new());
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 
@@ -2173,7 +2173,7 @@ mod tests {
         assert_eq!(owned(&database, "newer").await?, vec![102, 103]);
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 
@@ -2213,7 +2213,7 @@ mod tests {
         assert!(waiting_job_ownership(&database).await?.is_empty());
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 
@@ -2252,7 +2252,7 @@ mod tests {
         }
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 
@@ -2320,7 +2320,7 @@ mod tests {
         );
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 
@@ -2350,7 +2350,7 @@ mod tests {
         assert_eq!(all, (100..106).collect::<Vec<_>>());
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 
@@ -2388,7 +2388,7 @@ mod tests {
         assert_eq!(target, Some(10));
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory.close()?;
         Ok(())
     }
 }

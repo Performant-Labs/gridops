@@ -846,10 +846,15 @@ mod tests {
 
     const PUBLIC: &str = "https://gridops.example";
 
-    async fn test_database() -> anyhow::Result<sqlx::SqlitePool> {
-        let path =
-            std::env::temp_dir().join(format!("gridops-oauth-{}.sqlite", uuid::Uuid::new_v4()));
-        gridops_core::connect_database_path(&path).await
+    /// A fresh database in its own folder; the folder goes when the
+    /// returned guard drops, so callers keep it for the whole test.
+    async fn test_database() -> anyhow::Result<(tempfile::TempDir, sqlx::SqlitePool)> {
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-oauth-")
+            .tempdir()?;
+        let database =
+            gridops_core::connect_database_path(&directory.path().join("db.sqlite")).await?;
+        Ok((directory, database))
     }
 
     fn profile() -> GitHubUser {
@@ -892,7 +897,7 @@ mod tests {
 
     #[tokio::test]
     async fn active_member_of_an_allowed_org_is_admitted() -> anyhow::Result<()> {
-        let database = test_database().await?;
+        let (_directory, database) = test_database().await?;
         assert_eq!(
             gate(&["member-org"], PUBLIC, "good-token", &database).await?,
             None
@@ -913,7 +918,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_member_is_denied_and_no_user_row_exists() -> anyhow::Result<()> {
-        let database = test_database().await?;
+        let (_directory, database) = test_database().await?;
         assert_eq!(
             gate(&["other-org"], PUBLIC, "good-token", &database).await?,
             Some(SignInDenial::NotActiveMember)
@@ -925,7 +930,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_invitation_is_denied() -> anyhow::Result<()> {
-        let database = test_database().await?;
+        let (_directory, database) = test_database().await?;
         assert_eq!(
             gate(&["pending-org"], PUBLIC, "good-token", &database).await?,
             Some(SignInDenial::NotActiveMember)
@@ -935,7 +940,7 @@ mod tests {
 
     #[tokio::test]
     async fn github_errors_deny_instead_of_falling_back() -> anyhow::Result<()> {
-        let database = test_database().await?;
+        let (_directory, database) = test_database().await?;
         for token in ["good-token", "rejected-token"] {
             let orgs: &[&str] = if token == "good-token" {
                 &["broken-org"]
@@ -953,7 +958,7 @@ mod tests {
 
     #[tokio::test]
     async fn removed_member_is_refused_and_loses_sessions() -> anyhow::Result<()> {
-        let database = test_database().await?;
+        let (_directory, database) = test_database().await?;
         let now = now_millis();
         sqlx::query("INSERT INTO users (id,github_id,login,role,access_token,last_login_at,created_at,updated_at) VALUES ('u7',7,'octocat','member','',?,?,?)")
             .bind(now).bind(now).bind(now).execute(&database).await?;
@@ -977,7 +982,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_allow_list_fails_closed_except_on_loopback() -> anyhow::Result<()> {
-        let database = test_database().await?;
+        let (_directory, database) = test_database().await?;
         assert_eq!(
             gate(&[], PUBLIC, "good-token", &database).await?,
             Some(SignInDenial::NoOrgsConfigured)

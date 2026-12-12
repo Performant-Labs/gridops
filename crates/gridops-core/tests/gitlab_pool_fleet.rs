@@ -19,7 +19,8 @@ use sqlx::SqlitePool;
 
 struct Database {
     pool: SqlitePool,
-    directory: std::path::PathBuf,
+    /// Removed on drop, after everything that uses it.
+    directory: tempfile::TempDir,
 }
 
 impl Database {
@@ -27,9 +28,10 @@ impl Database {
     /// pool (`gl-pool`) with a project and a group connection, both pools
     /// with a Docker image.
     async fn new() -> Result<Self> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-gitlab-pool-{}", uuid::Uuid::new_v4()));
-        let pool = connect_database_path(&directory.join("db.sqlite")).await?;
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-gitlab-pool-")
+            .tempdir()?;
+        let pool = connect_database_path(&directory.path().join("db.sqlite")).await?;
         sqlx::raw_sql(
             r#"
             INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
@@ -51,7 +53,7 @@ impl Database {
 
     async fn finish(self) -> Result<()> {
         self.pool.close().await;
-        std::fs::remove_dir_all(self.directory)?;
+        self.directory.close()?;
         Ok(())
     }
 

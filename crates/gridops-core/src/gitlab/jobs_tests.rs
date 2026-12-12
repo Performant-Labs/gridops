@@ -32,8 +32,6 @@
 //!   is terminal; neither is ever overwritten;
 //! - `category` is bound on insert only: no later write changes it.
 
-use std::fs;
-
 use anyhow::{Context as _, Result};
 use sqlx::SqlitePool;
 
@@ -64,8 +62,9 @@ const TIERS: [(JobStatus, u8); 11] = [
 ];
 
 struct Fixture {
-    directory: std::path::PathBuf,
     database: SqlitePool,
+    /// Removed on drop, after everything that uses it.
+    directory: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -73,9 +72,10 @@ impl Fixture {
     /// and `conn-a-group` (group 5) on the same instance, and `conn-b`
     /// (project 12) on another one.
     async fn new() -> Result<Self> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-gitlab-jobs-test-{}", uuid::Uuid::new_v4()));
-        let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-gitlab-jobs-test-")
+            .tempdir()?;
+        let database = connect_database_path(&directory.path().join("gridops.sqlite")).await?;
         sqlx::raw_sql(
             r#"
             INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
@@ -92,14 +92,14 @@ impl Fixture {
         .execute(&database)
         .await?;
         Ok(Self {
-            directory,
             database,
+            directory,
         })
     }
 
     async fn finish(self) -> Result<()> {
         self.database.close().await;
-        fs::remove_dir_all(self.directory)?;
+        self.directory.close()?;
         Ok(())
     }
 

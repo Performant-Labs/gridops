@@ -279,11 +279,10 @@ fn stand_in(test: &str) -> Result<Option<PathBuf>> {
     }
     // The runtime runs `docker` from PATH, which a test can't change for its own process, so it
     // reruns itself with the stand-in first.
-    let directory = std::env::temp_dir().join(format!(
-        "gridops-playwright-prefetch-{}",
-        uuid::Uuid::new_v4()
-    ));
-    fs::create_dir(&directory)?;
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-playwright-prefetch-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let script = directory.join("docker");
     fs::write(&script, STAND_IN)?;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
@@ -304,7 +303,6 @@ fn stand_in(test: &str) -> Result<Option<PathBuf>> {
     let calls = fs::read_to_string(directory.join("calls")).unwrap_or_default();
     let unsupported = fs::read_to_string(directory.join("unsupported")).unwrap_or_default();
     make_writable(&directory);
-    fs::remove_dir_all(&directory)?;
     ensure!(
         output.status.success(),
         "{test} failed with the stand-in Docker\n--- stdout\n{}\n--- stderr\n{}\n--- docker calls\n{calls}\n--- docker calls the stand-in could not answer\n{unsupported}",

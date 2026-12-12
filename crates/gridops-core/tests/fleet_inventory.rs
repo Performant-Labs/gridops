@@ -3,7 +3,7 @@
 //! These checks exercise the actual file-backed `SQLite` schema independently of
 //! the service, including the legacy-compatible sample provenance trigger.
 
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
 use anyhow::Result;
 use sqlx::{
@@ -15,20 +15,21 @@ use sqlx::{
 static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
 struct Database {
-    directory: PathBuf,
     pool: SqlitePool,
+    /// Removed on drop, after everything that uses it.
+    directory: tempfile::TempDir,
 }
 
 impl Database {
     async fn new() -> Result<Self> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-fleet-inventory-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&directory)?;
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-fleet-inventory-")
+            .tempdir()?;
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(
                 SqliteConnectOptions::new()
-                    .filename(directory.join("inventory.sqlite"))
+                    .filename(directory.path().join("inventory.sqlite"))
                     .create_if_missing(true)
                     .foreign_keys(true)
                     .journal_mode(SqliteJournalMode::Wal)
@@ -36,12 +37,12 @@ impl Database {
             )
             .await?;
         MIGRATOR.run(&pool).await?;
-        Ok(Self { directory, pool })
+        Ok(Self { pool, directory })
     }
 
     async fn close(self) -> Result<()> {
         self.pool.close().await;
-        std::fs::remove_dir_all(self.directory)?;
+        self.directory.close()?;
         Ok(())
     }
 }

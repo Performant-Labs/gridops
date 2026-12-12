@@ -29,6 +29,7 @@ url.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # A connector layer that never connects, for the agent client's connect limit.
 tower.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

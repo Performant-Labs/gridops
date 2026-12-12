@@ -309,7 +309,10 @@ fn an_invalid_rule_is_skipped_by_compile_and_named_by_validate() {
 
 #[tokio::test]
 async fn the_seeded_rules_load_in_order_and_equal_the_defaults() -> Result<()> {
-    let directory = std::env::temp_dir().join(format!("gridops-rules-{}", uuid::Uuid::new_v4()));
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-rules-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let pool = gridops_core::connect_database_path(&directory.join("db.sqlite")).await?;
     let mut conn = pool.acquire().await?;
     let loaded = category::load_rules(&mut conn).await?;
@@ -325,7 +328,7 @@ async fn the_seeded_rules_load_in_order_and_equal_the_defaults() -> Result<()> {
     assert_eq!(loaded.len(), 5);
     drop(conn);
     pool.close().await;
-    std::fs::remove_dir_all(directory)?;
+    directory_temp.close()?;
     Ok(())
 }
 

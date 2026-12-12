@@ -316,7 +316,7 @@ mod tests {
     //! the same answers whether a window is asked alone or with the others
     //! at the same moment.
 
-    use std::{path::PathBuf, sync::Arc, time::Duration};
+    use std::{sync::Arc, time::Duration};
 
     use anyhow::Result;
     use gridops_core::{
@@ -338,23 +338,24 @@ mod tests {
     const NOW: i64 = 1_800_000_000_000 + 10 * MINUTE;
 
     struct Harness {
-        directory: PathBuf,
         db: SqlitePool,
         fleet: SeededFleet,
+        directory: tempfile::TempDir,
     }
 
     impl Harness {
         /// Three machines run the same keys for a day, host-c at twice the
         /// others' durations, with a sample a minute on every machine.
         async fn new() -> Result<Self> {
-            let directory = std::env::temp_dir()
-                .join(format!("gridops-health-source-{}", uuid::Uuid::new_v4()));
-            let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
+            let directory_temp = tempfile::Builder::new()
+                .prefix("gridops-health-source-")
+                .tempdir()?;
+            let db = connect_database_path(&directory_temp.path().join("gridops.sqlite")).await?;
             let fleet = testdata::seed_fleet(&db).await?;
             let harness = Self {
-                directory,
                 db,
                 fleet,
+                directory: directory_temp,
             };
             harness.jobs(1, NOW - 20 * HOUR, 1).await?;
             for host in &harness.fleet.hosts {
@@ -394,7 +395,7 @@ mod tests {
 
         async fn finish(self) -> Result<()> {
             self.db.close().await;
-            std::fs::remove_dir_all(self.directory)?;
+            self.directory.close()?;
             Ok(())
         }
     }

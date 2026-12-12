@@ -16,7 +16,7 @@ use std::{
     io::{Read as _, Write as _},
     net::{TcpListener, TcpStream},
     os::unix::fs::PermissionsExt as _,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
     sync::{Arc, Mutex},
     time::Duration,
@@ -634,13 +634,6 @@ fn answer(mut stream: TcpStream, status: u16) -> Result<VerifyRequest> {
     Ok(VerifyRequest { method, path, body })
 }
 
-struct TempDir(PathBuf);
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn executable(path: &Path, text: &str) -> Result<()> {
     fs::write(path, text)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
@@ -650,10 +643,9 @@ fn executable(path: &Path, text: &str) -> Result<()> {
 /// Runs the shared script as a container would (`bash -c`, the inputs as
 /// environment variables, the token on stdin), with stand-ins first on PATH.
 fn run_script(scenario: &Scenario) -> Result<Run> {
-    let dir = TempDir(
-        std::env::temp_dir().join(format!("gridops-gitlab-script-{}", uuid::Uuid::new_v4())),
-    );
-    fs::create_dir_all(&dir.0)?;
+    let dir = tempfile::Builder::new()
+        .prefix("gridops-gitlab-script-")
+        .tempdir()?;
     let real_curl = String::from_utf8(
         Command::new("sh")
             .args(["-c", "command -v curl"])
@@ -663,10 +655,13 @@ fn run_script(scenario: &Scenario) -> Result<Run> {
     .trim()
     .to_owned();
     ensure!(!real_curl.is_empty(), "these tests need curl on PATH");
-    executable(&dir.0.join("curl"), &curl_wrapper(&real_curl))?;
-    executable(&dir.0.join("gitlab-runner"), RUNNER_STAND_IN)?;
-    fs::write(dir.0.join("runner-output"), &scenario.runner_output)?;
-    fs::write(dir.0.join("runner-exit"), scenario.runner_exit.to_string())?;
+    executable(&dir.path().join("curl"), &curl_wrapper(&real_curl))?;
+    executable(&dir.path().join("gitlab-runner"), RUNNER_STAND_IN)?;
+    fs::write(dir.path().join("runner-output"), &scenario.runner_output)?;
+    fs::write(
+        dir.path().join("runner-exit"),
+        scenario.runner_exit.to_string(),
+    )?;
 
     let (port, requests) = if let Some(status) = scenario.verify_status {
         gitlab(status)?
@@ -680,10 +675,10 @@ fn run_script(scenario: &Scenario) -> Result<Run> {
     let mut command = Command::new("bash");
     command
         .args(["-c", &gitlab_runner_script()])
-        .current_dir(&dir.0)
+        .current_dir(dir.path())
         .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
-        .env("HOME", &dir.0);
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+        .env("HOME", dir.path());
     for variable in gitlab_runner_env(&url, WAIT_TIMEOUT) {
         let (name, value) = variable
             .split_once('=')
@@ -714,7 +709,7 @@ fn run_script(scenario: &Scenario) -> Result<Run> {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         verify_requests,
-        curl_calls: parse_calls(&dir.0.join("curl-calls"))?,
-        runner_calls: parse_calls(&dir.0.join("gitlab-runner-calls"))?,
+        curl_calls: parse_calls(&dir.path().join("curl-calls"))?,
+        runner_calls: parse_calls(&dir.path().join("gitlab-runner-calls"))?,
     })
 }

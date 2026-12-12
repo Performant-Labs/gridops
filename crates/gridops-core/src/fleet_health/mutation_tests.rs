@@ -380,23 +380,26 @@ mod speed_index {
     const NOW: i64 = 1_800_000_000_000;
 
     struct Harness {
-        directory: std::path::PathBuf,
         db: SqlitePool,
         fleet: SeededFleet,
         next_id: i64,
+        /// Removed on drop, after the pool, whether the test passed or not:
+        /// after a failed assertion or an early `?` as well as after `close`.
+        directory: tempfile::TempDir,
     }
 
     impl Harness {
         async fn new() -> Result<Self> {
-            let directory = std::env::temp_dir()
-                .join(format!("gridops-speed-mutation-{}", uuid::Uuid::new_v4()));
-            let db = crate::connect_database_path(&directory.join("db.sqlite")).await?;
+            let directory = tempfile::Builder::new()
+                .prefix("gridops-speed-mutation-")
+                .tempdir()?;
+            let db = crate::connect_database_path(&directory.path().join("db.sqlite")).await?;
             let fleet = testdata::seed_fleet(&db).await?;
             Ok(Self {
-                directory,
                 db,
                 fleet,
                 next_id: 1,
+                directory,
             })
         }
 
@@ -440,23 +443,12 @@ mod speed_index {
         }
 
         /// Closes the pool and removes the database, reporting a failure to
-        /// remove it. A harness dropped without `close` is cleaned up by
-        /// [`Drop`].
+        /// remove it. A harness dropped without `close` is cleaned up when
+        /// its directory drops (best effort, as a drop cannot fail).
         async fn close(self) -> Result<()> {
             self.db.close().await;
-            std::fs::remove_dir_all(&self.directory)?;
+            self.directory.close()?;
             Ok(())
-        }
-    }
-
-    impl Drop for Harness {
-        /// The database goes whether the test passed or not: after `close`
-        /// there is nothing left to remove; after a failed assertion or an
-        /// early `?`, this removes it (best effort, as a drop cannot fail).
-        fn drop(&mut self) {
-            if self.directory.exists() {
-                let _ = std::fs::remove_dir_all(&self.directory);
-            }
         }
     }
 
@@ -466,7 +458,7 @@ mod speed_index {
     #[tokio::test]
     async fn a_harness_dropped_without_close_removes_its_database() -> Result<()> {
         let harness = Harness::new().await?;
-        let directory = harness.directory.clone();
+        let directory = harness.directory.path().to_path_buf();
         assert!(
             directory.exists(),
             "the harness made {}",

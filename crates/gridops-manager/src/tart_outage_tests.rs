@@ -136,14 +136,16 @@ fn production_tart_client() -> anyhow::Result<reqwest::Client> {
 /// given, the stand-in Docker engine at `docker` (otherwise the manager runs
 /// without Docker access).
 async fn manager(docker: Option<&FsPath>, tart: &Url) -> anyhow::Result<String> {
-    let (docker, docker_available) = if let Some(socket) = docker {
-        (socket.to_path_buf(), true)
+    let (docker, docker_available, socket_temp) = if let Some(socket) = docker {
+        (socket.to_path_buf(), true, None)
     } else {
         // Nothing listens here, and nothing asks.
-        let socket =
-            std::env::temp_dir().join(format!("gridops-no-docker-{}.sock", uuid::Uuid::new_v4()));
+        let socket_temp = tempfile::Builder::new()
+            .prefix("gridops-no-docker-")
+            .tempdir()?;
+        let socket = socket_temp.path().join("docker.sock");
         std::fs::write(&socket, "")?;
-        (socket, false)
+        (socket, false, Some(socket_temp))
     };
     let state = ManagerState {
         docker: Docker::connect_with_socket(
@@ -184,7 +186,12 @@ async fn manager(docker: Option<&FsPath>, tart: &Url) -> anyhow::Result<String> 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base_url = format!("http://{}", listener.local_addr()?);
     let app = router(state);
-    tokio::spawn(async move { axum::serve(listener, app).await });
+    // The socket's folder, if any, lives as long as the server: until the
+    // runtime drops the task at the end of the test.
+    tokio::spawn(async move {
+        let _socket_folder = socket_temp;
+        axum::serve(listener, app).await
+    });
     Ok(base_url)
 }
 
@@ -260,7 +267,6 @@ async fn a_refused_tart_agent_leaves_the_docker_runners_listed_and_names_tart_un
     let response = get_runners(&manager).send().await?;
     let status = response.status();
     let body = response.json::<Value>().await.unwrap_or(Value::Null);
-    let _ = std::fs::remove_file(&docker);
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(listed(&body), docker_runner_only(), "{body}");
     assert_eq!(body["unavailableProviders"], json!(["tart"]), "{body}");
@@ -281,7 +287,6 @@ async fn a_hung_tart_agent_drops_out_of_the_runner_list_within_seconds() -> anyh
     let tart = stand_in_tart(true).await?;
     let manager = manager(Some(&docker), &tart.url).await?;
     let (status, body, took) = timed(&tart.holding, get_runners(&manager)).await?;
-    let _ = std::fs::remove_file(&docker);
     assert_eq!(status, StatusCode::OK, "after {took:?}: {body}");
     assert!(took <= FAIL_FAST, "the list waited {took:?} for the agent");
     assert_eq!(listed(&body), docker_runner_only(), "{body}");
@@ -361,7 +366,6 @@ async fn the_tart_runners_are_listed_again_as_soon_as_the_agent_answers() -> any
 
     tart.asleep.store(false, Ordering::SeqCst);
     let (status, awake, _) = timed(&tart.holding, get_runners(&manager)).await?;
-    let _ = std::fs::remove_file(&docker);
     assert_eq!(status, StatusCode::OK, "{awake}");
     let mut runners = listed(&awake);
     runners.sort();
@@ -396,7 +400,6 @@ async fn a_caller_that_does_not_opt_in_gets_the_old_failed_list_while_tart_is_un
     let response = get_runners_without_opting_in(&manager).send().await?;
     let status = response.status();
     let body = response.json::<Value>().await.unwrap_or(Value::Null);
-    let _ = std::fs::remove_file(&docker);
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["code"], "tart_agent_unavailable", "{body}");
     Ok(())
@@ -413,7 +416,6 @@ async fn a_caller_that_does_not_opt_in_still_gets_every_runner_while_tart_answer
     let response = get_runners_without_opting_in(&manager).send().await?;
     let status = response.status();
     let body = response.json::<Value>().await.unwrap_or(Value::Null);
-    let _ = std::fs::remove_file(&docker);
     assert_eq!(status, StatusCode::OK, "{body}");
     let mut runners = listed(&body);
     runners.sort();
@@ -566,7 +568,6 @@ async fn tart_failure(tart: &Url) -> anyhow::Result<Value> {
     let response = get_runners(&manager).send().await?;
     let status = response.status();
     let body = response.json::<Value>().await.unwrap_or(Value::Null);
-    let _ = std::fs::remove_file(&docker);
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(listed(&body), docker_runner_only(), "{body}");
     assert_eq!(body["unavailableProviders"], json!(["tart"]), "{body}");
@@ -644,7 +645,6 @@ async fn the_tart_agents_address_is_not_in_what_the_manager_answers_while_it_is_
         .await?;
     let removal_status = removal.status();
     let removed = removal.json::<Value>().await.unwrap_or(Value::Null);
-    let _ = std::fs::remove_file(&docker);
 
     assert_eq!(
         list["providerErrors"]["tart"]["kind"], "unreachable",

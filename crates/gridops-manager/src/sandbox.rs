@@ -1390,15 +1390,16 @@ mod tests {
     struct TestManager {
         base_url: String,
         state: ManagerState,
-        socket: std::path::PathBuf,
+        /// Holds the Docker socket path nothing listens on; removed on drop.
+        _socket_folder: tempfile::TempDir,
     }
 
     impl TestManager {
         async fn start() -> anyhow::Result<Self> {
-            let socket = std::env::temp_dir().join(format!(
-                "gridops-sandbox-test-{}.sock",
-                uuid::Uuid::new_v4()
-            ));
+            let socket_temp = tempfile::Builder::new()
+                .prefix("gridops-sandbox-test-")
+                .tempdir()?;
+            let socket = socket_temp.path().join("docker.sock");
             std::fs::write(&socket, "")?;
             let docker = Docker::connect_with_socket(
                 &socket.to_string_lossy(),
@@ -1428,7 +1429,7 @@ mod tests {
             Ok(Self {
                 base_url,
                 state,
-                socket,
+                _socket_folder: socket_temp,
             })
         }
 
@@ -1445,12 +1446,6 @@ mod tests {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned())
-        }
-    }
-
-    impl Drop for TestManager {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.socket);
         }
     }
 

@@ -34,6 +34,7 @@ yaml-rust2.workspace = true
 # Core's own integration tests use `fleet_health::testdata` and
 # `fleet_health::speed_check`, which are behind `test-support`.
 gridops-core = { path = ".", features = ["test-support"] }
+tempfile.workspace = true
 
 [features]
 # Exposes `gitlab::fake::FakeGitLab`, `fleet_health::fake`, `fleet_health::testdata` and

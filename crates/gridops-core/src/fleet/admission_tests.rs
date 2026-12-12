@@ -1,6 +1,6 @@
 //! Application-service and admission checks over the real fleet schema.
 
-use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use super::{AdmissionOutcome, ScanLimit, admit_operation};
 use crate::{
@@ -29,16 +29,18 @@ const WINDOWS_BACKEND: &str = "23000000-0000-4000-8000-000000000001";
 const SESSION: &str = "15000000-0000-4000-8000-000000000001";
 
 struct Database {
-    directory: PathBuf,
     pool: SqlitePool,
+    /// Removed on drop, after everything that uses it.
+    directory: tempfile::TempDir,
 }
 
 impl Database {
     async fn ready() -> Result<Self> {
-        let directory = std::env::temp_dir().join(format!("gridops-admission-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&directory)?;
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-admission-")
+            .tempdir()?;
         let options = SqliteConnectOptions::new()
-            .filename(directory.join("test.sqlite"))
+            .filename(directory.path().join("test.sqlite"))
             .create_if_missing(true)
             .foreign_keys(true)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
@@ -55,18 +57,18 @@ impl Database {
         sqlx::raw_sql(include_str!("../../tests/fixtures/fleet_ready.sql"))
             .execute(&pool)
             .await?;
-        Ok(Self { directory, pool })
+        Ok(Self { pool, directory })
     }
 
     async fn close(self) -> Result<()> {
         self.pool.close().await;
-        std::fs::remove_dir_all(self.directory)?;
+        self.directory.close()?;
         Ok(())
     }
 
     async fn open_pool(&self) -> Result<SqlitePool> {
         let options = SqliteConnectOptions::new()
-            .filename(self.directory.join("test.sqlite"))
+            .filename(self.directory.path().join("test.sqlite"))
             .foreign_keys(true)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5));

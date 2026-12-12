@@ -608,10 +608,12 @@ mod tests {
     const MAX: usize = 2;
     const MINUTE: i64 = 60_000;
 
-    async fn database(name: &str) -> anyhow::Result<(std::path::PathBuf, SqlitePool, SeededFleet)> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-{name}-{}", uuid::Uuid::new_v4()));
-        let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
+    /// The folder is removed when the returned guard drops, pass or fail.
+    async fn database(name: &str) -> anyhow::Result<(tempfile::TempDir, SqlitePool, SeededFleet)> {
+        let directory = tempfile::Builder::new()
+            .prefix(&format!("gridops-{name}-"))
+            .tempdir()?;
+        let db = connect_database_path(&directory.path().join("gridops.sqlite")).await?;
         let fleet = testdata::seed_fleet(&db).await?;
         Ok((directory, db, fleet))
     }
@@ -657,9 +659,9 @@ mod tests {
         )
     }
 
-    async fn finish(directory: std::path::PathBuf, db: SqlitePool) {
+    async fn finish(directory: tempfile::TempDir, db: SqlitePool) {
         db.close().await;
-        let _ = std::fs::remove_dir_all(directory);
+        drop(directory);
     }
 
     /// One pass classifies at most its batch budget of NULL rows, so the

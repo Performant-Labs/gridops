@@ -50,7 +50,7 @@ use gridops_core::fleet_health::testdata::{self, SeededFleet};
 use rsa::pkcs1::{EncodeRsaPrivateKey as _, LineEnding};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use tracing::instrument::WithSubscriber as _;
 
@@ -642,16 +642,19 @@ struct Harness {
     fleet: SeededFleet,
     github: StandIn,
     key: String,
-    directory: PathBuf,
     next_id: Mutex<i64>,
+    // Last, so the folder is removed after everything that uses it is dropped.
+    _temp: tempfile::TempDir,
 }
 
 impl Harness {
     /// The seeded fleet (installation `acme`), a stand-in GitHub, and, when
     /// `credential`, the `GridOps` App's id and key as runtime secrets.
     async fn new(credential: bool) -> Result<Self> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-cache-gate-test-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-cache-gate-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let fleet = testdata::seed_fleet(&database).await?;
         let github = StandIn::default();
@@ -698,8 +701,8 @@ impl Harness {
             fleet,
             github,
             key,
-            directory,
             next_id: Mutex::new(90_000),
+            _temp: directory_temp,
         })
     }
 
@@ -976,7 +979,6 @@ impl Harness {
 
     async fn finish(self) -> Result<()> {
         self.app.database.close().await;
-        fs::remove_dir_all(self.directory)?;
         Ok(())
     }
 }

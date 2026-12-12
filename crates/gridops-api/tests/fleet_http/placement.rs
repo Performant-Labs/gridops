@@ -320,8 +320,12 @@ pub(super) async fn active_machine_on(
         .await?
         .json()
         .await?;
-    let journal =
-        Journal::open(&f.directory.join(format!("agent-{}.sqlite", Uuid::new_v4()))).await?;
+    let journal = Journal::open(
+        &f.directory
+            .path()
+            .join(format!("agent-{}.sqlite", Uuid::new_v4())),
+    )
+    .await?;
     let supervisor = supervisor(origin, journal.clone(), Arc::clone(&runtime))?;
     supervisor
         .enroll(issued["code"].as_str().context("code")?, None)

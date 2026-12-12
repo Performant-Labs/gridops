@@ -310,6 +310,8 @@ exit 0
 /// and `work` the working directory.
 struct Guest {
     dir: PathBuf,
+    // Removes the folder when the guest drops, pass, fail or panic.
+    _temp: tempfile::TempDir,
 }
 
 struct GuestRun {
@@ -319,12 +321,17 @@ struct GuestRun {
 
 impl Guest {
     async fn new() -> Result<Self> {
-        let dir =
-            std::env::temp_dir().join(format!("gridops-gitlab-guest-{}", uuid::Uuid::new_v4()));
+        let dir_temp = tempfile::Builder::new()
+            .prefix("gridops-gitlab-guest-")
+            .tempdir()?;
+        let dir = dir_temp.path().to_path_buf();
         for path in ["bin", "home", "work"] {
             fs::create_dir_all(dir.join(path)).await?;
         }
-        let guest = Self { dir };
+        let guest = Self {
+            dir,
+            _temp: dir_temp,
+        };
         install_script(&guest.bin().join("gitlab-runner"), FAKE_GITLAB_RUNNER).await?;
         install_script(&guest.bin().join("curl"), FAKE_CURL).await?;
         Ok(guest)
@@ -416,12 +423,6 @@ impl Guest {
             }
         }
         Ok(found)
-    }
-}
-
-impl Drop for Guest {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

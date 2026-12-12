@@ -12,7 +12,7 @@
 //! docs), so "the right credentials" is checked as "the call went to the
 //! connection's GitLab instance".
 
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use axum::{
@@ -68,17 +68,10 @@ struct Harness {
     vault: Vault,
     gitlab: FakeGitLab,
     database: SqlitePool,
-    path: PathBuf,
     admin: String,
     member: String,
-}
-
-impl Drop for Harness {
-    fn drop(&mut self) {
-        for suffix in ["", "-shm", "-wal"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
-        }
-    }
+    /// Holds the database; removed with everything in it on drop.
+    _directory: tempfile::TempDir,
 }
 
 fn url(value: &str) -> Result<Url> {
@@ -108,7 +101,10 @@ fn path(template: &str, connection_id: &str) -> String {
 }
 
 async fn harness() -> Result<Harness> {
-    let path = std::env::temp_dir().join(format!("gridops-gitlab-{}.sqlite", uuid::Uuid::new_v4()));
+    let path_temp = tempfile::Builder::new()
+        .prefix("gridops-gitlab-")
+        .tempdir()?;
+    let path = path_temp.path().join("db.sqlite");
     let database = gridops_core::connect_database_path(&path).await?;
     // The manager is unreachable: a test that reaches it fails fast.
     let config = Config::from_env()?
@@ -138,9 +134,9 @@ async fn harness() -> Result<Harness> {
         vault,
         gitlab,
         database,
-        path,
         admin: String::new(),
         member: String::new(),
+        _directory: path_temp,
     };
     harness.admin = harness.sign_in("admin-1", 1, "admin").await?;
     harness.member = harness.sign_in("member-1", 2, "member").await?;

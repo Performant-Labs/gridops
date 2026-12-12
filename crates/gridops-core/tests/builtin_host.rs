@@ -7,10 +7,11 @@ use anyhow::Result;
 use gridops_core::{builtin_host, connect_database_path};
 use sqlx::SqlitePool;
 
-async fn database() -> Result<(SqlitePool, std::path::PathBuf)> {
-    let directory =
-        std::env::temp_dir().join(format!("gridops-builtin-host-{}", uuid::Uuid::new_v4()));
-    let pool = connect_database_path(&directory.join("db.sqlite")).await?;
+async fn database() -> Result<(SqlitePool, tempfile::TempDir)> {
+    let directory = tempfile::Builder::new()
+        .prefix("gridops-builtin-host-")
+        .tempdir()?;
+    let pool = connect_database_path(&directory.path().join("db.sqlite")).await?;
     Ok((pool, directory))
 }
 
@@ -104,7 +105,7 @@ async fn decide_again(db: &SqlitePool) -> Result<bool> {
 
 #[tokio::test]
 async fn a_new_install_starts_with_the_built_in_host_off() -> Result<()> {
-    let (db, directory) = database().await?;
+    let (db, _directory) = database().await?;
     assert!(!builtin_host::is_enabled(&db).await);
     let stored: String = sqlx::query_scalar("SELECT value FROM settings WHERE key=?")
         .bind(builtin_host::SETTING_KEY)
@@ -112,14 +113,13 @@ async fn a_new_install_starts_with_the_built_in_host_off() -> Result<()> {
         .await?;
     assert_eq!(stored, "false");
     db.close().await;
-    let _ = std::fs::remove_dir_all(directory);
     Ok(())
 }
 
 #[tokio::test]
 async fn an_install_with_only_fleet_pools_and_no_built_in_runners_starts_with_the_host_off()
 -> Result<()> {
-    let (db, directory) = database().await?;
+    let (db, _directory) = database().await?;
     seed_installation(&db).await?;
     seed_pool(&db, "fleet", r#"["docker"]"#).await?;
     seed_profile(&db, "fleet", true, "machines", false).await?;
@@ -129,14 +129,13 @@ async fn an_install_with_only_fleet_pools_and_no_built_in_runners_starts_with_th
     seed_runner(&db, "fleet", Some("failed"), "failed", false).await?;
     assert!(!decide_again(&db).await?);
     db.close().await;
-    let _ = std::fs::remove_dir_all(directory);
     Ok(())
 }
 
 #[tokio::test]
 async fn an_install_keeps_the_built_in_host_on_while_something_could_still_use_it() -> Result<()> {
     // A pool that can start Docker runners and has no fleet execution.
-    let (db, directory) = database().await?;
+    let (db, _directory) = database().await?;
     seed_installation(&db).await?;
     seed_pool(&db, "legacy", r#"["docker"]"#).await?;
     assert!(decide_again(&db).await?, "pool without a fleet profile");
@@ -145,34 +144,31 @@ async fn an_install_keeps_the_built_in_host_on_while_something_could_still_use_i
     seed_profile(&db, "legacy", true, "machines", true).await?;
     assert!(decide_again(&db).await?, "profile off or archived");
     db.close().await;
-    let _ = std::fs::remove_dir_all(directory);
 
     // A fleet pool whose placement may fall back to, or start on, the host.
     for placement in ["machines_first", "host_first"] {
-        let (db, directory) = database().await?;
+        let (db, _directory) = database().await?;
         seed_installation(&db).await?;
         seed_pool(&db, "mixed", r#"["docker"]"#).await?;
         seed_profile(&db, "mixed", true, placement, false).await?;
         assert!(decide_again(&db).await?, "placement {placement}");
         db.close().await;
-        let _ = std::fs::remove_dir_all(directory);
     }
 
     // A live runner with a container on this host, whatever the pool says now.
-    let (db, directory) = database().await?;
+    let (db, _directory) = database().await?;
     seed_installation(&db).await?;
     seed_pool(&db, "fleet", r#"["docker"]"#).await?;
     seed_profile(&db, "fleet", true, "machines", false).await?;
     seed_runner(&db, "fleet", Some("container-1"), "busy", false).await?;
     assert!(decide_again(&db).await?, "live built-in runner");
     db.close().await;
-    let _ = std::fs::remove_dir_all(directory);
     Ok(())
 }
 
 #[tokio::test]
 async fn pools_that_only_use_other_providers_do_not_keep_the_host_on() -> Result<()> {
-    let (db, directory) = database().await?;
+    let (db, _directory) = database().await?;
     seed_installation(&db).await?;
     seed_pool(&db, "mac", r#"["tart"]"#).await?;
     sqlx::query("UPDATE runner_pools SET provider='tart' WHERE id='mac'")
@@ -180,13 +176,12 @@ async fn pools_that_only_use_other_providers_do_not_keep_the_host_on() -> Result
         .await?;
     assert!(!decide_again(&db).await?);
     db.close().await;
-    let _ = std::fs::remove_dir_all(directory);
     Ok(())
 }
 
 #[tokio::test]
 async fn migrating_never_overwrites_a_choice_already_made() -> Result<()> {
-    let (db, directory) = database().await?;
+    let (db, _directory) = database().await?;
     seed_installation(&db).await?;
     seed_pool(&db, "legacy", r#"["docker"]"#).await?;
     sqlx::query("UPDATE settings SET value='false' WHERE key=?")
@@ -200,26 +195,24 @@ async fn migrating_never_overwrites_a_choice_already_made() -> Result<()> {
     .await?;
     assert!(!builtin_host::is_enabled(&db).await);
     db.close().await;
-    let _ = std::fs::remove_dir_all(directory);
     Ok(())
 }
 
 #[tokio::test]
 async fn a_missing_setting_counts_as_off() -> Result<()> {
-    let (db, directory) = database().await?;
+    let (db, _directory) = database().await?;
     sqlx::query("DELETE FROM settings WHERE key=?")
         .bind(builtin_host::SETTING_KEY)
         .execute(&db)
         .await?;
     assert!(!builtin_host::is_enabled(&db).await);
     db.close().await;
-    let _ = std::fs::remove_dir_all(directory);
     Ok(())
 }
 
 #[tokio::test]
 async fn changing_the_setting_reports_before_and_after_and_records_who() -> Result<()> {
-    let (db, directory) = database().await?;
+    let (db, _directory) = database().await?;
     seed_installation(&db).await?;
     let first = builtin_host::set_enabled(&db, "admin", true).await?;
     assert_eq!(
@@ -235,14 +228,13 @@ async fn changing_the_setting_reports_before_and_after_and_records_who() -> Resu
     let again = builtin_host::set_enabled(&db, "admin", true).await?;
     assert!(!again.changed());
     db.close().await;
-    let _ = std::fs::remove_dir_all(directory);
     Ok(())
 }
 
 #[tokio::test]
 async fn pools_that_can_only_run_on_the_host_are_marked_while_it_is_off_and_released_when_it_is_on()
 -> Result<()> {
-    let (db, directory) = database().await?;
+    let (db, _directory) = database().await?;
     seed_installation(&db).await?;
     seed_pool(&db, "legacy", r#"["docker"]"#).await?;
     seed_pool(&db, "fleet", r#"["docker"]"#).await?;
@@ -295,7 +287,6 @@ async fn pools_that_can_only_run_on_the_host_are_marked_while_it_is_off_and_rele
     builtin_host::sync_pool_states(&db).await?;
     assert_eq!(state("again").await?, "active");
     db.close().await;
-    let _ = std::fs::remove_dir_all(directory);
     Ok(())
 }
 

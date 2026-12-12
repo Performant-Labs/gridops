@@ -23,8 +23,10 @@ fn cache_gate(mut concerns: Vec<Concern>) -> Vec<Concern> {
 
 #[tokio::test]
 async fn the_live_concerns_are_the_latest_cache_gate_scan_mapped() -> Result<()> {
-    let directory =
-        std::env::temp_dir().join(format!("gridops-live-cache-gate-{}", uuid::Uuid::new_v4()));
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-live-cache-gate-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let db = gridops_core::connect_database_path(&directory.join("db.sqlite")).await?;
     let fleet = testdata::seed_fleet(&db).await?;
     sqlx::query(
@@ -106,6 +108,6 @@ async fn the_live_concerns_are_the_latest_cache_gate_scan_mapped() -> Result<()>
     );
 
     db.close().await;
-    std::fs::remove_dir_all(directory)?;
+    directory_temp.close()?;
     Ok(())
 }

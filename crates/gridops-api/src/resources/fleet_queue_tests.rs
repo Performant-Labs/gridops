@@ -17,10 +17,10 @@ use crate::{auth::AuthUser, state::AppState};
 
 #[tokio::test]
 async fn the_fleet_wide_queue_is_the_overviews_split_over_every_installation() -> Result<()> {
-    let path = std::env::temp_dir().join(format!(
-        "gridops-fleet-queue-{}.sqlite",
-        uuid::Uuid::new_v4()
-    ));
+    let path_temp = tempfile::Builder::new()
+        .prefix("gridops-fleet-queue-")
+        .tempdir()?;
+    let path = path_temp.path().join("db.sqlite");
     let database = gridops_core::connect_database_path(&path).await?;
     let now = 1_800_000_000_000_i64;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(

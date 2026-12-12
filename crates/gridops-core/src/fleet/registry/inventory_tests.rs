@@ -180,17 +180,19 @@ mod tests {
     }
 
     struct Fixture {
-        directory: std::path::PathBuf,
         pool: SqlitePool,
         clock: Arc<TestClock>,
         service: crate::fleet::registry::RegistryService,
+        /// Removed on drop, after everything that uses it.
+        directory: tempfile::TempDir,
     }
 
     impl Fixture {
         async fn new() -> Result<Self> {
-            let directory =
-                std::env::temp_dir().join(format!("gridops-inventory-{}", uuid::Uuid::new_v4()));
-            let pool = connect_database_path(&directory.join("inventory.sqlite")).await?;
+            let directory = tempfile::Builder::new()
+                .prefix("gridops-inventory-")
+                .tempdir()?;
+            let pool = connect_database_path(&directory.path().join("inventory.sqlite")).await?;
             sqlx::query("INSERT INTO users (id,github_id,login,role,access_token,last_login_at,created_at,updated_at) VALUES ('inventory-admin',99,'inventory-admin','admin','',?,?,?)")
                 .bind(1_000_i64).bind(1_000_i64).bind(1_000_i64).execute(&pool).await?;
             sqlx::query("INSERT INTO fleet_control_plane (singleton,incarnation,readiness,schema_version,protocol_min,protocol_max,updated_at) VALUES (1,?,'paused',1,1,1,?)")
@@ -202,16 +204,16 @@ mod tests {
                 clock.clone(),
             );
             Ok(Self {
-                directory,
                 pool,
                 clock,
                 service,
+                directory,
             })
         }
 
         async fn close(self) -> Result<()> {
             self.pool.close().await;
-            std::fs::remove_dir_all(self.directory)?;
+            self.directory.close()?;
             Ok(())
         }
 

@@ -4266,7 +4266,6 @@ fn idle_period_elapsed(now: i64, idle_timeout_minutes: i64, last_activity: i64) 
 mod tests {
     use super::*;
     use gridops_core::connect_database_path;
-    use std::fs;
 
     fn pool(configuration_version: i64) -> Pool {
         Pool {
@@ -4366,10 +4365,10 @@ mod tests {
 
     #[tokio::test]
     async fn superseded_intents_are_cancelled_immediately_for_replanning() -> Result<()> {
-        let directory = std::env::temp_dir().join(format!(
-            "gridops-superseded-intent-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-superseded-intent-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         sqlx::raw_sql(
             r#"
@@ -4417,8 +4416,10 @@ mod tests {
 
     #[tokio::test]
     async fn orphaned_queued_jobs_of_a_completed_run_are_cancelled() -> Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-orphan-jobs-test-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-orphan-jobs-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         sqlx::raw_sql(
             r#"
@@ -4463,8 +4464,10 @@ mod tests {
 
     #[tokio::test]
     async fn loads_whole_cpu_limits_stored_as_sqlite_integers() -> Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-cpu-limit-test-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-cpu-limit-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         sqlx::raw_sql(
             r#"
@@ -4487,7 +4490,6 @@ mod tests {
         assert!((pools[0].cpu_limit - 2.0).abs() < f64::EPSILON);
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
         Ok(())
     }
 
@@ -4748,8 +4750,10 @@ mod tests {
     #[tokio::test]
     async fn waiting_for_a_vm_slot_never_opens_the_provisioning_circuit_and_says_why() -> Result<()>
     {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-vm-slot-wait-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-vm-slot-wait-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         sqlx::raw_sql(
             r#"
@@ -4789,7 +4793,6 @@ mod tests {
         );
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
         Ok(())
     }
 
@@ -4943,10 +4946,10 @@ mod tests {
     #[tokio::test]
     async fn a_pool_with_an_open_circuit_waiting_for_a_vm_slot_shows_waiting_and_why() -> Result<()>
     {
-        let directory = std::env::temp_dir().join(format!(
-            "gridops-slot-wait-circuit-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-slot-wait-circuit-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         seed_macos_pool(&database, 3, true).await?;
 
@@ -4995,7 +4998,6 @@ mod tests {
         assert_eq!(reason, None);
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
         Ok(())
     }
 
@@ -5004,10 +5006,10 @@ mod tests {
     #[tokio::test]
     async fn a_pool_with_earlier_failures_waiting_for_a_vm_slot_is_waiting_not_backing_off()
     -> Result<()> {
-        let directory = std::env::temp_dir().join(format!(
-            "gridops-slot-wait-failures-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-slot-wait-failures-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         seed_macos_pool(&database, 1, false).await?;
 
@@ -5031,7 +5033,6 @@ mod tests {
         assert_eq!(reason, None);
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
         Ok(())
     }
 
@@ -5076,8 +5077,10 @@ mod tests {
 
     #[tokio::test]
     async fn stale_runs_are_revisited_until_github_reports_them_finished() -> Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-reconciler-test-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-reconciler-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         sqlx::raw_sql(
             r#"
@@ -5132,14 +5135,15 @@ mod tests {
         );
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
         Ok(())
     }
 
     #[tokio::test]
     async fn queued_jobs_are_assigned_to_one_label_compatible_pool() -> Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-reconciler-test-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-reconciler-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         sqlx::raw_sql(
             r#"
@@ -5206,7 +5210,6 @@ mod tests {
         );
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
         Ok(())
     }
 
@@ -5214,8 +5217,10 @@ mod tests {
     async fn an_idle_pool_scales_for_jobs_a_full_pool_cannot_take() -> Result<()> {
         // Issue #42: the older pool is at its maximum of 4 with every runner
         // busy, and the newer pool, which carries the same label, sits idle.
-        let directory =
-            std::env::temp_dir().join(format!("gridops-reconciler-test-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-reconciler-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         sqlx::raw_sql(
             r#"
@@ -5259,7 +5264,6 @@ mod tests {
         );
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
         Ok(())
     }
 
@@ -5297,8 +5301,10 @@ mod tests {
     #[tokio::test]
     async fn the_reconciler_takes_pools_in_choose_order_and_scales_up_the_first_with_room()
     -> Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-choose-order-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-choose-order-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "{CHOOSE_BASE}{}",
@@ -5354,7 +5360,6 @@ mod tests {
         );
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
         Ok(())
     }
 
@@ -5367,8 +5372,10 @@ mod tests {
     #[tokio::test]
     async fn only_a_choose_last_pool_sheds_idle_runners_to_its_own_demand_while_one_is_busy()
     -> Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-choose-drain-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-choose-drain-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let now = now_millis();
         let runners_of = |pool: &str| {
@@ -5442,7 +5449,6 @@ mod tests {
         );
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
         Ok(())
     }
 
@@ -5541,8 +5547,10 @@ mod tests {
     /// missed (here a row from before attempts were stored) stayed queued.
     #[tokio::test]
     async fn a_poll_after_a_rerun_records_how_the_earlier_attempt_ended() -> Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-rerun-poll-test-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-rerun-poll-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             r#"{REPAIR_BASE}
@@ -5609,7 +5617,6 @@ mod tests {
         );
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
         Ok(())
     }
 
@@ -5618,8 +5625,10 @@ mod tests {
     /// unfinished run first, and GitHub's answer is recorded.
     #[tokio::test]
     async fn the_job_check_asks_github_about_the_oldest_unconfirmed_jobs_first() -> Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-job-check-test-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-job-check-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let now = now_millis();
         let ago = |minutes: i64| now - minutes * 60_000;
@@ -5742,7 +5751,6 @@ mod tests {
         );
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
         Ok(())
     }
 
@@ -5753,10 +5761,10 @@ mod tests {
     /// asking once the job has one.
     #[tokio::test]
     async fn the_job_check_records_the_conclusion_of_a_job_closed_by_a_rerun() -> Result<()> {
-        let directory = std::env::temp_dir().join(format!(
-            "gridops-job-conclusion-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-job-conclusion-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let now = now_millis();
         let ago = |minutes: i64| now - minutes * 60_000;
@@ -5901,7 +5909,6 @@ mod tests {
         );
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
         Ok(())
     }
 
@@ -5912,10 +5919,10 @@ mod tests {
     #[tokio::test]
     async fn an_idle_fleet_runner_is_released_once_a_stale_earlier_attempt_is_finished()
     -> Result<()> {
-        let directory = std::env::temp_dir().join(format!(
-            "gridops-rerun-eviction-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-rerun-eviction-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         sqlx::raw_sql(
             r#"
@@ -5994,7 +6001,6 @@ mod tests {
         );
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
         Ok(())
     }
 }
