@@ -1,5 +1,5 @@
 use std::{
-    env, fs,
+    env,
     path::{Path as FsPath, PathBuf},
     process::{Child, Command, Stdio},
     sync::Arc,
@@ -46,6 +46,9 @@ struct ApiFixture {
     database_path: PathBuf,
     /// The token of the session this fixture seeds in its own database.
     session_token: String,
+    /// Holds the database. Last, and `Drop` stops the API first, so the
+    /// folder is removed only once nothing writes to it.
+    _directory: tempfile::TempDir,
 }
 
 impl ApiFixture {
@@ -75,8 +78,10 @@ impl ApiFixture {
         idle_seconds: u64,
         extra_env: &[(&str, String)],
     ) -> Result<Self> {
-        let database_path =
-            env::temp_dir().join(format!("gridops-api-test-{}.sqlite", Uuid::new_v4()));
+        let database_path_temp = tempfile::Builder::new()
+            .prefix("gridops-api-test-")
+            .tempdir()?;
+        let database_path = database_path_temp.path().join("db.sqlite");
         // Unique to this fixture, so no other API knows it (#124). The
         // cookie splits on the first `.`, which a simple UUID never holds.
         let session_token = format!("fixture-session-{}", Uuid::new_v4().simple());
@@ -129,19 +134,14 @@ impl ApiFixture {
             .await
         }
         .await;
-        let (child, base_url) = match started {
-            Ok(started) => started,
-            Err(error) => {
-                remove_database(&database_path);
-                return Err(error);
-            }
-        };
+        let (child, base_url) = started?;
         Ok(Self {
             child,
             client,
             base_url,
             database_path,
             session_token,
+            _directory: database_path_temp,
         })
     }
 
@@ -253,17 +253,10 @@ fn session_cookie_for(token: &str) -> Result<String> {
     ))
 }
 
-fn remove_database(database_path: &FsPath) {
-    let _ = fs::remove_file(database_path);
-    let _ = fs::remove_file(database_path.with_extension("sqlite-shm"));
-    let _ = fs::remove_file(database_path.with_extension("sqlite-wal"));
-}
-
 impl Drop for ApiFixture {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        remove_database(&self.database_path);
     }
 }
 

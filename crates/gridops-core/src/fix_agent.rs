@@ -210,9 +210,10 @@ mod tests {
 
     #[tokio::test]
     async fn configuration_reads_defaults_and_requires_a_ready_connection() -> Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-agent-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&directory)?;
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-agent-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("test.sqlite")).await?;
         assert_eq!(load_config(&database).await?, AgentConfig::default());
         assert_eq!(active_connection(&database).await?, None);
@@ -250,7 +251,6 @@ mod tests {
             .await?;
         assert_eq!(active_connection(&database).await?, None);
         database.close().await;
-        let _ = std::fs::remove_dir_all(directory);
         Ok(())
     }
 }

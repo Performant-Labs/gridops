@@ -285,8 +285,10 @@ async fn db_copy_timings() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "by hand: the timings on the synthetic week"]
 async fn synthetic_week_timings() -> Result<()> {
-    let directory =
-        std::env::temp_dir().join(format!("gridops-fh-timings-{}", uuid::Uuid::new_v4()));
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-fh-timings-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let path = directory.join("gridops.sqlite");
     {
         let db = gridops_core::connect_database_path(&path).await?;
@@ -295,7 +297,7 @@ async fn synthetic_week_timings() -> Result<()> {
         db.close().await;
     }
     let outcome = timings(path).await;
-    std::fs::remove_dir_all(directory)?;
+    directory_temp.close()?;
     outcome
 }
 

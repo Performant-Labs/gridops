@@ -76,16 +76,19 @@ impl RegistryClock for TestClock {
 }
 
 struct Fixture {
-    directory: std::path::PathBuf,
     pool: SqlitePool,
     clock: Arc<TestClock>,
     service: RegistryService,
+    /// Removed on drop, after everything that uses it.
+    directory: tempfile::TempDir,
 }
 
 impl Fixture {
     async fn new(now: i64) -> Result<Self> {
-        let directory = std::env::temp_dir().join(format!("gridops-registry-{}", Uuid::new_v4()));
-        let pool = connect_database_path(&directory.join("registry.sqlite")).await?;
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-registry-")
+            .tempdir()?;
+        let pool = connect_database_path(&directory.path().join("registry.sqlite")).await?;
         sqlx::query(
             "INSERT INTO users
              (id,github_id,login,role,access_token,last_login_at,created_at,updated_at)
@@ -106,16 +109,16 @@ impl Fixture {
             clock.clone(),
         );
         Ok(Self {
-            directory,
             pool,
             clock,
             service,
+            directory,
         })
     }
 
     async fn close(self) -> Result<()> {
         self.pool.close().await;
-        std::fs::remove_dir_all(self.directory)?;
+        self.directory.close()?;
         Ok(())
     }
 
@@ -644,7 +647,8 @@ async fn consume_reads_expiry_after_begin_immediate_and_serializes_consumers() -
 async fn independent_wal_pools_consume_one_code_once() -> Result<()> {
     let fixture = Fixture::new(1_000).await?;
     let issue = fixture.issue_empty("concurrent").await?;
-    let second_pool = connect_database_path(&fixture.directory.join("registry.sqlite")).await?;
+    let second_pool =
+        connect_database_path(&fixture.directory.path().join("registry.sqlite")).await?;
     let second = RegistryService::with_clock(
         second_pool.clone(),
         Vault::test_with_secret(b"registry-test-secret"),
@@ -1695,7 +1699,8 @@ async fn competing_rotation_requests_and_exchanges_serialize_across_wal_pools() 
     let fixture = Fixture::new(1_000).await?;
     let issue = fixture.issue_empty("rotation-concurrency").await?;
     let enrolled = fixture.consume(&issue).await?;
-    let second_pool = connect_database_path(&fixture.directory.join("registry.sqlite")).await?;
+    let second_pool =
+        connect_database_path(&fixture.directory.path().join("registry.sqlite")).await?;
     let second_service = RegistryService::with_clock(
         second_pool.clone(),
         Vault::test_with_secret(b"registry-test-secret"),
@@ -1743,7 +1748,7 @@ async fn competing_rotation_requests_and_exchanges_serialize_across_wal_pools() 
         .authenticate(enrolled.host_id, enrolled.credential.expose())
         .await?;
     let second_auth_service = RegistryService::with_clock(
-        connect_database_path(&fixture.directory.join("registry.sqlite")).await?,
+        connect_database_path(&fixture.directory.path().join("registry.sqlite")).await?,
         Vault::test_with_secret(b"registry-test-secret"),
         fixture.clock.clone(),
     );
@@ -1762,7 +1767,7 @@ async fn competing_rotation_requests_and_exchanges_serialize_across_wal_pools() 
             .await
     });
     let second_service = RegistryService::with_clock(
-        connect_database_path(&fixture.directory.join("registry.sqlite")).await?,
+        connect_database_path(&fixture.directory.path().join("registry.sqlite")).await?,
         Vault::test_with_secret(b"registry-test-secret"),
         fixture.clock.clone(),
     );

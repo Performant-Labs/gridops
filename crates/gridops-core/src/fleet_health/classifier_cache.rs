@@ -656,8 +656,10 @@ mod tests {
         use crate::{connect_database_path, fleet::ExternalId, fleet_health::testdata, now_millis};
 
         let _serial = super::super::testdata::CLASSIFIER_TEST_LOCK.lock().await;
-        let directory =
-            std::env::temp_dir().join(format!("gridops-classifier-path-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-classifier-path-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let fleet = testdata::seed_fleet(&db).await?;
         let now = now_millis();
@@ -708,7 +710,6 @@ mod tests {
         );
         drop(conn);
         db.close().await;
-        let _ = std::fs::remove_dir_all(directory);
         Ok(())
     }
 }

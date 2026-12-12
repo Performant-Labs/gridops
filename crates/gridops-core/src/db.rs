@@ -334,8 +334,10 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_database_applies_every_migration() -> Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-db-test-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-db-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let path = directory.join("gridops.sqlite");
         let pool = connect_database_path(&path).await?;
         let tables = sqlx::query(
@@ -344,7 +346,10 @@ mod tests {
         .fetch_one(&pool)
         .await?
         .get::<i64, _>("count");
-        assert_eq!(tables, 81);
+        assert_eq!(tables, 83);
+        // #344: the daily cache-gate scan's latest result per repository.
+        assert!(table_exists(&pool, "cache_gate_scans").await?);
+        assert!(table_exists(&pool, "cache_gate_findings").await?);
         // #259: the fleet placements still to finish, and the sweep that
         // queues those that ended before the queue existed.
         assert!(table_exists(&pool, "placement_finish_queue").await?);
@@ -455,15 +460,16 @@ mod tests {
                 .await?;
         assert_eq!(shared_github_id, 2);
         pool.close().await;
-        fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
 
     #[tokio::test]
     async fn complete_drizzle_schema_is_adopted_without_losing_data() -> Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-legacy-db-test-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&directory)?;
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-legacy-db-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let path = directory.join("gridops.sqlite");
         let options = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
             .create_if_missing(true);
@@ -516,7 +522,7 @@ mod tests {
         assert_eq!(preserved, "preserved");
         assert_eq!(migrated_role, "admin");
         pool.close().await;
-        fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
 }

@@ -359,13 +359,11 @@ mod tests {
     #[tokio::test]
     async fn a_pass_skips_a_mirror_a_reader_holds_and_evicts_the_next_least_recently_used()
     -> Result<()> {
-        let root = std::env::temp_dir().join(format!(
-            "gridops-git-cache-maintenance-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let result = skips_a_held_mirror(&root).await;
-        let _ = std::fs::remove_dir_all(&root);
-        result
+        let root_temp = tempfile::Builder::new()
+            .prefix("gridops-git-cache-maintenance-")
+            .tempdir()?;
+        let root = root_temp.path().to_path_buf();
+        skips_a_held_mirror(&root).await
     }
 
     async fn skips_a_held_mirror(root: &Path) -> Result<()> {

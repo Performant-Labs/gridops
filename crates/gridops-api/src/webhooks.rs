@@ -1116,7 +1116,6 @@ mod category_contract_tests;
 mod tests {
     use super::*;
     use gridops_core::connect_database_path;
-    use std::fs;
 
     #[test]
     fn payload_helpers_reject_wrong_types() -> Result<(), &'static str> {
@@ -1151,8 +1150,10 @@ mod tests {
 
     #[tokio::test]
     async fn workflow_jobs_track_runners_and_drive_autoscaling() -> anyhow::Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-webhook-test-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-webhook-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let path = directory.join("gridops.sqlite");
         let database = connect_database_path(&path).await?;
         sqlx::raw_sql(
@@ -1274,7 +1275,7 @@ mod tests {
         );
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
 
@@ -1285,8 +1286,10 @@ mod tests {
     #[tokio::test]
     async fn a_queued_job_raises_a_choose_first_pool_before_unmarked_and_choose_last_pools()
     -> anyhow::Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-webhook-test-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-webhook-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         sqlx::raw_sql(
             r#"
@@ -1365,7 +1368,7 @@ mod tests {
         );
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
 
@@ -1375,8 +1378,10 @@ mod tests {
     /// back.
     #[tokio::test]
     async fn a_newer_attempts_job_finishes_the_earlier_attempts_open_jobs() -> anyhow::Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-webhook-test-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-webhook-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         sqlx::raw_sql(
             r#"
@@ -1476,7 +1481,7 @@ mod tests {
         assert_eq!(status(31).await?.0, "completed");
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
     /// #197 (W-15): a new job's category is bound once, in `VALUES`; a later
@@ -1484,8 +1489,10 @@ mod tests {
     /// classifier would say now.
     #[tokio::test]
     async fn a_later_job_event_keeps_the_stored_category() -> anyhow::Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-webhook-test-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-webhook-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         sqlx::raw_sql(
             r#"
@@ -1538,7 +1545,7 @@ mod tests {
         );
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
 }

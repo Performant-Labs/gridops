@@ -489,7 +489,6 @@ fn audit_actor(user: &AuthUser, mut metadata: serde_json::Value) -> (String, ser
 mod tests {
     use super::*;
     use gridops_core::connect_database_path;
-    use std::fs;
 
     fn user(role: &str) -> AuthUser {
         AuthUser {
@@ -549,9 +548,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_last_system_administrator_cannot_be_demoted() -> anyhow::Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-role-test-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&directory)?;
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-role-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         sqlx::query("INSERT INTO users (id,github_id,login,access_token,role,last_login_at,created_at,updated_at) VALUES ('admin-1',1,'octocat','sealed','admin',1,1,1)")
             .execute(&database)
@@ -580,7 +580,7 @@ mod tests {
         );
 
         database.close().await;
-        fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
 }

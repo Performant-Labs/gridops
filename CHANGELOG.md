@@ -56,7 +56,7 @@ Known problems in the current release are in the README's
 - **Upgrade GridOps before its fleet agents.** An agent from this release
   adds its host's I/O (`io`) to its samples on Linux, which an older GridOps refuses.
   Deploy the server first; it accepts samples with and without `io`. To roll
-  back, roll back the agents first, then the server. Migration `0061` adds
+  back, roll back the agents first, then the server. Migration `0062` adds
   two nullable columns to `host_samples` (a schema change only; the table is
   not rewritten). (#352, #362)
 

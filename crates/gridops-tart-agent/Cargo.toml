@@ -26,6 +26,7 @@ uuid.workspace = true
 [dev-dependencies]
 # Paused time, so the VM slot wait's minutes of backoff run instantly in tests.
 tokio = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

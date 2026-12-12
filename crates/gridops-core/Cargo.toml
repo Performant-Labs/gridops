@@ -28,11 +28,13 @@ tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+yaml-rust2.workspace = true
 
 [dev-dependencies]
 # Core's own integration tests use `fleet_health::testdata` and
 # `fleet_health::speed_check`, which are behind `test-support`.
 gridops-core = { path = ".", features = ["test-support"] }
+tempfile.workspace = true
 
 [features]
 # Exposes `gitlab::fake::FakeGitLab`, `fleet_health::fake`, `fleet_health::testdata` and

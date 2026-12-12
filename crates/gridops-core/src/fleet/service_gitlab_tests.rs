@@ -24,27 +24,20 @@ const POOL: &str = "gitlab-pool";
 
 struct Fixture {
     database: SqlitePool,
-    path: std::path::PathBuf,
     target_id: String,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        for suffix in ["", "-shm", "-wal"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
-        }
-    }
+    /// Holds the database and its `-wal`/`-shm` files; removed on drop,
+    /// after the pool.
+    _directory: tempfile::TempDir,
 }
 
 /// A GitLab pool on installation 42 with one GitLab project target, a
 /// system administrator (`admin-1`) and a member (`member-1`) who
 /// administers installation 42.
 async fn fixture() -> Result<Fixture> {
-    let path = std::env::temp_dir().join(format!(
-        "gridops-gitlab-access-{}.sqlite",
-        uuid::Uuid::new_v4()
-    ));
-    let database = crate::connect_database_path(&path).await?;
+    let directory = tempfile::Builder::new()
+        .prefix("gridops-gitlab-access-")
+        .tempdir()?;
+    let database = crate::connect_database_path(&directory.path().join("db.sqlite")).await?;
     sqlx::raw_sql(
         "INSERT INTO users (id,github_id,login,role,access_token,last_login_at,created_at,updated_at)
            VALUES ('admin-1',1,'admin','admin','',1,1,1),('member-1',2,'member','member','',1,1,1);
@@ -73,7 +66,7 @@ async fn fixture() -> Result<Fixture> {
     .map_err(|error| anyhow!("{error}"))?;
     Ok(Fixture {
         database,
-        path,
+        _directory: directory,
         target_id,
     })
 }

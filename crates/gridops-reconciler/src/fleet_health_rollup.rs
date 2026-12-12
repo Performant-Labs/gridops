@@ -304,21 +304,24 @@ mod tests {
     const NOW: i64 = 1_800_000_000_000;
 
     struct Harness {
-        directory: std::path::PathBuf,
         db: SqlitePool,
         fleet: SeededFleet,
+        // Last, so the folder is removed after everything that uses it is dropped.
+        _temp: tempfile::TempDir,
     }
 
     impl Harness {
         async fn new() -> Result<Self> {
-            let directory = std::env::temp_dir()
-                .join(format!("gridops-job-rollup-own-{}", uuid::Uuid::new_v4()));
+            let directory_temp = tempfile::Builder::new()
+                .prefix("gridops-job-rollup-own-")
+                .tempdir()?;
+            let directory = directory_temp.path().to_path_buf();
             let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
             let fleet = testdata::seed_fleet(&db).await?;
             Ok(Self {
-                directory,
                 db,
                 fleet,
+                _temp: directory_temp,
             })
         }
 
@@ -381,7 +384,6 @@ mod tests {
 
         async fn finish(self) -> Result<()> {
             self.db.close().await;
-            std::fs::remove_dir_all(self.directory)?;
             Ok(())
         }
     }
@@ -589,10 +591,10 @@ mod tests {
     }
 
     async fn catch_up_the_synthetic_week() -> Result<()> {
-        let directory = std::env::temp_dir().join(format!(
-            "gridops-job-rollup-catch-up-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-job-rollup-catch-up-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let week = testdata::build_week(&db, NOW).await?;
         let passes = gridops_core::fleet_health::speed_check::check(&db, async {
@@ -614,7 +616,6 @@ mod tests {
         // The week ends at NOW; its last hour is still in its grace.
         assert!(counted > 0 && counted <= i64::try_from(week.jobs)?);
         db.close().await;
-        std::fs::remove_dir_all(directory)?;
         Ok(())
     }
 }

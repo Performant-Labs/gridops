@@ -2615,7 +2615,8 @@ mod live_plan_tests {
     /// `EXPLAIN QUERY PLAN` of `sql` (every `?` bound to a dummy text), one
     /// line per step.
     async fn plan(sql: &str) -> Result<Vec<String>> {
-        let directory = std::env::temp_dir().join(format!("gridops-plan-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new().prefix("gridops-plan-").tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let pool = crate::connect_database_path(&directory.join("db.sqlite")).await?;
         let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {sql}"
@@ -2625,7 +2626,7 @@ mod live_plan_tests {
         }
         let rows = query.fetch_all(&pool).await?;
         pool.close().await;
-        std::fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(rows.into_iter().map(|row| row.3).collect())
     }
 
@@ -2676,8 +2677,10 @@ mod live_plan_tests {
     /// The states a table's `CHECK (state IN (...))` allows, from the
     /// migrated schema.
     async fn checked_states(table: &str) -> Result<std::collections::BTreeSet<String>> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-states-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-states-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let pool = crate::connect_database_path(&directory.join("db.sqlite")).await?;
         let sql: String =
             sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type='table' AND name=?")
@@ -2685,7 +2688,7 @@ mod live_plan_tests {
                 .fetch_one(&pool)
                 .await?;
         pool.close().await;
-        std::fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         let list = sql
             .split("CHECK (state IN (")
             .nth(1)
@@ -2783,8 +2786,10 @@ mod live_plan_tests {
             Some("uncertain"),
             Some("released"),
         ];
-        let directory =
-            std::env::temp_dir().join(format!("gridops-live-counts-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-live-counts-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let pool = crate::connect_database_path(&directory.join("db.sqlite")).await?;
         let fleet = testdata::seed_fleet(&pool).await?;
         let host_i = fleet.host("host-i")?.id.clone();
@@ -2877,7 +2882,7 @@ mod live_plan_tests {
         }
         tx.rollback().await?;
         pool.close().await;
-        std::fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
 }

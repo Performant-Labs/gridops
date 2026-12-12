@@ -576,7 +576,7 @@ async fn startup_clears_this_deployments_default_images_from_unused_providers() 
             "macos".into()
         )
     );
-    let log_path = f.directory.join("api.log");
+    let log_path = f.directory.path().join("api.log");
     let log = || std::fs::read_to_string(&log_path);
     // The log is coloured: drop the escape sequences before reading it.
     let plain = |line: &str| {

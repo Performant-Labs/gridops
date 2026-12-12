@@ -2488,7 +2488,10 @@ mod tests {
     #[test]
     fn find_softnet_returns_the_first_executable_softnet() -> Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
-        let root = env::temp_dir().join(format!("gridops-softnet-{}", uuid::Uuid::new_v4()));
+        let root_temp = tempfile::Builder::new()
+            .prefix("gridops-softnet-")
+            .tempdir()?;
+        let root = root_temp.path().to_path_buf();
         let (empty, plain, found, later) = (
             root.join("empty"),
             root.join("plain"),
@@ -2514,7 +2517,6 @@ mod tests {
             later.clone(),
         ]);
         let none = find_softnet([empty, plain]);
-        std::fs::remove_dir_all(&root)?;
         assert_eq!(result, Some(found.join("softnet")));
         assert_eq!(none, None);
         Ok(())
@@ -2617,13 +2619,15 @@ mod tests {
 
     #[tokio::test]
     async fn tails_complete_lines() -> Result<()> {
-        let path = env::temp_dir().join(format!("gridops-tart-log-{}", uuid::Uuid::new_v4()));
+        let path_temp = tempfile::Builder::new()
+            .prefix("gridops-tart-log-")
+            .tempdir()?;
+        let path = path_temp.path().join("tart.log");
         fs::write(&path, b"one\ntwo\nthree\n").await?;
         let Ok(tail) = read_log_tail(&path, "2").await else {
             anyhow::bail!("log tail failed")
         };
         assert_eq!(tail, b"two\nthree\n");
-        fs::remove_file(path).await?;
         Ok(())
     }
 
@@ -3017,12 +3021,18 @@ exit 0
     struct FakeTart {
         dir: PathBuf,
         state: AgentState,
+        // Removed by `Drop::drop` once it has stopped the fake's VM process;
+        // the guard is the fallback if that removal gives up.
+        folder: tempfile::TempDir,
     }
 
     impl FakeTart {
         async fn new(max_wait: Duration) -> Result<Self> {
             use std::os::unix::fs::PermissionsExt as _;
-            let dir = env::temp_dir().join(format!("gridops-fake-tart-{}", uuid::Uuid::new_v4()));
+            let dir_temp = tempfile::Builder::new()
+                .prefix("gridops-fake-tart-")
+                .tempdir()?;
+            let dir = dir_temp.path().to_path_buf();
             let home = dir.join("home");
             for path in ["records", "logs"] {
                 fs::create_dir_all(home.join(path)).await?;
@@ -3083,7 +3093,11 @@ exit 0
                 native: Arc::default(),
                 release_lock: Arc::default(),
             };
-            Ok(Self { dir, state })
+            Ok(Self {
+                dir,
+                state,
+                folder: dir_temp,
+            })
         }
 
         async fn flag(&self, name: &str, contents: &str) -> Result<()> {
@@ -3188,7 +3202,18 @@ exit 0
             if let Ok(pid) = std::fs::read_to_string(self.dir.join("pid")) {
                 let _ = std::process::Command::new("kill").arg(pid.trim()).status();
             }
-            let _ = std::fs::remove_dir_all(&self.dir);
+            // Fake commands the agent started may still be running and adding
+            // log entries, and a removal that races one fails with the folder
+            // not empty. Once the folder is gone they cannot recreate it, so
+            // retry until it is (#370).
+            for _ in 0..100 {
+                match std::fs::remove_dir_all(self.folder.path()) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => break,
+                }
+            }
         }
     }
 

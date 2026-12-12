@@ -181,7 +181,10 @@ fn rerun(test: &str) -> Result<Option<Run>> {
         .map(|directory| directory.join("git"))
         .find(|candidate| candidate.is_file())
         .context("these tests need `git` on PATH")?;
-    let dir = std::env::temp_dir().join(format!("gridops-git-cache-{}", uuid::Uuid::new_v4()));
+    let dir_temp = tempfile::Builder::new()
+        .prefix("gridops-git-cache-")
+        .tempdir()?;
+    let dir = dir_temp.path().to_path_buf();
     let bin = dir.join("bin");
     fs::create_dir_all(&bin)?;
     let recording = bin.join("git");
@@ -228,7 +231,6 @@ fn rerun(test: &str) -> Result<Option<Run>> {
     }
     let output = command.output()?;
     let calls = fs::read_to_string(dir.join("git-calls")).unwrap_or_default();
-    let _ = fs::remove_dir_all(&dir);
     ensure!(
         output.status.success(),
         "{test} failed\n--- stdout\n{}\n--- stderr\n{}\n--- the git commands the cache ran\n{calls}",
@@ -2774,11 +2776,13 @@ async fn a_gzipped_fetch_is_served_from_the_mirror_and_a_corrupt_one_goes_to_git
 #[tokio::test]
 async fn an_unspecified_listen_address_is_refused_before_anything_is_created() -> Result<()> {
     for listen in ["0.0.0.0:7878", "[::]:7878"] {
-        let dir = std::env::temp_dir().join(format!("gridops-git-cache-{}", uuid::Uuid::new_v4()));
+        let dir_temp = tempfile::Builder::new()
+            .prefix("gridops-git-cache-")
+            .tempdir()?;
+        let dir = dir_temp.path().to_path_buf();
         let root = dir.join("git-cache");
         let started = git_cache::start(git_cache::Config::new(root.clone(), listen.parse()?)).await;
         let created = root.exists();
-        let _ = fs::remove_dir_all(&dir);
         ensure!(
             started.is_err(),
             "the cache started on {listen}, an address no runner can reach"

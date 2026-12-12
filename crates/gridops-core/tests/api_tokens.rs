@@ -24,12 +24,16 @@ struct Fixture {
     service: ApiTokenService,
     clock: Arc<FakeClock>,
     user_id: String,
+    /// Removed on drop, after everything that uses it.
+    _directory: tempfile::TempDir,
 }
 
 impl Fixture {
     async fn new() -> Result<Self> {
-        let directory = std::env::temp_dir().join(format!("gridops-tokens-{}", Uuid::new_v4()));
-        let pool = connect_database_path(&directory.join("tokens.sqlite")).await?;
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-tokens-")
+            .tempdir()?;
+        let pool = connect_database_path(&directory.path().join("tokens.sqlite")).await?;
         let clock = Arc::new(FakeClock(AtomicI64::new(1_700_000_000_000)));
         let user_id = Uuid::new_v4().to_string();
         sqlx::query(
@@ -45,6 +49,7 @@ impl Fixture {
             service,
             clock,
             user_id,
+            _directory: directory,
         })
     }
 

@@ -1,0 +1,41 @@
+{
+  "good-gated-setup-node": [],
+  "good-setup-node-v4-no-cache": [],
+  "good-package-manager-cache-false": [],
+  "good-reusable-call": [],
+  "good-actions-cache-gated": [],
+  "good-setup-go-gated": [],
+  "good-composite-action": [],
+  "good-composite-gated-no-detect": [],
+  "bad-ungated-cache": [
+    {"file": ".github/workflows/ci.yml", "job": "build", "step": 1, "rule": "CG1"}
+  ],
+  "bad-v5-package-manager-cache-missing": [
+    {"file": ".github/workflows/ci.yml", "job": "build", "step": 0, "rule": "CG2"}
+  ],
+  "bad-package-manager-cache-ungated-true": [
+    {"file": ".github/workflows/ci.yml", "job": "build", "step": 1, "rule": "CG2"}
+  ],
+  "bad-detect-after-setup-node": [
+    {"file": ".github/workflows/ci.yml", "job": "build", "step": 0, "rule": "CG3"}
+  ],
+  "bad-detect-in-other-job": [
+    {"file": ".github/workflows/ci.yml", "job": "build", "step": 0, "rule": "CG3"}
+  ],
+  "bad-actions-cache-ungated": [
+    {"file": ".github/workflows/ci.yml", "job": "build", "step": 0, "rule": "CG1"}
+  ],
+  "bad-setup-go-default-cache": [
+    {"file": ".github/workflows/ci.yml", "job": "build", "step": 0, "rule": "CG1"}
+  ],
+  "bad-sha-pinned-setup-node": [
+    {"file": ".github/workflows/ci.yml", "job": "build", "step": 0, "rule": "CG2"}
+  ],
+  "bad-composite-action": [
+    {"file": ".github/actions/setup/action.yml", "job": "(composite)", "step": 0, "rule": "CG1"}
+  ],
+  "bad-yaml-extension": [
+    {"file": ".github/workflows/ci.yaml", "job": "test", "step": 0, "rule": "CG1"},
+    {"file": ".github/workflows/ci.yaml", "job": "test", "step": 0, "rule": "CG2"}
+  ]
+}

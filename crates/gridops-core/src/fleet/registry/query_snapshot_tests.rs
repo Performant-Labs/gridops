@@ -8,8 +8,10 @@ use std::time::Duration;
 
 #[tokio::test]
 async fn held_snapshot_keeps_role_grant_and_projection_consistent() -> anyhow::Result<()> {
-    let directory = std::env::temp_dir().join(format!("gridops-query-snapshot-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&directory)?;
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-query-snapshot-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let options = SqliteConnectOptions::new()
         .filename(directory.join("proof.sqlite"))
         .create_if_missing(true)
@@ -94,6 +96,6 @@ async fn held_snapshot_keeps_role_grant_and_projection_consistent() -> anyhow::R
     }
     readers.close().await;
     writers.close().await;
-    std::fs::remove_dir_all(directory)?;
+    directory_temp.close()?;
     Ok(())
 }

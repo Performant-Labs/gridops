@@ -402,8 +402,6 @@ mod tests {
     //! half-open window, and the final-attempt filter, whose re-runs the
     //! contract tests never seed.
 
-    use std::path::PathBuf;
-
     use anyhow::Result;
     use sqlx::SqlitePool;
 
@@ -417,23 +415,25 @@ mod tests {
     const NOW: i64 = 1_800_000_000_000;
 
     struct Harness {
-        directory: PathBuf,
         db: SqlitePool,
         fleet: SeededFleet,
         next_id: i64,
+        /// Removed on drop, after everything that uses it.
+        directory: tempfile::TempDir,
     }
 
     impl Harness {
         async fn new() -> Result<Self> {
-            let directory =
-                std::env::temp_dir().join(format!("gridops-speed-own-{}", uuid::Uuid::new_v4()));
-            let db = connect_database_path(&directory.join("db.sqlite")).await?;
+            let directory = tempfile::Builder::new()
+                .prefix("gridops-speed-own-")
+                .tempdir()?;
+            let db = connect_database_path(&directory.path().join("db.sqlite")).await?;
             let fleet = testdata::seed_fleet(&db).await?;
             Ok(Self {
-                directory,
                 db,
                 fleet,
                 next_id: 1,
+                directory,
             })
         }
 
@@ -529,7 +529,7 @@ mod tests {
 
         async fn close(self) -> Result<()> {
             self.db.close().await;
-            std::fs::remove_dir_all(self.directory)?;
+            self.directory.close()?;
             Ok(())
         }
     }

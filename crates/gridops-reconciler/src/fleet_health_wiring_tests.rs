@@ -36,8 +36,10 @@ async fn reconciler(directory: &std::path::Path) -> Result<Reconciler> {
 
 #[tokio::test]
 async fn retention_keeps_90_days_of_fleet_health_rows() -> Result<()> {
-    let directory =
-        std::env::temp_dir().join(format!("gridops-health-retention-{}", uuid::Uuid::new_v4()));
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-health-retention-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let app = reconciler(&directory).await?;
     let now = now_millis();
     let old = (now - 91 * DAY) - (now - 91 * DAY).rem_euclid(HOUR);
@@ -81,14 +83,15 @@ async fn retention_keeps_90_days_of_fleet_health_rows() -> Result<()> {
         assert_eq!(left, [kept], "{table}: 91 days old is deleted, 89 is kept");
     }
     app.database.close().await;
-    std::fs::remove_dir_all(directory)?;
     Ok(())
 }
 
 #[tokio::test]
 async fn a_later_poll_keeps_the_stored_category() -> Result<()> {
-    let directory =
-        std::env::temp_dir().join(format!("gridops-poll-category-{}", uuid::Uuid::new_v4()));
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-poll-category-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let app = reconciler(&directory).await?;
     sqlx::raw_sql(
         r#"
@@ -136,14 +139,15 @@ async fn a_later_poll_keeps_the_stored_category() -> Result<()> {
     );
     drop(connection);
     app.database.close().await;
-    std::fs::remove_dir_all(directory)?;
     Ok(())
 }
 
 #[tokio::test]
 async fn every_fleet_health_pass_succeeds_on_an_empty_database() -> Result<()> {
-    let directory =
-        std::env::temp_dir().join(format!("gridops-health-passes-{}", uuid::Uuid::new_v4()));
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-health-passes-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let app = reconciler(&directory).await?;
     let now = now_millis();
     fleet_health_backfill::run_pass(&app.database, now).await?;
@@ -151,6 +155,5 @@ async fn every_fleet_health_pass_succeeds_on_an_empty_database() -> Result<()> {
     fleet_host_rollup::run_pass(&app.database, now).await?;
     fleet_health_snapshot::run_pass(&app.database, now).await?;
     app.database.close().await;
-    std::fs::remove_dir_all(directory)?;
     Ok(())
 }

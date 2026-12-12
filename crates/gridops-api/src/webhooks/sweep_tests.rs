@@ -20,7 +20,7 @@
 //! Processing is made to fail by a test trigger that refuses inserts into
 //! `installations`, the table an `installation` event writes.
 
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use axum::{
@@ -55,15 +55,8 @@ struct Harness {
     router: Router,
     database: SqlitePool,
     vault: Vault,
-    path: PathBuf,
-}
-
-impl Drop for Harness {
-    fn drop(&mut self) {
-        for suffix in ["", "-shm", "-wal"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
-        }
-    }
+    /// Holds the database; removed with everything in it on drop.
+    _directory: tempfile::TempDir,
 }
 
 /// A delivery row as the tests read it back.
@@ -77,10 +70,10 @@ struct Delivery {
 }
 
 async fn harness() -> Result<Harness> {
-    let path = std::env::temp_dir().join(format!(
-        "gridops-webhook-sweep-{}.sqlite",
-        uuid::Uuid::new_v4()
-    ));
+    let path_temp = tempfile::Builder::new()
+        .prefix("gridops-webhook-sweep-")
+        .tempdir()?;
+    let path = path_temp.path().join("db.sqlite");
     let database = gridops_core::connect_database_path(&path).await?;
     // The manager is unreachable: a test that reaches it fails fast.
     let config = Config::from_env()?
@@ -108,7 +101,7 @@ async fn harness() -> Result<Harness> {
         router,
         database,
         vault,
-        path,
+        _directory: path_temp,
     })
 }
 

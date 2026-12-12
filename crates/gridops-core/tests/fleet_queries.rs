@@ -1,7 +1,7 @@
 //! Query retention floors remain durable across reconnects and policy changes.
 //! These direct schema checks protect cursor continuity independently of reads.
 
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
 use anyhow::Result;
 use sqlx::{
@@ -12,15 +12,15 @@ use sqlx::{
 
 static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
-async fn database() -> Result<(PathBuf, SqlitePool)> {
-    let directory =
-        std::env::temp_dir().join(format!("gridops-query-schema-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&directory)?;
+async fn database() -> Result<(tempfile::TempDir, SqlitePool)> {
+    let directory = tempfile::Builder::new()
+        .prefix("gridops-query-schema-")
+        .tempdir()?;
     let pool = SqlitePoolOptions::new()
         .max_connections(2)
         .connect_with(
             SqliteConnectOptions::new()
-                .filename(directory.join("query.sqlite"))
+                .filename(directory.path().join("query.sqlite"))
                 .create_if_missing(true)
                 .foreign_keys(true)
                 .journal_mode(SqliteJournalMode::Wal)
@@ -78,7 +78,7 @@ async fn retention_floors_survive_reopen_and_only_advance_atomically() -> Result
     pool.close().await;
     let reopened = SqlitePool::connect_with(
         SqliteConnectOptions::new()
-            .filename(directory.join("query.sqlite"))
+            .filename(directory.path().join("query.sqlite"))
             .foreign_keys(true),
     )
     .await?;
@@ -99,6 +99,6 @@ async fn retention_floors_survive_reopen_and_only_advance_atomically() -> Result
         1
     );
     reopened.close().await;
-    std::fs::remove_dir_all(directory)?;
+    directory.close()?;
     Ok(())
 }

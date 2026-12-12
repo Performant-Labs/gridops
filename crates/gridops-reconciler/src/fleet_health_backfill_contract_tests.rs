@@ -40,21 +40,24 @@ const NAMES: [(&str, &str); 5] = [
 ];
 
 struct Harness {
-    directory: std::path::PathBuf,
     db: SqlitePool,
     fleet: SeededFleet,
+    // Last, so the folder is removed after everything that uses it is dropped.
+    _temp: tempfile::TempDir,
 }
 
 impl Harness {
     async fn new() -> Result<Self> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-backfill-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-backfill-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let fleet = testdata::seed_fleet(&db).await?;
         Ok(Self {
-            directory,
             db,
             fleet,
+            _temp: directory_temp,
         })
     }
 
@@ -92,7 +95,6 @@ impl Harness {
 
     async fn finish(self) -> Result<()> {
         self.db.close().await;
-        std::fs::remove_dir_all(self.directory)?;
         Ok(())
     }
 }

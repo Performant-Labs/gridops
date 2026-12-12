@@ -2,7 +2,7 @@
 //! Migration success alone is insufficient: identity, history, and charged
 //! resources must survive upgrade and reject writes that break ownership.
 
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{Context as _, Result};
 use sqlx::{
@@ -21,17 +21,18 @@ const OTHER_TARGET: &str = "30000000-0000-4000-8000-000000000002";
 const PLACEMENT: &str = "60000000-0000-4000-8000-000000000001";
 
 struct Database {
-    directory: PathBuf,
     pool: SqlitePool,
+    /// Removed on drop, after everything that uses it.
+    directory: tempfile::TempDir,
 }
 
 impl Database {
     async fn legacy() -> Result<Self> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-fleet-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&directory)?;
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-fleet-")
+            .tempdir()?;
         let options = SqliteConnectOptions::new()
-            .filename(directory.join("test.sqlite"))
+            .filename(directory.path().join("test.sqlite"))
             .create_if_missing(true)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
@@ -44,7 +45,7 @@ impl Database {
         sqlx::raw_sql(include_str!("fixtures/fleet_legacy.sql"))
             .execute(&pool)
             .await?;
-        Ok(Self { directory, pool })
+        Ok(Self { pool, directory })
     }
 
     async fn ready() -> Result<Self> {
@@ -58,7 +59,7 @@ impl Database {
 
     async fn close(self) -> Result<()> {
         self.pool.close().await;
-        std::fs::remove_dir_all(self.directory)?;
+        self.directory.close()?;
         Ok(())
     }
 }
@@ -233,7 +234,7 @@ const ADDED_BY_0050: [(&str, &[&str]); 7] = [
             "next_attempt_at INTEGER",
         ],
     ),
-    // 0061 (#362): a host sample's I/O reading, and its `full avg300` copy.
+    // 0062 (#362): a host sample's I/O reading, and its `full avg300` copy.
     (
         "host_samples",
         &[
@@ -353,7 +354,7 @@ const LEGACY_ADDED_COLUMNS: AddedColumns = &[
             ("next_attempt_at", "INTEGER", None),
         ],
     ),
-    // 0061 (#362): no I/O reading for any existing sample.
+    // 0062 (#362): no I/O reading for any existing sample.
     (
         "host_samples",
         &[("io", "TEXT", None), ("io_full_avg300", "INTEGER", None)],
@@ -413,7 +414,7 @@ const FLEET_ADDED_COLUMNS: AddedColumns = &[
             ("next_attempt_at", "INTEGER", None),
         ],
     ),
-    // 0061 (#362): no I/O reading for any existing sample.
+    // 0062 (#362): no I/O reading for any existing sample.
     (
         "host_samples",
         &[("io", "TEXT", None), ("io_full_avg300", "INTEGER", None)],
@@ -1443,14 +1444,14 @@ async fn assert_foreign_key_guard(migration: &str, marker: &str, name: &str) -> 
     );
     let guard = format!("{};", guard.join(";\n"));
     for dangling in [false, true] {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-fk-guard-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&directory)?;
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-fk-guard-")
+            .tempdir()?;
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(
                 SqliteConnectOptions::new()
-                    .filename(directory.join("guard.sqlite"))
+                    .filename(directory.path().join("guard.sqlite"))
                     .create_if_missing(true)
                     .foreign_keys(false),
             )
@@ -1486,7 +1487,7 @@ async fn assert_foreign_key_guard(migration: &str, marker: &str, name: &str) -> 
             );
         }
         pool.close().await;
-        std::fs::remove_dir_all(directory)?;
+        directory.close()?;
     }
     Ok(())
 }
@@ -1591,7 +1592,7 @@ async fn the_0048_rebuild_keeps_every_target_and_reference() -> Result<()> {
                     ("next_attempt_at", "INTEGER", None),
                 ],
             ),
-            // 0061 (#362).
+            // 0062 (#362).
             (
                 "host_samples",
                 &[("io", "TEXT", None), ("io_full_avg300", "INTEGER", None)],

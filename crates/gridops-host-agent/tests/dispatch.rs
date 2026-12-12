@@ -194,20 +194,16 @@ struct Harness {
     journal: Journal,
     session: ExpectedAgentSession,
     now: WireTimestamp,
-    dir: TempDir,
-}
-
-struct TempDir(std::path::PathBuf);
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+    /// Last, so the journal above is closed before the folder goes.
+    dir: tempfile::TempDir,
 }
 
 impl Harness {
     async fn new(trust: Trust) -> Result<Self> {
-        let dir = std::env::temp_dir().join(format!("gridops-host-agent-{}", uuid::Uuid::new_v4()));
-        let journal = Journal::open(&dir.join("journal.sqlite")).await?;
+        let dir = tempfile::Builder::new()
+            .prefix("gridops-host-agent-")
+            .tempdir()?;
+        let journal = Journal::open(&dir.path().join("journal.sqlite")).await?;
         let recorder = Arc::new(Recorder::default());
         let sample = serde_json::from_value::<AgentCommandEnvelope>(command(
             0,
@@ -228,7 +224,7 @@ impl Harness {
                 )?,
             },
             now: sample.issued_at,
-            dir: TempDir(dir),
+            dir,
         })
     }
 
@@ -346,7 +342,7 @@ impl Harness {
     async fn received_before_a_reboot(&self, body: &[u8]) -> Result<()> {
         let journal = sqlx::SqlitePool::connect(&format!(
             "sqlite://{}",
-            self.dir.0.join("journal.sqlite").display()
+            self.dir.path().join("journal.sqlite").display()
         ))
         .await?;
         sqlx::query("UPDATE commands SET boot_id='an-earlier-boot' WHERE command_id=?")
@@ -568,7 +564,7 @@ async fn interrupted_prepares_and_starts_report_what_they_left() -> Result<()> {
     h.journal.receive(&serde_json::from_slice(&body)?).await?;
     let journal = sqlx::SqlitePool::connect(&format!(
         "sqlite://{}",
-        h.dir.0.join("journal.sqlite").display()
+        h.dir.path().join("journal.sqlite").display()
     ))
     .await?;
     sqlx::query("UPDATE commands SET boot_id='an-earlier-boot' WHERE command_id=?")
@@ -635,10 +631,9 @@ async fn helper_socket_refuses_requests_outside_the_protocol() -> Result<()> {
     use gridops_host_agent::helper::{SocketHelper, serve};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
-    let dir = std::env::temp_dir().join(format!("gha-{}", &uuid::Uuid::new_v4().to_string()[..8]));
-    std::fs::create_dir_all(&dir)?;
-    let _cleanup = TempDir(dir.clone());
-    let path = dir.join("helper.sock");
+    // A short folder: a Unix socket path must fit in about 108 bytes.
+    let dir = tempfile::Builder::new().prefix("gha-").tempdir()?;
+    let path = dir.path().join("helper.sock");
     let recorder = Arc::new(Recorder::default());
     tokio::spawn(serve(
         tokio::net::UnixListener::bind(&path)?,
@@ -1042,10 +1037,10 @@ async fn a_docker_cleanup_by_placement_finds_the_runner_by_its_environment_and_a
     let Some(stand_in) = std::env::var_os("STAND_IN_DOCKER") else {
         // The runtime runs `docker` from PATH, which a test can't change for
         // its own process, so it reruns itself with the stand-in first.
-        let directory =
-            std::env::temp_dir().join(format!("gridops-docker-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&directory)?;
-        let _cleanup = TempDir(directory.clone());
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-docker-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let script = directory.join("docker");
         std::fs::write(&script, LOOKUP_STAND_IN)?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;

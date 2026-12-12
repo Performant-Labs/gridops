@@ -625,8 +625,10 @@ mod tests {
     /// environment is left alone.
     #[tokio::test]
     async fn discarding_an_environment_removes_its_directory() -> Result<()> {
-        let root =
-            std::env::temp_dir().join(format!("gridops-native-discard-{}", uuid::Uuid::new_v4()));
+        let root_temp = tempfile::Builder::new()
+            .prefix("gridops-native-discard-")
+            .tempdir()?;
+        let root = root_temp.path().to_path_buf();
         let runtime = NativeRuntime::new(root.clone());
         let discarded = PreparedEnvironmentId::try_new(uuid::Uuid::new_v4())?;
         let kept = PreparedEnvironmentId::try_new(uuid::Uuid::new_v4())?;
@@ -646,13 +648,15 @@ mod tests {
             .await;
         assert!(!runtime.environment(&discarded.to_string()).exists());
         assert!(runtime.environment(&kept.to_string()).exists());
-        tokio::fs::remove_dir_all(root).await?;
         Ok(())
     }
 
     #[test]
     fn windows_runners_find_git_bash_wherever_git_is_installed() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("gridops-git-bash-{}", uuid::Uuid::new_v4()));
+        let root_temp = tempfile::Builder::new()
+            .prefix("gridops-git-bash-")
+            .tempdir()?;
+        let root = root_temp.path().to_path_buf();
         let per_user = root.join("Local").join("Programs").join("Git");
         let system = root.join("WINDOWS").join("System32");
         for dir in [per_user.join("cmd"), per_user.join("bin"), system.clone()] {
@@ -681,7 +685,6 @@ mod tests {
         );
         // Already first: left where it is, not repeated.
         assert_eq!(path_with_git_bash(&expected, None, None), Some(expected));
-        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 }

@@ -113,7 +113,6 @@ async fn a_gitlab_runner_starts_labelled_with_its_token_only_on_stdin() -> anyho
     let response = start_gitlab_runner(&manager).send().await?;
     let status = response.status();
     let text = response.text().await?;
-    let _ = std::fs::remove_file(&docker);
     assert_eq!(status, StatusCode::CREATED, "{text}");
 
     let creates = recorded
@@ -173,7 +172,6 @@ async fn a_gitlab_runner_is_refused_without_a_runner_docker_socket() -> anyhow::
     let response = start_gitlab_runner(&manager).send().await?;
     let status = response.status();
     let text = response.text().await?;
-    let _ = std::fs::remove_file(&docker);
     assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
     assert!(!text.contains(RUNNER_TOKEN), "{text}");
     assert!(
@@ -228,7 +226,6 @@ async fn exited_gitlab_runners_are_listed_with_why_they_ended() -> anyhow::Resul
         .await?;
     let status = response.status();
     let body = response.json::<Value>().await?;
-    let _ = std::fs::remove_file(&docker);
     assert_eq!(status, StatusCode::OK, "{body}");
     let reasons = body["runners"]
         .as_array()

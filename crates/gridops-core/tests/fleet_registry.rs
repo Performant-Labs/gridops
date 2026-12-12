@@ -29,7 +29,10 @@ fn enrollment_scope_rejects_duplicate_targets_and_unknown_fields() -> Result<()>
 
 #[tokio::test]
 async fn registry_migration_is_additive_and_verifier_only() -> Result<()> {
-    let directory = std::env::temp_dir().join(format!("gridops-registry-{}", Uuid::new_v4()));
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-registry-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let pool = connect_database_path(&directory.join("registry.sqlite")).await?;
     let columns = sqlx::query("PRAGMA table_info(host_credential_rotations)")
         .fetch_all(&pool)
@@ -65,14 +68,16 @@ async fn registry_migration_is_additive_and_verifier_only() -> Result<()> {
         1
     );
     pool.close().await;
-    std::fs::remove_dir_all(directory)?;
+    directory_temp.close()?;
     Ok(())
 }
 
 #[tokio::test]
 async fn rotation_schema_binds_host_generation_and_phase() -> Result<()> {
-    let directory =
-        std::env::temp_dir().join(format!("gridops-registry-schema-{}", Uuid::new_v4()));
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-registry-schema-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let pool = connect_database_path(&directory.join("registry.sqlite")).await?;
     sqlx::query(
         "INSERT INTO users
@@ -154,7 +159,7 @@ async fn rotation_schema_binds_host_generation_and_phase() -> Result<()> {
     .await;
     assert!(malformed_phase.is_err());
     pool.close().await;
-    std::fs::remove_dir_all(directory)?;
+    directory_temp.close()?;
     Ok(())
 }
 
@@ -162,7 +167,10 @@ async fn rotation_schema_binds_host_generation_and_phase() -> Result<()> {
 async fn enrollment_mode_and_lineage_constraints_reject_inconsistent_rows() -> Result<()> {
     // Review-2 line 17: SQLite must enforce the joint normal/recovery mode
     // shape and prevent a consumed recovery code from naming another host.
-    let directory = std::env::temp_dir().join(format!("gridops-registry-mode-{}", Uuid::new_v4()));
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-registry-mode-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let pool = connect_database_path(&directory.join("registry.sqlite")).await?;
     sqlx::query(
         "INSERT INTO users
@@ -224,14 +232,16 @@ async fn enrollment_mode_and_lineage_constraints_reject_inconsistent_rows() -> R
     .await;
     assert!(recovery_wrong_consumed_host.is_err());
     pool.close().await;
-    std::fs::remove_dir_all(directory)?;
+    directory_temp.close()?;
     Ok(())
 }
 
 #[tokio::test]
 async fn registry_identity_and_consumed_lineage_are_immutable_under_direct_sql() -> Result<()> {
-    let directory =
-        std::env::temp_dir().join(format!("gridops-registry-identity-{}", Uuid::new_v4()));
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-registry-identity-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let pool = connect_database_path(&directory.join("registry.sqlite")).await?;
     sqlx::query(
         "INSERT INTO users
@@ -459,6 +469,6 @@ async fn registry_identity_and_consumed_lineage_are_immutable_under_direct_sql()
     }
 
     pool.close().await;
-    std::fs::remove_dir_all(directory)?;
+    directory_temp.close()?;
     Ok(())
 }
