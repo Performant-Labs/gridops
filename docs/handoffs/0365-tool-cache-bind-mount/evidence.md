@@ -126,3 +126,20 @@
   >     X64,
   >     Arm64,
   > }
+
+## T (Phase 7, GREEN)
+
+- **Fact:** a tool unit expires 30 days after its manifest's mtime, so the tests that set a manifest's mtime to 31 days ago expect an `expired` eviction (`the_pass_evicts_damaged_unrecorded_unused_and_expired_entries`, `an_evicted_unit_stays_readable_until_no_container_mounts_it`).
+  **Source:** `crates/gridops-host-agent/src/runner_cache/mod.rs:83-85` (the rule is applied at `:1063-1064` of the same file as `modified(&entry.manifest)` older than `TOOL_EXPIRES_AFTER`)
+  **Verbatim excerpt:**
+  > const UNUSED_AFTER: Duration = Duration::from_hours(14 * 24);
+  > /// A tool-store entry is evicted this long after it was harvested.
+  > const TOOL_EXPIRES_AFTER: Duration = Duration::from_hours(30 * 24);
+
+- **Fact:** a runner's own folder with no container is orphaned after one hour, and a staging folder is stale after two, which is why tests that age folders use hours (not minutes) when they need the agent to treat something as old.
+  **Source:** `crates/gridops-host-agent/src/verified_tree.rs:30-33`
+  **Verbatim excerpt:**
+  > /// A runner's own folder with no container is removed once it is this old.
+  > pub(crate) const ORPHAN_AFTER: Duration = Duration::from_hours(1);
+  > /// Staging older than this is left by a crash, not by work in progress.
+  > pub(crate) const STAGING_STALE_AFTER: Duration = Duration::from_hours(2);
