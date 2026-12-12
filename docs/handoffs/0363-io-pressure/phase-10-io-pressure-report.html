@@ -1,13 +1,16 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Spec audit report: #363 host I/O pressure (S, cycle 1)</title>
+<title>Spec audit report: #363 host I/O pressure (S, cycle 2)</title>
 <style>
   :root { --bad:#b42318; --ok:#067647; --warn:#b54708; --line:#d0d5dd; --bg:#f9fafb; }
   body { font: 15px/1.5 system-ui, sans-serif; margin: 0; color: #101828; background: #fff; }
-  header.banner { padding: 20px 28px; background: #fef3f2; border-bottom: 4px solid var(--bad); }
-  header.banner h1 { margin: 0 0 6px; font-size: 34px; color: var(--bad); letter-spacing: .02em; }
+  header.banner { padding: 20px 28px; background: #fffaeb; border-bottom: 4px solid var(--warn); }
+  header.banner h1 { margin: 0 0 6px; font-size: 34px; color: var(--warn); letter-spacing: .02em; }
   header.banner p { margin: 4px 0; max-width: 980px; }
+  .pill { display: inline-block; padding: 1px 10px; border-radius: 999px; font-weight: 700; font-size: 13px; margin-right: 6px; }
+  .pill.ok { background: #ecfdf3; color: var(--ok); border: 1px solid #abefc6; }
+  .pill.warn { background: #fffaeb; color: var(--warn); border: 1px solid #fedf89; }
   nav { position: sticky; top: 0; background: #fff; border-bottom: 1px solid var(--line); padding: 8px 28px; z-index: 5; font-size: 14px; }
   nav a { margin-right: 14px; }
   main { padding: 8px 28px 48px; max-width: 1400px; }
@@ -15,7 +18,7 @@
   th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
   th { background: var(--bg); }
   td.st { font-weight: 700; white-space: nowrap; }
-  td.MATCH { color: var(--ok); } td.DELTA { color: var(--warn); } td.REWORK { color: var(--bad); }
+  td.MATCH { color: var(--ok); } td.DELTA { color: var(--warn); } td.REWORK { color: var(--bad); } td.FIXED { color: var(--ok); }
   img.crop { max-width: 300px; height: auto; border: 1px solid var(--line); display: block; }
   img.full { max-width: 100%; height: auto; border: 1px solid var(--line); display: block; margin-bottom: 12px; }
   .wipe { position: relative; display: block; width: 100%; max-width: 1400px; border: 1px solid var(--line); background: #fff; }
@@ -27,75 +30,88 @@
   .hint { color: #475467; margin: 2px 0 8px; }
   ul li { margin: 4px 0; }
   code { background: #f2f4f7; padding: 1px 4px; border-radius: 3px; }
+  .pair { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
+  .pair figure { margin: 0; } .pair figcaption { font-size: 13px; color: #475467; margin-top: 2px; }
 </style></head>
 <body>
 <header class="banner">
-  <h1>REWORK</h1>
-  <p><b>One blocking problem:</b> on the Machines page at desktop width (1280 px) the new &ldquo;I/O pressure&rdquo; and &ldquo;Disk I/O&rdquo; values are cut off, so the busiest disk and the averaging label cannot be read. Everything else renders correctly at 360, 768 and 1280 px, and nothing else on either page changed.</p>
-  <p>Reference: the same page built from commit b1972f3 (before the change). Live: the head of the branch. Rendered in headless Chromium from the repo&rsquo;s recorded API fixtures (see the handoff for the method and its two deviations).</p>
+  <h1>REWORK <small>(test only)</small></h1>
+  <p><span class="pill ok">Screens: PASS</span><span class="pill warn">Tests: one duplicate to delete</span></p>
+  <p><b>The cut-off problem from cycle 1 is fixed.</b> On the Machines page the new &ldquo;I/O pressure&rdquo; and &ldquo;Disk I/O&rdquo; values now wrap and read in full at 360, 768 and 1280 px, with two disks and with the eight-disk maximum, and the full text is the row&rsquo;s hover text. Nothing else on the page changed.</p>
+  <p><b>The one thing to change:</b> the new browser test file has a case (&ldquo;a desktop with eight disks&rdquo;) that cannot fail unless another case in the same file also fails. Delete it. No production code changes, and the screens below stay as they are.</p>
+  <p>Reference: the same page built from commit b1972f3 (before the change). Live: the head of the branch. Rendered in headless Chromium from the repo&rsquo;s recorded API fixtures (see the handoff for the method and its two deviations). Per-viewport pixel counts are in the Numbers table.</p>
 </header>
 <nav><a href="#diffs">What I see different</a><a href="#numbers">Numbers</a><a href="#comparators">Comparators</a><a href="#sections">Per-section table</a><a href="#rework">Recommendations</a></nav>
 <main>
 <h2 id="diffs">What I see different</h2>
 <ul>
-  <li><b>Fleet health, a machine&rsquo;s &ldquo;Now&rdquo; section (all three widths):</b> one new line under &ldquo;Disk free&rdquo;, for example &ldquo;I/O pressure: 6.5% stalled (5-min average) &middot; busiest disk nvme0n1 78% busy, 13 ms per I/O&rdquo;, or &ldquo;I/O pressure: unknown&rdquo; for an older agent. It wraps to two lines and nothing is cut off. The content below moves down by that line (52 px loaded, 32 px unknown) and is otherwise identical.</li>
-  <li><b>Machines page, &ldquo;Latest measurement&rdquo; (phone, 360 px):</b> two new rows, &ldquo;I/O pressure&rdquo; and &ldquo;Disk I/O&rdquo;. Both wrap and read in full.</li>
-  <li><b>Machines page, &ldquo;Latest measurement&rdquo; (tablet, 768 px):</b> the same two rows on one line each. They fit with two disks.</li>
-  <li><b style="color:var(--bad)">Machines page, &ldquo;Latest measurement&rdquo; (desktop, 1280 px):</b> the side panel is 296 px wide and each value is limited to one line, so both rows are cut off: &ldquo;6.5% full &middot; 8.01% some (5-&rdquo; and &ldquo;sda 30% busy, 2 ms per I/&rdquo;. The busiest disk (nvme0n1, 78%) is not shown at all, and nothing appears on hover.</li>
-  <li><b>Fleet health concerns (all three widths):</b> a new card &ldquo;host-i is under I/O pressure&rdquo; reads in full when the concern is raised.</li>
-  <li><b>Everything else:</b> no visible difference at any width. With the new line and rows removed, both pages match the reference exactly (0 px).</li>
+  <li><b>Machines page, &ldquo;Latest measurement&rdquo;, desktop (1280 px):</b> two new rows. &ldquo;I/O pressure&rdquo; reads &ldquo;6.5% full &middot; 8.01% some (5-min average)&rdquo; on two lines, and &ldquo;Disk I/O&rdquo; reads &ldquo;sda 30% busy, 2 ms per I/O; nvme0n1 78% busy, 13 ms per I/O&rdquo; on three lines. Nothing is cut off any more (in cycle 1 both ended at the panel edge and the busiest disk could not be read). The side panel grows 104 px taller; the main column does not move.</li>
+  <li><b>Machines page, tablet (768 px):</b> the same two rows, one line each, 68 px added. With the eight-disk maximum &ldquo;Disk I/O&rdquo; wraps to three lines (it was cut off after three disks in cycle 1).</li>
+  <li><b>Machines page, phone (360 px):</b> the same two rows, two lines each, 84 px added. Unchanged from cycle 1 in how it reads.</li>
+  <li><b>An older agent (no I/O reading):</b> one new row &ldquo;I/O pressure: Unknown&rdquo; (34 px) and no &ldquo;Disk I/O&rdquo; row. It has no hover text, like the other &ldquo;Unknown&rdquo; rows.</li>
+  <li><b>Hover text:</b> both rows now carry their full text as the hover text (in cycle 1 they had none).</li>
+  <li><b>Fleet health page:</b> not re-rendered this cycle, because the only production file that changed since cycle 1 is the Machines page. The cycle 1 comparators below still stand: the new &ldquo;I/O pressure&rdquo; line under &ldquo;Disk free&rdquo; and the concern card read in full at all three widths.</li>
+  <li><b>Everything else:</b> no visible difference at any width. With the new rows hidden by script, the live page equals the reference exactly at 768 and 360 px, and differs by 10 faint pixels at 1280 px. Those 10 come from the hiding itself, not from the page (see the note under Numbers).</li>
 </ul>
 
-<h2 id="numbers">Numbers per viewport</h2>
-<p class="hint">&ldquo;Whole-page delta&rdquo; counts every pixel that differs when the two pages are laid on top of each other. The new line pushes everything below it down, so for the Fleet health page (a long page whose changed section sits in the middle) it overstates the change; the last two columns are the meaningful ones. The comparison with the new rows removed is exactly 0 px, and the row-aligned comparison shows only the new rows as added.</p>
+<h2 id="numbers">Numbers per viewport (Machines page, cycle 2)</h2>
+<p class="hint">&ldquo;Whole-page delta&rdquo; counts every pixel that differs when the live page (two disks, loaded) and the reference are laid on top of each other, with no tolerance (the same count as ImageMagick <code>compare -metric AE</code>). All three are well under the 2% line. The delta is the new rows plus whatever moves down because of them; &ldquo;with new rows hidden&rdquo; shows nothing else differs. Page heights are tall on purpose, because the app scrolls inside its own panel.</p>
 <table>
-<thead><tr><th>Page</th><th>Viewport</th><th>Pixels different (whole page, loaded)</th><th>Whole-page delta</th><th>With new rows removed</th><th>Rows added (aligned)</th></tr></thead>
-<tbody><tr><td>Fleet health: machine detail</td><td>1280&times;3500</td><td>343,032</td><td>7.66%</td><td>0 px (0.00%)</td><td>52 px tall</td></tr><tr><td>Fleet health: machine detail</td><td>768&times;3700</td><td>252,190</td><td>8.87%</td><td>0 px (0.00%)</td><td>52 px tall</td></tr><tr><td>Fleet health: machine detail</td><td>360&times;5300</td><td>142,470</td><td>7.47%</td><td>0 px (0.00%)</td><td>52 px tall</td></tr><tr><td>Machines: host page</td><td>1280&times;1700</td><td>3,438</td><td>0.16%</td><td>0 px (0.00%)</td><td>27 px tall</td></tr><tr><td>Machines: host page</td><td>768&times;2500</td><td>5,284</td><td>0.28%</td><td>0 px (0.00%)</td><td>27 px tall</td></tr><tr><td>Machines: host page</td><td>360&times;3100</td><td>5,586</td><td>0.50%</td><td>0 px (0.00%)</td><td>67 px tall</td></tr></tbody></table>
+<thead><tr><th>Page</th><th>Viewport</th><th>Pixels different (whole page)</th><th>Whole-page delta</th><th>With the new rows hidden</th><th>Height added to the group (two disks / eight disks / unknown)</th></tr></thead>
+<tbody>
+<tr><td>Machines: host page</td><td>1280&times;1700</td><td>6,038</td><td>0.28%</td><td>10 px (0.00%), a script-hiding artifact, see note</td><td>104 px / 284 px / 34 px</td></tr>
+<tr><td>Machines: host page</td><td>768&times;2500</td><td>5,745</td><td>0.30%</td><td>0 px (0.00%)</td><td>68 px / 96 px / 34 px</td></tr>
+<tr><td>Machines: host page</td><td>360&times;3100</td><td>6,039</td><td>0.54%</td><td>0 px (0.00%)</td><td>84 px / 204 px / 34 px</td></tr>
+</tbody></table>
+<p class="hint"><b>Note on the 10 pixels at 1280.</b> They are in the bottom-right corner of an unrelated number input (&ldquo;Disk&rdquo; budget, main column, 3%-opacity shadow), off by 1 of 255 in one colour channel. They appear only in the control, where the new rows are hidden by script after the page loaded: that forces a repaint, and the shadow corner comes out one shade step different. In the real comparison (live page as loaded against the reference) the same pixels are identical, and the diff image has no red there. The element&rsquo;s computed style, attributes and box are the same in both pages, and the page built from the commit before the fix (6c1608c) behaves the same under the same hiding (0 px against the fixed page). A second run of the control gave 27 such pixels, so it is raster noise from the control, not something this story draws. Cycle 1 counted 0 for this control.</p>
+<p class="hint"><b>Rows, measured in the page.</b> &ldquo;I/O pressure&rdquo; and &ldquo;Disk I/O&rdquo; value cells: 1280 px 159 of 159 px wide (2 and 3 lines), 768 px 632 of 632 (1 and 1 lines), 360 px 224 of 224 (2 and 2 lines); with eight disks 159/159 (12 lines), 632/632 (3 lines), 224/224 (8 lines). No row is wider than its cell (<code>scrollWidth</code> within <code>clientWidth</code>), both rows carry the full text as <code>title</code>, no page overflows sideways, no console error, and axe (WCAG 2.0/2.1/2.2 A and AA plus best practice) reports the same findings on the reference and the live page at all three widths (a <code>region</code> notice at each, plus a <code>landmark-unique</code> notice at 1280, on both).</p>
 
 <h2 id="comparators">Per-viewport comparators</h2>
-<p class="hint"><a href="#host-1280">Machines: host page 1280</a> &middot; <a href="#host-768">Machines: host page 768</a> &middot; <a href="#host-360">Machines: host page 360</a> &middot; <a href="#health-1280">Fleet health: machine detail 1280</a> &middot; <a href="#health-768">Fleet health: machine detail 768</a> &middot; <a href="#health-360">Fleet health: machine detail 360</a></p>
+<p class="hint">Machines page, cycle 2: <a href="#host-1280">1280</a> &middot; <a href="#host-768">768</a> &middot; <a href="#host-360">360</a>. Fleet health, unchanged since cycle 1: <a href="#health-1280">1280</a> &middot; <a href="#health-768">768</a> &middot; <a href="#health-360">360</a></p>
 
 <section class="vp" id="host-1280">
-  <h3>Machines: host page at 1280 px <small>(window of 1500 px from y=189 of a 1700 px page)</small></h3>
-  <p class="hint">Drag the handle. Left of it is the page <b>after</b> the change (live); right of it is <b>before</b> (reference, commit b1972f3).</p>
+  <h3>Machines: host page at 1280 px <small>(window of 1243 px from y=457 of a 1700 px page)</small></h3>
+  <p class="hint">Drag the handle. Left of it is the page <b>after</b> the change (live); right of it is <b>before</b> (reference, commit b1972f3). The new rows are on the right-hand panel.</p>
   <div class="wipe" data-wipe>
-    <img class="ref" src="screenshots/cycle-1/t3-host-1280-reference-20261212.png" alt="Machines: host page before the change at 1280 px">
-    <img class="live" src="screenshots/cycle-1/t3-host-1280-live-20261212.png" alt="Machines: host page after the change at 1280 px">
+    <img class="ref" src="screenshots/cycle-2/t3-host-1280-reference-20261212.png" alt="Machines: host page before the change at 1280 px">
+    <img class="live" src="screenshots/cycle-2/t3-host-1280-live-20261212.png" alt="Machines: host page after the change at 1280 px">
   </div>
   <input type="range" min="0" max="100" value="50" aria-label="Wipe: share of the width showing the live page, Machines: host page at 1280 px" data-wipe-range>
-  <h4>Pixel diff (red = rows that are new or changed)</h4>
-  <img class="full" src="screenshots/cycle-1/t3-host-1280-diff-20261212.png" alt="Diff of Machines: host page at 1280 px">
+  <h4>Pixel diff (red = pixels that differ; only the new rows and the &ldquo;Uptime&rdquo; row that moved down)</h4>
+  <img class="full" src="screenshots/cycle-2/t3-host-1280-diff-20261212.png" alt="Diff of Machines: host page at 1280 px">
   <h4>Side by side (reference left, live right)</h4>
-  <img class="full" src="screenshots/cycle-1/t3-host-1280-composite-20261212.png" alt="Side by side, Machines: host page at 1280 px">
+  <img class="full" src="screenshots/cycle-2/t3-host-1280-composite-20261212.png" alt="Side by side, Machines: host page at 1280 px">
 </section>
 
 <section class="vp" id="host-768">
-  <h3>Machines: host page at 768 px <small>(window of 947 px from y=1553 of a 2500 px page)</small></h3>
+  <h3>Machines: host page at 768 px <small>(window of 679 px from y=1821 of a 2500 px page)</small></h3>
   <p class="hint">Drag the handle. Left of it is the page <b>after</b> the change (live); right of it is <b>before</b> (reference, commit b1972f3).</p>
   <div class="wipe" data-wipe>
-    <img class="ref" src="screenshots/cycle-1/t3-host-768-reference-20261212.png" alt="Machines: host page before the change at 768 px">
-    <img class="live" src="screenshots/cycle-1/t3-host-768-live-20261212.png" alt="Machines: host page after the change at 768 px">
+    <img class="ref" src="screenshots/cycle-2/t3-host-768-reference-20261212.png" alt="Machines: host page before the change at 768 px">
+    <img class="live" src="screenshots/cycle-2/t3-host-768-live-20261212.png" alt="Machines: host page after the change at 768 px">
   </div>
   <input type="range" min="0" max="100" value="50" aria-label="Wipe: share of the width showing the live page, Machines: host page at 768 px" data-wipe-range>
-  <h4>Pixel diff (red = rows that are new or changed)</h4>
-  <img class="full" src="screenshots/cycle-1/t3-host-768-diff-20261212.png" alt="Diff of Machines: host page at 768 px">
+  <h4>Pixel diff (red = pixels that differ)</h4>
+  <img class="full" src="screenshots/cycle-2/t3-host-768-diff-20261212.png" alt="Diff of Machines: host page at 768 px">
   <h4>Side by side (reference left, live right)</h4>
-  <img class="full" src="screenshots/cycle-1/t3-host-768-composite-20261212.png" alt="Side by side, Machines: host page at 768 px">
+  <img class="full" src="screenshots/cycle-2/t3-host-768-composite-20261212.png" alt="Side by side, Machines: host page at 768 px">
 </section>
 
 <section class="vp" id="host-360">
-  <h3>Machines: host page at 360 px <small>(window of 1042 px from y=2058 of a 3100 px page)</small></h3>
+  <h3>Machines: host page at 360 px <small>(window of 786 px from y=2314 of a 3100 px page)</small></h3>
   <p class="hint">Drag the handle. Left of it is the page <b>after</b> the change (live); right of it is <b>before</b> (reference, commit b1972f3).</p>
   <div class="wipe" data-wipe>
-    <img class="ref" src="screenshots/cycle-1/t3-host-360-reference-20261212.png" alt="Machines: host page before the change at 360 px">
-    <img class="live" src="screenshots/cycle-1/t3-host-360-live-20261212.png" alt="Machines: host page after the change at 360 px">
+    <img class="ref" src="screenshots/cycle-2/t3-host-360-reference-20261212.png" alt="Machines: host page before the change at 360 px">
+    <img class="live" src="screenshots/cycle-2/t3-host-360-live-20261212.png" alt="Machines: host page after the change at 360 px">
   </div>
   <input type="range" min="0" max="100" value="50" aria-label="Wipe: share of the width showing the live page, Machines: host page at 360 px" data-wipe-range>
-  <h4>Pixel diff (red = rows that are new or changed)</h4>
-  <img class="full" src="screenshots/cycle-1/t3-host-360-diff-20261212.png" alt="Diff of Machines: host page at 360 px">
+  <h4>Pixel diff (red = pixels that differ)</h4>
+  <img class="full" src="screenshots/cycle-2/t3-host-360-diff-20261212.png" alt="Diff of Machines: host page at 360 px">
   <h4>Side by side (reference left, live right)</h4>
-  <img class="full" src="screenshots/cycle-1/t3-host-360-composite-20261212.png" alt="Side by side, Machines: host page at 360 px">
+  <img class="full" src="screenshots/cycle-2/t3-host-360-composite-20261212.png" alt="Side by side, Machines: host page at 360 px">
 </section>
+
+<h3>Fleet health: machine detail (cycle 1 images, production code unchanged since)</h3>
 
 <section class="vp" id="health-1280">
   <h3>Fleet health: machine detail at 1280 px <small>(window of 1500 px from y=1646 of a 3500 px page)</small></h3>
@@ -142,24 +158,24 @@
 <h2 id="sections">Per-section delta table</h2>
 <table>
 <thead><tr><th>Section</th><th>Viewport (px)</th><th>Status</th><th>What is different</th><th>Crop</th></tr></thead>
-<tbody><tr><td>Fleet health &rsaquo; machine detail &rsaquo; Now: new &ldquo;I/O pressure&rdquo; line</td><td>360</td><td class="st MATCH">MATCH</td><td>One new line under &ldquo;Disk free&rdquo;: &ldquo;I/O pressure: 6.5% stalled (5-min average) &middot; busiest disk nvme0n1 78% busy, 13 ms per I/O&rdquo;. Wraps to two lines; nothing is cut off. The content below moves down by 52 px and is otherwise identical.</td><td><img class="crop" src="screenshots/cycle-1/t3-health-now-360-crop-20261212.png" alt=""></td></tr>
-<tr><td>Fleet health &rsaquo; machine detail &rsaquo; Now: new &ldquo;I/O pressure&rdquo; line</td><td>768</td><td class="st MATCH">MATCH</td><td>One new line under &ldquo;Disk free&rdquo;: &ldquo;I/O pressure: 6.5% stalled (5-min average) &middot; busiest disk nvme0n1 78% busy, 13 ms per I/O&rdquo;. Wraps to two lines; nothing is cut off. The content below moves down by 52 px and is otherwise identical.</td><td><img class="crop" src="screenshots/cycle-1/t3-health-now-768-crop-20261212.png" alt=""></td></tr>
-<tr><td>Fleet health &rsaquo; machine detail &rsaquo; Now: new &ldquo;I/O pressure&rdquo; line</td><td>1280</td><td class="st MATCH">MATCH</td><td>One new line under &ldquo;Disk free&rdquo;: &ldquo;I/O pressure: 6.5% stalled (5-min average) &middot; busiest disk nvme0n1 78% busy, 13 ms per I/O&rdquo;. Fits in two lines in the right-hand column. The content below moves down by 52 px and is otherwise identical.</td><td><img class="crop" src="screenshots/cycle-1/t3-health-now-1280-crop-20261212.png" alt=""></td></tr>
-<tr><td>Machines &rsaquo; Latest measurement: new &ldquo;I/O pressure&rdquo; and &ldquo;Disk I/O&rdquo; rows</td><td>360</td><td class="st MATCH">MATCH</td><td>Both rows wrap and read in full (two lines each).</td><td><img class="crop" src="screenshots/cycle-1/t3-host-measurement-360-crop-20261212.png" alt=""></td></tr>
-<tr><td>Machines &rsaquo; Latest measurement: new rows</td><td>768</td><td class="st MATCH">MATCH</td><td>Both rows fit on one line with two disks.</td><td><img class="crop" src="screenshots/cycle-1/t3-host-measurement-768-crop-20261212.png" alt=""></td></tr>
-<tr><td>Machines &rsaquo; Latest measurement: new rows, a host with 8 disks (the most a sample may carry)</td><td>768</td><td class="st DELTA">DELTA</td><td>The &ldquo;Disk I/O&rdquo; row shows three of the eight disks and is then cut off (one line, no hover text). Unlikely on a real host (one or two disks), so not blocking on its own.</td><td><img class="crop" src="screenshots/cycle-1/t3-host-measurement-768-worst-crop-20261212.png" alt=""></td></tr>
-<tr><td>Machines &rsaquo; Latest measurement: new rows</td><td>1280</td><td class="st REWORK">REWORK</td><td><b>Both rows are cut off at the edge of the 296 px side panel</b>: &ldquo;6.5% full &middot; 8.01% some (5-&rdquo; and &ldquo;sda 30% busy, 2 ms per I/&rdquo;. The busiest disk (nvme0n1, 78%) and the &ldquo;5-min average&rdquo; label are not visible, and there is no hover text. This is the page the brief says must show the values (&ldquo;Show them in the host view&rdquo;).</td><td><img class="crop" src="screenshots/cycle-1/t3-host-measurement-1280-crop-20261212.png" alt=""></td></tr>
-<tr><td>Machines &rsaquo; Latest measurement: new rows, a host with 8 disks</td><td>1280</td><td class="st REWORK">REWORK</td><td>Same cut-off; only the first disk&rsquo;s name and half its figures are visible.</td><td><img class="crop" src="screenshots/cycle-1/t3-host-measurement-1280-worst-crop-20261212.png" alt=""></td></tr>
-<tr><td>Fleet health &rsaquo; concerns: new &ldquo;host-i is under I/O pressure&rdquo; card</td><td>360</td><td class="st MATCH">MATCH</td><td>The concern reads in full: names the machine, the 15 minutes, the 5.00% threshold, the busiest disk and its latency. (Injected into the recorded page; the card is the existing generic one.)</td><td><img class="crop" src="screenshots/cycle-1/t3-health-concern-360-crop-20261212.png" alt=""></td></tr>
-<tr><td>Fleet health &rsaquo; concerns: new &ldquo;host-i is under I/O pressure&rdquo; card</td><td>768</td><td class="st MATCH">MATCH</td><td>The concern reads in full: names the machine, the 15 minutes, the 5.00% threshold, the busiest disk and its latency. (Injected into the recorded page; the card is the existing generic one.)</td><td><img class="crop" src="screenshots/cycle-1/t3-health-concern-768-crop-20261212.png" alt=""></td></tr>
-<tr><td>Fleet health &rsaquo; concerns: new &ldquo;host-i is under I/O pressure&rdquo; card</td><td>1280</td><td class="st MATCH">MATCH</td><td>The concern reads in full: names the machine, the 15 minutes, the 5.00% threshold, the busiest disk and its latency. (Injected into the recorded page; the card is the existing generic one.)</td><td><img class="crop" src="screenshots/cycle-1/t3-health-concern-1280-crop-20261212.png" alt=""></td></tr>
-<tr><td>Everything else on both pages</td><td>360, 768, 1280</td><td class="st MATCH">MATCH</td><td>With the new line and rows removed from the live page, it equals the reference pixel for pixel: 0 differing pixels in all six page and width pairs. Nothing else moved or changed.</td><td>&mdash;</td></tr></tbody></table>
+<tbody>
+<tr><td>Machines &rsaquo; Latest measurement: new &ldquo;I/O pressure&rdquo; and &ldquo;Disk I/O&rdquo; rows (two disks)</td><td>1280</td><td class="st MATCH">MATCH</td><td>Both rows read in full: &ldquo;6.5% full &middot; 8.01% some (5-min average)&rdquo; on two lines and &ldquo;sda 30% busy, 2 ms per I/O; nvme0n1 78% busy, 13 ms per I/O&rdquo; on three. Cycle 1 cut both off (see the next row). The panel grows 104 px.</td><td><img class="crop" src="screenshots/cycle-2/t3-host-measurement-1280-crop-20261212.png" alt="Latest measurement at 1280 px, I/O rows wrapped and complete"></td></tr>
+<tr><td>Same, cycle 1 for comparison</td><td>1280</td><td class="st FIXED">FIXED</td><td>Cycle 1: both rows cut off at the panel edge (&ldquo;6.5% full &middot; 8.01% some (5-&rdquo;, &ldquo;sda 30% busy, 2 ms per I/&rdquo;), busiest disk and &ldquo;5-min average&rdquo; unreadable, no hover text.</td><td><img class="crop" src="screenshots/cycle-1/t3-host-measurement-1280-crop-20261212.png" alt="Cycle 1: the same rows cut off at 1280 px"></td></tr>
+<tr><td>Same, a host with eight disks (the most a sample may carry)</td><td>1280</td><td class="st MATCH">MATCH</td><td>&ldquo;Disk I/O&rdquo; wraps to 12 lines and every disk reads in full. The panel grows 284 px.</td><td><img class="crop" src="screenshots/cycle-2/t3-host-measurement-1280-worst-crop-20261212.png" alt="Latest measurement at 1280 px with eight disks"></td></tr>
+<tr><td>Same, an older agent (no I/O reading)</td><td>1280</td><td class="st MATCH">MATCH</td><td>One new row, &ldquo;I/O pressure: Unknown&rdquo;; no &ldquo;Disk I/O&rdquo; row.</td><td><img class="crop" src="screenshots/cycle-2/t3-host-measurement-1280-unknown-crop-20261212.png" alt="Latest measurement at 1280 px for an older agent"></td></tr>
+<tr><td>Machines &rsaquo; Latest measurement: new rows (two disks)</td><td>768</td><td class="st MATCH">MATCH</td><td>Both rows on one line, nothing cut off (68 px added).</td><td><img class="crop" src="screenshots/cycle-2/t3-host-measurement-768-crop-20261212.png" alt="Latest measurement at 768 px"></td></tr>
+<tr><td>Same, eight disks</td><td>768</td><td class="st FIXED">FIXED</td><td>&ldquo;Disk I/O&rdquo; wraps to three lines and all eight disks read in full (cycle 1: three of eight, then cut off).</td><td><img class="crop" src="screenshots/cycle-2/t3-host-measurement-768-worst-crop-20261212.png" alt="Latest measurement at 768 px with eight disks"></td></tr>
+<tr><td>Machines &rsaquo; Latest measurement: new rows (two disks)</td><td>360</td><td class="st MATCH">MATCH</td><td>Both rows wrap to two lines and read in full (84 px added). Same as cycle 1.</td><td><img class="crop" src="screenshots/cycle-2/t3-host-measurement-360-crop-20261212.png" alt="Latest measurement at 360 px"></td></tr>
+<tr><td>Same, eight disks</td><td>360</td><td class="st MATCH">MATCH</td><td>&ldquo;Disk I/O&rdquo; wraps to eight lines; every disk reads in full.</td><td><img class="crop" src="screenshots/cycle-2/t3-host-measurement-360-worst-crop-20261212.png" alt="Latest measurement at 360 px with eight disks"></td></tr>
+<tr><td>Fleet health &rsaquo; machine detail &rsaquo; Now: new &ldquo;I/O pressure&rdquo; line</td><td>360, 768, 1280</td><td class="st MATCH">MATCH</td><td>Not re-rendered (that file did not change since cycle 1). Cycle 1: one new line under &ldquo;Disk free&rdquo;, two lines, nothing cut off, content below moves down 52 px.</td><td><img class="crop" src="screenshots/cycle-1/t3-health-now-1280-crop-20261212.png" alt="Fleet health Now section at 1280 px (cycle 1)"></td></tr>
+<tr><td>Fleet health &rsaquo; concerns: new &ldquo;host-i is under I/O pressure&rdquo; card</td><td>360, 768, 1280</td><td class="st MATCH">MATCH</td><td>Not re-rendered. Cycle 1: reads in full; names the machine, the 15 minutes, the 5.00% threshold, the busiest disk and its latency.</td><td><img class="crop" src="screenshots/cycle-1/t3-health-concern-1280-crop-20261212.png" alt="Fleet health concern card at 1280 px (cycle 1)"></td></tr>
+<tr><td>Everything else on the Machines page</td><td>360, 768, 1280</td><td class="st MATCH">MATCH</td><td>With the new rows hidden by script, equal to the reference at 768 and 360 px (0 px), and at 1280 px apart from 10 one-shade pixels at an unrelated input corner that appear only because of the hiding (see Numbers). Nothing else moved or changed.</td><td>&mdash;</td></tr>
+</tbody></table>
 
-<h2 id="rework">Sub-issue recommendations</h2>
+<h2 id="rework">Recommendations</h2>
 <ol>
-  <li><b>Branch <code>fix/363-io-rows-wrap</code>.</b> On the Machines page at 1024 px and wider, the &ldquo;I/O pressure&rdquo; and &ldquo;Disk I/O&rdquo; values are truncated to one line in a 160 px column, so the busiest disk and the &ldquo;5-min average&rdquo; label cannot be read and there is no tooltip. Let these two values wrap (the other rows are short, so only these need it) and give the row its full text as <code>title</code>. Operator decision needed: none. Optional and non-blocking: list the busiest disk first in &ldquo;Disk I/O&rdquo;, as the Fleet health line does, so a long list loses the least important disk.</li>
-  <li><b>Test gap (T, same round).</b> The repo&rsquo;s browser suite (<code>npm run test:a11y</code>, 241 tests, all passing) only renders at 360 and 390 px, where the rows wrap, so it cannot see this. Add one check at 1280 px for the host page with a loaded measurement (the suite&rsquo;s <code>edit</code> hook can supply one): no row of &ldquo;Latest measurement&rdquo; may be cut off (<code>scrollWidth</code> within <code>clientWidth</code>).</li>
-  <li><b>Advisory, non-blocking.</b> The concern&rsquo;s text writes &ldquo;5.00%&rdquo;, &ldquo;78.00%&rdquo; and &ldquo;13.0 ms&rdquo;, where the two screens write &ldquo;5%&rdquo;, &ldquo;78%&rdquo; and &ldquo;13 ms&rdquo;. Worth one consistent format when the rows are next touched.</li>
+  <li><b>Test only, same branch <code>ab/352-in-session</code>.</b> In <code>tests/a11y/machine-io-rows.spec.ts</code>, delete the case &ldquo;a desktop with eight disks&rdquo; (1280 px, eight disks) from <code>CASES</code>. It re-proves what the other two cases already prove: it fails only when &ldquo;a desktop with two disks&rdquo; (same width, same wrapping rule) or &ldquo;a tablet with eight disks&rdquo; (same data) also fails. The two that stay catch every real regression I tried: wrapping removed (both fail), wrapping limited to wide screens (the tablet case fails), the hover text dropped (both fail), the disk list cut short (the tablet case fails). Operator decision needed: none. No production file changes, so this report&rsquo;s screens stand.</li>
+  <li><b>Advisory, non-blocking.</b> The concern&rsquo;s text writes &ldquo;5.00%&rdquo;, &ldquo;78.00%&rdquo; and &ldquo;13.0 ms&rdquo;, where the two screens write &ldquo;5%&rdquo;, &ldquo;78%&rdquo; and &ldquo;13 ms&rdquo;. Worth one consistent format when that file is next touched.</li>
 </ol>
 </main>
 <script>
