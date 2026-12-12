@@ -103,3 +103,18 @@
 - **Assumed:** The flake is not caused by this change. It uses a fake source and a fixed 200 ms sleep, and `health.rs` is not in the diff. This is backed by 5 of 5 isolated passes, one pass in the 207-test bin run, and a 50-test `fleet::health` group pass.
 - **Hedged:** I did not run the Playwright a11y suite (Tier 3). The Machines page I/O rows have no unit test, so U has to walk them.
 - **Evidence:** Mutation check: `IO_FULL_AVG300_HIGH` 500 to 501 makes the raise-and-clear test fail with "one io-pressure concern, on host-i: []". The file was restored with `git checkout`, and the tree is clean.
+
+## Phase 10 Spec Auditor (S) - 2026-12-12
+- **Decided:** REWORK (production), on one finding: the new "I/O pressure" and "Disk I/O" rows of the Machines page's "Latest measurement" are cut off at 1280 px (`PropertyRow` truncates its value to one line in a 159 px column, with no `title`), so the busiest disk is not visible (docs/handoffs/0363-io-pressure/handoff-S.md). A second item asks T for a 1280 px browser check, since the repo's browser suite renders only at 360 and 390 px. Everything else passed: spec compliance for all four Fix bullets and the three Done-when items, the Fleet health line and concern card at all three widths, and 0 differing pixels with the new rows removed (six page and width pairs).
+- **Assumed:**
+  - The recorded a11y fixtures plus an injected loaded reading (the brief's figures) stand in for a live loaded agent. The real-agent path is T's `fleet_http io_pressure`.
+  - The base commit b1972f3, built the same way, is the reference, because there is no wireframe for this story.
+  - Not returning CANNOT-AUDIT for the missing Chrome MCP tools and ImageMagick is acceptable, as in the earlier UI audits (#141, #145, #159, #169, #172, #241). The operator may overrule it.
+- **Hedged:**
+  - The pixel counts are my own exact-difference counter and row alignment, not ImageMagick `compare`. The whole-page delta on the long Fleet health page (5.8 to 8.9 %) is driven by the inserted line pushing content down, so I judged it on the aligned result and on the new-rows-removed control (0 px).
+  - Chromium revision 1248 was used, where Playwright 1.65.1 wants 1255.
+  - I read two of the `health_live` tests directly and the rest through T's table.
+- **Evidence:**
+  - Renders at 360, 768 and 1280 px of the base and head builds, six states each, with measurements of the new elements (`scrollWidth` against `clientWidth`, `title`, overflow); axe on both builds; `npm run test:a11y` on a scratch copy of the head, 241 of 241 passed.
+  - Source read: the `health_live.rs`, `probe.rs`, `supervisor.rs`, protocol and UI diffs, the migration and the docs. The host's `/proc/pressure/io` and uptime re-checked the documented healthy figure (0.128 %).
+  - Report and images: docs/handoffs/0363-io-pressure/phase-10-io-pressure-report.html and docs/handoffs/0363-io-pressure/screenshots/cycle-1/.
