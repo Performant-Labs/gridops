@@ -123,3 +123,9 @@
 ## A (anti-duplication gate, Phase 7, after the S-rework test round) -- 2026-12-12
 - Verdict PASS: the diff since my last PASS (95dd298..26e42d1) is test-only (three tests; no production file changed), so the earlier PASS stands. No parallel path; the new tests reuse the existing helpers.
 - Warns unchanged: `agent.rs` `repository_token` third credential copy; local percent-encoder where the workspace has `url`; inline sync filter in `recent_repositories`.
+
+## S (Phase 8, round 2, after the test-only REWORK) -- 2026-12-12
+- **Decided:** PASS. The diff since my REWORK is two test files only; production, `testdata/`, migration and docs are unchanged. I re-ran core `cache_gate` (11), reconciler `cache_gate` (8), api `health_live` (25), the migration count, fmt and clippy, and re-ran the three mutations (size guard incl. off-by-one, alias guard, `record_unscanned` deleting findings). Each fails exactly its one new test and the worktree was reverted clean.
+- **Assumed:** O keeps "could not scan keeps the last findings and their `first_seen_at`".
+- **Hedged:** advisories (oldest-`scanned_at` ordering after a rate-limit stop, A's warnings 5-6, two reads in `collect_live`, the credential-resolution copy, the local percent-encoder) stay for O; none blocks.
+- **Evidence:** handoff-S.md, "What I ran myself".
