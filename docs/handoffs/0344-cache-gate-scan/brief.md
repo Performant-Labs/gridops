@@ -52,3 +52,41 @@ A planted bad workflow in a test repository raises the concern in production, an
 
 ## Public repo
 gridops is public. Don't name hosts, tailnets, runners or links in code, commits or docs. Say "a high-loss host" or "production".
+
+## Amendment after A's plan review (O, 2026-12-11): this section overrides Required 2, 3 and 4, the Settings and Scan tests, and the PR note
+
+**Credential (A finding 1): reuse the GridOps App; no new settings.**
+- The scan reads each repository with a token minted per repository by the App the reconciler already holds, scoped to `{"contents":"read"}`, through `GitHubClient::scoped_installation_token(repo.installation_id, app_id, key, repo.name, json!({"contents":"read"}))`. The App id and key are resolved exactly as `installation_token` / `repository_token` resolve them: runtime secret first, then `Config`.
+- No new App, settings or key file. Required 4's new-settings branch is dropped.
+- **Credential absent** (both resolve to `None`): the scan is off, with one log line. **Mint refused** (e.g. the installation has not accepted Contents): that repository is "could not scan" with the reason.
+- **The PR's "Production settings" says "none new"**, and adds this operator check: the production GridOps App installations must have accepted the Contents permission.
+- Settings test, rewritten: the scan is off, with one log line, when no GridOps App credential is configured.
+
+**Concern seam (A finding 2): the snapshot/rollup pattern.** The reconciler writes derived rows, the API reads them, and core holds the pure rule.
+- (a) **Migration** (the next free number): each repository's latest scan.
+  - Columns: repository id (FK `repositories(id)` ON DELETE CASCADE), `scanned_at`, and the outcome (scanned, or could not scan with a reason).
+  - Plus its findings (file, job, step, rule).
+  - A scan replaces a repository's rows in one short transaction, so a fixed finding's row is gone.
+  - The same pass deletes repositories that have left the 30-day set.
+- (b) **Core:** a pure function mapping those rows to `Concern`s, unit-tested with no I/O.
+- (c) **API:** `collect_live` (`crates/gridops-api/src/fleet/health_live.rs`) reads the table in one bounded read, inside the 2 s compute budget (#179), and adds the concerns. They are live concerns, shown in every window.
+- (d) **Shape.**
+  - Keys: `cache-gate:<owner>/<repo>:<file>:<job>:<step>:<rule>` and `cache-gate-unscanned:<owner>/<repo>`.
+  - `ConcernSubject::Fleet` (no wire change) and `link: None`.
+  - Severity: warning for a finding, info for could-not-scan.
+  - Title: names the repository and rule. Detail: the rule's message from `rules.md`.
+  - `since`: the first sighting, kept across scans while the finding persists.
+  - Add the new rows to `docs/design/fleet-health.md`'s "Areas of concern" Live table.
+- **Scan tests point at the table** (after one scan run against the stand-in contents API) **and at the mapping:**
+  - A's finding row exists and maps to the concern, and B has none;
+  - after a scan where A is fixed, the row is gone;
+  - a 404, refused mint or rate limit gives a could-not-scan row.
+
+**A's warnings 3–7, adopted:**
+- the checker lives in core, with an order-preserving YAML crate from `[workspace.dependencies]` (or added there);
+- the scan is its own spawned reconciler worker, with its schedule state in `settings`;
+- the repository list comes from the existing runner-to-placement join and the sync's repository filter;
+- a status-aware `GitHubClient` GET (status and rate-limit headers, like `try_post_empty` / `try_delete`), with a rate-limit stop shaped like `gitlab_poll`'s `Interrupted::RateLimited`;
+- docs extend `docs/fleet-agent.md`'s existing "Package cache" section ("Skipping a workflow's own dependency cache") instead of adding a parallel section.
+
+The fixture conformance, pin, message and parse-error tests are unchanged.
