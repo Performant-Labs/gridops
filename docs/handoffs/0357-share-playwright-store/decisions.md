@@ -21,3 +21,9 @@
 - **Assumed:** The one workspace failure (`gridops-api` `fleet_http`, `database is locked`) is a load flake in a crate this change does not touch; it passed alone (175/175).
 - **Hedged:** The pl-runner image is no longer on the host, so I did not repeat the real-Playwright check from Phase 4. I checked F's rename assumption on real Docker with a different local image (the listing keeps the original source after a rename, container in `created` state). The unmovable-entry path and the prefetch A4 fix have no test.
 - **Evidence:** Mutation check: removing `readonly` from `runner_args` failed 3 tests (11 passed, 3 failed), then restored by `git checkout`. Workspace: 1600 passed, 1 flake failed.
+
+## Phase 7 (Anti-duplication gate) - A — 2026-12-12
+- **Decided:** PASS. F extended `PlaywrightCache` in place and removed the copy path (`fill_runner_folder`, `copy_entry`). The read-only mounts follow `RunnerCache::archive_args`, and `runner_args` is the single decision for Start and the oracle. `verified_tree.rs` and `runner_cache/` are untouched.
+- **Assumed:** `handoff-A.md`'s baseline table is the Reuse map, since this run has no `survey.md`.
+- **Hedged:** `docker::mounted_by_owned_containers` is a third mount listing next to `owned_environments` and `container_mounts`. It answers a different question and is not a duplicate, but a fourth consumer should trigger a fold.
+- **Evidence:** Read the diff `faeca1d..20b46a8` for `src/`, `handoff-F.md` and the doc comments around `evict`, `evictions`, `remove_unmounted_evictions` and `check_playwright_cache`.
