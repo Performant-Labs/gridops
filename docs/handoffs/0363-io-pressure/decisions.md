@@ -136,3 +136,9 @@
 - **Assumed:** S's six-regression finding holds; I did not repeat the mutation matrix, only checked the two kept cases still fail on the pre-fix component.
 - **Hedged:** none.
 - **Evidence:** head 2 of 2 and full browser suite 243 of 243 pass; pre-fix `6c1608c` 2 of 2 fail with "needs 242px of 159px", "needs 386px of 159px", "needs 1707px of 632px".
+
+## A (Phase 7, anti-duplication, round 3)
+- **Decided:** PASS. The only non-handoff change since the round 2 PASS is T's removal of a duplicate case in tests/a11y/machine-io-rows.spec.ts; no production file changed.
+- **Assumed:** The rulings of handoff-A.md still stand the map (no survey.md).
+- **Hedged:** none.
+- **Evidence:** git diff --name-only 6907c79..HEAD outside docs/handoffs lists that one spec; its diff only removes a case and edits a comment.
