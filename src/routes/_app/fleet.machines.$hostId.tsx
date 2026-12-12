@@ -876,14 +876,18 @@ function MeasurementGroup({ host }: { host: HostItem }) {
     return <PropertyGroup title="Latest measurement"><PropertyRow label="Status">None yet</PropertyRow></PropertyGroup>;
   }
   const value = (input: number | null, format: (value: number) => string) => input === null ? "Unknown" : format(input);
+  // The I/O values (#363) are longer than the side panel's value column on a desktop, so they wrap
+  // there instead of truncating, and the row's title carries the full text.
+  const ioPressure = measurement.ioPressure === null ? null : `${formatBasisPoints(measurement.ioPressure.fullAvg300BasisPoints)} full · ${formatBasisPoints(measurement.ioPressure.someAvg300BasisPoints)} some (5-min average)`;
+  const diskIo = measurement.ioDisks.length === 0 ? null : measurement.ioDisks.map(formatDiskIo).join("; ");
   return (
     <PropertyGroup title="Latest measurement">
       <PropertyRow label="Taken"><time dateTime={measurement.observedAt} title={formatDateTime(measurement.observedAt)}>{formatRelativeTime(measurement.observedAt)}</time>{measurement.coverage !== "complete" ? <Badge variant="outline">{measurement.coverage}</Badge> : null}</PropertyRow>
       <PropertyRow label="CPU used">{value(measurement.cpuUsedMillis, formatCores)}</PropertyRow>
       <PropertyRow label="Memory used">{value(measurement.memoryUsedMib, formatMib)}</PropertyRow>
       <PropertyRow label="Disk free">{value(measurement.diskFreeBytes, formatBytes)}</PropertyRow>
-      <PropertyRow label="I/O pressure">{measurement.ioPressure === null ? "Unknown" : `${formatBasisPoints(measurement.ioPressure.fullAvg300BasisPoints)} full · ${formatBasisPoints(measurement.ioPressure.someAvg300BasisPoints)} some (5-min average)`}</PropertyRow>
-      {measurement.ioDisks.length === 0 ? null : <PropertyRow label="Disk I/O">{measurement.ioDisks.map(formatDiskIo).join("; ")}</PropertyRow>}
+      <PropertyRow label="I/O pressure" title={ioPressure ?? undefined}>{ioPressure === null ? "Unknown" : <span className="whitespace-normal">{ioPressure}</span>}</PropertyRow>
+      {diskIo === null ? null : <PropertyRow label="Disk I/O" title={diskIo}><span className="whitespace-normal">{diskIo}</span></PropertyRow>}
       <PropertyRow label="Uptime">{value(measurement.uptimeSeconds, (seconds) => seconds >= 86_400 ? `${Math.floor(seconds / 86_400)}d` : `${Math.floor(seconds / 3600)}h`)}</PropertyRow>
     </PropertyGroup>
   );

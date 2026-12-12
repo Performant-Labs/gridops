@@ -1,3 +1,90 @@
+# Handoff-F: Phase 6 (rework round 3, S REWORK) - Host I/O pressure and disk latency (#363, copy of gridops#352)
+
+**Date:** 2026-12-12
+**Branch:** ab/352-in-session (S REWORK e01bc44)
+**Issue:** #363
+
+## What was done
+
+- `src/routes/_app/fleet.machines.$hostId.tsx`, `MeasurementGroup`: S's item 1. Each I/O value is built once (`ioPressure`, `diskIo`). The value is rendered in a `whitespace-normal` span inside the existing `PropertyRow` cell, so it wraps and is no longer clipped to one line. The full text is passed as the row's `title`.
+  - "I/O pressure" gets a `title` only when it is known. "Unknown" stays plain text, like the other rows.
+  - The row text and the order of the rows are unchanged.
+
+## Design decisions
+
+- **The wrap is done in the caller, not in `PropertyRow`.** `PropertyRow` is shared by every detail view, and its one-line `sm:truncate` is right for short values. I followed the local pattern in `runner-pools.$poolId.index.tsx:123`: a `whitespace-normal` span with the full text as the row's `title`. The span leaves out that pattern's `sm:truncate`, so the I/O rows wrap at every width.
+  - Alternative considered: a `wrap` prop on `PropertyRow`. It was rejected because it would be an edit to shared code that the rework does not need.
+- **The rows wrap at every width, not only at `lg+`.** At 360 px the cell already wrapped. With 8 disks, the "Disk I/O" row was also cut off at 768 px (S advisory). One rule fixes both.
+- **The disks are not reordered.** S offered "busiest disk first" as optional, so that a long list would lose the least useful disk. With wrapping, no disk is lost, so I kept the agent's order. That is also the order the stored list and the API use.
+
+## Reuse / extend-vs-new
+
+This round extends `MeasurementGroup` (A's ruling) and reuses `PropertyRow` unchanged, through its existing `title` prop. No new object.
+
+## Architecture notes for A
+
+None. This is a single-component rendering change. No shared component, contract or dependency changed.
+
+## Deviations from spec / wireframe
+
+None. There is no wireframe.
+
+## Tier 1 self-check (incl. tests now GREEN)
+
+Every command ran under the build env and the process guard, with the sentinel reading GREEN.
+
+```
+npm run lint                                  -> LINT_EXIT=0
+npm run build (vite build && tsc --noEmit)    -> BUILD_EXIT=0
+npx vitest run                                -> Test Files 75 passed (75); Tests 767 passed (767)
+
+Scratch render check (Playwright, a spec and config in $TMPDIR, removed afterwards; host-i loaded through
+the suite's `edit` hook with the brief's figures: full avg300 650, some avg300 801, disks sda 30%/2 ms and
+nvme0n1 78%/13 ms; then 8 disks). It asserts scrollWidth <= clientWidth for every "Latest measurement" row:
+  old code, 1280 px, 2 disks -> FAILED: I/O pressure sw 248 > cw 159; Disk I/O sw 390 > cw 159; title null
+  fixed code:
+    360 px  2 disks: I/O pressure 224/224 (2 lines), Disk I/O 224/224 (2 lines)
+    768 px  2 disks: both 632/632 (1 line)
+    1280 px 2 disks: I/O pressure 159/159 (2 lines), Disk I/O 159/159 (3 lines)
+    360 / 768 / 1280 px, 8 disks: Disk I/O 224/224, 632/632, 159/159 (8, 3, 12 lines)
+    titles: "6.5% full · 8.01% some (5-min average)"
+            "sda 30% busy, 2 ms per I/O; nvme0n1 78% busy, 13 ms per I/O"
+  6 passed. Screenshots at 360 and 1280 px read both rows in full.
+
+Repo browser suite (tests/a11y, all 241, through a scratch config that only swaps the executable to the
+cached Chromium 1248, because the pinned 1255 is not installed here):
+  241 passed (1.4m)
+```
+
+My first attempt ran on the pinned 1255, which is not installed, so the browser did not launch. It wrote `test-results/` (git-ignored) into the worktree, and I removed it.
+
+## Evidence appendix
+
+docs/handoffs/0363-io-pressure/evidence.md. This round adds three entries:
+- `PropertyRow`'s `sm:truncate` cell and `title` (`src/components/page.tsx:272`);
+- the 296 px panel at `lg` (`src/components/page.tsx:256`);
+- the wrapping-span pattern that is followed (`src/routes/_app/runner-pools.$poolId.index.tsx:123`).
+
+## Tests that look wrong (for T)
+
+None. S's item 2 is a test that has not been written yet, not a wrong one. It needs a 1280 px check under `tests/a11y` for the host page with a loaded measurement, and it is T's to write. The scratch check above is a working shape for it:
+- Use `open(page, { path: "/fleet/machines/0f000001-0000-4000-8000-000000000001", role: "admin", theme: "light", ready: "text=Latest measurement", edit })` at a 1280 px viewport, where `edit` sets `item.latestRootMeasurement.ioPressure` and `ioDisks` on `GET /api/v1/fleet/hosts/0f000001-…`.
+- Assert that every `dd` under the "Latest measurement" group has `scrollWidth <= clientWidth`.
+- It fails on the old code with 248 and 390 against 159.
+
+## Known issues
+
+- The repo's pinned Chromium (1255) is not installed on this host, so both browser runs used the cached 1248, as S's audit did.
+- S's advisory on the concern text ("5.00%" and "13.0 ms" against "5%" and "13 ms" on screen) is not addressed. It is non-blocking and is in `health_live.rs`, which this rework does not touch.
+
+## Files changed
+
+- src/routes/_app/fleet.machines.$hostId.tsx
+
+---
+
+# Earlier rounds (record)
+
 # Handoff-F: Phase 6 (rework round 2) - Host I/O pressure and disk latency (#363, copy of gridops#352)
 
 **Date:** 2026-12-12

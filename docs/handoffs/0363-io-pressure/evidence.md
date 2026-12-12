@@ -45,3 +45,18 @@ Facts in unchanged code that the change, or T's tests, rely on.
   > windowed one with the same key), worst severity first (`critical`, `warning`, `info`), then the
   > oldest `since` first, with no `since` after every dated concern of its severity; ties keep their
   > order (windowed before live).
+
+- **Fact:** A `PropertyRow`'s value cell truncates its content to one clipped line from the `sm` breakpoint up, and carries the row's `title`; this is why the I/O rows needed a wrapping span and a `title` (S rework, round 3).
+  **Source:** `src/components/page.tsx:272`
+  **Verbatim excerpt:**
+  > <dd className="flex min-w-0 items-center gap-1.5 text-foreground [overflow-wrap:anywhere] sm:truncate" title={title}>{children}</dd>
+
+- **Fact:** From the `lg` breakpoint the properties panel is 296 px wide, which with the row's 96 px label column leaves the 159 px value column S measured at 1280 px.
+  **Source:** `src/components/page.tsx:256`
+  **Verbatim excerpt:**
+  > return <aside className={cn("w-full shrink-0 border-t border-border lg:w-[296px] lg:border-l lg:border-t-0", className)}><div className="space-y-6 p-4 lg:sticky lg:top-0">{children}</div></aside>;
+
+- **Fact:** The existing local pattern for a long `PropertyRow` value is a `whitespace-normal` span inside the cell with the full text as the row's `title`; the I/O rows follow it, but without the span's own `sm:truncate`, so they wrap at every width.
+  **Source:** `src/routes/_app/runner-pools.$poolId.index.tsx:123`
+  **Verbatim excerpt:**
+  > {providers.includes("docker") ? <PropertyRow label="Image" title={dockerImage}><span className="whitespace-normal font-mono text-xs [overflow-wrap:anywhere] sm:truncate">{dockerImage}</span></PropertyRow> : null}
