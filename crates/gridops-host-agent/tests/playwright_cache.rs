@@ -1914,9 +1914,9 @@ async fn with_the_runner_cache_too_a_runner_gets_both_and_cleanup_clears_both_fo
     );
     ensure!(
         state
-            .join("runner-cache/tools/store/node/20.1.0/x64")
+            .join("runner-cache/tools/store/node/20.1.0/x64.unit/x64")
             .is_dir(),
-        "Cleanup must still harvest the tools"
+        "Cleanup must still harvest the tools, as a unit (#365)"
     );
     for (what, folder) in [("Playwright", &browsers), ("tool", &tools)] {
         ensure!(

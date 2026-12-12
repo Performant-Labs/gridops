@@ -1,15 +1,31 @@
 //! The verified runner cache (#299): action archives a GitHub runner reads from
-//! `ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE`, a tool store copied into each runner's own
-//! `RUNNER_TOOL_CACHE`, and the hourly verify-and-prune pass, all under `<state dir>/runner-cache`.
+//! `ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE`, a tool store whose units each runner gets bind-mounted
+//! read-only into its `RUNNER_TOOL_CACHE` (#365: nothing is copied at Prepare), and the hourly
+//! verify-and-prune pass, all under `<state dir>/runner-cache`.
+//!
+//! The tool store's layout (#365, the brief's amendment, A findings 10 and 12), fixed by these
+//! tests: one unit per `<tool>/<version>/<arch>`, the folder `tools/store/<tool>/<version>/<arch>.unit/`
+//! holding `<arch>/` (the tool's files) and `<arch>.complete` (the marker `@actions/tool-cache`
+//! checks), with its manifest `<arch>.unit.sha256` beside it. `<arch>` is named as Node's
+//! `os.arch()` names it (`x64`, `arm64`). Start mounts each unit of the host's arch that has a
+//! manifest read-only at `<root>/<tool>/<version>`: `<root>` is `/gridops-runner-cache/tools` for a
+//! runner that does not share the Docker socket and `<work folder>/_tool` for one that does. The
+//! agent makes each mount point itself (mode 0777) before `docker create`, so the host's view of
+//! the tool cache, which a container job sees, holds only empty, writable folders and no marker.
 //!
 //! The Docker side is driven against a stand-in `docker` CLI (its own, so this file merges cleanly
 //! with the other Docker tests). The stand-in records every call, the last `docker create`'s
 //! arguments and, for each `--mount`, what its source held at that moment. It plays one runner
-//! container: `inspect` answers from files the test writes, `cp` copies out of a fake container file
-//! system (and fails once the container is removed, as Docker does), `rm` records what the
-//! container's mount sources held at that moment, `ps` lists containers from a file (all states only
-//! with `-a`), and `run` plays the throwaway containers that empty a folder inside the test's state
-//! directory or make it readable (running the agent's own script on it).
+//! container: `start` makes, as Docker does, an empty mount point in a mount's source for each
+//! mount nested under its target (when the agent made none), `inspect` answers from files the test
+//! writes, `cp` copies out of a fake container file system (and fails once the container is
+//! removed, as Docker does), `rm` records what the container's mount sources held at that moment,
+//! `ps` lists containers from a file (all states only with `-a`, and each one's mount sources from
+//! `mounts/<environment>` for `{{.Mounts}}`), and `run` plays the throwaway containers that empty a
+//! folder inside the test's state directory or make it readable (running the agent's own script
+//! on it). A runner that shares the socket keeps its folders at fixed host paths the tests cannot
+//! write, so its Start is checked through `RunnerCache::runner_args(_, true)` here and its mount
+//! points on disk in `src/runner_cache/tests.rs`.
 //!
 //! Every cache here builds archives from a `file://` upstream that does not exist, so nothing ever
 //! reaches the network.
@@ -18,7 +34,7 @@ use std::{
     collections::BTreeMap,
     fmt::Write as _,
     fs,
-    os::unix::fs::{PermissionsExt as _, symlink},
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, SystemTime},
@@ -78,8 +94,11 @@ const SHA_D: &str = "fedcba9876543210fedcba9876543210fedcba98";
 /// then one mount source per line), `container/` (the container's file system, for `cp`),
 /// `removed` (written by `rm`), `written-at-exit` (a relative path that `rm` writes, in each mount
 /// source that has its folder, as the job's last write before its container ends), `ps-output`
-/// (`<status> <environment>` per container), `state-dir` (the only tree `run` may empty),
-/// `marker` (what `logs` prints) and `unsupported`.
+/// (`<status> <environment>` per container), `mounts/<environment>` (the bind-mount sources of that
+/// environment's container, one per line, for the hourly pass's listing; the container's id is
+/// `id-<environment>`), `state-dir` (the only tree `run` may empty), `marker` (what `logs` prints)
+/// and `unsupported`. `start` creates, as Docker does, an empty mount point (mode 0555) in a
+/// mount's source for each mount nested under its target, when the agent did not make one.
 const STAND_IN: &str = r#"#!/usr/bin/env bash
 d=$(cd "$(dirname "$0")" && pwd)
 printf '%s\n' "$*" >> "$d/calls"
@@ -101,6 +120,37 @@ case "$cmd" in
       *) exit 0 ;;
     esac ;;
   inspect)
+    # The containers `ps` lists (`id-<environment>`): their mounts, for the hourly pass's listing.
+    ids=(); fmt=; prev=
+    for a in "$@"; do
+      case "$a" in id-*) ids+=("$a") ;; --format=*) fmt=${a#--format=} ;; esac
+      case "$prev" in -f|--format) fmt=$a ;; esac
+      prev=$a
+    done
+    if [ "${#ids[@]}" -gt 0 ]; then
+      json=; sep=
+      for id in "${ids[@]}"; do
+        environment=${id#id-}
+        status=$(awk -v e="$environment" '$2 == e { print $1 }' "$d/ps-output" 2>/dev/null)
+        if [ -z "$status" ]; then echo "Error: No such object: $id" >&2; exit 1; fi
+        sources=(); [ -f "$d/mounts/$environment" ] && mapfile -t sources < "$d/mounts/$environment"
+        mounts=; msep=
+        for src in "${sources[@]}"; do
+          [ -n "$src" ] || continue
+          mounts="$mounts$msep{\"Type\":\"bind\",\"Source\":\"$src\",\"Destination\":\"$src\",\"RW\":true}"; msep=,
+        done
+        case "$fmt" in
+          '') json="$json$sep{\"Id\":\"$id\",\"Config\":{\"Image\":\"registry.example/pl-runner:pinned\",\"Labels\":{\"io.gridops.fleet.environment\":\"$environment\"}},\"State\":{\"Status\":\"$status\"},\"Mounts\":[$mounts]}"; sep=, ;;
+          *'json .Mounts'*) echo "[$mounts]" ;;
+          *.Source*)
+            case "$fmt" in *Config.Image*) echo registry.example/pl-runner:pinned ;; esac
+            for src in "${sources[@]}"; do [ -n "$src" ] && echo "$src"; done ;;
+          *) printf '%s\n' "inspect $*" >> "$d/unsupported"; echo "stand-in docker: unsupported inspect format $fmt" >&2; exit 2 ;;
+        esac
+      done
+      [ -n "$fmt" ] || echo "[$json]"
+      exit 0
+    fi
     case "$*" in
       *'{{.Id}}'*) echo "Error: No such object: ${!#}" >&2; exit 1 ;;
     esac
@@ -130,7 +180,29 @@ case "$cmd" in
     done
     rm -f "$d/removed"
     echo fake-container-id ;;
-  start) cat > /dev/null ;;
+  start)
+    # As Docker does: an empty mount point in a mount's source for each mount nested under its
+    # target (root-owned 0755 on a real host; 0555 here, where the agent is not root). Docker sets
+    # the mounts up before the container runs, and production's feed_secret kills this process
+    # right after closing its stdin, so the mount points are made before stdin is read.
+    if [ -f "$d/create-args" ]; then
+      mapfile -d '' args < "$d/create-args"
+      srcs=(); dsts=(); prev=
+      for a in "${args[@]}"; do
+        if [ "$prev" = --mount ]; then srcs+=("$(source_of "$a" | head -n 1)"); dsts+=("$(target_of "$a" | head -n 1)"); fi
+        prev=$a
+      done
+      for i in "${!dsts[@]}"; do
+        for j in "${!dsts[@]}"; do
+          case "${dsts[$j]}" in
+            "${dsts[$i]}"/?*)
+              point="${srcs[$i]}/${dsts[$j]#"${dsts[$i]}"/}"
+              if [ -d "${srcs[$i]}" ] && [ ! -e "$point" ]; then mkdir -p "$point" && chmod 0555 "$point"; fi ;;
+          esac
+        done
+      done
+    fi
+    cat > /dev/null ;;
   logs) cat "$d/marker" 2>/dev/null ;;
   kill|stop) echo "${!#}" ;;
   rm)
@@ -168,6 +240,15 @@ case "$cmd" in
       [ -n "$environment" ] || continue
       [ "$all" = yes ] || [ "$status" = running ] || continue
       case "$fmt" in
+        *Mounts*)
+          sources=$( [ -f "$d/mounts/$environment" ] && grep -v '^$' "$d/mounts/$environment" | paste -sd, - )
+          line=${fmt//'{{.Mounts}}'/$sources}
+          line=${line//'{{.Label "io.gridops.fleet.environment"}}'/$environment}
+          line=${line//'{{.Labels}}'/io.gridops.fleet.environment=$environment}
+          line=${line//'{{.ID}}'/id-$environment}
+          line=${line//'{{.Names}}'/gridops-$environment}
+          line=${line//'{{.State}}'/$status}
+          printf '%b\n' "$line" ;;
         *Labels*) echo "io.gridops.fleet.environment=$environment" ;;
         *Label*) echo "$environment" ;;
         *) echo "id-$environment" ;;
@@ -608,9 +689,23 @@ fn mode(path: &Path) -> Result<u32> {
         & 0o777)
 }
 
-/// Writes a finished `@actions/tool-cache` entry `<tool>/<version>/x64` under `tool_cache`: an
-/// executable of `len` bytes, a data file, a relative link to the executable, and the
-/// `x64.complete` marker when `complete`.
+/// The host's arch as Node's `os.arch()` names it, which is how `@actions/tool-cache` names the
+/// `<arch>` of `<tool>/<version>/<arch>`: the only arch Start mounts (A finding 12).
+const ARCH: &str = if cfg!(target_arch = "aarch64") {
+    "arm64"
+} else {
+    "x64"
+};
+/// Another arch a job's tool cache may hold (`setup-node` with `architecture:`): stored, never
+/// mounted.
+const OTHER_ARCH: &str = if cfg!(target_arch = "aarch64") {
+    "x64"
+} else {
+    "arm64"
+};
+
+/// Writes a finished `@actions/tool-cache` entry `<tool>/<version>/<host arch>` under `tool_cache`
+/// (see [`write_tool_for`]).
 fn write_tool(
     tool_cache: &Path,
     tool: &str,
@@ -618,11 +713,25 @@ fn write_tool(
     len: usize,
     complete: bool,
 ) -> Result<PathBuf> {
-    let entry = tool_cache.join(tool).join(version).join("x64");
+    write_tool_for(tool_cache, tool, version, ARCH, len, complete)
+}
+
+/// Writes a finished `@actions/tool-cache` entry `<tool>/<version>/<arch>` under `tool_cache`: an
+/// executable of `len` bytes, a data file, a relative link to the executable, and the
+/// `<arch>.complete` marker when `complete`.
+fn write_tool_for(
+    tool_cache: &Path,
+    tool: &str,
+    version: &str,
+    arch: &str,
+    len: usize,
+    complete: bool,
+) -> Result<PathBuf> {
+    let entry = tool_cache.join(tool).join(version).join(arch);
     fs::create_dir_all(entry.join("bin"))?;
     fs::create_dir_all(entry.join("lib"))?;
     let executable = entry.join("bin").join(tool);
-    fs::write(&executable, noise(&format!("{tool}-{version}"), len))?;
+    fs::write(&executable, noise(&format!("{tool}-{version}-{arch}"), len))?;
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
     fs::write(
         entry.join("lib").join(format!("{tool}.txt")),
@@ -630,25 +739,224 @@ fn write_tool(
     )?;
     symlink(tool, entry.join("bin").join(format!("{tool}-alias")))?;
     if complete {
-        fs::write(tool_cache.join(tool).join(version).join("x64.complete"), "")?;
+        fs::write(
+            tool_cache
+                .join(tool)
+                .join(version)
+                .join(format!("{arch}.complete")),
+            "",
+        )?;
     }
     Ok(entry)
 }
 
-fn store_entry(state: &Path, tool: &str, version: &str) -> PathBuf {
+/// `tools/store/<tool>/<version>`: the folder holding a version's units and their manifests.
+fn store_version(state: &Path, tool: &str, version: &str) -> PathBuf {
     runner_cache_root(state)
         .join("tools/store")
         .join(tool)
         .join(version)
-        .join("x64")
 }
 
+/// `tools/store/<tool>/<version>/<host arch>.unit`: the store unit, the one folder a runner
+/// mounts read-only at `<root>/<tool>/<version>`, and the one folder the pass verifies and evicts.
+fn store_unit(state: &Path, tool: &str, version: &str) -> PathBuf {
+    store_version(state, tool, version).join(format!("{ARCH}.unit"))
+}
+
+/// The tool's files in its unit, `<arch>.unit/<arch>`: what harvest took from a job's
+/// `<tool>/<version>/<arch>`.
+fn store_entry(state: &Path, tool: &str, version: &str) -> PathBuf {
+    store_unit(state, tool, version).join(ARCH)
+}
+
+/// The unit's manifest, `<arch>.unit.sha256`, beside the unit (A finding 10).
 fn store_manifest(state: &Path, tool: &str, version: &str) -> PathBuf {
-    runner_cache_root(state)
-        .join("tools/store")
-        .join(tool)
-        .join(version)
-        .join("x64.sha256")
+    with_suffix(&store_unit(state, tool, version), ".sha256")
+}
+
+/// A store entry in the layout before #365, `tools/store/<tool>/<version>/<host arch>/`, as busy
+/// hosts have it on disk.
+fn old_store_entry(state: &Path, tool: &str, version: &str) -> PathBuf {
+    store_version(state, tool, version).join(ARCH)
+}
+
+/// Its manifest before #365, `<arch>.sha256`.
+fn old_store_manifest(state: &Path, tool: &str, version: &str) -> PathBuf {
+    store_version(state, tool, version).join(format!("{ARCH}.sha256"))
+}
+
+/// Writes `manifest` for the folder `entry` as the agent wrote a tool-store manifest before #365
+/// (`verified_tree`): one line per folder (`d <path>`), file (`f <mode> <sha256> <path>`, the mode
+/// in four octal digits) and link (`l <sha256 of its target> <path>`), sorted by path, after a
+/// first line holding the SHA-256 of those lines.
+fn write_old_manifest(entry: &Path, manifest: &Path) -> Result<()> {
+    let mut lines = BTreeMap::new();
+    let mut pending = vec![entry.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        for child in fs::read_dir(&folder)? {
+            let path = child?.path();
+            let relative = path
+                .strip_prefix(entry)?
+                .to_str()
+                .context("a test path is UTF-8")?
+                .to_owned();
+            let metadata = fs::symlink_metadata(&path)?;
+            let line = if metadata.file_type().is_symlink() {
+                let target = fs::read_link(&path)?;
+                format!(
+                    "l {} {relative}",
+                    sha256_hex(target.as_os_str().as_encoded_bytes())
+                )
+            } else if metadata.is_dir() {
+                pending.push(path.clone());
+                format!("d {relative}")
+            } else {
+                format!(
+                    "f {:04o} {} {relative}",
+                    metadata.permissions().mode() & 0o777,
+                    sha256_hex(&fs::read(&path)?)
+                )
+            };
+            lines.insert(relative, line);
+        }
+    }
+    let listing = lines.into_values().fold(String::new(), |mut text, line| {
+        text.push_str(&line);
+        text.push('\n');
+        text
+    });
+    fs::write(
+        manifest,
+        format!("{}\n{listing}", sha256_hex(listing.as_bytes())),
+    )?;
+    Ok(())
+}
+
+/// A folder's identity (device, inode): what a bind mount of it keeps referring to, wherever the
+/// folder is renamed on the same file system, and what a rename keeps and a copy does not.
+fn identity(path: &Path) -> Result<(u64, u64)> {
+    let metadata =
+        fs::symlink_metadata(path).with_context(|| format!("{} is missing", path.display()))?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// The real folder under `root` (or `root` itself) whose identity is `wanted`, never following a
+/// link.
+fn folder_with_identity(root: &Path, wanted: (u64, u64)) -> Option<PathBuf> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(metadata) = fs::symlink_metadata(&next) else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        if (metadata.dev(), metadata.ino()) == wanted {
+            return Some(next);
+        }
+        if let Ok(entries) = fs::read_dir(&next) {
+            pending.extend(entries.flatten().map(|entry| entry.path()));
+        }
+    }
+    None
+}
+
+/// The bytes of every file and link under `root` (folders count nothing); 0 when it is missing.
+fn bytes_under(root: &Path) -> u64 {
+    let mut total = 0;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(metadata) = fs::symlink_metadata(&next) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            if let Ok(entries) = fs::read_dir(&next) {
+                pending.extend(entries.flatten().map(|entry| entry.path()));
+            }
+        } else {
+            total += metadata.len();
+        }
+    }
+    total
+}
+
+/// Every path under `root`, folders included, relative and sorted; none when it is missing.
+fn paths_under(root: &Path) -> Result<Vec<String>> {
+    if fs::symlink_metadata(root).is_err() {
+        return Ok(Vec::new());
+    }
+    Ok(tree(root)?.into_keys().collect())
+}
+
+/// One `--mount` of a `docker create`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mount {
+    kind: Option<String>,
+    source: Option<String>,
+    target: Option<String>,
+    read_only: bool,
+}
+
+impl Mount {
+    fn parse(value: &str) -> Self {
+        let fields = mount_fields(value);
+        Self {
+            kind: mount_field(&fields, &["type"]).map(str::to_owned),
+            source: mount_field(&fields, &["source", "src"]).map(str::to_owned),
+            target: mount_field(&fields, &["target", "destination", "dst"]).map(str::to_owned),
+            read_only: is_read_only(&fields),
+        }
+    }
+
+    /// A read-only bind mount of `source` at `target`.
+    fn is_read_only_bind(&self, source: &Path, target: &str) -> bool {
+        self.kind.as_deref() == Some("bind")
+            && self.source.as_deref() == source.to_str()
+            && self.target.as_deref() == Some(target)
+            && self.read_only
+    }
+}
+
+/// Of `args`, every `--mount` whose target is under `<root>/`, in order.
+fn mounts_under(args: &[String], root: &str) -> Vec<Mount> {
+    args.windows(2)
+        .filter(|pair| pair[0] == "--mount")
+        .map(|pair| Mount::parse(&pair[1]))
+        .filter(|mount| {
+            mount
+                .target
+                .as_deref()
+                .is_some_and(|target| target.starts_with(&format!("{root}/")))
+        })
+        .collect()
+}
+
+/// Whether `needle` appears in `haystack` as one run of adjacent arguments.
+fn contains_run(haystack: &[String], needle: &[String]) -> bool {
+    needle.is_empty() || haystack.windows(needle.len()).any(|run| run == needle)
+}
+
+/// Harvests `tools` (each `(tool, version, arch)`, an executable of `len` bytes, complete) into
+/// `cache`'s store the way Cleanup does, from a job's tool cache made under `scratch`. Answers how
+/// many were stored.
+async fn harvest_tools(
+    cache: &RunnerCache,
+    scratch: &Path,
+    tools: &[(&str, &str, &str)],
+    len: usize,
+) -> Result<usize> {
+    let job = scratch.join(format!("job-tools-{}", uuid::Uuid::new_v4().simple()));
+    for (tool, version, arch) in tools {
+        write_tool_for(&job, tool, version, arch, len, true)?;
+    }
+    let stored = cache
+        .harvest(&job)
+        .await
+        .map_err(|error| anyhow!("harvest: {error:?}"))?;
+    make_writable(&job);
+    fs::remove_dir_all(&job)?;
+    Ok(stored)
 }
 
 fn runner_tools(state: &Path, environment: PreparedEnvironmentId) -> PathBuf {
@@ -897,14 +1205,31 @@ async fn a_github_runner_gets_only_the_runner_cache_mounts_and_variables() -> Re
     Ok(())
 }
 
-/// §2: a runner sharing the Docker socket already keeps its tool cache in `<work folder>/_tool`, so
-/// the cache's arguments for it carry the action archives only, and no second pair of tool-cache
-/// variables.
-#[test]
-fn a_runner_sharing_the_socket_gets_the_archives_and_no_second_tool_cache() -> Result<()> {
+/// §2 and #365 req 2 / amendment "Mounting", a runner sharing the Docker socket: its tool cache is
+/// `<work folder>/_tool` (`shared_socket_args` sets `RUNNER_TOOL_CACHE` and `AGENT_TOOLSDIRECTORY`
+/// to it, unchanged), so the cache's arguments for it carry no second tool cache and no tool-cache
+/// variable: the action archives read-only at `/gridops-runner-cache/actions`, then each store
+/// unit of the host's arch that has a manifest, sorted, bind-mounted read-only from
+/// `tools/store/<tool>/<version>/<arch>.unit` at `<work folder>/_tool/<tool>/<version>`. A unit of
+/// another arch is never mounted.
+#[tokio::test]
+async fn a_runner_sharing_the_socket_gets_each_unit_read_only_in_its_work_folder_and_no_second_tool_cache()
+-> Result<()> {
     let scratch = Scratch::new("socket-args")?;
     let cache = offline_cache(&scratch.0, PLENTY);
-    let args = cache.runner_args(new_environment()?, true);
+    harvest_tools(
+        &cache,
+        &scratch.0,
+        &[
+            ("node", "20.1.0", ARCH),
+            ("go", "1.22.0", ARCH),
+            ("node", "18.0.0", OTHER_ARCH),
+        ],
+        4096,
+    )
+    .await?;
+    let environment = new_environment()?;
+    let args = cache.runner_args(environment, true);
     let (variables, mounts) = variables_and_mounts(&args);
     ensure!(
         variables
@@ -914,15 +1239,36 @@ fn a_runner_sharing_the_socket_gets_the_archives_and_no_second_tool_cache() -> R
         "a socket runner must get only the archive cache variable: {args:?}"
     );
     ensure!(
-        mounts.len() == 1 && !args.iter().any(|arg| arg.contains(TOOLS_TARGET)),
-        "a socket runner must get only the archive cache mount: {args:?}"
+        !args.iter().any(|arg| arg.contains(TOOLS_TARGET)),
+        "a socket runner must get no second tool cache: {args:?}"
     );
     let fields = mount_fields(&mounts[0]);
     ensure!(
         mount_field(&fields, &["target", "destination", "dst"]) == Some(ACTIONS_TARGET)
             && is_read_only(&fields),
-        "the archives must be mounted read-only at {ACTIONS_TARGET}: {}",
+        "the archives must be mounted read-only at {ACTIONS_TARGET} first: {}",
         mounts[0]
+    );
+    let tools = format!(
+        "{}/_tool",
+        gridops_core::fleet::shared_work_folder(environment)
+    );
+    let units = mounts_under(&args, &tools);
+    let expected = [("go", "1.22.0"), ("node", "20.1.0")];
+    ensure!(
+        units.len() == expected.len()
+            && units
+                .iter()
+                .zip(expected)
+                .all(|(mount, (tool, version))| mount.is_read_only_bind(
+                    &store_unit(&scratch.0, tool, version),
+                    &format!("{tools}/{tool}/{version}")
+                )),
+        "a socket runner must get exactly go/1.22.0 and node/20.1.0, in that order, each a read-only bind mount of its {ARCH}.unit at {tools}/<tool>/<version> (node/18.0.0 is {OTHER_ARCH} only): {args:?}"
+    );
+    ensure!(
+        mounts.len() == 1 + expected.len(),
+        "a socket runner must get the archives and the units, and no other mount: {args:?}"
     );
     Ok(())
 }
@@ -1142,79 +1488,227 @@ async fn an_archive_is_git_archive_of_exactly_its_commit_and_records_its_sha256(
     Ok(())
 }
 
-/// AC4: Prepare copies each tool-store entry into the runner's own tool folder while hashing it.
-/// An entry with one changed file is evicted from the store and not copied; a good one is copied
-/// as it was (links kept as links), with its `x64.complete` marker, and the folder levels a job
-/// writes are mode 0777. Start then mounts exactly that folder.
+/// #365 req 1, a runner that does not share the socket (req 9): with tens of MB of tools in the
+/// store, a GitHub Prepare writes under 1 MiB in all under `runner-cache/` outside `tools/store/`:
+/// no tool is copied for the runner, however large the store. (A runner that shares the socket
+/// cannot be prepared here, as its externals cache sits at a fixed host path; Prepare's part of
+/// the runner cache does not depend on the socket.)
 #[tokio::test]
-async fn prepare_copies_only_tool_entries_that_match_their_manifest() -> Result<()> {
-    let Some(directory) = stand_in("prepare_copies_only_tool_entries_that_match_their_manifest")?
-    else {
+async fn prepare_writes_no_tool_copy_however_large_the_store() -> Result<()> {
+    let Some(directory) = stand_in("prepare_writes_no_tool_copy_however_large_the_store")? else {
         return Ok(());
     };
     let state = directory.join("state");
     let cache = offline_cache(&state, PLENTY);
-    let job = directory.join("job-tools");
-    let node = write_tool(&job, "node", "20.1.0", 256 * 1024, true)?;
-    write_tool(&job, "go", "1.22.0", 256 * 1024, true)?;
-    cache
-        .harvest(&job)
-        .await
-        .map_err(|error| anyhow!("harvest: {error:?}"))?;
-    let damaged = store_entry(&state, "go", "1.22.0").join("bin/go");
-    let mut bytes = fs::read(&damaged).context("harvest did not store go")?;
-    bytes[100] ^= 0x01;
-    fs::write(&damaged, bytes)?;
+    harvest_tools(
+        &cache,
+        &directory,
+        &[
+            ("node", "20.1.0", ARCH),
+            ("go", "1.22.0", ARCH),
+            ("python", "3.12.1", ARCH),
+        ],
+        12 * MIB,
+    )
+    .await?;
+    let (root, store) = (
+        runner_cache_root(&state),
+        runner_cache_root(&state).join("tools/store"),
+    );
+    let stored = bytes_under(&store);
+    ensure!(
+        stored >= 36 * MIB_BYTES,
+        "the harvest that sets up this test stored only {stored} bytes: {:?}",
+        paths_under(&store)?
+    );
+    let before = bytes_under(&root) - stored;
 
     let runtime = DockerRuntime::new(None, None).with_runner_cache(cache);
     let environment = new_environment()?;
     let prepared = runtime.call(github_prepare(environment)?).await;
     ensure!(is_succeeded(&prepared), "prepare: {prepared:?}");
-    let tools = runner_tools(&state, environment);
+    let written = (bytes_under(&root) - bytes_under(&store)).saturating_sub(before);
     ensure!(
-        tree(&tools.join("node/20.1.0/x64"))? == tree(&node)?,
-        "the good entry must be copied as it was harvested"
+        written < MIB_BYTES,
+        "Prepare wrote {written} bytes under runner-cache/ outside tools/store/ with {stored} bytes of tools in the store: it must copy none of them (runner tool folder: {:?})",
+        paths_under(&runner_tools(&state, environment))?
     );
     ensure!(
-        tools.join("node/20.1.0/x64.complete").exists(),
-        "a copied entry must get its x64.complete marker"
+        bytes_under(&store) == stored,
+        "Prepare must leave the store as it was"
+    );
+    Ok(())
+}
+
+/// #365 req 2, req 9 and the amendment's "Mounting" (A findings 4, 5 and 12), a runner that does
+/// not share the socket: Start gives it its own tool folder read-write at
+/// `/gridops-runner-cache/tools` (first), then each store unit of the host's arch that has a
+/// manifest, sorted, as a read-only bind mount of `tools/store/<tool>/<version>/<arch>.unit` at
+/// `/gridops-runner-cache/tools/<tool>/<version>`, there at create with `<arch>/` and
+/// `<arch>.complete` in it (what `@actions/tool-cache`'s `find` needs). None for a unit without a
+/// manifest, none for another arch of a stored version. The variables are unchanged. The marker
+/// rule on the host side: at create, the runner's own folder holds only the mount points, empty
+/// folders the agent made (mode 0777, as are their `<tool>/` parents), and no `.complete`. These
+/// are exactly the arguments `runner_args` answers.
+#[tokio::test]
+async fn start_mounts_each_verified_unit_of_the_hosts_arch_read_only() -> Result<()> {
+    let Some(directory) = stand_in("start_mounts_each_verified_unit_of_the_hosts_arch_read_only")?
+    else {
+        return Ok(());
+    };
+    let state = directory.join("state");
+    let cache = offline_cache(&state, PLENTY);
+    harvest_tools(
+        &cache,
+        &directory,
+        &[
+            ("node", "20.1.0", ARCH),
+            ("node", "20.1.0", OTHER_ARCH),
+            ("go", "1.22.0", ARCH),
+            ("python", "3.12.1", ARCH),
+        ],
+        4096,
+    )
+    .await?;
+    // Checked once Start has run, after its own assertions: what this test's setup relies on.
+    let unmanifested = fs::remove_file(store_manifest(&state, "python", "3.12.1"));
+
+    let runtime = DockerRuntime::new(None, None).with_runner_cache(cache.clone());
+    let environment = new_environment()?;
+    let prepared = runtime.call(github_prepare(environment)?).await;
+    ensure!(is_succeeded(&prepared), "prepare: {prepared:?}");
+    let started = runtime.call(github_start(environment)?).await;
+    ensure!(is_succeeded(&started), "start: {started:?}");
+    let created = take_created(&directory);
+
+    let units = mounts_under(&created, TOOLS_TARGET);
+    let expected = [("go", "1.22.0"), ("node", "20.1.0")];
+    ensure!(
+        units.len() == expected.len()
+            && units
+                .iter()
+                .zip(expected)
+                .all(|(mount, (tool, version))| mount.is_read_only_bind(
+                    &store_unit(&state, tool, version),
+                    &format!("{TOOLS_TARGET}/{tool}/{version}")
+                )),
+        "Start must mount exactly go/1.22.0 and node/20.1.0, in that order, each a read-only bind mount of its {ARCH}.unit at {TOOLS_TARGET}/<tool>/<version> (python has no manifest; node's {OTHER_ARCH}.unit is another arch): {units:?}\n{created:?}"
     );
     ensure!(
-        !tools.join("go").join("1.22.0").join("x64").exists()
-            && !tools.join("go/1.22.0/x64.complete").exists(),
-        "the damaged entry was copied into the runner's tool cache"
+        !created
+            .iter()
+            .any(|arg| arg.contains("python") || arg.contains(&format!("{OTHER_ARCH}.unit"))),
+        "a unit without a manifest, or of another arch, must not reach the runner: {created:?}"
     );
+    unmanifested.with_context(|| {
+        format!(
+            "harvest must write each unit's manifest beside it, at {}: {:?}",
+            store_manifest(&state, "python", "3.12.1").display(),
+            paths_under(&store_version(&state, "python", "3.12.1"))
+        )
+    })?;
+    let other = store_version(&state, "node", "20.1.0").join(format!("{OTHER_ARCH}.unit"));
     ensure!(
-        !store_entry(&state, "go", "1.22.0").exists(),
-        "the damaged entry must be evicted from the store"
+        other.is_dir(),
+        "harvest must store a job's {OTHER_ARCH} build as its own unit {}: {:?}",
+        other.display(),
+        paths_under(&store_version(&state, "node", "20.1.0"))?
     );
+    let own = runner_tools(&state, environment);
+    let own_at = created
+        .windows(2)
+        .position(|pair| {
+            pair[0] == "--mount" && Mount::parse(&pair[1]).target.as_deref() == Some(TOOLS_TARGET)
+        })
+        .with_context(|| format!("no mount at {TOOLS_TARGET}: {created:?}"))?;
+    let own_mount = Mount::parse(&created[own_at + 1]);
     ensure!(
-        store_entry(&state, "node", "20.1.0").exists(),
-        "the good entry must stay in the store"
+        own_mount.kind.as_deref() == Some("bind")
+            && own_mount.source.as_deref() == own.to_str()
+            && !own_mount.read_only,
+        "the runner's own tool folder {} must stay a read-write bind mount at {TOOLS_TARGET}: {own_mount:?}",
+        own.display()
     );
-    for level in [tools.clone(), tools.join("node"), tools.join("node/20.1.0")] {
+    let first_unit = created
+        .windows(2)
+        .position(|pair| {
+            pair[0] == "--mount"
+                && Mount::parse(&pair[1])
+                    .target
+                    .is_some_and(|target| target.starts_with(&format!("{TOOLS_TARGET}/")))
+        })
+        .unwrap_or(usize::MAX);
+    ensure!(
+        own_at < first_unit,
+        "the runner's own tool folder must be mounted before the units inside it: {created:?}"
+    );
+    let (mut variables, _) = variables_and_mounts(&created);
+    variables.retain(|variable| {
+        [
+            "ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=",
+            "RUNNER_TOOL_CACHE=",
+            "AGENT_TOOLSDIRECTORY=",
+        ]
+        .iter()
+        .any(|name| variable.starts_with(name))
+    });
+    variables.sort();
+    ensure!(
+        variables
+            == [
+                format!("ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE={ACTIONS_TARGET}"),
+                format!("AGENT_TOOLSDIRECTORY={TOOLS_TARGET}"),
+                format!("RUNNER_TOOL_CACHE={TOOLS_TARGET}"),
+            ],
+        "the runner-cache variables must stay as they were: {variables:?}"
+    );
+
+    let at_create = mounts_at_create(&directory)?;
+    for (tool, version) in expected {
+        let listing = at_create
+            .get(&format!("{TOOLS_TARGET}/{tool}/{version}"))
+            .cloned()
+            .flatten()
+            .with_context(|| {
+                format!("{tool}/{version}'s unit was missing at create: {at_create:?}")
+            })?;
+        for wanted in [format!("{ARCH}.complete"), format!("{ARCH}/bin/{tool}")] {
+            ensure!(
+                listing.contains(&wanted),
+                "the runner must see {tool}/{version}/{wanted} through the mount, or @actions/tool-cache misses: {listing:?}"
+            );
+        }
+    }
+    let own_listing = at_create
+        .get(TOOLS_TARGET)
+        .cloned()
+        .flatten()
+        .with_context(|| {
+            format!("the runner's own tool folder was missing at create: {at_create:?}")
+        })?;
+    ensure!(
+        own_listing == ["go", "go/1.22.0", "node", "node/20.1.0"],
+        "at create, the runner's own tool folder must hold exactly the agent's empty mount points, and no .complete beside them: {own_listing:?}"
+    );
+    for level in [
+        own.clone(),
+        own.join("go"),
+        own.join("go/1.22.0"),
+        own.join("node"),
+        own.join("node/20.1.0"),
+    ] {
         ensure!(
             mode(&level)? == 0o777,
-            "{} must be mode 0777: {:o}",
+            "{} must be mode 0777, made by the agent before create: {:o}",
             level.display(),
             mode(&level)?
         );
     }
-
-    let started = runtime.call(github_start(environment)?).await;
-    ensure!(is_succeeded(&started), "start: {started:?}");
-    let at_create = mounts_at_create(&directory)?;
-    let mounted = at_create
-        .get(TOOLS_TARGET)
-        .cloned()
-        .flatten()
-        .with_context(|| format!("no tool cache was mounted: {at_create:?}"))?;
-    for path in ["node/20.1.0/x64/bin/node", "node/20.1.0/x64.complete"] {
-        ensure!(
-            mounted.iter().any(|entry| entry == path),
-            "the runner's tool cache must hold what Prepare copied ({path}): {mounted:?}"
-        );
-    }
+    ensure!(
+        contains_run(&created, &cache.runner_args(environment, false)),
+        "Start's runner-cache arguments must be exactly runner_args: {:?}\n{created:?}",
+        cache.runner_args(environment, false)
+    );
     Ok(())
 }
 
@@ -1248,9 +1742,12 @@ fn container_worker_log(directory: &Path, log: &str) -> Result<()> {
 
 /// AC5, a runner that does not share the socket: Cleanup harvests from the runner's own tool
 /// folder after `docker rm`, and stores only the entries with their `.complete` marker, whole even
-/// when the job left a file only its own user could read. The stored
-/// entry's manifest verifies: the next Prepare copies it into another runner. The runner's folder
-/// is gone after Cleanup.
+/// when the job left a file only its own user could read. #365: each is stored as a unit,
+/// `<arch>.unit/` holding the files as `<arch>/` and the `<arch>.complete` marker, with its
+/// manifest beside it; the manifest verifies, so the hourly pass keeps the unit and the next Start
+/// mounts it read-only. A unit already in the store, which the runner had mounted (so Cleanup's
+/// `inspect` lists its source, A finding 7), is neither harvested again from its empty mount point
+/// nor changed or removed. The runner's folder is gone after Cleanup.
 #[tokio::test]
 async fn cleanup_harvests_only_complete_tool_entries_after_the_container_is_removed() -> Result<()>
 {
@@ -1260,16 +1757,43 @@ async fn cleanup_harvests_only_complete_tool_entries_after_the_container_is_remo
         return Ok(());
     };
     let state = directory.join("state");
+    harvest_tools(
+        &offline_cache(&state, PLENTY),
+        &directory,
+        &[("go", "1.22.0", ARCH)],
+        4096,
+    )
+    .await?;
+    let go = store_unit(&state, "go", "1.22.0");
+    let go_kept = (
+        identity(&go).with_context(|| {
+            format!(
+                "harvest must store go 1.22.0 as the unit {}: {:?}",
+                go.display(),
+                paths_under(&store_version(&state, "go", "1.22.0"))
+            )
+        })?,
+        mode(&go)?,
+        tree(&go)?,
+        fs::read(store_manifest(&state, "go", "1.22.0"))?,
+    );
     let runtime = DockerRuntime::new(None, None).with_runner_cache(offline_cache(&state, PLENTY));
     let environment = new_environment()?;
     start_for_cleanup(&directory, &runtime, environment).await?;
+    ensure!(
+        fs::read_to_string(directory.join("inspect-mounts"))?
+            .lines()
+            .any(|line| Some(line) == go.to_str()),
+        "the runner must have the stored go 1.22.0 mounted, so Cleanup's inspect lists {}",
+        go.display()
+    );
     container_worker_log(&directory, &worker_log(&[]))?;
     // What the job's setup actions left in the runner's tool cache.
     let tools = runner_tools(&state, environment);
     let node = write_tool(&tools, "node", "20.1.0", 128 * 1024, true)?;
     write_tool(&tools, "python", "3.12.1", 128 * 1024, false)?;
     // A process of the job still writes until its container is removed.
-    let late = "node/20.1.0/x64/lib/written-as-the-job-ended.txt";
+    let late = format!("node/20.1.0/{ARCH}/lib/written-as-the-job-ended.txt");
     fs::write(directory.join("written-at-exit"), late)?;
     // A file only the job's user could read (as Playwright leaves Chromium's deb.deps): Cleanup
     // makes the folder readable first, so the entry is still stored whole.
@@ -1291,9 +1815,16 @@ async fn cleanup_harvests_only_complete_tool_entries_after_the_container_is_remo
         tree(&store_entry(&state, "node", "20.1.0"))? == harvested,
         "the complete entry must be stored as the job left it when its container was removed (harvest runs after docker rm)"
     );
+    let unit = store_unit(&state, "node", "20.1.0");
+    ensure!(
+        fs::symlink_metadata(unit.join(format!("{ARCH}.complete")))
+            .is_ok_and(|metadata| metadata.is_file()),
+        "a stored unit must hold its {ARCH}.complete marker beside the files: {:?}",
+        paths_under(&unit)?
+    );
     ensure!(
         store_manifest(&state, "node", "20.1.0").exists(),
-        "a stored entry must have its manifest"
+        "a stored unit must have its manifest"
     );
     ensure!(
         !runner_cache_root(&state)
@@ -1305,16 +1836,36 @@ async fn cleanup_harvests_only_complete_tool_entries_after_the_container_is_remo
         !tools.exists(),
         "Cleanup must remove the runner's tool folder"
     );
-
-    let next = new_environment()?;
-    let prepared = runtime.call(github_prepare(next)?).await;
-    ensure!(is_succeeded(&prepared), "prepare: {prepared:?}");
     ensure!(
-        tree(&runner_tools(&state, next).join("node/20.1.0/x64"))? == harvested
-            && runner_tools(&state, next)
-                .join("node/20.1.0/x64.complete")
-                .exists(),
-        "the harvested entry's manifest must verify, so the next runner gets a copy"
+        (
+            identity(&go)?,
+            mode(&go)?,
+            tree(&go)?,
+            fs::read(store_manifest(&state, "go", "1.22.0"))?,
+        ) == go_kept
+            && paths_under(&store_version(&state, "go", "1.22.0"))?.len() == go_kept.2.len() + 2,
+        "Cleanup must harvest from, change and remove nothing of the mounted unit {}: {:?}",
+        go.display(),
+        paths_under(&store_version(&state, "go", "1.22.0"))?
+    );
+
+    docker::check_runner_cache(&offline_cache(&state, PLENTY))
+        .await
+        .map_err(|error| anyhow!("the pass: {error:?}"))?;
+    ensure!(
+        tree(&store_entry(&state, "node", "20.1.0"))? == harvested
+            && store_manifest(&state, "node", "20.1.0").exists(),
+        "the harvested unit's manifest must verify, so the pass keeps it"
+    );
+    let next = new_environment()?;
+    let started = runtime.call(github_start(next)?).await;
+    ensure!(is_succeeded(&started), "start: {started:?}");
+    let created = take_created(&directory);
+    ensure!(
+        mounts_under(&created, TOOLS_TARGET)
+            .iter()
+            .any(|mount| mount.is_read_only_bind(&unit, &format!("{TOOLS_TARGET}/node/20.1.0"))),
+        "the next runner must get the harvested unit mounted read-only: {created:?}"
     );
     Ok(())
 }
@@ -1813,8 +2364,9 @@ async fn the_pass_removes_only_stale_tool_folders_with_no_container() -> Result<
     Ok(())
 }
 
-/// AC10: a Start that fails removes the runner's tool folder Prepare made, as no container holds it
-/// and no Cleanup would ever find it.
+/// AC10: a Start that fails removes the runner's tool folder, mount points and all (#365: Start
+/// makes it), as no container holds it and no Cleanup would ever find it. The store unit it would
+/// have mounted is left as it was.
 #[tokio::test]
 async fn a_failed_start_removes_the_runner_tool_folder() -> Result<()> {
     let Some(directory) = stand_in("a_failed_start_removes_the_runner_tool_folder")? else {
@@ -1822,21 +2374,14 @@ async fn a_failed_start_removes_the_runner_tool_folder() -> Result<()> {
     };
     let state = directory.join("state");
     let cache = offline_cache(&state, PLENTY);
-    let job = directory.join("job-tools");
-    write_tool(&job, "node", "20.1.0", 4096, true)?;
-    cache
-        .harvest(&job)
-        .await
-        .map_err(|error| anyhow!("harvest: {error:?}"))?;
+    harvest_tools(&cache, &directory, &[("node", "20.1.0", ARCH)], 4096).await?;
+    let entry = store_entry(&state, "node", "20.1.0");
+    let kept = tree(&entry)?;
     let runtime = DockerRuntime::new(None, None).with_runner_cache(cache);
     let environment = new_environment()?;
     let prepared = runtime.call(github_prepare(environment)?).await;
     ensure!(is_succeeded(&prepared), "prepare: {prepared:?}");
     let tools = runner_tools(&state, environment);
-    ensure!(
-        tools.join("node/20.1.0/x64.complete").exists(),
-        "Prepare must fill the runner's tool folder"
-    );
 
     fs::write(directory.join("fail-create"), "")?;
     let started = runtime.call(github_start(environment)?).await;
@@ -1844,6 +2389,284 @@ async fn a_failed_start_removes_the_runner_tool_folder() -> Result<()> {
     ensure!(
         !tools.exists(),
         "a failed Start must remove the runner's tool folder"
+    );
+    ensure!(
+        tree(&entry)? == kept,
+        "a failed Start must leave the store as it was"
+    );
+    Ok(())
+}
+
+/// #365 req 5 and the amendment's "Harvest", a runner sharing the socket: Cleanup's harvest runs on
+/// the host, where the mounts do not exist, and sees `<work folder>/_tool` as the jobs left it: the
+/// agent's empty mount points, a container job's own download of a stored version into its empty
+/// mount point (marker included), and a version the store lacks. It takes only the new version,
+/// stored as a unit (`<arch>/` and `<arch>.complete`) with its manifest; it never takes an empty
+/// mount point, never takes a version whose unit the store has, and leaves that unit exactly as it
+/// was (same folder, same files, same manifest).
+#[tokio::test]
+async fn harvest_skips_mount_points_and_stored_units_and_takes_a_new_version() -> Result<()> {
+    let scratch = Scratch::new("harvest-mount-points")?;
+    let state = scratch.0.join("state");
+    let cache = offline_cache(&state, PLENTY);
+    harvest_tools(
+        &cache,
+        &scratch.0,
+        &[("node", "20.1.0", ARCH), ("go", "1.22.0", ARCH)],
+        4096,
+    )
+    .await?;
+    let unit = store_unit(&state, "node", "20.1.0");
+    let unit_identity = identity(&unit).with_context(|| {
+        format!(
+            "harvest must store node 20.1.0 as the unit {}: {:?}",
+            unit.display(),
+            paths_under(&store_version(&state, "node", "20.1.0"))
+        )
+    })?;
+    let (unit_tree, manifest) = (
+        tree(&unit)?,
+        fs::read(store_manifest(&state, "node", "20.1.0"))?,
+    );
+    let go_before = paths_under(&store_version(&state, "go", "1.22.0"))?;
+
+    let tools = scratch
+        .0
+        .join("work")
+        .join(new_environment()?.to_string())
+        .join("_tool");
+    for point in ["go/1.22.0", "node/20.1.0"] {
+        fs::create_dir_all(tools.join(point))?;
+    }
+    write_tool(&tools, "node", "20.1.0", 8192, true)?;
+    let added = write_tool(&tools, "node", "22.3.0", 4096, true)?;
+
+    let stored = cache
+        .harvest(&tools)
+        .await
+        .map_err(|error| anyhow!("harvest: {error:?}"))?;
+    let new_unit = store_unit(&state, "node", "22.3.0");
+    ensure!(
+        tree(&store_entry(&state, "node", "22.3.0")).ok() == Some(tree(&added)?)
+            && fs::symlink_metadata(new_unit.join(format!("{ARCH}.complete")))
+                .is_ok_and(|metadata| metadata.is_file())
+            && store_manifest(&state, "node", "22.3.0").is_file(),
+        "the version the job added must be stored as the unit {}, its files as {ARCH}/ beside {ARCH}.complete, with its manifest: {:?}",
+        new_unit.display(),
+        paths_under(&store_version(&state, "node", "22.3.0"))?
+    );
+    ensure!(
+        stored == 1,
+        "harvest must store the new version only, not the empty mount point or the stored version's download: {stored} stored"
+    );
+    ensure!(
+        identity(&unit)? == unit_identity
+            && tree(&unit)? == unit_tree
+            && fs::read(store_manifest(&state, "node", "20.1.0"))? == manifest,
+        "harvest must leave the stored unit of node 20.1.0 exactly as it was"
+    );
+    ensure!(
+        paths_under(&store_version(&state, "node", "20.1.0"))?
+            == [format!("{ARCH}.unit"), format!("{ARCH}.unit.sha256"),]
+                .into_iter()
+                .chain(unit_tree.keys().map(|path| format!("{ARCH}.unit/{path}")))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>(),
+        "a container job's download of a stored version must not be harvested beside its unit: {:?}",
+        paths_under(&store_version(&state, "node", "20.1.0"))?
+    );
+    ensure!(
+        paths_under(&store_version(&state, "go", "1.22.0"))? == go_before,
+        "an empty mount point must never be harvested"
+    );
+    Ok(())
+}
+
+/// #365 req 7 and the amendment's invariant: the hourly pass evicts two expired units that a
+/// container of the agent mounts (one running, one exited: a container in any state still holds
+/// its mounts), matching each by the source the container mounts,
+/// `tools/store/<tool>/<version>/<arch>.unit`. The folder that mount refers to (the same folder by
+/// identity, wherever it now is under `runner-cache/`) stays whole, `<arch>/` and `<arch>.complete`
+/// included; the store no longer offers it (no manifest, and a new runner does not get it). The
+/// units' folders are three hours old, so parking them in `staging/` or `removing/` would lose
+/// them. Once no container mounts them, the next pass deletes them.
+#[tokio::test]
+async fn an_evicted_unit_stays_readable_until_no_container_mounts_it() -> Result<()> {
+    let Some(directory) = stand_in("an_evicted_unit_stays_readable_until_no_container_mounts_it")?
+    else {
+        return Ok(());
+    };
+    let state = directory.join("state");
+    let tools = [("node", "20.1.0"), ("go", "1.22.0")];
+    harvest_tools(
+        &offline_cache(&state, PLENTY),
+        &directory,
+        &[("node", "20.1.0", ARCH), ("go", "1.22.0", ARCH)],
+        64 * 1024,
+    )
+    .await?;
+    let mut kept = BTreeMap::new();
+    for (tool, version) in tools {
+        let unit = store_unit(&state, tool, version);
+        let unit_identity = identity(&unit).with_context(|| {
+            format!(
+                "harvest must store {tool} {version} as the unit {}: {:?}",
+                unit.display(),
+                paths_under(&store_version(&state, tool, version))
+            )
+        })?;
+        kept.insert(tool, (unit_identity, tree(&unit)?));
+        set_mtime(&store_manifest(&state, tool, version), ago(days(31))?)?;
+        for folder in [unit.join(ARCH), unit.clone()] {
+            set_mtime(&folder, ago(Duration::from_hours(3))?)?;
+        }
+    }
+    let (running, exited) = (new_environment()?, new_environment()?);
+    fs::create_dir(directory.join("mounts"))?;
+    for (environment, (tool, version)) in [(running, tools[0]), (exited, tools[1])] {
+        fs::write(
+            directory.join("mounts").join(environment.to_string()),
+            format!(
+                "{}\n{}\n{}\n",
+                runner_cache_root(&state).join("actions").display(),
+                runner_tools(&state, environment).display(),
+                store_unit(&state, tool, version).display()
+            ),
+        )?;
+    }
+    fs::write(
+        directory.join("ps-output"),
+        format!("running {running}\nexited {exited}\n"),
+    )?;
+
+    docker::check_runner_cache(&offline_cache(&state, PLENTY))
+        .await
+        .map_err(|error| anyhow!("the first pass: {error:?}"))?;
+    for (tool, version) in tools {
+        let (unit_identity, nodes) = &kept[tool];
+        ensure!(
+            fs::symlink_metadata(store_manifest(&state, tool, version)).is_err(),
+            "{tool} {version} expired and must be evicted: its manifest must go: {:?}",
+            paths_under(&store_version(&state, tool, version))?
+        );
+        let folder = folder_with_identity(&runner_cache_root(&state), *unit_identity)
+            .with_context(|| {
+                format!(
+                    "{tool} {version} was evicted while a container mounts its unit: that folder must stay (moved aside whole, never deleted or copied) until no container does; left: {:?}",
+                    files_under(&runner_cache_root(&state)).unwrap_or_default()
+                )
+            })?;
+        ensure!(
+            tree(&folder)? == *nodes,
+            "{tool} {version}'s unit, {ARCH}/ and {ARCH}.complete included, must stay whole and readable at {} while a container mounts it",
+            folder.display()
+        );
+    }
+    let runtime = DockerRuntime::new(None, None).with_runner_cache(offline_cache(&state, PLENTY));
+    let started = runtime.call(github_start(new_environment()?)?).await;
+    ensure!(is_succeeded(&started), "start: {started:?}");
+    let created = take_created(&directory);
+    ensure!(
+        mounts_under(&created, TOOLS_TARGET).is_empty(),
+        "an evicted unit must not be mounted into a new runner: {created:?}"
+    );
+
+    fs::remove_file(directory.join("ps-output"))?;
+    docker::check_runner_cache(&offline_cache(&state, PLENTY))
+        .await
+        .map_err(|error| anyhow!("the second pass: {error:?}"))?;
+    let left = tree(&runner_cache_root(&state))?;
+    for (tool, version) in tools {
+        let executable = kept[tool]
+            .1
+            .get(&format!("{ARCH}/bin/{tool}"))
+            .context("write_tool writes bin/<tool>")?;
+        ensure!(
+            !left.values().any(|node| node == executable),
+            "once no container mounts {tool} {version}'s unit, the next pass must delete it: {:?}",
+            left.keys().collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}
+
+/// #365 amendment "Transition" (A findings 10 and 13): a store in the layout before #365, as busy
+/// hosts have it on disk (`<tool>/<version>/<arch>/` with `<arch>.sha256`), becomes units at the
+/// hourly pass by rename, with no byte copied: `<arch>/` moves into `<arch>.unit/` as the same
+/// folder (same inode, same files), the `<arch>.complete` marker is written beside it, and the
+/// manifest moves beside the unit. The converted unit keeps its manifest through a full pass and a
+/// second one, and the next Start mounts it read-only. An old entry that does not match its
+/// manifest is evicted and never mounted.
+#[tokio::test]
+async fn the_pass_converts_the_old_store_into_units_without_copying() -> Result<()> {
+    let Some(directory) = stand_in("the_pass_converts_the_old_store_into_units_without_copying")?
+    else {
+        return Ok(());
+    };
+    let state = directory.join("state");
+    let store = runner_cache_root(&state).join("tools/store");
+    write_tool(&store, "node", "20.1.0", MIB, false)?;
+    let old = old_store_entry(&state, "node", "20.1.0");
+    write_old_manifest(&old, &old_store_manifest(&state, "node", "20.1.0"))?;
+    let (old_identity, file_identity, nodes) = (
+        identity(&old)?,
+        identity(&old.join("bin/node"))?,
+        tree(&old)?,
+    );
+    write_tool(&store, "go", "1.22.0", 4096, false)?;
+    let damaged = old_store_entry(&state, "go", "1.22.0");
+    write_old_manifest(&damaged, &old_store_manifest(&state, "go", "1.22.0"))?;
+    fs::write(damaged.join("lib/go.txt"), "changed after harvest\n")?;
+
+    for pass in ["first", "second"] {
+        docker::check_runner_cache(&offline_cache(&state, PLENTY))
+            .await
+            .map_err(|error| anyhow!("the {pass} pass: {error:?}"))?;
+    }
+    let files = store_entry(&state, "node", "20.1.0");
+    ensure!(
+        identity(&files).ok() == Some(old_identity)
+            && identity(&files.join("bin/node")).ok() == Some(file_identity)
+            && tree(&files)? == nodes,
+        "the pass must rename the old entry {} into the unit as {} (the same folder, nothing copied): {:?}",
+        old.display(),
+        files.display(),
+        paths_under(&store_version(&state, "node", "20.1.0"))?
+    );
+    let unit = store_unit(&state, "node", "20.1.0");
+    ensure!(
+        fs::symlink_metadata(unit.join(format!("{ARCH}.complete")))
+            .is_ok_and(|metadata| metadata.is_file()),
+        "the converted unit must hold its {ARCH}.complete marker: {:?}",
+        paths_under(&unit)?
+    );
+    ensure!(
+        store_manifest(&state, "node", "20.1.0").is_file(),
+        "the converted unit must keep its manifest, beside it, through two full passes: {:?}",
+        paths_under(&store_version(&state, "node", "20.1.0"))?
+    );
+    ensure!(
+        fs::symlink_metadata(&old).is_err()
+            && fs::symlink_metadata(old_store_manifest(&state, "node", "20.1.0")).is_err(),
+        "nothing of the old layout may stay beside the unit: {:?}",
+        paths_under(&store_version(&state, "node", "20.1.0"))?
+    );
+    ensure!(
+        files_under(&store_version(&state, "go", "1.22.0"))?.is_empty(),
+        "an old entry that does not match its manifest must be evicted: {:?}",
+        paths_under(&store_version(&state, "go", "1.22.0"))?
+    );
+
+    let runtime = DockerRuntime::new(None, None).with_runner_cache(offline_cache(&state, PLENTY));
+    let started = runtime.call(github_start(new_environment()?)?).await;
+    ensure!(is_succeeded(&started), "start: {started:?}");
+    let created = take_created(&directory);
+    let units = mounts_under(&created, TOOLS_TARGET);
+    ensure!(
+        units.len() == 1
+            && units[0].is_read_only_bind(&unit, &format!("{TOOLS_TARGET}/node/20.1.0")),
+        "the next runner must get exactly the converted unit, read-only: {units:?}"
     );
     Ok(())
 }
