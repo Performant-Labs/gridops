@@ -28,6 +28,14 @@ use std::{
 use async_trait::async_trait;
 use tokio::sync::watch;
 
+use crate::fleet::{
+    ids::UpstreamText,
+    protocol::{
+        primitives::{BasisPoints, BrowserUint53},
+        query::{DiskIoReadV1, IoPressureReadV1},
+    },
+};
+
 use super::{
     CategoryUsage, Concern, ConcernSubject, FleetHealth, FleetHealthInputs, FleetHealthSource,
     FleetLiveStats, FleetSummary, HOUR_MILLIS, HealthTargets, HealthWindow, Histogram, HostHealth,
@@ -529,6 +537,38 @@ fn fleet_live() -> FleetLiveStats {
     }
 }
 
+/// A machine's I/O reading (#363): its six PSI values (`some` then `full`,
+/// over 10 s, 60 s and 300 s) and its disks (`device`, await, util).
+type IoReading<'a> = ([u64; 6], &'a [(&'a str, Option<u64>, u64)]);
+
+/// `reading` as the live stats carry it: `None` and `[]` without one.
+fn io_live(reading: Option<IoReading>) -> (Option<IoPressureReadV1>, Vec<DiskIoReadV1>) {
+    let Some(([some10, some60, some300, full10, full60, full300], disks)) = reading else {
+        return (None, Vec::new());
+    };
+    let pressure = || -> Option<IoPressureReadV1> {
+        Some(IoPressureReadV1 {
+            some_avg10_basis_points: BasisPoints::new(some10).ok()?,
+            some_avg60_basis_points: BasisPoints::new(some60).ok()?,
+            some_avg300_basis_points: BasisPoints::new(some300).ok()?,
+            full_avg10_basis_points: BasisPoints::new(full10).ok()?,
+            full_avg60_basis_points: BasisPoints::new(full60).ok()?,
+            full_avg300_basis_points: BasisPoints::new(full300).ok()?,
+        })
+    };
+    let disks = disks
+        .iter()
+        .filter_map(|(device, await_micros, util)| {
+            Some(DiskIoReadV1 {
+                device: UpstreamText::new(*device).ok()?,
+                await_micros: await_micros.map(BrowserUint53::new).transpose().ok()?,
+                util_basis_points: BasisPoints::new(*util).ok()?,
+            })
+        })
+        .collect();
+    (pressure(), disks)
+}
+
 fn hosts_live() -> Vec<HostLiveStats> {
     use JobCategory::{Build, Check, FixAgent, Test};
     let stats = |host: &str,
@@ -537,18 +577,27 @@ fn hosts_live() -> Vec<HostLiveStats> {
                  counts: &[(JobCategory, u32)],
                  reserved: (u32, u32),
                  used: Option<(u32, u32, u64)>,
-                 start_failures_last_hour: u32| HostLiveStats {
-        host_id: host.to_owned(),
-        online,
-        last_seen_at: last_seen_ago.map(|ago| FIXTURE_NOW - ago),
-        running_by_category: running(counts),
-        cpu_reserved_millis: reserved.0,
-        memory_reserved_mib: reserved.1,
-        cpu_used_millis: used.map(|used| used.0),
-        memory_used_mib: used.map(|used| used.1),
-        disk_free_bytes: used.map(|used| used.2),
-        start_failures_last_hour,
+                 io: Option<IoReading>,
+                 start_failures_last_hour: u32| {
+        let (io_pressure, io_disks) = io_live(io);
+        HostLiveStats {
+            host_id: host.to_owned(),
+            online,
+            last_seen_at: last_seen_ago.map(|ago| FIXTURE_NOW - ago),
+            running_by_category: running(counts),
+            cpu_reserved_millis: reserved.0,
+            memory_reserved_mib: reserved.1,
+            cpu_used_millis: used.map(|used| used.0),
+            memory_used_mib: used.map(|used| used.1),
+            disk_free_bytes: used.map(|used| used.2),
+            io_pressure,
+            io_disks,
+            start_failures_last_hour,
+        }
     };
+    // I/O pressure under the `io-pressure` concern's 5.00 % everywhere; the
+    // offline host-e's and the MacBook's agents report none (no PSI on
+    // macOS).
     vec![
         stats(
             HOST_I,
@@ -557,6 +606,10 @@ fn hosts_live() -> Vec<HostLiveStats> {
             &[(Test, 3), (Build, 1), (FixAgent, 1)],
             (9_000, 18_432),
             Some((7_400, 21_000, 300 * GIB)),
+            Some((
+                [310, 240, 220, 90, 70, 60],
+                &[("nvme0n1", Some(1_800), 3_100)],
+            )),
             0,
         ),
         stats(
@@ -566,6 +619,10 @@ fn hosts_live() -> Vec<HostLiveStats> {
             &[(Test, 1), (Check, 1)],
             (4_000, 8_192),
             Some((3_100, 9_000, 600 * GIB)),
+            Some((
+                [120, 95, 80, 20, 15, 10],
+                &[("sda", Some(4_200), 1_200), ("sdb", None, 0)],
+            )),
             3,
         ),
         stats(
@@ -575,6 +632,7 @@ fn hosts_live() -> Vec<HostLiveStats> {
             &[(Test, 2)],
             (4_000, 8_192),
             Some((3_500, 12_000, 16 * GIB)),
+            Some(([90, 80, 70, 50, 45, 40], &[("vda", Some(2_600), 2_400)])),
             0,
         ),
         stats(
@@ -584,9 +642,10 @@ fn hosts_live() -> Vec<HostLiveStats> {
             &[],
             (0, 0),
             Some((800, 4_000, 300 * GIB)),
+            None,
             0,
         ),
-        stats(MACBOOK, false, None, &[], (0, 0), None, 0),
+        stats(MACBOOK, false, None, &[], (0, 0), None, None, 0),
     ]
 }
 

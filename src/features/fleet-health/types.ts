@@ -7,6 +7,8 @@
  */
 import { z } from "zod";
 
+import { fleetDiskIoSchema, fleetIoPressureSchema } from "~/features/fleet/query-contracts";
+
 export const HEALTH_WINDOWS = ["1h", "24h", "7d"] as const;
 export const healthWindowSchema = z.enum(HEALTH_WINDOWS);
 export type HealthWindow = z.infer<typeof healthWindowSchema>;
@@ -98,6 +100,9 @@ export const hostLiveStatsSchema = z.strictObject({
   cpuUsedMillis: count.nullable(),
   memoryUsedMib: count.nullable(),
   diskFreeBytes: count.nullable(),
+  /** The latest root sample's I/O pressure and disks (#363), as `latestRootMeasurement` reads them. */
+  ioPressure: fleetIoPressureSchema.nullable(),
+  ioDisks: z.array(fleetDiskIoSchema),
   startFailuresLastHour: count,
 });
 export type HostLiveStats = z.infer<typeof hostLiveStatsSchema>;

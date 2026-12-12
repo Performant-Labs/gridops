@@ -20,7 +20,9 @@
 //! host, on `fleet_events_host_kind_time_idx` and
 //! `host_commands_host_kind_issued_idx`), its commands that expired
 //! undelivered in the last hour (per host, on
-//! `fleet_events_host_kind_time_idx`), the GitLab jobs waiting for a
+//! `fleet_events_host_kind_time_idx`), its root samples' I/O pressure over
+//! the last 15 minutes (per host, a bounded range on `host_samples`'
+//! `(host_id, observed_at, id)` index, #363), the GitLab jobs waiting for a
 //! runner (`gridops_core::autoscaling::waiting_gitlab_jobs`, on the partial index of
 //! active GitLab jobs, #253), the oldest waiting job's name and repository
 //! (by id), and the pool names (a table of a few rows).
@@ -52,6 +54,16 @@ const START_FAILURES_MIN: u32 = 3;
 /// this one (critical), in percent.
 const START_FAILURE_WARN_PERCENT: u32 = 25;
 const START_FAILURE_CRITICAL_PERCENT: u32 = 50;
+/// The `io-pressure` concern (#363): every root sample of the last
+/// `IO_WINDOW_MILLIS` has `full avg300` at or over this, in hundredths of a
+/// percent (5.00 %). The loaded host of gridops#352 read 6 to 7 %; a busy but
+/// healthy one reads under 0.2 % (`docs/design/fleet-health.md`).
+const IO_FULL_AVG300_HIGH: i64 = 500;
+const IO_WINDOW_MILLIS: i64 = 15 * 60_000;
+/// The samples cover the window when the oldest is at most this after its
+/// start and the newest at most this before now: an agent heartbeats every
+/// 15 s, so a gap this long is a missing agent, not a slow one.
+const IO_COVER_SLACK_MILLIS: i64 = 2 * 60_000;
 
 /// The fleet's and every machine's live stats at `now`, and the live
 /// concerns.
@@ -186,6 +198,10 @@ pub(crate) async fn collect_live(
             disk_free_bytes: measurement
                 .and_then(|row| row.disk_free_bytes)
                 .map(|value| value.get()),
+            io_pressure: measurement.and_then(|row| row.io_pressure),
+            io_disks: measurement
+                .map(|row| row.io_disks.clone())
+                .unwrap_or_default(),
             running_by_category,
             cpu_reserved_millis: u32::try_from(read.physical_allocation.charged.cpu_millis.get())?,
             memory_reserved_mib: u32::try_from(read.physical_allocation.charged.memory_mib.get())?,
@@ -327,6 +343,47 @@ pub(crate) async fn collect_live(
                 ),
                 subject: ConcernSubject::Host(id.clone()),
                 link: Some(machine.clone()),
+                since: None,
+            });
+        }
+
+        // `io-pressure` (#363): the machine's disks have stalled its tasks
+        // for the whole window. Computed afresh on each read, so a newest
+        // sample under the threshold clears it.
+        if io_pressure_held(db, &id, now).await? {
+            let full = measurement
+                .and_then(|row| row.io_pressure)
+                .map(|pressure| pressure.full_avg300_basis_points.get());
+            let busiest = measurement.and_then(|row| {
+                // The first of equals, as the machine detail picks it.
+                row.io_disks
+                    .iter()
+                    .rev()
+                    .max_by_key(|disk| disk.util_basis_points)
+            });
+            let now_text =
+                full.map_or_else(String::new, |full| format!(", now {}", percent_text(full)));
+            let disk = busiest.map_or_else(String::new, |disk| {
+                let wait = disk.await_micros.map_or_else(String::new, |micros| {
+                    format!(" at {:.1} ms per I/O", micros.get() as f64 / 1_000.0)
+                });
+                format!(
+                    " Its busiest disk, {}, is {} busy{wait}.",
+                    disk.device.as_str(),
+                    percent_text(disk.util_basis_points.get())
+                )
+            });
+            concerns.push(Concern {
+                key: format!("io-pressure:{id}"),
+                severity: Severity::Warning,
+                title: format!("{name} is under I/O pressure"),
+                detail: format!(
+                    "For {} min, all of {name}'s running tasks have been stalled on disk I/O at least {} of the time (5-min average{now_text}).{disk} Timing-sensitive jobs there can fail.",
+                    IO_WINDOW_MILLIS / 60_000,
+                    percent_text(IO_FULL_AVG300_HIGH.unsigned_abs()),
+                ),
+                subject: ConcernSubject::Host(id.clone()),
+                link: Some(format!("/fleet/health#machine-{id}")),
                 since: None,
             });
         }
@@ -684,6 +741,45 @@ fn span_text(millis: i64) -> String {
     } else {
         format!("{seconds} s")
     }
+}
+
+/// Whether every root sample of `host` in the last `IO_WINDOW_MILLIS` has
+/// `full avg300` at or over `IO_FULL_AVG300_HIGH`, and they cover the
+/// window: at least two, the oldest near its start and the newest near
+/// `now`. A sample with no reading (an older agent's, a kernel without PSI)
+/// is never high. One bounded range on `host_samples`' `(host_id,
+/// observed_at, id)` index.
+async fn io_pressure_held(db: &SqlitePool, host: &str, now: i64) -> anyhow::Result<bool> {
+    let row = sqlx::query(
+        "SELECT COUNT(*) AS samples,COUNT(io_full_avg300_basis_points) AS known,
+                MIN(io_full_avg300_basis_points) AS lowest,
+                MIN(observed_at) AS oldest,MAX(observed_at) AS newest
+           FROM host_samples
+          WHERE host_id=? AND observed_at>=? AND observed_at<=?
+            AND domain_id IN (SELECT id FROM host_resource_domains
+                               WHERE host_id=? AND parent_domain_id IS NULL)",
+    )
+    .bind(host)
+    .bind(now - IO_WINDOW_MILLIS)
+    .bind(now)
+    .bind(host)
+    .fetch_one(db)
+    .await?;
+    let samples: i64 = row.get("samples");
+    let known: i64 = row.get("known");
+    let lowest: Option<i64> = row.get("lowest");
+    let oldest: Option<i64> = row.get("oldest");
+    let newest: Option<i64> = row.get("newest");
+    Ok(samples >= 2
+        && known == samples
+        && lowest.is_some_and(|lowest| lowest >= IO_FULL_AVG300_HIGH)
+        && oldest.is_some_and(|oldest| oldest <= now - IO_WINDOW_MILLIS + IO_COVER_SLACK_MILLIS)
+        && newest.is_some_and(|newest| newest >= now - IO_COVER_SLACK_MILLIS))
+}
+
+/// Hundredths of a percent as a percentage: `650` is `6.50%`.
+fn percent_text(basis_points: u64) -> String {
+    format!("{}.{:02}%", basis_points / 100, basis_points % 100)
 }
 
 /// A byte count in GiB, without a trailing `.0` on round numbers.

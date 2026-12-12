@@ -22,8 +22,8 @@ use gridops_core::fleet::{
     protocol::{
         agent::ExpectedAgentSession,
         inventory::{
-            HandshakeRequest, HeartbeatRequest, InventoryReport, InventoryRequest, PendingRotation,
-            ProtocolNegotiation, ProtocolRange,
+            HandshakeRequest, HeartbeatRequest, InventoryReport, InventoryRequest, ObservedSample,
+            PendingRotation, ProtocolNegotiation, ProtocolRange,
         },
         primitives::{BrowserCounter, WireTimestamp},
     },
@@ -84,6 +84,8 @@ pub struct Supervisor<H = NoRuntime> {
     in_flight: Arc<tokio::sync::Mutex<()>>,
     probe: Arc<H>,
     measure: fn() -> probe::Measurement,
+    /// The disk rates' baseline (#363). Only building a sample reads it.
+    disks: std::sync::Mutex<probe::DiskIoReader>,
     logs: Option<LogBuffer>,
 }
 
@@ -111,6 +113,7 @@ impl Supervisor<NoRuntime> {
             heartbeat: MAX_HEARTBEAT,
             probe: runtime,
             measure: probe::measure,
+            disks: std::sync::Mutex::new(probe::DiskIoReader::for_host()),
             logs: None,
         }
     }
@@ -133,6 +136,7 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
             heartbeat: self.heartbeat,
             probe: runtime,
             measure: self.measure,
+            disks: self.disks,
             logs: self.logs,
         }
     }
@@ -150,6 +154,27 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
     pub const fn with_measurements(mut self, measure: fn() -> probe::Measurement) -> Self {
         self.measure = measure;
         self
+    }
+
+    /// Replaces how the rates of the disks behind Docker and the runner
+    /// workspaces are read (tests, or a host whose Docker data root is not
+    /// the default).
+    #[must_use]
+    pub fn with_disk_io(mut self, reader: probe::DiskIoReader) -> Self {
+        self.disks = std::sync::Mutex::new(reader);
+        self
+    }
+
+    /// The root domain's sample at `observed_at`: the host's measurement and
+    /// its disks' rates since the last sample.
+    fn root_sample(&self, observed_at: WireTimestamp) -> Result<ObservedSample, ClientError> {
+        let mut sample = probe::root_sample(observed_at, (self.measure)()).map_err(internal)?;
+        sample.io_disks = self
+            .disks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sample();
+        Ok(sample)
     }
 
     /// Heartbeats more often than the server's lease requires (tests, or a
@@ -280,7 +305,7 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
             vec![probe::root_domain(&self.name, (self.measure)()).map_err(internal)?],
             backends,
             Vec::new(),
-            vec![probe::root_sample(observed_at, (self.measure)()).map_err(internal)?],
+            vec![self.root_sample(observed_at)?],
         )
         .map_err(internal)?;
         let inventory = self
@@ -338,7 +363,7 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
                         vec![probe::root_domain(&self.name, (self.measure)()).map_err(internal)?],
                         self.probe.backends().await,
                         Vec::new(),
-                        vec![probe::root_sample(observed_at, (self.measure)()).map_err(internal)?],
+                        vec![self.root_sample(observed_at)?],
                     )
                     .map_err(internal)?;
                     let request = InventoryRequest::new(new_id::<OperationId>()?, report)
@@ -360,7 +385,7 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
                     boot_id.clone(),
                     BrowserCounter::new(sequence).map_err(internal)?,
                     observed_at,
-                    vec![probe::root_sample(observed_at, (self.measure)()).map_err(internal)?],
+                    vec![self.root_sample(observed_at)?],
                 )
                 .map_err(internal)?;
                 let heartbeat = resend_while_leased("heartbeat", lease_expires_at, || {

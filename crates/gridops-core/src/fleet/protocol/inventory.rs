@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::primitives::{
-    BrowserCounter, BrowserUint53, ProtocolVersion, Sha256Digest, WireTimestamp,
+    BasisPoints, BrowserCounter, BrowserUint53, ProtocolVersion, Sha256Digest, WireTimestamp,
 };
 use crate::fleet::{
     Architecture, BackendReadiness, ExecutionOs, RuntimeKind,
@@ -22,6 +22,9 @@ use crate::fleet::{
 
 pub const MAX_INVENTORY_ITEMS: usize = 64;
 pub const MAX_INVENTORY_SAMPLES: usize = 64;
+/// The most disks one sample may name (#363): the disks behind Docker and the
+/// runner workspaces, which are one or two on a real host.
+pub const MAX_SAMPLE_DISKS: usize = 8;
 pub const MAX_PROTOCOL_VERSION: u16 = u16::MAX;
 
 /// The range advertised by an agent before negotiation with the server.
@@ -255,6 +258,65 @@ pub struct ObservedSample {
     pub memory_used_mib: Option<BrowserUint53>,
     pub disk_free_bytes: Option<BrowserUint53>,
     pub uptime_seconds: Option<BrowserUint53>,
+    /// The host's I/O pressure (`/proc/pressure/io`, #363). Older agents, and
+    /// a host without PSI, leave it out. It is never serialized as `null`, so
+    /// an older agent's sample, and the digest of its resent heartbeat,
+    /// re-serialize byte for byte. An older server refuses a sample that
+    /// carries it, so the server deploys first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_pressure: Option<ObservedIoPressure>,
+    /// The latency and use of the disks behind Docker and the runner
+    /// workspaces (#363): at most [`MAX_SAMPLE_DISKS`], each named once. Left
+    /// out, like `io_pressure`, when the agent has none to report.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub io_disks: Vec<ObservedDiskIo>,
+}
+
+impl ObservedSample {
+    /// The checks of one sample that both requests carrying samples apply
+    /// (inventory and heartbeat): the disk list is short and names each
+    /// device once.
+    fn validate(&self) -> Result<(), InventoryPayloadError> {
+        if self.io_disks.len() > MAX_SAMPLE_DISKS {
+            return Err(InventoryPayloadError::TooManyDisks);
+        }
+        let mut devices = std::collections::HashSet::new();
+        if !self
+            .io_disks
+            .iter()
+            .all(|disk| devices.insert(disk.device.as_str()))
+        {
+            return Err(InventoryPayloadError::DuplicateDisk);
+        }
+        Ok(())
+    }
+}
+
+/// The host's I/O pressure as the kernel's PSI reports it, in hundredths of a
+/// percent: the share of time some task (`some`) or every non-idle task
+/// (`full`) was stalled on I/O, averaged over 10 s, 60 s and 300 s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedIoPressure {
+    pub some_avg10_basis_points: BasisPoints,
+    pub some_avg60_basis_points: BasisPoints,
+    pub some_avg300_basis_points: BasisPoints,
+    pub full_avg10_basis_points: BasisPoints,
+    pub full_avg60_basis_points: BasisPoints,
+    pub full_avg300_basis_points: BasisPoints,
+}
+
+/// One disk's latency and use since the agent's previous reading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedDiskIo {
+    /// The whole disk, as `/proc/diskstats` names it (`sda`, `nvme0n1`).
+    pub device: UpstreamText,
+    /// The mean time an I/O took, queue included, in microseconds. `None`
+    /// when the disk completed no I/O in the interval.
+    pub await_micros: Option<BrowserUint53>,
+    /// The share of the interval the disk was busy.
+    pub util_basis_points: BasisPoints,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,6 +478,7 @@ impl InventoryReport {
             if !domain_keys.contains(sample.domain_local_key.as_str()) {
                 return Err(InventoryPayloadError::InvalidDomainGraph);
             }
+            sample.validate()?;
         }
         Ok(())
     }
@@ -532,6 +595,7 @@ impl HeartbeatRequest {
             if !keys.insert(sample.domain_local_key.as_str()) {
                 return Err(InventoryPayloadError::DuplicateLocalKey);
             }
+            sample.validate()?;
         }
         Ok(())
     }
@@ -606,6 +670,10 @@ pub enum InventoryPayloadError {
     InvalidDomainGraph,
     #[error("backend identity does not match its capability report")]
     BackendIdentityMismatch,
+    #[error("a sample names too many disks")]
+    TooManyDisks,
+    #[error("a sample names a disk twice")]
+    DuplicateDisk,
 }
 
 fn check_count(count: usize) -> Result<(), InventoryPayloadError> {

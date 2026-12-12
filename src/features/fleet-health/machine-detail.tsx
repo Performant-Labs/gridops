@@ -2,7 +2,7 @@ import { useId } from "react";
 import { Bar, BarChart, ResponsiveContainer, XAxis, YAxis } from "recharts";
 
 import { StatusDot } from "~/components/status-icon";
-import { formatBytes, formatCores, formatMib } from "~/features/fleet/fleet-ui";
+import { busiestDisk, formatBasisPoints, formatBytes, formatCores, formatDiskIo, formatMib } from "~/features/fleet/fleet-ui";
 import { cn, formatRelativeTime } from "~/lib/utils";
 import { TRACK_COLOR, bandColor, categoryColor, categoryLabel, scoreBand } from "./chart-theme";
 import { MachineWindowSection } from "./machine-detail-window";
@@ -104,10 +104,27 @@ function NowSection({ host }: { host: HostHealth }) {
               Disk free: {live.diskFreeBytes === null ? "unknown" : formatBytes(live.diskFreeBytes)}
               {host.diskTotalBytes === null ? "" : ` of ${formatBytes(host.diskTotalBytes)}`}
             </p>
+            <IoPressureLine live={live} />
           </div>
         </div>
       )}
     </section>
+  );
+}
+
+/**
+ * The machine's I/O pressure (#363): the share of the last five minutes every running task was
+ * stalled on disk I/O (`full avg300`, what the `io-pressure` concern watches) and the busiest disk
+ * behind Docker and the runner workspaces. "I/O pressure", never a bare "Pressure", which is the
+ * admission badge's word.
+ */
+function IoPressureLine({ live }: { live: NonNullable<HostHealth["live"]> }) {
+  const busiest = busiestDisk(live.ioDisks);
+  return (
+    <p className="text-sm text-muted-foreground" data-testid="live-io-pressure">
+      I/O pressure: {live.ioPressure === null ? "unknown" : `${formatBasisPoints(live.ioPressure.fullAvg300BasisPoints)} stalled (5-min average)`}
+      {busiest === undefined ? "" : ` · busiest disk ${formatDiskIo(busiest)}`}
+    </p>
   );
 }
 

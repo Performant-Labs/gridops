@@ -22,8 +22,8 @@ import {
 } from "~/features/fleet/admin-api";
 import type { AgentLog, GrantPolicy, HostGrant, HostLifecycle, UnconfirmedPlacement } from "~/features/fleet/admin-contracts";
 import {
-  EnrollmentBadge, FreshnessBadge, PressureBadge, fleetErrorMessage, formatBytes, formatCores, formatMib, isForbidden,
-  lifecycleLabel, newIdempotencyKey, osLabel, platformLabel, runtimeLabel,
+  EnrollmentBadge, FreshnessBadge, PressureBadge, fleetErrorMessage, formatBasisPoints, formatBytes, formatCores, formatDiskIo, formatMib,
+  isForbidden, lifecycleLabel, newIdempotencyKey, osLabel, platformLabel, runtimeLabel,
 } from "~/features/fleet/fleet-ui";
 import { canOfferDelete, deleteConfirmation, refusalMessage } from "~/features/fleet/machine-delete";
 import { MachineBudgetSection } from "~/features/fleet/machine-budget-section";
@@ -882,6 +882,8 @@ function MeasurementGroup({ host }: { host: HostItem }) {
       <PropertyRow label="CPU used">{value(measurement.cpuUsedMillis, formatCores)}</PropertyRow>
       <PropertyRow label="Memory used">{value(measurement.memoryUsedMib, formatMib)}</PropertyRow>
       <PropertyRow label="Disk free">{value(measurement.diskFreeBytes, formatBytes)}</PropertyRow>
+      <PropertyRow label="I/O pressure">{measurement.ioPressure === null ? "Unknown" : `${formatBasisPoints(measurement.ioPressure.fullAvg300BasisPoints)} full · ${formatBasisPoints(measurement.ioPressure.someAvg300BasisPoints)} some (5-min average)`}</PropertyRow>
+      {measurement.ioDisks.length === 0 ? null : <PropertyRow label="Disk I/O">{measurement.ioDisks.map(formatDiskIo).join("; ")}</PropertyRow>}
       <PropertyRow label="Uptime">{value(measurement.uptimeSeconds, (seconds) => seconds >= 86_400 ? `${Math.floor(seconds / 86_400)}d` : `${Math.floor(seconds / 3600)}h`)}</PropertyRow>
     </PropertyGroup>
   );

@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize, Serializer, de::Deserializer};
 
 use super::{
     browser::{BoundedItems, OpaqueCursor, ResourceAmountDto},
+    inventory::ObservedDiskIo,
     primitives::{
-        BrowserCounter, BrowserUint53, ContractError, ProtocolVersion, Sha256Digest, WireTimestamp,
+        BasisPoints, BrowserCounter, BrowserUint53, ContractError, ProtocolVersion, Sha256Digest,
+        WireTimestamp,
     },
 };
 use crate::fleet::{
@@ -350,6 +352,45 @@ pub struct MeasurementReadV1 {
     pub memory_used_mib: Option<BrowserUint53>,
     pub disk_free_bytes: Option<BrowserUint53>,
     pub uptime_seconds: Option<BrowserUint53>,
+    /// The host's I/O pressure (#363); `null` for a sample without it (an
+    /// older agent's, a kernel without PSI).
+    pub io_pressure: Option<IoPressureReadV1>,
+    /// The disks behind Docker and the runner workspaces, in the agent's
+    /// order (#363); empty for a sample without them.
+    pub io_disks: Vec<DiskIoReadV1>,
+}
+
+/// A sample's I/O pressure, in hundredths of a percent (#363): the agent's
+/// `io_pressure`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IoPressureReadV1 {
+    pub some_avg10_basis_points: BasisPoints,
+    pub some_avg60_basis_points: BasisPoints,
+    pub some_avg300_basis_points: BasisPoints,
+    pub full_avg10_basis_points: BasisPoints,
+    pub full_avg60_basis_points: BasisPoints,
+    pub full_avg300_basis_points: BasisPoints,
+}
+
+/// One disk of a sample (#363): the agent's `io_disks` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiskIoReadV1 {
+    pub device: UpstreamText,
+    /// `null` when the disk completed no I/O in the agent's interval.
+    pub await_micros: Option<BrowserUint53>,
+    pub util_basis_points: BasisPoints,
+}
+
+impl From<ObservedDiskIo> for DiskIoReadV1 {
+    fn from(value: ObservedDiskIo) -> Self {
+        Self {
+            device: value.device,
+            await_micros: value.await_micros,
+            util_basis_points: value.util_basis_points,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -473,6 +514,10 @@ pub struct SampleReadV1 {
     pub memory_used_mib: Option<BrowserUint53>,
     pub disk_free_bytes: Option<BrowserUint53>,
     pub uptime_seconds: Option<BrowserUint53>,
+    /// As [`MeasurementReadV1::io_pressure`] (#363).
+    pub io_pressure: Option<IoPressureReadV1>,
+    /// As [`MeasurementReadV1::io_disks`] (#363).
+    pub io_disks: Vec<DiskIoReadV1>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

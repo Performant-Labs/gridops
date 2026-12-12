@@ -484,6 +484,21 @@
         "cpuUsedMillis": 7400,
         "memoryUsedMib": 21000,
         "diskFreeBytes": 322122547200,
+        "ioPressure": {
+          "someAvg10BasisPoints": 310,
+          "someAvg60BasisPoints": 240,
+          "someAvg300BasisPoints": 220,
+          "fullAvg10BasisPoints": 90,
+          "fullAvg60BasisPoints": 70,
+          "fullAvg300BasisPoints": 60
+        },
+        "ioDisks": [
+          {
+            "device": "nvme0n1",
+            "awaitMicros": 1800,
+            "utilBasisPoints": 3100
+          }
+        ],
         "startFailuresLastHour": 0
       }
     },
@@ -852,6 +867,26 @@
         "cpuUsedMillis": 3100,
         "memoryUsedMib": 9000,
         "diskFreeBytes": 644245094400,
+        "ioPressure": {
+          "someAvg10BasisPoints": 120,
+          "someAvg60BasisPoints": 95,
+          "someAvg300BasisPoints": 80,
+          "fullAvg10BasisPoints": 20,
+          "fullAvg60BasisPoints": 15,
+          "fullAvg300BasisPoints": 10
+        },
+        "ioDisks": [
+          {
+            "device": "sda",
+            "awaitMicros": 4200,
+            "utilBasisPoints": 1200
+          },
+          {
+            "device": "sdb",
+            "awaitMicros": null,
+            "utilBasisPoints": 0
+          }
+        ],
         "startFailuresLastHour": 3
       }
     },
@@ -1188,6 +1223,21 @@
         "cpuUsedMillis": 3500,
         "memoryUsedMib": 12000,
         "diskFreeBytes": 17179869184,
+        "ioPressure": {
+          "someAvg10BasisPoints": 90,
+          "someAvg60BasisPoints": 80,
+          "someAvg300BasisPoints": 70,
+          "fullAvg10BasisPoints": 50,
+          "fullAvg60BasisPoints": 45,
+          "fullAvg300BasisPoints": 40
+        },
+        "ioDisks": [
+          {
+            "device": "vda",
+            "awaitMicros": 2600,
+            "utilBasisPoints": 2400
+          }
+        ],
         "startFailuresLastHour": 0
       }
     },
@@ -1553,6 +1603,8 @@
         "cpuUsedMillis": 800,
         "memoryUsedMib": 4000,
         "diskFreeBytes": 322122547200,
+        "ioPressure": null,
+        "ioDisks": [],
         "startFailuresLastHour": 0
       }
     },
@@ -1710,6 +1762,8 @@
         "cpuUsedMillis": null,
         "memoryUsedMib": null,
         "diskFreeBytes": null,
+        "ioPressure": null,
+        "ioDisks": [],
         "startFailuresLastHour": 0
       }
     }

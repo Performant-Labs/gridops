@@ -1,5 +1,6 @@
 /** Shared labels and small status pieces for the machines views. */
 import { Badge } from "~/components/ui/badge";
+import type { FleetDiskIo } from "./query-contracts";
 import { FleetRequestError } from "./registry-api";
 
 type Freshness = "fresh" | "stale" | "offline" | "unknown";
@@ -52,6 +53,22 @@ export function formatCores(millis: number) {
 
 export function formatMib(mib: number) {
   return mib >= 1024 ? `${(mib / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 })} GB` : `${mib} MB`;
+}
+
+/** Hundredths of a percent (#363) as a percentage: `650` is `6.5%`. */
+export function formatBasisPoints(basisPoints: number) {
+  return `${(basisPoints / 100).toLocaleString(undefined, { maximumFractionDigits: 2 })}%`;
+}
+
+/** The disk with the highest util (#363), the first of equals; `undefined` without any. */
+export function busiestDisk(disks: readonly FleetDiskIo[]) {
+  return disks.reduce<FleetDiskIo | undefined>((busiest, disk) => (busiest === undefined || disk.utilBasisPoints > busiest.utilBasisPoints ? disk : busiest), undefined);
+}
+
+/** One disk's use and latency (#363): `nvme0n1 78% busy, 13 ms per I/O`; no latency when it did no I/O. */
+export function formatDiskIo(disk: FleetDiskIo) {
+  const wait = disk.awaitMicros === null ? "" : `, ${(disk.awaitMicros / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 })} ms per I/O`;
+  return `${disk.device} ${formatBasisPoints(disk.utilBasisPoints)} busy${wait}`;
 }
 
 export function fleetErrorMessage(error: unknown, fallback: string) {

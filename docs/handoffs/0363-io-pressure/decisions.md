@@ -52,3 +52,27 @@
   - A minimal implementation on that copy passed #1 to #11, and matched the oracle at both moments.
   - Three mutations failed #1, #6 and #9.
   - A hand check of `/var/lib/docker`: dev 8:1, `sda1`, so the disk is `sda`.
+
+## Phase 6 Feature Implementor (F) - 2026-12-12
+- **Decided:** Implemented against T's RED suite with no test edits. All 15 new tests, the shared query fixture, and the oracle end-to-end test pass (docs/handoffs/0363-io-pressure/handoff-F.md).
+  - Wire (ruling 1): `ObservedSample.io_pressure: Option<ObservedIoPressure>` and `io_disks: Vec<ObservedDiskIo>`. Both use `#[serde(default, skip_serializing_if)]`, so an older agent's heartbeat keeps its digest. The new `BasisPoints = BoundedInteger<0, 10_000>` alias holds the percentages. `MAX_SAMPLE_DISKS = 8`. One `ObservedSample::validate` (at most 8 disks, no device twice) is called by both `validate_shape`, with two new `InventoryPayloadError` variants. The protocol version is unchanged.
+  - Agent (ruling 2): `Measurement.io_pressure` (Copy) is read in `measure()` on Linux. `parse_io_pressure` reads the kernel's two-decimal percentages exactly, without floats. `DiskIoReader` is owned by the `Supervisor` behind a `std::sync::Mutex`, not a static. Its minimum interval is 5 s, and only `Supervisor::root_sample` advances it. It finds devices for `/var/lib/docker` and `SHARED_WORK_ROOT` through `st_dev` and `/sys/dev/block`, a partition reports its disk, and they are resolved once when the supervisor is built. `with_disk_io` is the injection builder.
+  - Storage (ruling 3): migration `0061` adds six CHECKed nullable INTEGER columns and `io_disks_json` (NULL, or a `json_valid` array). `insert_samples` is the only writer.
+  - Read (ruling 4): `IoPressureReadV1` and `DiskIoReadV1` sit in `protocol::query`, and `MeasurementReadV1`, `SampleReadV1` and `HostLiveStats` all reuse them. `HostLiveStats` copies them from `latest_root_measurement`. Pressure is `null` unless all six columns are known, which matches the oracle.
+  - Concern (ruling 5): `io-pressure:<host>`, a warning with `since: null`, pushed after `disk:`. One aggregate read over the window. The detail names the busiest disk by util (first of equals). The constants `IO_FULL_AVG300_HIGH = 500`, `IO_WINDOW_MILLIS = 15 min` and `IO_COVER_SLACK_MILLIS = 2 min` are the oracle's.
+  - UI: `data-testid="live-io-pressure"` in the Now section, and "I/O pressure" / "Disk I/O" rows in the Machines page's Latest measurement. They share the `formatBasisPoints`, `busiestDisk` and `formatDiskIo` helpers in `fleet-ui.tsx`.
+  - Lockstep (finding 7): the fake gets calm I/O readings (none over 5 %, so no fake concern). `fixture.json` was regenerated, and the OpenAPI example was patched in place to equal it. zod reuses one `fleetIoPressureSchema` and `fleetDiskIoSchema`. The design doc's Live table gets a row and the live-half paragraph, and `fleet-agent.md` gets an "I/O pressure" section. CHANGELOG Unreleased gets an Upgrading entry (server first, migration 0061) and an Added entry.
+- **Assumed:**
+  - The scope cap does not apply. This is one vertical feature that A reviewed and T tested as one unit, not a polish batch, and a split would leave interlocked RED tests half green.
+  - The healthy-host threshold figure is this pipeline host: `full avg300` 0.07 % now, and 0.13 % averaged over 19 days of uptime at a load average around 30. It is the only healthy host measured.
+  - A sample with I/O pressure but no disks stores `io_disks_json` NULL, which reads as `[]`.
+- **Hedged:**
+  - Await counts reads and writes only (T's contract), not discards or flushes.
+  - A non-default Docker `data-root`, and filesystems not on a block device (btrfs, overlay, tmpfs), report no disk. This is documented. LVM and dm devices report as `dm-N`.
+  - Device lookup runs once, when the supervisor is built. A workspace folder created later is picked up only on restart.
+- **Evidence:**
+  - Commands, all under the build env and the process guard: `cargo fmt --check`; `cargo clippy --workspace --all-targets -D warnings` (the only error is in T's `io_probe.rs:42`, `clippy::format_collect`); the targeted `cargo test` runs (all pass); the full `cargo test --workspace`; `npm run lint`; `vite build` then `tsc --noEmit`; `npx vitest run` (767 passed).
+  - Measured `/proc/pressure/io` and `/proc/diskstats` on the pipeline host.
+  - The full `cargo test --workspace` run: 1633 passed and 3 failed.
+    - Two failures are T's `fleet_schema` upgrade guards, which need 0061's columns listed. The fix is test-only; it is given in handoff-F and was verified 17/17 in a scratch copy, since removed.
+    - The third is a "database is locked" flake under load. It passes on rerun.

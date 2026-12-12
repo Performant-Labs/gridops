@@ -53,6 +53,11 @@ Known problems in the current release are in the README's
   deliveries left unprocessed before the upgrade are processed first. The
   database file does not shrink by itself: see
   [docs/webhooks.md](docs/webhooks.md#retention). (#343)
+- **Upgrade GridOps before its fleet agents.** An agent from this release
+  reports the machine's I/O pressure and disk use with each sample, and an
+  older GridOps refuses a sample from a newer agent. Migration `0061` adds
+  seven nullable columns to `host_samples` (a schema change only; the table
+  is not rewritten). (#352, #363)
 
 ### Added
 
@@ -127,6 +132,13 @@ Known problems in the current release are in the README's
   placeholder under **Settings → General**. New GitHub and GitLab jobs get a
   `category` column, and the reconciler keeps 90 days of fleet health
   rollups. See [Fleet health](docs/design/fleet-health.md). (#197)
+- **I/O pressure on fleet machines.** On Linux, the agent reports the
+  machine's I/O pressure (`/proc/pressure/io`) and the latency and use of the
+  disks behind Docker and the runner workspaces. Both show on the machine's
+  page and in its **Now** section on **Fleet → Health**, and a machine whose
+  I/O pressure stays at 5 % or more for 15 minutes raises an **I/O pressure**
+  concern naming the machine and its busiest disk. See
+  [Fleet machines](docs/fleet-agent.md#io-pressure). (#352, #363)
 
 ### Fixed
 

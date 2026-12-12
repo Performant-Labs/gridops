@@ -74,6 +74,26 @@ export const fleetRecordCountsSchema = z.strictObject({
 });
 const visibleTargetCountsSchema = fleetRecordCountsSchema.extend({ scope: z.literal("visible_targets") });
 
+/** Hundredths of a percent, 0 to 100.00 % (#363). */
+const basisPoints = z.number().int().min(0).max(10_000);
+
+/** A sample's I/O pressure (`/proc/pressure/io`, #363), in hundredths of a percent. */
+export const fleetIoPressureSchema = z.strictObject({
+  someAvg10BasisPoints: basisPoints,
+  someAvg60BasisPoints: basisPoints,
+  someAvg300BasisPoints: basisPoints,
+  fullAvg10BasisPoints: basisPoints,
+  fullAvg60BasisPoints: basisPoints,
+  fullAvg300BasisPoints: basisPoints,
+});
+
+/** One disk behind Docker and the runner workspaces (#363): `awaitMicros` is null with no I/O. */
+export const fleetDiskIoSchema = z.strictObject({
+  device: text,
+  awaitMicros: safeInteger.nullable(),
+  utilBasisPoints: basisPoints,
+});
+
 export const fleetMeasurementSchema = z.strictObject({
   observedAt: fleetTimestampSchema,
   receivedAt: fleetTimestampSchema,
@@ -83,6 +103,8 @@ export const fleetMeasurementSchema = z.strictObject({
   memoryUsedMib: safeInteger.nullable(),
   diskFreeBytes: safeInteger.nullable(),
   uptimeSeconds: safeInteger.nullable(),
+  ioPressure: fleetIoPressureSchema.nullable(),
+  ioDisks: z.array(fleetDiskIoSchema),
 });
 
 export const fleetInventoryEvidenceSchema = z.discriminatedUnion("state", [
@@ -285,6 +307,8 @@ export const sampleReadV1Schema = z.strictObject({
   memoryUsedMib: safeInteger.nullable(),
   diskFreeBytes: safeInteger.nullable(),
   uptimeSeconds: safeInteger.nullable(),
+  ioPressure: fleetIoPressureSchema.nullable(),
+  ioDisks: z.array(fleetDiskIoSchema),
 });
 
 export const hostEventReadV1Schema = z.strictObject({
@@ -384,6 +408,8 @@ export type HostReadV1 = z.infer<typeof hostReadV1Schema>;
 export type BackendReadV1 = z.infer<typeof backendReadV1Schema>;
 export type DomainReadV1 = z.infer<typeof domainReadV1Schema>;
 export type SampleReadV1 = z.infer<typeof sampleReadV1Schema>;
+export type FleetIoPressure = z.infer<typeof fleetIoPressureSchema>;
+export type FleetDiskIo = z.infer<typeof fleetDiskIoSchema>;
 export type HostEventReadV1 = z.infer<typeof hostEventReadV1Schema>;
 export type FleetQueryResult<T> = { schemaVersion: 1; readAt: string; item: T };
 export type FleetQueryPage<T> = { schemaVersion: 1; readAt: string; items: T[]; nextCursor: string | null };
