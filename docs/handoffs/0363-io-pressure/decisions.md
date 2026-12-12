@@ -76,3 +76,16 @@
   - The full `cargo test --workspace` run: 1633 passed and 3 failed.
     - Two failures are T's `fleet_schema` upgrade guards, which need 0061's columns listed. The fix is test-only; it is given in handoff-F and was verified 17/17 in a scratch copy, since removed.
     - The third is a "database is locked" flake under load. It passes on rerun.
+
+## T (Phase 7, GREEN)
+
+- **Decided:**
+  - Repaired the two tests F flagged. `fleet_schema.rs` now lists migration 0061's seven `host_samples` columns in the three upgrade-guard tables. `io_probe.rs:42` uses `concat` instead of `format!` in `collect`.
+  - Did not start further test runs while the machine sentinel read YELLOW.
+- **Assumed:**
+  - F's scratch result (17 of 17 `fleet_schema` tests) carries over to the repaired file, since the edit has the same shape. This is not verified.
+- **Hedged:**
+  - GREEN is not confirmed by T. The workspace run hit the 10-minute background limit twice, and the sentinel then stayed YELLOW (swap 53 to 54 %, load 0.1) for more than two hours.
+- **Evidence:**
+  - `cargo fmt --all -- --check` is clean. `cargo clippy --workspace --all-targets --locked -- -D warnings` finished clean after the repairs.
+  - I compared every `evidence.md` excerpt with the source, and all match.

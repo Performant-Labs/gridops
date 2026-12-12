@@ -39,7 +39,10 @@ fn line(
 }
 
 fn diskstats(lines: &[String]) -> String {
-    lines.iter().map(|line| format!("   {line}\n")).collect()
+    lines
+        .iter()
+        .map(|line| ["   ", line, "\n"].concat())
+        .collect()
 }
 
 fn rates(reader: &mut DiskIoReader, at: Instant, text: &str) -> Result<Value> {
