@@ -40,6 +40,10 @@ pub struct AppState {
     /// [`AppState::with_fleet_health_source`] and
     /// [`AppState::with_fleet_health_clock`].
     pub(crate) fleet_health: crate::fleet::FleetHealthState,
+    /// The channel from the GitHub webhook receiver to the one background
+    /// processor (#342), which [`AppState::start_webhook_processor`] starts.
+    /// Until then nothing is processed in the background.
+    pub(crate) webhook_queue: crate::webhooks::WebhookQueue,
 }
 
 /// The GitLab client until #146's lands: every call fails with `Upstream`,
@@ -147,7 +151,16 @@ impl AppState {
                 .user_agent("GridOps/0.1")
                 .build()?,
             fleet_health,
+            webhook_queue: crate::webhooks::WebhookQueue::new(),
         })
+    }
+
+    /// Starts the one background task that processes GitHub deliveries off
+    /// the request path and runs the webhook sweep, its first pass at once
+    /// (#342). `main` calls it once; a second call starts nothing and
+    /// answers `None`.
+    pub fn start_webhook_processor(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.webhook_queue.start(self.clone())
     }
 
     /// Replaces the GitLab client: the binary sets #146's `GitLabClient`,

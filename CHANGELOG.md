@@ -40,6 +40,19 @@ Known problems in the current release are in the README's
   can report a start as failed with the new code `control_plane`, which an
   older GridOps does not accept. Deploy the server first; to roll back,
   roll back the agents first, then the server. (#339)
+- Migration `0060` adds an attempt count and a next-attempt time to webhook
+  deliveries (a schema change only; the table is not rewritten) and two
+  partial indexes of processed deliveries by age. Building each index reads
+  the whole `webhook_deliveries` table once, payloads included, so the
+  migration takes longer on a database with many large payloads. (#342, #343)
+- **Webhook retention now keeps processed payloads 14 days.**
+  `webhookRetentionDays` now says how long a *processed* delivery keeps its
+  payload; its row is kept 90 days, and a delivery not yet processed is never
+  pruned. The default drops from 90 to 14; a stored value is kept as it is.
+  No payload is cleared until the API's webhook sweep has run once, so
+  deliveries left unprocessed before the upgrade are processed first. The
+  database file does not shrink by itself: see
+  [docs/webhooks.md](docs/webhooks.md#retention). (#343)
 
 ### Added
 
@@ -150,6 +163,16 @@ Known problems in the current release are in the README's
   deadline remain. A start whose material never comes fails as
   `control_plane`, which GridOps retries and never counts against the
   machine's start gate. A 4xx is still final at once. (#339)
+- **GitHub webhooks are acknowledged first and retried.** The receiver now
+  records a delivery and answers 202 at once, and a background task processes
+  it; GitHub does not redeliver a delivery whose request was slow or failed.
+  A sweep, at startup and every 30 s, processes deliveries left `received`
+  (by a full queue or a restart) and retries `failed` ones with a backoff
+  (30 s doubling to an hour, 10 attempts), oldest first. The overview alerts
+  while deliveries wait. See [docs/webhooks.md](docs/webhooks.md). (#342)
+- **Retention no longer deletes unprocessed webhook deliveries.** It deleted
+  every delivery older than `webhookRetentionDays`, whatever its status;
+  now only processed ones are pruned. (#343)
 
 ## 0.2.0 - 2026-11-22
 

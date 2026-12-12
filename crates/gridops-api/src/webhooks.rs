@@ -7,7 +7,7 @@ use axum::{
 use hmac::{Hmac, Mac as _};
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
-use sqlx::{Row as _, SqlitePool};
+use sqlx::{FromRow as _, Row as _, SqlitePool};
 
 use crate::{
     auth::{AuthUser, assert_installation_admin, assert_same_origin, audit, require_system_admin},
@@ -22,7 +22,9 @@ use gridops_core::{
 };
 
 mod gitlab;
+mod sweep;
 pub use self::gitlab::receive_gitlab;
+pub(crate) use self::sweep::{SWEEP_GRACE_MILLIS, WebhookQueue};
 
 const MAX_WEBHOOK_BYTES: usize = 25 * 1024 * 1024;
 
@@ -73,31 +75,125 @@ async fn reject_delivery(database: &SqlitePool, delivery_id: &str, error: &str) 
     Ok(())
 }
 
-/// Marks a received delivery `processed`.
+/// Marks a delivery `processed`, clearing the error and next attempt a
+/// failed one had. Every path that processes a delivery marks it here.
 async fn mark_delivery_processed(database: &SqlitePool, delivery_id: &str) -> ApiResult<()> {
-    sqlx::query("UPDATE webhook_deliveries SET status='processed',processed_at=? WHERE id=?")
-        .bind(now_millis())
-        .bind(delivery_id)
-        .execute(database)
-        .await?;
+    sqlx::query(
+        "UPDATE webhook_deliveries SET status='processed',error=NULL,next_attempt_at=NULL,processed_at=?
+         WHERE id=?",
+    )
+    .bind(now_millis())
+    .bind(delivery_id)
+    .execute(database)
+    .await?;
     Ok(())
 }
 
-/// Marks a delivery `failed` with `error`, cut to 2,000 characters; `retry`
-/// can process it again.
+/// The first retry of a failed delivery waits this long; each later one
+/// waits twice the one before, up to [`RETRY_BACKOFF_CAP_MS`] (the shape of
+/// the reconciler's GitHub runner cleanup).
+const RETRY_BACKOFF_BASE_MS: i64 = 30_000;
+/// The longest wait between two attempts.
+const RETRY_BACKOFF_CAP_MS: i64 = 3_600_000;
+/// Doublings past which the wait is at its cap (30 s * 2^7 > 1 h); it also
+/// keeps the shift in range.
+const RETRY_BACKOFF_MAX_DOUBLINGS: i64 = 7;
+
+/// Marks a delivery `failed` with `error`, cut to 2,000 characters, and
+/// counts the attempt (#342): `attempts` goes up by one, and the sweep may
+/// retry it once `next_attempt_at` has passed, 30 s after the first failure,
+/// doubling to at most an hour. Answers the attempts now recorded. Every path
+/// that processes a delivery marks a failure here: the background processor,
+/// the sweep, `retry` and the GitLab receiver.
 async fn mark_delivery_failed(
     database: &SqlitePool,
     delivery_id: &str,
     error: &ApiError,
-) -> ApiResult<()> {
+) -> ApiResult<i64> {
     let message = error.to_string().chars().take(2_000).collect::<String>();
-    sqlx::query("UPDATE webhook_deliveries SET status='failed',error=?,processed_at=? WHERE id=?")
-        .bind(&message)
-        .bind(now_millis())
-        .bind(delivery_id)
-        .execute(database)
-        .await?;
-    Ok(())
+    let now = now_millis();
+    // The right-hand sides read the row's attempts before this update, so
+    // the wait after attempt n is 30 s * 2^(n-1), capped.
+    let attempts = sqlx::query_scalar::<_, i64>(
+        "UPDATE webhook_deliveries SET status='failed',error=?,processed_at=?,
+           attempts=attempts+1,
+           next_attempt_at=?+min(? << min(max(attempts,0),?),?)
+         WHERE id=? RETURNING attempts",
+    )
+    .bind(&message)
+    .bind(now)
+    .bind(now)
+    .bind(RETRY_BACKOFF_BASE_MS)
+    .bind(RETRY_BACKOFF_MAX_DOUBLINGS)
+    .bind(RETRY_BACKOFF_CAP_MS)
+    .bind(delivery_id)
+    .fetch_optional(database)
+    .await?;
+    Ok(attempts.unwrap_or_default())
+}
+
+/// A recorded delivery, read back to be processed again by `retry`, the
+/// background processor or the sweep.
+#[derive(sqlx::FromRow)]
+struct StoredDelivery {
+    id: String,
+    event: String,
+    action: Option<String>,
+    signature_valid: bool,
+    payload: Option<String>,
+}
+
+/// What processing a stored delivery came to; it is marked either way.
+enum Processed {
+    Processed,
+    /// Processing failed with `error`; the delivery now has `attempts`.
+    Failed {
+        error: ApiError,
+        attempts: i64,
+    },
+}
+
+/// Processes a stored delivery again and marks it `processed` or `failed`.
+/// A GitLab delivery is processed by the GitLab path, on the connection its
+/// id records; it never reaches GitHub's `process`. Every path that processes
+/// a recorded delivery after its request comes through here: `retry`, the
+/// background processor and the sweep (A ruling 1).
+///
+/// # Errors
+///
+/// `BadRequest`, marking nothing, when the delivery is unsigned or its
+/// payload is gone or not a JSON object; a database error when marking it
+/// fails.
+async fn process_stored(state: &AppState, delivery: &StoredDelivery) -> ApiResult<Processed> {
+    if !delivery.signature_valid {
+        return Err(ApiError::BadRequest(
+            "Only verified webhook payloads can be retried.".into(),
+        ));
+    }
+    let payload = delivery
+        .payload
+        .as_deref()
+        .ok_or_else(|| ApiError::BadRequest("Webhook payload is unavailable.".into()))?;
+    let value: Value = serde_json::from_str(payload)
+        .map_err(|_| ApiError::BadRequest("Stored webhook payload is invalid.".into()))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| ApiError::BadRequest("Stored webhook payload is invalid.".into()))?;
+
+    let processed = match gitlab::recorded_connection(&delivery.id) {
+        Some(connection_id) => gitlab::reprocess(state, &delivery.id, connection_id, object).await,
+        None => process(state, &delivery.event, delivery.action.as_deref(), object).await,
+    };
+    match processed {
+        Ok(()) => {
+            mark_delivery_processed(&state.database, &delivery.id).await?;
+            Ok(Processed::Processed)
+        }
+        Err(error) => {
+            let attempts = mark_delivery_failed(&state.database, &delivery.id, &error).await?;
+            Ok(Processed::Failed { error, attempts })
+        }
+    }
 }
 
 pub async fn receive(
@@ -158,20 +254,10 @@ pub async fn receive(
         return Err(ApiError::Unauthorized);
     }
 
-    match process(&state, &event, action, object).await {
-        Ok(()) => {
-            mark_delivery_processed(&state.database, &delivery_id).await?;
-            Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))))
-        }
-        Err(error) => {
-            mark_delivery_failed(&state.database, &delivery_id, &error).await?;
-            tracing::error!(delivery_id, event, error = ?error, "webhook processing failed");
-            Ok((
-                StatusCode::ACCEPTED,
-                Json(json!({ "accepted": true, "processing": "failed" })),
-            ))
-        }
-    }
+    // #342: acknowledge first. The background processor takes the delivery
+    // from here; one it cannot take now stays `received` for the sweep.
+    state.webhook_queue.offer(delivery_id);
+    Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))))
 }
 
 pub async fn retry(
@@ -181,8 +267,8 @@ pub async fn retry(
     user: AuthUser,
 ) -> ApiResult<Json<Value>> {
     assert_same_origin(&state, &headers)?;
-    let delivery = sqlx::query(
-        r#"SELECT event,action,installation_id,signature_valid,payload FROM webhook_deliveries wd
+    let row = sqlx::query(
+        r#"SELECT id,event,action,installation_id,signature_valid,payload FROM webhook_deliveries wd
            WHERE wd.id=? AND (wd.installation_id IS NULL OR EXISTS (
              SELECT 1 FROM user_installations ui
              WHERE ui.installation_id=wd.installation_id AND ui.user_id=?
@@ -195,44 +281,19 @@ pub async fn retry(
     .ok_or_else(|| {
         ApiError::NotFound("Webhook delivery does not exist or is not accessible.".into())
     })?;
-    if !delivery.get::<bool, _>("signature_valid") {
+    let delivery = StoredDelivery::from_row(&row)?;
+    if !delivery.signature_valid {
         return Err(ApiError::BadRequest(
             "Only verified webhook payloads can be retried.".into(),
         ));
     }
-    match delivery.try_get::<Option<i64>, _>("installation_id")? {
+    match row.try_get::<Option<i64>, _>("installation_id")? {
         Some(installation_id) => assert_installation_admin(&state, &user, installation_id).await?,
         None => require_system_admin(&user)?,
     }
-    let payload = delivery
-        .try_get::<Option<String>, _>("payload")?
-        .ok_or_else(|| ApiError::BadRequest("Webhook payload is unavailable.".into()))?;
-    let value: Value = serde_json::from_str(&payload)
-        .map_err(|_| ApiError::BadRequest("Stored webhook payload is invalid.".into()))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| ApiError::BadRequest("Stored webhook payload is invalid.".into()))?;
-    let event = delivery.get::<String, _>("event");
-    let action = delivery.try_get::<Option<String>, _>("action")?;
-
-    // A GitLab delivery is reprocessed by the GitLab path, on the connection
-    // its id records; it never reaches GitHub's `process`.
-    let processed = match gitlab::recorded_connection(&delivery_id) {
-        Some(connection_id) => gitlab::reprocess(&state, &delivery_id, connection_id, object).await,
-        None => process(&state, &event, action.as_deref(), object).await,
-    };
-    match processed {
-        Ok(()) => {
-            sqlx::query("UPDATE webhook_deliveries SET status='processed',error=NULL,processed_at=? WHERE id=?")
-                .bind(now_millis())
-                .bind(&delivery_id)
-                .execute(&state.database)
-                .await?;
-        }
-        Err(error) => {
-            mark_delivery_failed(&state.database, &delivery_id, &error).await?;
-            return Err(error);
-        }
+    // A manual retry counts as an attempt when it fails, like any other.
+    if let Processed::Failed { error, .. } = process_stored(&state, &delivery).await? {
+        return Err(error);
     }
     audit(
         &state,

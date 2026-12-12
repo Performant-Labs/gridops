@@ -96,6 +96,9 @@ async fn main() -> Result<()> {
     // #204: the fleet health page's speed indexes, read now and every few
     // minutes, so no page waits on them.
     let _speed_refresher = state.fleet_health.start_speed_refresher();
+    // #342: webhooks are processed off the request path, and the sweep
+    // retries what is left; its first pass handles what a stopped API left.
+    let _webhook_processor = state.start_webhook_processor();
     tokio::spawn({
         let state = state.clone();
         async move { state.follow_github_app_rename().await }

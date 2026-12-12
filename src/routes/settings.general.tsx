@@ -71,7 +71,7 @@ function GeneralSettings() {
         </SettingsSection>
         <SettingsSection title="Retention">
           <SettingsValue label="Runner logs" value={`${settings.logRetentionDays} days · ${settings.logStorageBudgetMb.toLocaleString()} MB`} />
-          <SettingsValue label="Webhook deliveries" value={`${settings.webhookRetentionDays} days`} />
+          <SettingsValue label="Webhook payloads" value={`${settings.webhookRetentionDays} days`} />
           <SettingsValue label="Audit events" value={`${settings.auditRetentionDays} days`} />
         </SettingsSection>
       </SettingsLayout>
@@ -104,7 +104,7 @@ function GeneralSettings() {
           <SettingsRow description="Oldest logs are removed first once retained logs exceed this size." htmlFor="log-budget" label="Log storage budget">
             <UnitField unit="MB"><Input className="pr-10" defaultValue={settings.logStorageBudgetMb} id="log-budget" max={1048576} min={100} name="logStorageBudgetMb" required type="number" /></UnitField>
           </SettingsRow>
-          <SettingsRow htmlFor="webhook-retention" label="Webhook deliveries">
+          <SettingsRow description="Processed deliveries lose their payload after this many days and are removed after 90. Deliveries not yet processed are kept." htmlFor="webhook-retention" label="Webhook payloads">
             <UnitField unit="days"><Input className="pr-12" defaultValue={settings.webhookRetentionDays} id="webhook-retention" max={3650} min={1} name="webhookRetentionDays" required type="number" /></UnitField>
           </SettingsRow>
           <SettingsRow htmlFor="audit-retention" label="Audit events">

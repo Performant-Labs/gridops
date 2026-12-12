@@ -65,3 +65,27 @@
   - 11 mutations (M3-M13) were each caught.
   - Stub B confirmed A's ruling-6 hazard. Even with both partial indexes, the plain statements plan through `webhook_deliveries_status_idx` plus a temp B-tree; `INDEXED BY` fixes it.
   - Both stubs and the scratch script were removed, and the production files have no diff from HEAD.
+
+## Phase 6 Implementation (F) - 2026-12-12T04:46:01+00:00
+- **Decided:** Implemented against T's RED (docs/handoffs/0342-webhook-ack-sweep-retention/handoff-F.md). Every authored test is GREEN; three existing `fleet_schema` upgrade tests need a test-only update for T (the new columns), verified in a scratch worktree.
+  - Sweep location (A ruling 2): in the API process, in `webhooks/sweep.rs`. Processing takes `&AppState` (GitHub/GitLab clients, vault), and `gridops-reconciler` does not depend on `gridops-api`.
+  - One task (ruling 3): `WebhookQueue` (bounded mpsc of delivery ids, capacity 1,024) lives on `AppState`; `AppState::start_webhook_processor` hands its receiver to one spawned loop that `select!`s between offered ids and a 30 s sweep interval (first tick at once). `receive` uses `try_send`; a full queue leaves the row `received` for the sweep. An offered id is re-read with `status='received'` before processing.
+  - Shared processing (ruling 1): `process_stored` (extracted from `retry`) dispatches GitLab ids through `recorded_connection`/`reprocess` and GitHub ones through `process`, then marks the row. `retry`, the background processor and the sweep all use it.
+  - One writer per status (ruling 4): `mark_delivery_processed` clears `error` and `next_attempt_at`; `mark_delivery_failed` increments `attempts` and sets `next_attempt_at = now + min(30 s << (attempts-1, at most 7), 1 h)` in one UPDATE ... RETURNING attempts.
+  - Retry limit 10 attempts (about three hours of retries); grace 60 s; batches of 25, at most 4 per pass.
+  - A manual `retry` that fails counts as an attempt (it goes through the same `mark_delivery_failed`). It is not refused after the automatic limit: an administrator can still retry a delivery the sweep gave up on.
+  - Order mechanism (ruling 7): every pass upserts `lastWebhookSweepAt` (`retention::WEBHOOK_SWEEP_MARKER_KEY`); the reconciler's payload clear returns early until that row exists. The 90-day row delete is not gated.
+  - Visibility (ruling 8): the overview raises "N webhook deliveries are waiting to be processed" (signed `received` rows older than the grace, with `failed_webhooks`' installation scoping), plus one log line per sweep pass that did work. No new endpoint or metric.
+  - Retention (ruling 5): `WebhookDeliveries.prune_batch()` deletes only `status='processed'` rows, `INDEXED BY webhook_deliveries_processed_received_idx`; the reconciler uses a fixed `WEBHOOK_ROW_RETENTION_DAYS = 90`. The payload clear is `retention::WEBHOOK_PAYLOAD_CLEAR_BATCH` (`INDEXED BY webhook_deliveries_payload_prune_idx`) run through `delete_in_batches`. `WEBHOOK_RETENTION_DAYS_KEY` and `DEFAULT_WEBHOOK_RETENTION_DAYS = 14` are used by both `resources.rs` and the reconciler.
+  - Docs location (finding 11): new `docs/webhooks.md` (ack-first, the sweep and retries, the approved retention rule, how an operator shrinks the file), linked from the README; CHANGELOG Upgrading and Fixed entries; settings label "Webhook payloads" with a description.
+- **Assumed:**
+  - One API process serves the database (as A assumed), so one in-process task is one processor.
+  - The overview counts only signed `received` rows: an unsigned one (a crash between insert and `reject_delivery`) is never swept, so counting it would raise an alert nothing clears.
+  - The sweep's due query uses `INDEXED BY webhook_deliveries_status_idx`, so it reads only `received`/`failed` rows; I added no index for it, to keep the migration to two full-table index builds.
+- **Hedged:**
+  - The frontend change (a label and a description prop) was not linted or type-checked: there is no `node_modules` in the worktree or the primary checkout.
+  - Finding 10 (`rejected`/`dismissed` never pruned) is built as the brief says and is still open for O and the operator.
+  - The migration's index build time on a production-size database was not measured (no copy available here).
+- **Evidence:**
+  - Tier 1: `cargo fmt --check` clean; `cargo +1.98.1 clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl` clean; core `retention` 10/10; reconciler bin 187/187; `gridops-api` bin 205 passed (4 ignored as before); `control_plane_contracts` 42/42; `fleet_http` 177/177; `gridops-core` all suites pass except `fleet_schema` 14/17 (the three upgrade tests, test-only fix for T).
+  - Unchanged-source facts: docs/handoffs/0342-webhook-ack-sweep-retention/evidence.md.
