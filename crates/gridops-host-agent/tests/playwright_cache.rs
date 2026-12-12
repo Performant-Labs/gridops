@@ -177,9 +177,10 @@ case "$cmd" in
     rm -f "$d/removed"
     echo fake-container-id ;;
   start)
-    cat > /dev/null
     # As Docker does: an empty mount point in a mount's source for each mount nested under its
-    # target (root-owned 0755 on a real host; 0555 here, where the agent is not root).
+    # target (root-owned 0755 on a real host; 0555 here, where the agent is not root). Docker sets
+    # the mounts up before the container runs, and production's feed_secret kills this process
+    # right after closing its stdin, so the mount points are made before stdin is read.
     if [ -f "$d/create-args" ]; then
       mapfile -d '' args < "$d/create-args"
       srcs=(); dsts=(); prev=
@@ -196,7 +197,8 @@ case "$cmd" in
           esac
         done
       done
-    fi ;;
+    fi
+    cat > /dev/null ;;
   logs) cat "$d/marker" 2>/dev/null ;;
   kill|stop) echo "${!#}" ;;
   rm)
