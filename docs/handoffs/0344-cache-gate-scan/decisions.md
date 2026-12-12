@@ -21,3 +21,34 @@
 - **Assumed:** The driver could not read the round-1 findings, so I labelled them B-1 / B-2 from round 1's handoff-A.md (commit 3587689).
 - **Hedged:** The `<cache>` value in CG1's message is not defined in `rules.md` (the step's `cache` input, or a literal placeholder). Storing the rendered message sidesteps that question at the seam. If the rule itself is unclear, that goes to playbook, not here.
 - **Evidence:** Read the amended brief, `testdata/cache-gate/{rules.md,expected.json,FIXTURES.md}` and three bad fixtures, `crates/gridops-core/src/github.rs` (scoped_installation_token, try_post_empty, try_delete), `crates/gridops-reconciler/src/{main.rs (maybe_sync_github, installation_token, runtime_secret, spawns), agent.rs (repository_token), gitlab_poll.rs, lib.rs}`, `crates/gridops-core/src/fleet_health/{mod.rs,speed.rs}`, `crates/gridops-api/src/fleet/{health_live.rs,health.rs}`, `src/features/fleet-health/{types.ts,areas-of-concern.tsx}`, `docs/design/fleet-health.md` (Areas of concern, Retention), `docs/fleet-agent.md` § Package cache, `migrations/` (last is 0059; no remote branch uses 0060).
+
+## Phase 4 (Tests, RED) - T — 2026-12-12
+- **Decided:** RED is valid. I authored 17 tests:
+  - 8 in `crates/gridops-core/tests/cache_gate.rs`: fixture conformance, messages, pin, parse error, three mapping tests, docs;
+  - 7 in `crates/gridops-reconciler/src/cache_gate_scan_tests.rs`, against a stand-in GitHub over HTTP and a real SQLite;
+  - 1 in `crates/gridops-api/src/fleet/health_live_cache_gate_tests.rs` (`collect_live`).
+
+  The contract is in handoff-T-red.md "Readings":
+  - `gridops_core::cache_gate::{check, Report, Finding, ParseError, concerns, StoredFinding, Unscanned}`;
+  - `crate::cache_gate_scan::{scan_once, ScanPass::{Off, Finished, RateLimited}}`;
+  - migration 0060's `cache_gate_scans(repository_id, scanned_at, outcome, reason, unscanned_since)` and `cache_gate_findings(repository_id, file, job, step, rule, message, first_seen_at)`;
+  - the keys `cache-gate:`, `cache-gate-unscanned:` and `cache-gate-parse-error:`.
+
+  I adopted A's round-2 warnings 1 to 3 as A recommended (a message column, `first_seen_at` and `unscanned_since` carried over, parse-error rows and their key), because O added no amendment after round 2 and the tests need one shape.
+- **Assumed:**
+  - CG1's `<cache>` slot is the step's own `cache` input value (`npm`, `pnpm`). Where the step has none (`actions/cache`, setup-go's default), `rules.md` doesn't say, so only the rest of that message is pinned.
+  - "Could not scan" covers: a repository that answers 404, a refused mint (422), an installation the App is not on (404 on the mint), and a plain 403 with rate limit left.
+  - A rate limit is a 403 with `x-ratelimit-remaining: 0`, or a 429.
+  - The parse-error concern is a warning.
+- **Hedged:**
+  - The schedule, jitter and per-repository timeout are not pinned (structural; A-dup and S check them).
+  - The stop rule checks that no *new* repository is started after the first rate-limited answer, so it tolerates small concurrency. A pass that starts every repository at once passes it vacuously.
+  - The checker GREEN path was shown with an oracle, not a real YAML checker, because no YAML crate is available offline. The conformance test compares against the canonical `expected.json`.
+  - Severity choices beyond the brief (A's warning 5) and stale rows when the scan is off (A's warning 6) are left to O.
+- **Evidence:**
+  - Compile RED on the worktree: only the unresolved `gridops_core::cache_gate` and `crate::cache_gate_scan`.
+  - Behavioural RED on a scratch copy with no-op stubs and the reading-4 schema. Every new test failed on its own assertion. The exception is the pin, which passes as a guard and fails on a one-byte fixture change.
+  - The existing tests still passed on the stub tree: reconciler 183, API 196.
+  - On a throwaway prototype, all 17 passed, and the scan tests passed 3 of 3 runs. Each of 20 prototype mutations was caught by its own test.
+  - rustfmt is clean and clippy is clean on the new files.
+  - The scratch copy (under /tmp) has been removed.

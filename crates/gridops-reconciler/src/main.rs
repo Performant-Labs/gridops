@@ -11,6 +11,9 @@ mod gitlab_lifecycle;
 mod gitlab_poll;
 mod tart_lane;
 
+// #344 (a): the daily cache-gate scan.
+#[cfg(test)]
+mod cache_gate_scan_tests;
 // #197: the fleet health tests. The contract tests are #197's whatever issue
 // fills them in (D-3(e)).
 #[cfg(test)]
