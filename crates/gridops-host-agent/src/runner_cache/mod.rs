@@ -1254,3 +1254,6 @@ fn hash_file(path: &Path) -> io::Result<String> {
     io::copy(&mut file, &mut hasher)?;
     Ok(hex(&hasher.finalize()))
 }
+
+#[cfg(test)]
+mod tests;
