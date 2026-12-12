@@ -2,7 +2,7 @@ import { useId } from "react";
 import { Bar, BarChart, ResponsiveContainer, XAxis, YAxis } from "recharts";
 
 import { StatusDot } from "~/components/status-icon";
-import { formatBytes, formatCores, formatMib } from "~/features/fleet/fleet-ui";
+import { formatAwait, formatBytes, formatCores, formatHundredths, formatMib } from "~/features/fleet/fleet-ui";
 import { cn, formatRelativeTime } from "~/lib/utils";
 import { TRACK_COLOR, bandColor, categoryColor, categoryLabel, scoreBand } from "./chart-theme";
 import { MachineWindowSection } from "./machine-detail-window";
@@ -104,10 +104,45 @@ function NowSection({ host }: { host: HostHealth }) {
               Disk free: {live.diskFreeBytes === null ? "unknown" : formatBytes(live.diskFreeBytes)}
               {host.diskTotalBytes === null ? "" : ` of ${formatBytes(host.diskTotalBytes)}`}
             </p>
+            <IoNow io={live.io} />
           </div>
         </div>
       )}
     </section>
+  );
+}
+
+/**
+ * The machine's I/O now (#362): its I/O pressure (`full` is the share of time every task waited on
+ * I/O, over 5 minutes; fleet health raises `io-pressure` from it) and each disk behind Docker and
+ * the runner workspaces, with how busy it is and how long an I/O took.
+ */
+function IoNow({ io }: { io: NonNullable<HostHealth["live"]>["io"] }) {
+  if (io === null) {
+    return <p className="text-sm text-muted-foreground">I/O pressure: not reported</p>;
+  }
+  const { pressure, disks } = io;
+  return (
+    <div className="space-y-1 text-sm text-muted-foreground" data-io-now="">
+      {pressure === null ? (
+        <p>I/O pressure: not measured</p>
+      ) : (
+        <p>
+          I/O pressure (5-min average): <span className="tabular text-foreground">{formatHundredths(pressure.full.avg300)}</span> full ·{" "}
+          <span className="tabular">{formatHundredths(pressure.some.avg300)}</span> some
+        </p>
+      )}
+      {disks.length > 0 && (
+        <ul className="space-y-0.5">
+          {disks.map((disk) => (
+            <li className="tabular" data-io-disk={disk.device} key={disk.device}>
+              <span className="text-foreground">{disk.device}</span> · {formatHundredths(disk.utilHundredths)} busy ·{" "}
+              {disk.awaitMicros === null ? "no I/O" : `${formatAwait(disk.awaitMicros)} per I/O`}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 

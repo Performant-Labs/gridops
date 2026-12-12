@@ -548,6 +548,7 @@ fn hosts_live() -> Vec<HostLiveStats> {
         memory_used_mib: used.map(|used| used.1),
         disk_free_bytes: used.map(|used| used.2),
         start_failures_last_hour,
+        io: None,
     };
     vec![
         stats(

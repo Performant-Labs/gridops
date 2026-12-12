@@ -895,8 +895,16 @@ async fn insert_samples(
         let domain_id = domains
             .get(sample.domain_local_key.as_str())
             .ok_or(InventoryError::MappingConflict)?;
-        sqlx::query("INSERT INTO host_samples (host_id,domain_id,host_epoch,observed_at,received_at,cpu_used_millis,memory_used_mib,disk_free_bytes,uptime_seconds,coverage,authority_session_id,boot_id,control_plane_incarnation) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
-            .bind(session.host_id.to_string()).bind(domain_id.to_string()).bind(i64::try_from(session.host_epoch.get()).map_err(|_| RegistryError::InvalidRequest("epoch exceeds SQLite integer"))?).bind(sample.observed_at.millis()).bind(now).bind(opt_u64(sample.cpu_used_millis)).bind(opt_u64(sample.memory_used_mib)).bind(opt_u64(sample.disk_free_bytes)).bind(opt_u64(sample.uptime_seconds)).bind(coverage_name(sample.coverage)).bind(session.authority_session_id.to_string()).bind(session.boot_id.as_str()).bind(session.control_plane_incarnation.to_string()).execute(&mut **tx).await?;
+        // #362: the sample's I/O as JSON, and its `full avg300` apart for
+        // fleet health's `io-pressure` concern.
+        let io = sample.io.as_ref().map(serde_json::to_string).transpose()?;
+        let io_full_avg300 = sample
+            .io
+            .as_ref()
+            .and_then(|io| io.pressure())
+            .and_then(|pressure| i64::try_from(pressure.full.avg300.get()).ok());
+        sqlx::query("INSERT INTO host_samples (host_id,domain_id,host_epoch,observed_at,received_at,cpu_used_millis,memory_used_mib,disk_free_bytes,uptime_seconds,coverage,authority_session_id,boot_id,control_plane_incarnation,io,io_full_avg300) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(session.host_id.to_string()).bind(domain_id.to_string()).bind(i64::try_from(session.host_epoch.get()).map_err(|_| RegistryError::InvalidRequest("epoch exceeds SQLite integer"))?).bind(sample.observed_at.millis()).bind(now).bind(opt_u64(sample.cpu_used_millis)).bind(opt_u64(sample.memory_used_mib)).bind(opt_u64(sample.disk_free_bytes)).bind(opt_u64(sample.uptime_seconds)).bind(coverage_name(sample.coverage)).bind(session.authority_session_id.to_string()).bind(session.boot_id.as_str()).bind(session.control_plane_incarnation.to_string()).bind(io).bind(io_full_avg300).execute(&mut **tx).await?;
     }
     Ok(())
 }

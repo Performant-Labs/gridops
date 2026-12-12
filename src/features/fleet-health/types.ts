@@ -7,6 +7,8 @@
  */
 import { z } from "zod";
 
+import { fleetIoSchema } from "~/features/fleet/query-contracts";
+
 export const HEALTH_WINDOWS = ["1h", "24h", "7d"] as const;
 export const healthWindowSchema = z.enum(HEALTH_WINDOWS);
 export type HealthWindow = z.infer<typeof healthWindowSchema>;
@@ -99,6 +101,8 @@ export const hostLiveStatsSchema = z.strictObject({
   memoryUsedMib: count.nullable(),
   diskFreeBytes: count.nullable(),
   startFailuresLastHour: count,
+  /** The newest root sample's I/O (#362), `null` without it: `latestRootMeasurement.io`. */
+  io: fleetIoSchema.nullable(),
 });
 export type HostLiveStats = z.infer<typeof hostLiveStatsSchema>;
 

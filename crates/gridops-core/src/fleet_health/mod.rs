@@ -385,6 +385,10 @@ pub struct HostLiveStats {
     /// gate and the machine rollup count them (not an operator's release or
     /// a runner removed before its start, #253).
     pub start_failures_last_hour: u32,
+    /// The latest root sample's I/O (#362): its pressure and its disks'
+    /// await and utilisation; `None` when that sample has none (an older
+    /// agent's, or no sample).
+    pub io: Option<crate::fleet::protocol::query::IoReadV1>,
 }
 
 /// The fleet's pool with jobs waiting for it.

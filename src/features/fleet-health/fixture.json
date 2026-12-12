@@ -484,7 +484,8 @@
         "cpuUsedMillis": 7400,
         "memoryUsedMib": 21000,
         "diskFreeBytes": 322122547200,
-        "startFailuresLastHour": 0
+        "startFailuresLastHour": 0,
+        "io": null
       }
     },
     {
@@ -852,7 +853,8 @@
         "cpuUsedMillis": 3100,
         "memoryUsedMib": 9000,
         "diskFreeBytes": 644245094400,
-        "startFailuresLastHour": 3
+        "startFailuresLastHour": 3,
+        "io": null
       }
     },
     {
@@ -1188,7 +1190,8 @@
         "cpuUsedMillis": 3500,
         "memoryUsedMib": 12000,
         "diskFreeBytes": 17179869184,
-        "startFailuresLastHour": 0
+        "startFailuresLastHour": 0,
+        "io": null
       }
     },
     {
@@ -1553,7 +1556,8 @@
         "cpuUsedMillis": 800,
         "memoryUsedMib": 4000,
         "diskFreeBytes": 322122547200,
-        "startFailuresLastHour": 0
+        "startFailuresLastHour": 0,
+        "io": null
       }
     },
     {
@@ -1710,7 +1714,8 @@
         "cpuUsedMillis": null,
         "memoryUsedMib": null,
         "diskFreeBytes": null,
-        "startFailuresLastHour": 0
+        "startFailuresLastHour": 0,
+        "io": null
       }
     }
   ],

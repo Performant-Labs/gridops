@@ -155,6 +155,7 @@ async fn local_inventory_fixture() -> Result<(
             memory_used_mib: None,
             disk_free_bytes: None,
             uptime_seconds: None,
+            io: None,
         }],
     };
     fixture

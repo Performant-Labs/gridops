@@ -12,3 +12,22 @@
   - **Mechanical edits.** F may add `io: None` to existing struct literals in test-support and test files, and regenerate `fixture.json` with its writer. That counts as mechanical, not test authorship.
 - **Hedged:** Nothing tests the choice of disks behind Docker's data root and the workspaces, or the machine page's rendering. Those are for T-green (a live sample on the pipeline host) and for U. I did not run the mocked Playwright a11y suite, which the fixture's `io: null` breaks until the schemas have `io`. The docs, CHANGELOG and OpenAPI are S's.
 - **Evidence:** Runtime RED: core 2 failed and 1 guard ok; query contracts 2 failed; fleet_http 3 failed (heartbeat 400 on `io`); vitest 4 failed out of 757. The agent's compile RED is only `io_pressure` and `disk_io` (11 × E0425). Stub v1 on a scratch copy put every test on its feature assertion. Stub v2 passed all 5 probe tests, and the mutation dropping the util clamp was killed. fmt, clippy (core, api) and eslint are clean.
+## Phase 6 (Implement) - F — 2026-12-12
+- **Decided:**
+  - **Storage.** `host_samples` gains `io` (the `ObservedIo` JSON) and `io_full_avg300` (migration 0061, nullable). The concern filters on the column, not on JSON.
+  - **Concern.** `io-pressure:<host>` needs the machine online. Two bounded reads on the `(host_id, observed_at, id)` index, at most 24 h back, run only when the newest root measurement is already at 500 or more. A sample with no pressure breaks the run. The title names the busiest disk; the detail gives its utilisation and await.
+  - **Agent.** `root_sample` reads `io` itself, because `Measurement` is `Copy` and an existing test builds it as a full struct literal. The disks are behind Docker's `data-root` (from daemon.json, never `docker info`) and `SHARED_WORK_ROOT`, found through `st_dev`, `/sys/dev/block` (a partition's parent) and a mountinfo fallback. The sampler keeps the previous diskstats reading and repeats the last measurement for a call less than 1 s later.
+  - **Browser.** `fleetIoSchema` is required and nullable on the root measurement, optional on a domain's measurement. "Now" and the machine page show the pressure and each disk.
+  - **Scope.** Not split, although the change touches more than 6 files and 4 surfaces: one feature, whose test contract T already fixed across every surface.
+- **Assumed:**
+  - A stale (offline) machine's pressure is not a live concern; `host-offline` covers it.
+  - Await includes discards and excludes flushes, as sysstat computes it.
+- **Hedged:**
+  - The `fleet_schema.rs` upgrade ledger needs 0061's two `host_samples` columns, which is a test edit and goes to T.
+  - Disk discovery was checked by hand on one host only.
+  - Not compiled for macOS or Windows.
+  - The mocked Playwright a11y suite was not run.
+- **Evidence:**
+  - The probe tests pass (5), as do fleet_io_pressure (3), fleet_query_contracts (2), the fleet_http io_pressure tests (3) and vitest (766/766).
+  - fmt, clippy (`-A clippy::unused_async_trait_impl`, as in T-red), eslint and `npm run build` with tsc are clean.
+  - In the workspace suite, `fleet_schema` fails 2 tests on "host_samples: added columns" (the ledger).

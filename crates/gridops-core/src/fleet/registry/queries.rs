@@ -22,12 +22,13 @@ use crate::fleet::{
     ids::{BackendId, CiTargetId, ControlPlaneIncarnation, EventId, HostId, ResourceDomainId},
     protocol::{
         browser::{OpaqueCursor, ResourceAmountDto},
+        inventory::ObservedIo,
         primitives::{BrowserCounter, BrowserUint53, ContractError, Sha256Digest, WireTimestamp},
         query::{
             AllocationReadV1, ApprovalEvidenceV1, ApprovalUnavailableReasonV1, BackendReadV1,
             BackendSafeReasonV1, CatalogQuery, CheckedTags, CountScope, CoverageV1, DomainReadV1,
             DuplicateHardwareHostV1, EventQuery, FleetRecordCounts, HostEventKindV1,
-            HostEventReadV1, HostReadV1, InventoryEvidenceV1, MeasurementReadV1,
+            HostEventReadV1, HostReadV1, InventoryEvidenceV1, IoReadV1, MeasurementReadV1,
             ObservedCapacityV1, ObservedDomainKindV1, PlacementFailureReadV1, QueryPage,
             QueryResult, SampleProvenanceV1, SampleQuery, SampleReadV1, StartGateReadV1,
         },
@@ -1379,7 +1380,7 @@ async fn latest_measurement(
     host_id: HostId,
     domain_id: ResourceDomainId,
 ) -> Result<Option<MeasurementReadV1>, QueryError> {
-    let row = sqlx::query("SELECT id,host_id,domain_id,host_epoch,observed_at,received_at,cpu_used_millis,memory_used_mib,disk_free_bytes,uptime_seconds,coverage,authority_session_id,boot_id,control_plane_incarnation FROM host_samples WHERE host_id=? AND domain_id=? ORDER BY id DESC LIMIT 1").bind(host_id.to_string()).bind(domain_id.to_string()).fetch_optional(&mut **tx).await?;
+    let row = sqlx::query("SELECT id,host_id,domain_id,host_epoch,observed_at,received_at,cpu_used_millis,memory_used_mib,disk_free_bytes,uptime_seconds,coverage,authority_session_id,boot_id,control_plane_incarnation,io FROM host_samples WHERE host_id=? AND domain_id=? ORDER BY id DESC LIMIT 1").bind(host_id.to_string()).bind(domain_id.to_string()).fetch_optional(&mut **tx).await?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -1467,6 +1468,14 @@ async fn measurement_from_row(
         memory_used_mib: optional_browser(row.get("memory_used_mib"))?,
         disk_free_bytes: optional_browser(row.get("disk_free_bytes"))?,
         uptime_seconds: optional_browser(row.get("uptime_seconds"))?,
+        io: row
+            .get::<Option<String>, _>("io")
+            .map(|io| {
+                serde_json::from_str::<ObservedIo>(&io)
+                    .map(|io| IoReadV1::from(&io))
+                    .map_err(|_| QueryError::MalformedData)
+            })
+            .transpose()?,
     })
 }
 

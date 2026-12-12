@@ -54,6 +54,16 @@ export function formatMib(mib: number) {
   return mib >= 1024 ? `${(mib / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 })} GB` : `${mib} MB`;
 }
 
+/** Hundredths of a percent (#362's I/O readings) as a percentage without trailing zeros: `6.5%`, `79%`. */
+export function formatHundredths(hundredths: number) {
+  return `${Number((hundredths / 100).toFixed(2))}%`;
+}
+
+/** An I/O's await in microseconds as milliseconds to a tenth: `13.4 ms`. */
+export function formatAwait(micros: number) {
+  return `${(micros / 1000).toFixed(1)} ms`;
+}
+
 export function fleetErrorMessage(error: unknown, fallback: string) {
   if (error instanceof FleetRequestError) {
     if (error.code === "revision_conflict") return "The machine changed since this page loaded. Try again.";

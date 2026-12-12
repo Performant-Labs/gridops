@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize, Serializer, de::Deserializer};
 
 use super::{
     browser::{BoundedItems, OpaqueCursor, ResourceAmountDto},
+    inventory::{IoPressure, ObservedIo},
     primitives::{
-        BrowserCounter, BrowserUint53, ContractError, ProtocolVersion, Sha256Digest, WireTimestamp,
+        BrowserCounter, BrowserUint53, ContractError, PercentHundredths, ProtocolVersion,
+        Sha256Digest, WireTimestamp,
     },
 };
 use crate::fleet::{
@@ -350,6 +352,58 @@ pub struct MeasurementReadV1 {
     pub memory_used_mib: Option<BrowserUint53>,
     pub disk_free_bytes: Option<BrowserUint53>,
     pub uptime_seconds: Option<BrowserUint53>,
+    /// The sample's I/O (#362); `null` for a sample without it, such as an
+    /// older agent's.
+    pub io: Option<IoReadV1>,
+}
+
+/// A sample's I/O as the browser reads it (#362): the agent's
+/// [`ObservedIo`](super::inventory::ObservedIo) in camelCase, in the same
+/// units (hundredths of a percent, microseconds), disks in the agent's order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IoReadV1 {
+    pub pressure: Option<IoPressure>,
+    pub disks: Vec<DiskIoReadV1>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiskIoReadV1 {
+    pub device: UpstreamText,
+    pub await_micros: Option<BrowserUint53>,
+    pub util_hundredths: PercentHundredths,
+}
+
+impl From<&ObservedIo> for IoReadV1 {
+    fn from(io: &ObservedIo) -> Self {
+        Self {
+            pressure: io.pressure().copied(),
+            disks: io
+                .disks()
+                .iter()
+                .map(|disk| DiskIoReadV1 {
+                    device: disk.device.clone(),
+                    await_micros: disk.await_micros,
+                    util_hundredths: disk.util_hundredths,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl IoReadV1 {
+    /// The busiest disk: the highest utilisation, the first of equals.
+    #[must_use]
+    pub fn busiest_disk(&self) -> Option<&DiskIoReadV1> {
+        self.disks.iter().reduce(|busiest, disk| {
+            if disk.util_hundredths > busiest.util_hundredths {
+                disk
+            } else {
+                busiest
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

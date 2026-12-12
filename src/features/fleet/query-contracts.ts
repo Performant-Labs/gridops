@@ -74,6 +74,29 @@ export const fleetRecordCountsSchema = z.strictObject({
 });
 const visibleTargetCountsSchema = fleetRecordCountsSchema.extend({ scope: z.literal("visible_targets") });
 
+/** A share in hundredths of a percent: 0 to 100.00% (#362). */
+const percentHundredths = z.number().int().min(0).max(10000);
+const pressureAveragesSchema = z.strictObject({
+  avg10: percentHundredths,
+  avg60: percentHundredths,
+  avg300: percentHundredths,
+});
+
+/**
+ * A host sample's I/O (#362, `IoReadV1`): its pressure from `/proc/pressure/io` (`null` where the
+ * kernel has no PSI) and the await (µs, `null` when no I/O completed) and utilisation of the disks
+ * behind Docker and the runner workspaces, in the agent's order. Percentages are hundredths.
+ */
+export const fleetIoSchema = z.strictObject({
+  pressure: z.strictObject({ some: pressureAveragesSchema, full: pressureAveragesSchema }).nullable(),
+  disks: z.array(z.strictObject({
+    device: text,
+    awaitMicros: safeInteger.nullable(),
+    utilHundredths: percentHundredths,
+  })).max(64),
+});
+export type FleetIo = z.infer<typeof fleetIoSchema>;
+
 export const fleetMeasurementSchema = z.strictObject({
   observedAt: fleetTimestampSchema,
   receivedAt: fleetTimestampSchema,
@@ -83,7 +106,11 @@ export const fleetMeasurementSchema = z.strictObject({
   memoryUsedMib: safeInteger.nullable(),
   diskFreeBytes: safeInteger.nullable(),
   uptimeSeconds: safeInteger.nullable(),
+  /** The newest root sample's I/O, `null` for a sample without it (an older agent's). */
+  io: fleetIoSchema.nullable(),
 });
+/** A domain's measurement: the same reading, from a response recorded before `io` existed too. */
+const fleetDomainMeasurementSchema = fleetMeasurementSchema.extend({ io: fleetIoSchema.nullable().optional() });
 
 export const fleetInventoryEvidenceSchema = z.discriminatedUnion("state", [
   z.strictObject({
@@ -272,7 +299,7 @@ export const domainReadV1Schema = z.strictObject({
   budget: fleetResourceAmountSchema,
   allocation: fleetAllocationSchema,
   observedCapacity: fleetObservedCapacitySchema,
-  latestMeasurement: fleetMeasurementSchema.nullable(),
+  latestMeasurement: fleetDomainMeasurementSchema.nullable(),
 });
 
 export const sampleReadV1Schema = z.strictObject({

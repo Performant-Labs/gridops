@@ -53,9 +53,21 @@ Known problems in the current release are in the README's
   deliveries left unprocessed before the upgrade are processed first. The
   database file does not shrink by itself: see
   [docs/webhooks.md](docs/webhooks.md#retention). (#343)
+- **Upgrade GridOps before its fleet agents.** An agent from this release
+  adds its host's I/O (`io`) to its samples on Linux, which an older GridOps refuses.
+  Deploy the server first; it accepts samples with and without `io`. To roll
+  back, roll back the agents first, then the server. Migration `0061` adds
+  two nullable columns to `host_samples` (a schema change only; the table is
+  not rewritten). (#352, #362)
 
 ### Added
 
+- **Host I/O pressure in fleet health.** The agent reports its host's I/O
+  pressure (`/proc/pressure/io`) and the await and utilisation of the disks
+  behind Docker and the runner workspaces. Fleet health's machine detail and
+  the machine page show them, and fleet health warns (`io-pressure`) when a
+  machine's `full avg300` stays at or over 5 % for 15 minutes, naming the
+  machine and its busiest disk. (#352, #362)
 - **A Git cache for ephemeral runners, per machine.** Set
   `GRIDOPS_AGENT_GIT_CACHE_LISTEN` (for example the docker0 gateway,
   `172.17.0.1:7878`) and the agent's GitHub runner containers send git's

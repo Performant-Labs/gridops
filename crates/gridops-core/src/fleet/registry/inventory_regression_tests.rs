@@ -214,6 +214,7 @@ fn sample_for(domain_local_key: &str, coverage: SampleCoverage) -> Result<Observ
         memory_used_mib: None,
         disk_free_bytes: None,
         uptime_seconds: None,
+        io: None,
     })
 }
 

@@ -110,6 +110,9 @@ impl<'de, const MIN: u64, const MAX: u64> Deserialize<'de> for BoundedInteger<MI
 
 pub type BrowserUint53 = BoundedInteger<0, MAX_SAFE_INTEGER>;
 pub type BrowserCounter = BoundedInteger<1, MAX_SAFE_INTEGER>;
+/// A share in hundredths of a percent, 0 to 100.00% (#362): the precision
+/// `/proc` prints I/O pressure with, kept exact.
+pub type PercentHundredths = BoundedInteger<0, 10_000>;
 pub type ByteOffset = BoundedInteger<0, MAX_DATABASE_INTEGER>;
 pub type ProtocolVersion = BoundedInteger<1, 1>;
 pub type PollDurationMs = BoundedInteger<1, 25_000>;

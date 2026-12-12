@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::primitives::{
-    BrowserCounter, BrowserUint53, ProtocolVersion, Sha256Digest, WireTimestamp,
+    BrowserCounter, BrowserUint53, PercentHundredths, ProtocolVersion, Sha256Digest, WireTimestamp,
 };
 use crate::fleet::{
     Architecture, BackendReadiness, ExecutionOs, RuntimeKind,
@@ -23,6 +23,10 @@ use crate::fleet::{
 pub const MAX_INVENTORY_ITEMS: usize = 64;
 pub const MAX_INVENTORY_SAMPLES: usize = 64;
 pub const MAX_PROTOCOL_VERSION: u16 = u16::MAX;
+/// The most disks one sample's `io` may report (#362). An agent reports the
+/// few disks behind Docker and the runner workspaces, so this only bounds a
+/// malformed or hostile report.
+pub const MAX_SAMPLE_DISKS: usize = 64;
 
 /// The range advertised by an agent before negotiation with the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +259,106 @@ pub struct ObservedSample {
     pub memory_used_mib: Option<BrowserUint53>,
     pub disk_free_bytes: Option<BrowserUint53>,
     pub uptime_seconds: Option<BrowserUint53>,
+    /// The host's I/O (#362): its pressure and the disks behind Docker and
+    /// the runner workspaces. Absent when the agent measured none, as an
+    /// older agent's sample is; it is then left off the wire, so an older
+    /// server (which denies unknown fields) and the inventory digest see the
+    /// sample as before. A new agent needs the server deployed first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io: Option<ObservedIo>,
+}
+
+/// A host's I/O in one sample (#362).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawObservedIo", into = "RawObservedIo")]
+pub struct ObservedIo {
+    pressure: Option<IoPressure>,
+    disks: Vec<ObservedDiskIo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawObservedIo {
+    pressure: Option<IoPressure>,
+    disks: Vec<ObservedDiskIo>,
+}
+
+impl TryFrom<RawObservedIo> for ObservedIo {
+    type Error = InventoryPayloadError;
+    fn try_from(raw: RawObservedIo) -> Result<Self, Self::Error> {
+        Self::new(raw.pressure, raw.disks)
+    }
+}
+
+impl From<ObservedIo> for RawObservedIo {
+    fn from(value: ObservedIo) -> Self {
+        Self {
+            pressure: value.pressure,
+            disks: value.disks,
+        }
+    }
+}
+
+impl ObservedIo {
+    /// The host's I/O pressure (`None` where the kernel exposes no PSI) and
+    /// its disks, at most [`MAX_SAMPLE_DISKS`].
+    ///
+    /// # Errors
+    /// More than [`MAX_SAMPLE_DISKS`] disks.
+    pub fn new(
+        pressure: Option<IoPressure>,
+        disks: Vec<ObservedDiskIo>,
+    ) -> Result<Self, InventoryPayloadError> {
+        if disks.len() > MAX_SAMPLE_DISKS {
+            return Err(InventoryPayloadError::TooManyDisks);
+        }
+        Ok(Self { pressure, disks })
+    }
+
+    #[must_use]
+    pub const fn pressure(&self) -> Option<&IoPressure> {
+        self.pressure.as_ref()
+    }
+
+    #[must_use]
+    pub fn disks(&self) -> &[ObservedDiskIo] {
+        &self.disks
+    }
+}
+
+/// `/proc/pressure/io`: the share of time some task (`some`) or every
+/// non-idle task (`full`) was stalled on I/O, over the kernel's three
+/// windows. The browser reads the same shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IoPressure {
+    pub some: PressureAverages,
+    pub full: PressureAverages,
+}
+
+/// The 10 s, 60 s and 300 s averages of one pressure line, in hundredths of
+/// a percent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PressureAverages {
+    pub avg10: PercentHundredths,
+    pub avg60: PercentHundredths,
+    pub avg300: PercentHundredths,
+}
+
+/// One disk's latency and use over the agent's sampling interval, as
+/// iostat's `await` and `%util` read them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedDiskIo {
+    /// The kernel's block device name, as in `/proc/diskstats`.
+    pub device: UpstreamText,
+    /// The mean time an I/O completed in the interval took, in microseconds;
+    /// `None` when none completed.
+    pub await_micros: Option<BrowserUint53>,
+    /// The share of the interval the disk was busy, in hundredths of a
+    /// percent.
+    pub util_hundredths: PercentHundredths,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -606,6 +710,8 @@ pub enum InventoryPayloadError {
     InvalidDomainGraph,
     #[error("backend identity does not match its capability report")]
     BackendIdentityMismatch,
+    #[error("a sample reports too many disks")]
+    TooManyDisks,
 }
 
 fn check_count(count: usize) -> Result<(), InventoryPayloadError> {

@@ -423,6 +423,7 @@ enough data never raises one.
 | `unmatched-jobs` | critical | queued jobs no pool can run (the Overview's split, `fleet_queue_breakdown`, plus the waiting GitLab jobs no pool will run, #253) |
 | `oldest-queued` | critical over 10 min, warning over 5 min | the oldest queued job's wait, GitHub or GitLab; `detail` names the job and the repository (a GitLab job's project path) |
 | `uncertain:<host>` | warning | the machine has placements in state `uncertain` |
+| `io-pressure:<host>` | warning | the machine is online and its I/O pressure has stayed high for 15 minutes (#362): the unbroken run of its newest root samples (by `observed_at`, as `host-offline` reads them) whose `io.pressure.full.avg300` is at least **5.00 %** began **15 minutes** or more ago. A sample under 5 %, or one with no pressure (an older agent, or a kernel without PSI), breaks the run; a newest sample under 5 % clears the concern. The thresholds come from #352's loaded host: runners sharing one disk with Docker and the job workspaces, `full avg300` 6–7 % during CI waves (disk await 12–14 ms, 75–79 % busy, queue depth 32), where fsync-sensitive tests failed on 1.5–4.4 s timing windows that passed on two other hosts. 5 % is under that band and well over a healthy host's (near 0); 15 minutes of the kernel's own 300 s average is longer than one CI job's burst. Read only for a machine whose newest sample is over 5 %: two reads on `host_samples`' `(host_id, observed_at, id)` index over at most the last 24 h (`io_full_avg300`, migration `0061`); a run longer than that reads as starting 24 h ago. Title "host-i is saturated on I/O (nvme0n1)"; `detail` gives the pressure now, how long it has been high and the busiest disk (highest utilisation) of the newest sample with its utilisation and await; links to the machine's page; `since` is when the run began |
 
 `title` is short ("host-e is offline"); `detail` is one sentence with the numbers.
 
@@ -463,7 +464,9 @@ ever marked busy. A GitHub runner's `current_job_id` gives the job's category; a
 job is the `gitlab_jobs` row running on it (its `gitlab_runner_id` on the runner's instance,
 status `running`, on the partial index of active jobs, #253); no job row, or a NULL category, is
 `other`. Plus fix-agent runs from fix placements); CPU and memory reserved against the budget;
-CPU, memory and disk used from the latest sample; start failures in the last hour: the
+CPU, memory and disk used from the latest sample; its I/O from the same sample (`io`, #362: the
+I/O pressure from `/proc/pressure/io` and each disk's await and utilisation, `null` without them);
+start failures in the last hour: the
 `placement_failed` events that `start_health::is_start_failure` puts on the machine, read on
 `fleet_events_host_kind_time_idx` and judged as the start gate and the machine rollup judge them,
 so an operator's release or a runner removed before its start never counts (#253). **Fleet:** queued jobs by

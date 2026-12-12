@@ -52,6 +52,15 @@ const START_FAILURES_MIN: u32 = 3;
 /// this one (critical), in percent.
 const START_FAILURE_WARN_PERCENT: u32 = 25;
 const START_FAILURE_CRITICAL_PERCENT: u32 = 50;
+/// The `io-pressure` concern (#362): a machine's I/O pressure, `full avg300`
+/// in hundredths of a percent, at or over this in every sample for at least
+/// `IO_PRESSURE_SUSTAINED_MILLIS`. #352's loaded host, whose fsync-sensitive
+/// tests failed, measured 6–7% during CI waves; a healthy host stays near 0.
+const IO_PRESSURE_FULL_AVG300: u16 = 500;
+const IO_PRESSURE_SUSTAINED_MILLIS: i64 = 15 * 60_000;
+/// How far back the concern looks for when the high pressure began: a run
+/// older than this reads as beginning here, which keeps the read bounded.
+const IO_PRESSURE_LOOKBACK_MILLIS: i64 = 24 * 3_600_000;
 
 /// The fleet's and every machine's live stats at `now`, and the live
 /// concerns.
@@ -190,6 +199,7 @@ pub(crate) async fn collect_live(
             cpu_reserved_millis: u32::try_from(read.physical_allocation.charged.cpu_millis.get())?,
             memory_reserved_mib: u32::try_from(read.physical_allocation.charged.memory_mib.get())?,
             start_failures_last_hour: start_failures,
+            io: measurement.and_then(|row| row.io.clone()),
         });
 
         // `start-failures`: at least 3 start failures in the hour that are
@@ -289,6 +299,57 @@ pub(crate) async fn collect_live(
                 link: Some(machine.clone()),
                 since: last_seen_at,
             });
+        }
+
+        // `io-pressure` (#362): an online machine whose I/O pressure has
+        // stayed high for 15 minutes. Only a machine whose newest sample is
+        // over the threshold pays for the read of when that began.
+        let pressured = measurement.and_then(|row| row.io.as_ref()).filter(|io| {
+            io.pressure.is_some_and(|pressure| {
+                pressure.full.avg300.get() >= u64::from(IO_PRESSURE_FULL_AVG300)
+            })
+        });
+        if let Some(io) = pressured.filter(|_| recent.is_some()) {
+            if let Some(since) = io_pressure_since(db, &id, now).await? {
+                if since <= now - IO_PRESSURE_SUSTAINED_MILLIS {
+                    let full = io.pressure.map_or(0, |pressure| pressure.full.avg300.get());
+                    let disk = io.busiest_disk().map_or_else(
+                        || {
+                            "No disk behind Docker or the runner workspaces was measured."
+                                .to_owned()
+                        },
+                        |disk| {
+                            let wait = disk.await_micros.map_or_else(
+                                || "with no I/O completed".to_owned(),
+                                |micros| format!("at {} per I/O", millis_text(micros.get())),
+                            );
+                            format!(
+                                "Its busiest disk, {}, is {}% busy {wait}.",
+                                disk.device.as_str(),
+                                hundredths_text(disk.util_hundredths.get())
+                            )
+                        },
+                    );
+                    let busiest = io
+                        .busiest_disk()
+                        .map(|disk| format!(" ({})", disk.device.as_str()))
+                        .unwrap_or_default();
+                    concerns.push(Concern {
+                        key: format!("io-pressure:{id}"),
+                        severity: Severity::Warning,
+                        title: format!("{name} is saturated on I/O{busiest}"),
+                        detail: format!(
+                            "Every task on {name} has been stalled on I/O at least {}% of the time (5-minute average) for {}; it is {}% now. {disk} Tests sensitive to disk timing may fail there.",
+                            hundredths_text(u64::from(IO_PRESSURE_FULL_AVG300)),
+                            span_text(now.saturating_sub(since)),
+                            hundredths_text(full),
+                        ),
+                        subject: ConcernSubject::Host(id.clone()),
+                        link: Some(machine.clone()),
+                        since: Some(since),
+                    });
+                }
+            }
         }
 
         // `start-gate`: the machine is set aside from new placements.
@@ -648,6 +709,59 @@ async fn undelivered_since(
             (created_at, kind)
         })
         .collect())
+}
+
+/// When `host_id`'s current run of high I/O pressure began: the oldest of
+/// its newest root samples (by `observed_at`, as `host-offline` reads them)
+/// whose `full avg300` is all at or over `IO_PRESSURE_FULL_AVG300`, looking
+/// back at most `IO_PRESSURE_LOOKBACK_MILLIS`. `None` when the newest sample
+/// is not high. A sample without pressure (an older agent's, or a kernel
+/// without PSI) breaks the run. Two bounded reads on `host_samples`'
+/// `(host_id, observed_at, id)` index.
+async fn io_pressure_since(
+    db: &SqlitePool,
+    host_id: &str,
+    now: i64,
+) -> anyhow::Result<Option<i64>> {
+    let from = now - IO_PRESSURE_LOOKBACK_MILLIS;
+    let broken: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(observed_at) FROM host_samples
+          WHERE host_id=? AND observed_at>=?
+            AND domain_id=(SELECT id FROM host_resource_domains
+                            WHERE host_id=? AND parent_domain_id IS NULL)
+            AND (io_full_avg300 IS NULL OR io_full_avg300<?)",
+    )
+    .bind(host_id)
+    .bind(from)
+    .bind(host_id)
+    .bind(IO_PRESSURE_FULL_AVG300)
+    .fetch_one(db)
+    .await?;
+    let since: Option<i64> = sqlx::query_scalar(
+        "SELECT MIN(observed_at) FROM host_samples
+          WHERE host_id=? AND observed_at>?
+            AND domain_id=(SELECT id FROM host_resource_domains
+                            WHERE host_id=? AND parent_domain_id IS NULL)",
+    )
+    .bind(host_id)
+    .bind(broken.unwrap_or(from - 1))
+    .bind(host_id)
+    .fetch_one(db)
+    .await?;
+    Ok(since)
+}
+
+/// Hundredths of a percent as a percentage, without trailing zeros: `6.5`,
+/// `79`, `12.34`.
+fn hundredths_text(hundredths: u64) -> String {
+    let text = format!("{}.{:02}", hundredths / 100, hundredths % 100);
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// Microseconds as milliseconds, to a tenth: `13.4 ms`, `0.9 ms`.
+fn millis_text(micros: u64) -> String {
+    let tenths = (micros + 50) / 100;
+    format!("{}.{} ms", tenths / 10, tenths % 10)
 }
 
 /// A command kind as the concern names it.
