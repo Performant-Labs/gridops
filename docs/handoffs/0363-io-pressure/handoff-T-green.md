@@ -1,75 +1,59 @@
-# Handoff-T-green: Phase 7 - Host I/O pressure and disk latency in host samples and fleet health (#363, copy of gridops#352)
+# Handoff-T-green: Phase 7 (round 3, after S REWORK) - Host I/O pressure and disk latency (#363, copy of gridops#352)
 
 **Date:** 2026-12-12
 **Branch:** ab/352-in-session
 **Issue:** #363
-**Handoff-F reviewed:** docs/handoffs/0363-io-pressure/handoff-F.md
+**Handoff-F reviewed:** docs/handoffs/0363-io-pressure/handoff-F.md (rework round 3)
 **Handoff-T-red:** docs/handoffs/0363-io-pressure/handoff-T-red.md
 
 ## Status: GREEN, no blocking issue
 
-The sentinel read GREEN this round, so the per-package runs the previous round could not finish were done. F's production code needs no change. Round 2 is complete for T.
+F's one production change this round (`src/routes/_app/fleet.machines.$hostId.tsx`, `MeasurementGroup`: the two I/O values wrap in a `whitespace-normal` span and carry the full text as `title`) fixes S's item 1. S's item 2 was a test for T to write; it is written and verified in both directions. F needs to change nothing.
 
-## Test repairs (from the previous round, now verified)
+## Test authored (S item 2)
 
-T repaired two tests that F flagged. No production code was touched.
-1. `crates/gridops-core/tests/fleet_schema.rs`: the upgrade guards list migration 0061's seven `host_samples` columns. Now verified: **17 of 17 pass**.
-2. `crates/gridops-host-agent/tests/io_probe.rs:42`: `concat` instead of `format!` in `collect` (`clippy::format_collect`). Now verified: clippy is clean and `io_probe` passes 3 of 3.
+New: `tests/a11y/machine-io-rows.spec.ts` (and a line for it in `tests/a11y/README.md`). It renders the machine page for host-i with a loaded measurement (the brief's figures: full avg300 6.5 %, some avg300 8.01 %, disks sda 30 % / 2 ms and nvme0n1 78 % / 13 ms; made up through the suite's `edit` hook) and checks, for every row of "Latest measurement":
 
-No further test repair was needed this round.
+- the I/O rows show the values (the text names "6.5% full" and "nvme0n1 78% busy, 13 ms per I/O", one entry per disk);
+- no value cell is cut off (`scrollWidth <= clientWidth`);
+- the two I/O rows carry their full text as `title`.
 
-## GREEN confirmation
+Three cases: 1280 px with two disks, 1280 px with eight disks (the most a sample may carry), 768 px with eight disks (S advisory). It is a browser test because jsdom cannot see a clipped line and `mobile.spec.ts` renders only phone widths, where the cell already wraps.
 
-Every command ran under the build env and the process guard. `~/.machine-state` read GREEN at each start.
-
-| Command | Result |
-|---|---|
-| `cargo test -p gridops-core --locked --test fleet_schema --test fleet_io_pressure --test fleet_inventory --test fleet_query_contracts` | PASS: 17, 2, 3, 2 |
-| `cargo test -p gridops-host-agent --locked` | PASS: every binary, including `io_probe` 3 of 3 and lib 39 |
-| `cargo test -p gridops-api --locked --bin gridops-api` | PASS: 207 passed, 4 ignored (includes the raise-and-clear test, the short-window test and `the_page_matches_the_oracle_on_the_seeded_fleet`) |
-| `cargo test -p gridops-api --locked --test fleet_http` | PASS: 179 passed (includes `io_pressure`, 2 tests, with the real agent) |
-| `cargo test -p gridops-core --locked --lib` | PASS: 453 passed, 1 ignored |
-| `npx vitest run` | PASS: 75 files, 767 tests (includes `tests/fleet-health-363-io-pressure.test.ts`) |
-
-**Mutation spot-check (tests pin behavior).** I set `IO_FULL_AVG300_HIGH` from 500 to 501 in `crates/gridops-api/src/fleet/health_live.rs`. `io_pressure_held_high_for_fifteen_minutes_raises_a_concern_and_a_calm_sample_clears_it` then failed with "one io-pressure concern, on host-i: []", because the test holds one sample at exactly 5.00 %. I restored the file with `git checkout`; `git status` is clean. The T-red mutation checks (older-agent byte identity, NULL never high, short window) still stand.
+**Fails for the right reason on the old code.** I built the pre-fix component (`6c1608c`) into a scratch dist and ran the new spec against it: 3 of 3 FAIL on the assertion, `I/O pressure: needs 242px of 159px`, `Disk I/O: needs 386px of 159px` (1280, two disks), `Disk I/O: needs 1707px of 159px` (1280, eight disks), `Disk I/O: needs 1707px of 632px` (768, eight disks). The production file was restored afterwards (`git diff` empty).
+**Passes on F's code:** 3 of 3.
 
 ## Tier 1 results
 
+All under the build env and the process guard, sentinel GREEN.
+
 | Check | Result |
 |---|---|
-| `cargo fmt --all -- --check` | PASS |
-| `cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings -A clippy::unused_async_trait_impl` | PASS (exit 0) |
 | `npm run lint` (`--max-warnings=0`) | PASS |
-| `npx tsc --noEmit` | PASS |
-| `npx vitest run` | PASS (767) |
-| `cargo test --workspace --locked --no-fail-fast` | One failure, a load flake unrelated to this change (see below). Every other binary passed. |
-| Server start and API smoke | PASS: `fleet_http io_pressure` runs the real API binary and the real agent |
+| `npm run build` (`vite build` and `tsc --noEmit`) | PASS |
+| `npx vitest run` | PASS: 75 files, 767 tests (same as F) |
+| Browser suite, all of `tests/a11y` through a scratch config that only swaps in the cached Chromium 1248 (the pinned 1255 is not installed here) | PASS: 244 of 244 (F's 241 plus the 3 new) |
+| Rust | Not re-run. `git diff 86896e1 HEAD -- crates src tests scripts docs/design docs/openapi` shows only the one TSX file; the Rust results of the previous T-green round (all packages GREEN) still describe it. |
 
-**The one workspace failure.** `fleet::health::tests::concurrent_misses_on_every_window_share_one_live_reading` (`crates/gridops-api/src/fleet/health.rs:703`) failed once, during the workspace run, while the build and many test binaries ran at once. It uses a fake source and a fixed 200 ms sleep, so it is timing-dependent. It does not read I/O pressure, and this diff does not touch `health.rs`. It passed 5 of 5 alone, in the 207-test `gridops-api` bin run, and in the `fleet::health` group run (50 passed). I class it as a load flake and not as a blocker. F saw a similar one (`release_preflight` "database is locked") under load.
+The F-reported commands were re-run and agree with F (lint 0, build 0, vitest 767; browser suite 241 plus my 3).
 
 ## Tier 2 results
 
-- **Wire compatibility:** PASS. `ObservedSample`'s two new fields use `skip_serializing_if`, so an older agent's heartbeat re-serializes byte for byte (`fleet_io_pressure` pins this, and the replay digest depends on it). `ObservedSample::validate` (at most 8 disks, no device twice) runs in both `InventoryReport::validate_shape` and `HeartbeatRequest::validate_shape`.
-- **Data integrity and migration safety:** PASS. Migration 0061 adds only nullable columns (no rewrite), a 0 to 10 000 CHECK on each pressure column, and a `json_valid` array CHECK on `io_disks_json`. Retention prunes them with their rows. There is no down migration, as with 0060 (`ADD COLUMN`), and the upgrade guards in `fleet_schema.rs` now cover it.
-- **Reads and types:** PASS. `io_pressure` is `None` unless all six columns are known. `io_disks` returns `QueryError::MalformedData` on bad JSON. No `any` was added, and the integer conversions are checked.
-- **Concern logic** (`io_pressure_held`): PASS. It is one aggregate read on `host_samples_host_time_idx`. NULL never counts as high, and the window must be covered (at least 2 samples, the oldest within 2 min of the window start, the newest within 2 min of now). The concern is a warning keyed `io-pressure:<host>`, and it names the host and its busiest disk.
-- **Error paths:** PASS. Out-of-range basis points, too many disks and duplicate devices are refused (`fleet_io_pressure`). A malformed disk list is a read error and not a panic.
-- **Security:** PASS. The agent's input is bounded (basis points 0 to 10 000, at most 8 disks, `UpstreamText` device names). The concern appears only in the admin-gated fleet health read, which is unchanged.
-- **Test quality** (`testing/test-quality.md` section 7): PASS. Each test names one behavior and sits at the cheapest tier (unit for parsing and the window rule, core integration for schema and protocol, `fleet_http` for the real agent, vitest for the UI schemas). I found no redundant test. The suite is proportionate to a protocol, schema, API, agent and UI change.
-- **Evidence appendix:** PASS. Every excerpt in `evidence.md` matches the source verbatim (checked earlier this phase), and the tests rely on nothing else outside the diff.
-- **API contract / docs:** PASS. `docs/openapi/gridops-v1.json` and `src/features/fleet-health/fixture.json` carry the same new fields, the oracle (`scripts/fleet-health-oracle.py`) agrees end to end, and `docs/design/fleet-health.md` and `docs/fleet-agent.md` document the thresholds, their measured basis and the server-first order.
-- **Playwright / a11y:** not run (Tier 3, for U and S). The recorded a11y fixtures carry `ioPressure: null` and `ioDisks: []`, which the new schemas accept.
-- **Coverage hole for U:** the Machines page `MeasurementGroup` rows ("I/O pressure", "Disk I/O") have no unit test. U must walk them from the walkthrough seed, along with the `live-io-pressure` line in the machine detail.
+- **Test quality:** PASS. The new spec names one behavior (the rows read in full where the column is narrow), fails alone on the old code for the right reason, sits at the cheapest tier that can see layout, and is not a duplicate of `mobile.spec.ts` (different widths and a different check). Three cases is proportionate: two disks (the usual case), eight (the limit), and a width other than the 296 px panel.
+- **Behavior not implementation:** PASS. It asserts rendered width and text, not class names.
+- **Type safety:** PASS (`tsc`, eslint clean on the new file; no `any`).
+- **Evidence appendix:** PASS. The three entries F added (`page.tsx:256`, `page.tsx:272`, `runner-pools.$poolId.index.tsx:123`) match the source. The new test relies on nothing else outside the diff.
+- **Security / data integrity / migration / API contract:** unchanged since the previous T-green (PASS); this round touches rendering only.
 
 ## Acceptance criteria status
 
 | Criterion | Backing test | Status |
 |---|---|---|
-| A loaded host shows its I/O pressure in fleet health | `fleet_http io_pressure::a_loaded_hosts_io_pressure_reaches_its_measurement_its_samples_and_fleet_health`, `the_page_matches_the_oracle_on_the_seeded_fleet`, `tests/fleet-health-363-io-pressure.test.ts` | PASS |
-| A test raises and clears the concern | `health_live::tests::io_pressure_held_high_for_fifteen_minutes_raises_a_concern_and_a_calm_sample_clears_it` (mutation-checked), with the unknown and short-window cases in `io_pressure_raises_no_concern_from_an_unknown_sample_or_a_short_window` | PASS |
-| The protocol change follows the server-first deploy order | `fleet_io_pressure` (an older agent's sample is byte-identical); the CHANGELOG "Upgrading" entry and `docs/fleet-agent.md` carry "Upgrade GridOps before its agents: an older GridOps refuses a sample from a newer agent." | PASS |
-| Per-disk await and util, and the PSI values, sampled by the agent | `io_probe` (3), `fleet_http io_pressure::the_agent_reports_the_hosts_io_pressure_and_the_disk_behind_docker` (ran for real) | PASS |
-| Thresholds chosen from measured data and documented | `docs/design/fleet-health.md` row and measured values | PASS (review) |
+| A loaded host shows its I/O pressure in fleet health and the host view | `fleet_http io_pressure`, `tests/fleet-health-363-io-pressure.test.ts`, `tests/a11y/machine-io-rows.spec.ts` | PASS |
+| A test raises and clears the concern | `health_live::tests::io_pressure_held_high_for_fifteen_minutes_raises_a_concern_and_a_calm_sample_clears_it` | PASS (previous round) |
+| Server-first deploy order | `fleet_io_pressure`, CHANGELOG and `docs/fleet-agent.md` | PASS (previous round) |
+| S REWORK 1: Machines page rows readable on a desktop | `machine-io-rows.spec.ts` (3 cases) | PASS |
+| S REWORK 2: a desktop test that fails on the old code | `machine-io-rows.spec.ts` | PASS (RED on `6c1608c`, GREEN now) |
 
 ## Blocking issues
 
@@ -77,6 +61,11 @@ None.
 
 ## Advisory notes
 
-- `fleet::health::tests::concurrent_misses_on_every_window_share_one_live_reading` is timing-sensitive (a fixed 200 ms sleep) and failed once under a full-workspace run. It is out of scope here. A follow-up could replace the sleep with a barrier.
-- `cargo test --workspace` takes more than 10 minutes on this host, so run it with a background timeout of 30 minutes or more, or per package.
-- U must walk the Machines page I/O rows and the machine detail line (see the coverage hole above).
+- The pinned Chromium (1255) is not installed on this host; every browser run here and in F's and S's rounds used the cached 1248.
+- S's advisory on the concern text format ("5.00%" and "13.0 ms" against "5%" and "13 ms" on screen) is still open and non-blocking.
+- `fleet::health::tests::concurrent_misses_on_every_window_share_one_live_reading` remains timing-sensitive (previous advisory).
+
+## Files changed by T this round
+
+- tests/a11y/machine-io-rows.spec.ts (new)
+- tests/a11y/README.md
