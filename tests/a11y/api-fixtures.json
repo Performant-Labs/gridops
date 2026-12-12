@@ -437,7 +437,8 @@
             "cpuUsedMillis": 6000,
             "memoryUsedMib": 20000,
             "diskFreeBytes": 53687091200,
-            "startFailuresLastHour": 0
+            "startFailuresLastHour": 0,
+            "io": null
           }
         },
         {
@@ -505,7 +506,8 @@
             "cpuUsedMillis": 3300,
             "memoryUsedMib": 30000,
             "diskFreeBytes": 8589934592,
-            "startFailuresLastHour": 0
+            "startFailuresLastHour": 0,
+            "io": null
           }
         },
         {
@@ -573,7 +575,8 @@
             "cpuUsedMillis": 2000,
             "memoryUsedMib": 15000,
             "diskFreeBytes": 3221225472,
-            "startFailuresLastHour": 4
+            "startFailuresLastHour": 4,
+            "io": null
           }
         },
         {
@@ -633,7 +636,8 @@
             "cpuUsedMillis": 1000,
             "memoryUsedMib": 1024,
             "diskFreeBytes": 53687091200,
-            "startFailuresLastHour": 0
+            "startFailuresLastHour": 0,
+            "io": null
           }
         },
         {
@@ -693,7 +697,8 @@
             "cpuUsedMillis": 500,
             "memoryUsedMib": 4000,
             "diskFreeBytes": 53687091200,
-            "startFailuresLastHour": 0
+            "startFailuresLastHour": 0,
+            "io": null
           }
         },
         {
@@ -753,7 +758,8 @@
             "cpuUsedMillis": 500,
             "memoryUsedMib": 4000,
             "diskFreeBytes": 53687091200,
-            "startFailuresLastHour": 0
+            "startFailuresLastHour": 0,
+            "io": null
           }
         }
       ],
@@ -1262,7 +1268,8 @@
             "cpuUsedMillis": 6000,
             "memoryUsedMib": 20000,
             "diskFreeBytes": 53687091200,
-            "startFailuresLastHour": 0
+            "startFailuresLastHour": 0,
+            "io": null
           }
         },
         {
@@ -1508,7 +1515,8 @@
             "cpuUsedMillis": 3300,
             "memoryUsedMib": 30000,
             "diskFreeBytes": 8589934592,
-            "startFailuresLastHour": 0
+            "startFailuresLastHour": 0,
+            "io": null
           }
         },
         {
@@ -1795,7 +1803,8 @@
             "cpuUsedMillis": 2000,
             "memoryUsedMib": 15000,
             "diskFreeBytes": 3221225472,
-            "startFailuresLastHour": 4
+            "startFailuresLastHour": 4,
+            "io": null
           }
         },
         {
@@ -1855,7 +1864,8 @@
             "cpuUsedMillis": 1000,
             "memoryUsedMib": 1024,
             "diskFreeBytes": 53687091200,
-            "startFailuresLastHour": 0
+            "startFailuresLastHour": 0,
+            "io": null
           }
         },
         {
@@ -1915,7 +1925,8 @@
             "cpuUsedMillis": 500,
             "memoryUsedMib": 4000,
             "diskFreeBytes": 53687091200,
-            "startFailuresLastHour": 0
+            "startFailuresLastHour": 0,
+            "io": null
           }
         },
         {
@@ -1975,7 +1986,8 @@
             "cpuUsedMillis": 500,
             "memoryUsedMib": 4000,
             "diskFreeBytes": 53687091200,
-            "startFailuresLastHour": 0
+            "startFailuresLastHour": 0,
+            "io": null
           }
         }
       ],
@@ -2719,7 +2731,8 @@
             "cpuUsedMillis": 6000,
             "memoryUsedMib": 20000,
             "diskFreeBytes": 53687091200,
-            "startFailuresLastHour": 0
+            "startFailuresLastHour": 0,
+            "io": null
           }
         },
         {
@@ -3141,7 +3154,8 @@
             "cpuUsedMillis": 3300,
             "memoryUsedMib": 30000,
             "diskFreeBytes": 8589934592,
-            "startFailuresLastHour": 0
+            "startFailuresLastHour": 0,
+            "io": null
           }
         },
         {
@@ -3597,7 +3611,8 @@
             "cpuUsedMillis": 2000,
             "memoryUsedMib": 15000,
             "diskFreeBytes": 3221225472,
-            "startFailuresLastHour": 4
+            "startFailuresLastHour": 4,
+            "io": null
           }
         },
         {
@@ -3657,7 +3672,8 @@
             "cpuUsedMillis": 1000,
             "memoryUsedMib": 1024,
             "diskFreeBytes": 53687091200,
-            "startFailuresLastHour": 0
+            "startFailuresLastHour": 0,
+            "io": null
           }
         },
         {
@@ -3717,7 +3733,8 @@
             "cpuUsedMillis": 500,
             "memoryUsedMib": 4000,
             "diskFreeBytes": 53687091200,
-            "startFailuresLastHour": 0
+            "startFailuresLastHour": 0,
+            "io": null
           }
         },
         {
@@ -3777,7 +3794,8 @@
             "cpuUsedMillis": 500,
             "memoryUsedMib": 4000,
             "diskFreeBytes": 53687091200,
-            "startFailuresLastHour": 0
+            "startFailuresLastHour": 0,
+            "io": null
           }
         }
       ],
@@ -4027,7 +4045,8 @@
           "cpuUsedMillis": 6000,
           "memoryUsedMib": 20000,
           "diskFreeBytes": 53687091200,
-          "uptimeSeconds": null
+          "uptimeSeconds": null,
+          "io": null
         },
         "inventoryEvidence": {
           "state": "missing"
@@ -4238,7 +4257,8 @@
             "cpuUsedMillis": 6000,
             "memoryUsedMib": 20000,
             "diskFreeBytes": 53687091200,
-            "uptimeSeconds": null
+            "uptimeSeconds": null,
+            "io": null
           },
           "inventoryEvidence": {
             "state": "missing"
@@ -4306,7 +4326,8 @@
             "cpuUsedMillis": 3300,
             "memoryUsedMib": 30000,
             "diskFreeBytes": 8589934592,
-            "uptimeSeconds": null
+            "uptimeSeconds": null,
+            "io": null
           },
           "inventoryEvidence": {
             "state": "missing"
@@ -4374,7 +4395,8 @@
             "cpuUsedMillis": 2000,
             "memoryUsedMib": 15000,
             "diskFreeBytes": 3221225472,
-            "uptimeSeconds": null
+            "uptimeSeconds": null,
+            "io": null
           },
           "inventoryEvidence": {
             "state": "missing"
@@ -4442,7 +4464,8 @@
             "cpuUsedMillis": 1000,
             "memoryUsedMib": 1024,
             "diskFreeBytes": 53687091200,
-            "uptimeSeconds": null
+            "uptimeSeconds": null,
+            "io": null
           },
           "inventoryEvidence": {
             "state": "missing"
@@ -4510,7 +4533,8 @@
             "cpuUsedMillis": 500,
             "memoryUsedMib": 4000,
             "diskFreeBytes": 53687091200,
-            "uptimeSeconds": null
+            "uptimeSeconds": null,
+            "io": null
           },
           "inventoryEvidence": {
             "state": "missing"
@@ -4578,7 +4602,8 @@
             "cpuUsedMillis": 500,
             "memoryUsedMib": 4000,
             "diskFreeBytes": 53687091200,
-            "uptimeSeconds": null
+            "uptimeSeconds": null,
+            "io": null
           },
           "inventoryEvidence": {
             "state": "missing"
@@ -4646,7 +4671,8 @@
             "cpuUsedMillis": 2180,
             "memoryUsedMib": 15000,
             "diskFreeBytes": 32212254720,
-            "uptimeSeconds": null
+            "uptimeSeconds": null,
+            "io": null
           },
           "inventoryEvidence": {
             "state": "missing"

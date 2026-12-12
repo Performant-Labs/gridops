@@ -1,0 +1,14 @@
+## Phase 4 (Author tests, RED) - T — 2026-12-12
+- **Decided:** No A phase ran in this rigor, so the T-red handoff fixes the contract.
+  - **Wire.** Optional `ObservedSample.io` = `{pressure: {some, full: {avg10, avg60, avg300}} | null, disks: [{device, await_micros, util_hundredths}]}`. Percentages are in hundredths of a percent (0–10000). Await is in µs, and null when no I/O completed. Out-of-range values, an empty device and 65 disks are rejected.
+  - **Server-first.** A sample with no `io` serializes with no key, so an older server and the inventory digest are unaffected.
+  - **Browser.** camelCase `io`, always present and nullable, on `latestRootMeasurement` and fleet health `live`.
+  - **Agent.** Pure parsers `probe::io_pressure` and `probe::disk_io`; util is clamped to 10000.
+  - **Concern.** `io-pressure:<host>`, a warning, while the run of newest samples with `full avg300` >= 500 began 15 min or more ago (by `observed_at`). It names the host and the busiest disk, and `since` is the run's start.
+  - **Tests.** 11 tests: 3 core wire, 4 agent, 3 HTTP through the real binary, 1 jsdom. Plus the shared query fixture gains `io`, and the a11y mocks gain `io: null`.
+- **Assumed:**
+  - **Thresholds.** The brief's example values (5%, 15 min) are the thresholds; #352's measured band is 6–7%.
+  - **Samples.** One sample per heartbeat, judged on `observed_at`, as `host-offline` and the hourly rollup are.
+  - **Mechanical edits.** F may add `io: None` to existing struct literals in test-support and test files, and regenerate `fixture.json` with its writer. That counts as mechanical, not test authorship.
+- **Hedged:** Nothing tests the choice of disks behind Docker's data root and the workspaces, or the machine page's rendering. Those are for T-green (a live sample on the pipeline host) and for U. I did not run the mocked Playwright a11y suite, which the fixture's `io: null` breaks until the schemas have `io`. The docs, CHANGELOG and OpenAPI are S's.
+- **Evidence:** Runtime RED: core 2 failed and 1 guard ok; query contracts 2 failed; fleet_http 3 failed (heartbeat 400 on `io`); vitest 4 failed out of 757. The agent's compile RED is only `io_pressure` and `disk_io` (11 × E0425). Stub v1 on a scratch copy put every test on its feature assertion. Stub v2 passed all 5 probe tests, and the mutation dropping the util clamp was killed. fmt, clippy (core, api) and eslint are clean.

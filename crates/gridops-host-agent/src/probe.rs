@@ -353,4 +353,145 @@ mod tests {
         assert_eq!(sample.coverage, SampleCoverage::Partial);
         Ok(())
     }
+
+    // #362 (gridops#352): the host's I/O. The pressure is read from
+    // `/proc/pressure/io`; each disk's await and utilisation come from two
+    // readings of `/proc/diskstats`. On the wire (`ObservedSample.io`) the
+    // PSI averages and the utilisation are hundredths of a percent and the
+    // await is in microseconds (`crates/gridops-core/tests/fleet_io_pressure.rs`).
+
+    /// `/proc/pressure/io` on the loaded host of #352.
+    const PRESSURE_IO: &str = "some avg10=23.10 avg60=18.75 avg300=14.20 total=1234567890\n\
+                               full avg10=8.12 avg60=7.01 avg300=6.50 total=987654321\n";
+
+    #[test]
+    fn io_pressure_reads_both_lines_of_proc_pressure_io_in_hundredths_of_a_percent()
+    -> anyhow::Result<()> {
+        assert_eq!(
+            serde_json::to_value(io_pressure(PRESSURE_IO))?,
+            serde_json::json!({
+                "some": {"avg10": 2310, "avg60": 1875, "avg300": 1420},
+                "full": {"avg10": 812, "avg60": 701, "avg300": 650}
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(io_pressure(
+                "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n\
+                 full avg10=100.00 avg60=0.04 avg300=0.10 total=0\n"
+            ))?,
+            serde_json::json!({
+                "some": {"avg10": 0, "avg60": 0, "avg300": 0},
+                "full": {"avg10": 10000, "avg60": 4, "avg300": 10}
+            })
+        );
+        // No PSI (macOS, a kernel without it, an unreadable file) or a file
+        // the agent can't read whole is no pressure, never zero pressure.
+        for text in [
+            "",
+            "some avg10=23.10 avg60=18.75 avg300=14.20 total=1234567890\n",
+            "some avg10=x avg60=18.75 avg300=14.20 total=1\nfull avg10=8.12 avg60=7.01 avg300=6.50 total=1\n",
+            "not a pressure file\n",
+        ] {
+            assert_eq!(
+                serde_json::to_value(io_pressure(text))?,
+                serde_json::Value::Null,
+                "{text:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// `/proc/diskstats` before and 10 s after. `nvme0n1` completed 400 reads
+    /// taking 3,000 ms and 600 writes taking 10,400 ms (13.4 ms each on
+    /// average) and was busy 7,900 ms of the 10,000 (79%); its partition's
+    /// own counters must not be mistaken for it. `sda` is in the older
+    /// 11-field format and did nothing. `vdb` was busy longer than the
+    /// interval by the clock's jitter.
+    const DISKSTATS_BEFORE: &str = "\
+ 259       0 nvme0n1 1000 0 80000 5000 2000 0 160000 20000 0 10000 25000 0 0 0 0 100 50
+ 259       1 nvme0n1p1 9000 0 720000 90000 9000 0 720000 90000 0 90000 180000 0 0 0 0 0 0
+   8       0 sda 500 0 4000 700 300 0 2400 900 0 1200 1600
+ 252      16 vdb 10 0 80 10 10 0 80 10 0 100 20 0 0 0 0 0 0
+";
+    const DISKSTATS_AFTER: &str = "\
+ 259       0 nvme0n1 1400 0 112000 8000 2600 0 208000 30400 3 17900 38400 0 0 0 0 100 50
+ 259       1 nvme0n1p1 9001 0 720008 90500 9001 0 720008 99000 0 99000 189500 0 0 0 0 0 0
+   8       0 sda 500 0 4000 700 300 0 2400 900 0 1200 1600
+ 252      16 vdb 20 0 160 20 20 0 160 20 0 10150 40 0 0 0 0 0 0
+";
+
+    #[test]
+    fn disk_io_derives_await_and_util_from_two_diskstats_readings() -> anyhow::Result<()> {
+        assert_eq!(
+            serde_json::to_value(disk_io(
+                "nvme0n1",
+                DISKSTATS_BEFORE,
+                DISKSTATS_AFTER,
+                10_000
+            ))?,
+            serde_json::json!({"device": "nvme0n1", "await_micros": 13_400, "util_hundredths": 7900}),
+            "await is the interval's I/O time over its completed I/Os; util is its busy time over the interval"
+        );
+        assert_eq!(
+            serde_json::to_value(disk_io("sda", DISKSTATS_BEFORE, DISKSTATS_AFTER, 10_000))?,
+            serde_json::json!({"device": "sda", "await_micros": null, "util_hundredths": 0}),
+            "a disk that completed no I/O has no await, and is not busy"
+        );
+        assert_eq!(
+            serde_json::to_value(disk_io("vdb", DISKSTATS_BEFORE, DISKSTATS_AFTER, 10_000))?,
+            serde_json::json!({"device": "vdb", "await_micros": 1000, "util_hundredths": 10_000}),
+            "busy time past the interval is clamped to 100%, so the sample stays valid on the wire"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disk_io_reports_nothing_it_cannot_measure() -> anyhow::Result<()> {
+        // A device that isn't there, an interval of no time, and counters
+        // that went backwards (the device was replaced between readings):
+        // no reading, never a made-up one.
+        assert!(disk_io("nvme1n1", DISKSTATS_BEFORE, DISKSTATS_AFTER, 10_000).is_none());
+        assert!(disk_io("nvme0n1", DISKSTATS_BEFORE, "", 10_000).is_none());
+        assert!(disk_io("nvme0n1", DISKSTATS_BEFORE, DISKSTATS_AFTER, 0).is_none());
+        assert!(disk_io("nvme0n1", DISKSTATS_AFTER, DISKSTATS_BEFORE, 10_000).is_none());
+        // The control: the same device and readings in order do measure.
+        assert!(disk_io("nvme0n1", DISKSTATS_BEFORE, DISKSTATS_AFTER, 10_000).is_some());
+        Ok(())
+    }
+
+    /// The real host's sample carries its I/O pressure wherever the kernel
+    /// exposes PSI, through the agent's own `measure` and `root_sample`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_hosts_root_sample_carries_its_io_pressure() -> anyhow::Result<()> {
+        use gridops_core::fleet::protocol::primitives::WireTimestamp as Timestamp;
+        // Whether this kernel exposes PSI, read apart from the parser under test.
+        let psi = std::fs::read_to_string("/proc/pressure/io").is_ok_and(|text| {
+            text.lines().any(|line| line.starts_with("some avg10="))
+                && text.lines().any(|line| line.starts_with("full avg10="))
+        });
+        let sample = root_sample(
+            Timestamp::from_millis(1).map_err(|_| anyhow::anyhow!("timestamp out of range"))?,
+            measure(),
+        )?;
+        let wire = serde_json::to_value(&sample)?;
+        if psi {
+            for line in ["some", "full"] {
+                for average in ["avg10", "avg60", "avg300"] {
+                    assert!(
+                        wire["io"]["pressure"][line][average]
+                            .as_u64()
+                            .is_some_and(|value| value <= 10_000),
+                        "this host exposes /proc/pressure/io, so its sample's io.pressure.{line}.{average} is a reading: {wire}"
+                    );
+                }
+            }
+        } else {
+            assert!(
+                wire["io"]["pressure"].is_null(),
+                "no PSI here, so no pressure: {wire}"
+            );
+        }
+        Ok(())
+    }
 }

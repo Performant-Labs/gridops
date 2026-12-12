@@ -42,7 +42,17 @@
           "cpuUsedMillis": null,
           "memoryUsedMib": 0,
           "diskFreeBytes": 500000000,
-          "uptimeSeconds": null
+          "uptimeSeconds": null,
+          "io": {
+            "pressure": {
+              "some": { "avg10": 2310, "avg60": 1875, "avg300": 1420 },
+              "full": { "avg10": 812, "avg60": 701, "avg300": 650 }
+            },
+            "disks": [
+              { "device": "nvme0n1", "awaitMicros": 13400, "utilHundredths": 7900 },
+              { "device": "sda", "awaitMicros": null, "utilHundredths": 0 }
+            ]
+          }
         },
         "inventoryEvidence": {
           "state": "current",
