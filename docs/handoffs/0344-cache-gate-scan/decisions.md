@@ -100,3 +100,7 @@
   - Full workspace run, `--no-fail-fast`: every target ok (core lib 453, reconciler bin 190, api bin 197, core cache_gate 9).
   - clippy and `fmt --check` clean.
   - Mutations: rate-limit detection forced false fails `a_rate_limit_stops_the_pass_and_is_could_not_scan`; CG3-through-`if` disabled fails the new test. Both reverted.
+
+## A (anti-duplication gate, Phase 7) -- 2026-12-12
+- Verdict PASS: F extended `installation_token` (shared `app_credentials`), `GitHubClient` (status-aware GET and mint), `collect_live`, `Concern` / `ConcernSubject::Fleet`, and `docs/fleet-agent.md`. No parallel path.
+- Warns only: `agent.rs` `repository_token` keeps a pre-existing third copy of credential resolution; a local percent-encoder where the workspace has `url`.
