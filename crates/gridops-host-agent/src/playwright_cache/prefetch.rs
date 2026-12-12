@@ -130,13 +130,15 @@ impl Prefetch {
     }
 
     /// One round's decision. Looks in every runner's own folder for `<browser>-<revision>` folders
-    /// the store lacks, complete or not, and answers a check to run when one is due: the first
+    /// the store lacks, complete or not (a mount point of an entry evicted while mounted is not
+    /// lacked), and answers a check to run when one is due: the first
     /// round with a runner image known (at agent start, or once a GitHub Prepare or Start names
     /// the image), the daily check, or a revision sighted for the first time. Never while a check
     /// runs (of any clone), never during the back-off, and never while no runner image is known:
     /// that is no failure, so it sets no back-off, and it is logged once. Never waits.
     pub(crate) fn begin(&self) -> Option<Check> {
-        let held = self.cache.store_names();
+        let mut held = self.cache.store_names();
+        held.extend(self.cache.evicted_names());
         let seen = self.cache.runner_revisions();
         let image_known = self.cache.image().is_some();
         let now = Instant::now();
@@ -415,6 +417,15 @@ impl PlaywrightCache {
         self.store_entries()
             .into_iter()
             .map(|entry| entry.name)
+            .collect()
+    }
+
+    /// The names of the entries evicted while a runner may still mount them (#357): the empty
+    /// mount point Docker made for one in a runner's own folder is no download.
+    fn evicted_names(&self) -> HashSet<String> {
+        self.evictions()
+            .into_iter()
+            .map(|eviction| eviction.name)
             .collect()
     }
 

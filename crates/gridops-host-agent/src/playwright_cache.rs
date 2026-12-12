@@ -8,14 +8,21 @@
 //!   manifest `<browser>-<revision>.sha256` in the runner cache's format ([`crate::verified_tree`]).
 //!   Its mtime is when it was harvested.
 //! - `runners/<environment>/`: one runner's own folder (mode 0777), mounted read-write at
-//!   `/gridops-playwright` and named by `PLAYWRIGHT_BROWSERS_PATH`. Prepare fills it with verified
-//!   copies; Cleanup harvests the complete installs in it into the store, then it is removed.
+//!   `/gridops-playwright` and named by `PLAYWRIGHT_BROWSERS_PATH`. Nothing is copied into it (#357):
+//!   each store entry with a manifest is bind-mounted read-only at
+//!   `/gridops-playwright/<browser>-<revision>`, over the empty mount point Docker makes for it in
+//!   this folder. A browser the job downloads lands in this folder itself; Cleanup harvests the
+//!   complete installs in it into the store, then it is removed, mount points and all.
 //! - `prefetch/<check>/`: one prefetch check's own folder (mode 0777), the only folder its
 //!   container sees, at `/gridops-playwright`. A successful install in it is harvested like a
 //!   runner's folder; it is removed when the check ends.
+//! - `evicted/<browser>-<revision>-<id>/`: a store entry the hourly pass evicted while a runner
+//!   container may still mount it. Eviction renames it here (a bind mount keeps referring to the
+//!   renamed folder) and never deletes in place; a later pass deletes it once no container of the
+//!   agent, in any state, mounts `store/<browser>-<revision>`. It is never counted against the cap.
 //! - `staging/` and `removing/`: the agent's own work in progress, never counted or mounted.
 //!
-//! All five are in one folder, so every rename between them stays on one file system.
+//! All six are in one folder, so every rename between them stays on one file system.
 //!
 //! This module needs no Docker. The Docker side (the mount at Start, the harvest at Cleanup, the
 //! container listing for the hourly pass, the prefetch's containers) is in [`crate::docker`].
@@ -39,7 +46,7 @@ use crate::tree::{
     shared_folder, still_is, tree_bytes, with_suffix,
 };
 use crate::verified_tree::{
-    self, CopyError, PassSummary, Reason, copy_checked, place_harvest, stage_harvest, verify_entry,
+    self, CopyError, PassSummary, Reason, place_harvest, stage_harvest, verify_entry,
 };
 
 pub(crate) use prefetch::{Check, Version, pinned_folders, prefetch_args};
@@ -93,10 +100,6 @@ impl StoreEntry {
         verified_tree::entry_bytes(&self.dir, &self.manifest)
     }
 
-    fn remove(&self) {
-        verified_tree::remove_entry(&self.dir, &self.manifest);
-    }
-
     /// The entry's folder as it is now, to tell later whether it is still the same one: a
     /// harvest that replaced an evicted entry made a new folder.
     fn identity(&self) -> Option<fs::Metadata> {
@@ -116,11 +119,11 @@ impl StoreEntry {
 pub struct PlaywrightCache {
     root: PathBuf,
     max_bytes: u64,
-    /// Held shared while Prepare copies one store entry, and by Start from creating the runner's
-    /// folder until `docker create`; held exclusively to evict an entry, to rename a harvest into
-    /// the store, and while the hourly pass lists the containers and moves stale runner folders
-    /// aside. Prepare takes it per entry, never across the whole fill, and the pass re-hashes under
-    /// the shared side, so a Start waits for at most one entry's copy.
+    /// Held shared by Start from listing the store entries it mounts until `docker start` has set
+    /// up those mounts, so no entry is moved out of `store/` between being named and being mounted;
+    /// held exclusively to evict an entry (move it into `evicted/`), to rename a harvest into the
+    /// store, and while the hourly pass lists the containers and moves stale runner folders aside.
+    /// The pass re-hashes under the shared side, so a Start never waits for a hash.
     lock: Arc<RwLock<()>>,
     /// The image of the last GitHub runner prepared or started with the cache: a throwaway
     /// container from it removes what a root job left in a runner's folder, and the prefetch
@@ -175,22 +178,40 @@ impl PlaywrightCache {
         self.root.join("removing")
     }
 
+    fn evicted(&self) -> PathBuf {
+        self.root.join("evicted")
+    }
+
     /// What `docker create` gives a GitHub runner, as adjacent flag/value pairs: its own folder
     /// `runners/<environment>` bind-mounted read-write at `/gridops-playwright` (with `--mount`, so
-    /// the daemon never creates a missing source as root), and `PLAYWRIGHT_BROWSERS_PATH` pointing
-    /// there. The same for a runner that shares the Docker socket: Playwright's path is not passed
-    /// to job containers. It overrides an image's own `PLAYWRIGHT_BROWSERS_PATH` (pl-runner ships
-    /// browsers in `/ms-playwright`), so those are hidden from the job.
+    /// the daemon never creates a missing source as root); then each store entry that has a
+    /// manifest, by name, bind-mounted read-only (`readonly`, which holds for a root job too) at
+    /// `/gridops-playwright/<browser>-<revision>`, so Playwright finds it installed and nothing is
+    /// copied (#357); and `PLAYWRIGHT_BROWSERS_PATH` pointing there. The same for a runner that
+    /// shares the Docker socket: Playwright's path is not passed to job containers. It overrides an
+    /// image's own `PLAYWRIGHT_BROWSERS_PATH` (pl-runner ships browsers in `/ms-playwright`), so
+    /// those are hidden from the job. Lists the store but hashes nothing: the hourly pass verifies
+    /// the store, and no job can write it.
     pub fn runner_args(&self, environment: PreparedEnvironmentId) -> Vec<String> {
-        vec![
+        let mut args = vec![
             "--mount".into(),
             format!(
                 "type=bind,source={},target={TARGET}",
                 self.runner_folder(environment).display()
             ),
-            "-e".into(),
-            format!("{VARIABLE}={TARGET}"),
-        ]
+        ];
+        for entry in self.mountable_entries() {
+            args.extend([
+                "--mount".into(),
+                format!(
+                    "type=bind,source={},target={TARGET}/{},readonly",
+                    entry.dir.display(),
+                    entry.name
+                ),
+            ]);
+        }
+        args.extend(["-e".into(), format!("{VARIABLE}={TARGET}")]);
+        args
     }
 
     /// The shared side of the lock (see the field).
@@ -231,92 +252,31 @@ impl PlaywrightCache {
             })
             .collect()
     }
+
+    /// The store entries a runner gets mounted, sorted by name: each whose name the store takes
+    /// (so no `,` can reach a `--mount` value) and that has its manifest. One without a manifest
+    /// (a crash between a harvest's two renames, or an eviction that could not move it aside) is
+    /// left for the hourly pass.
+    fn mountable_entries(&self) -> Vec<StoreEntry> {
+        let mut entries: Vec<StoreEntry> = self
+            .store_entries()
+            .into_iter()
+            .filter(|entry| {
+                browser_name(&entry.name)
+                    && fs::symlink_metadata(&entry.manifest)
+                        .is_ok_and(|metadata| metadata.is_file())
+            })
+            .collect();
+        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        entries
+    }
 }
 
-/// Prepare, Start and Cleanup.
+/// Start and Cleanup. Prepare has no part: nothing is copied into a runner's folder (#357).
 impl PlaywrightCache {
-    /// Prepare's fill of a GitHub runner's own folder, `runners/<environment>` (mode 0777): each
-    /// store entry is copied into it while every file is hashed, under the shared lock, one entry
-    /// at a time, and kept only when the copy matches the entry's manifest. An entry that does not
-    /// match, or has no manifest, is evicted from the store under the exclusive lock (if it is
-    /// still the same entry) and not copied. Failures are logged, and the runner starts with what
-    /// was copied.
-    pub(crate) async fn fill_runner_folder(&self, environment: PreparedEnvironmentId) {
-        let folder = self.runner_folder(environment);
-        if let Err(error) = shared_folder(&self.runners_root(), &folder) {
-            tracing::warn!(
-                "Playwright cache: could not create the runner folder {}: {error}; the runner starts without cached browsers",
-                folder.display()
-            );
-            return;
-        }
-        for entry in self.store_entries() {
-            let target = folder.join(&entry.name);
-            if fs::symlink_metadata(&target).is_ok() {
-                continue;
-            }
-            let held = self.reading().await;
-            let Some(identity) = entry.identity() else {
-                continue;
-            };
-            let reason = if entry.manifest.is_file() {
-                match self.copy_entry(&entry, &target).await {
-                    Ok(reason) => reason,
-                    Err(()) => return,
-                }
-            } else {
-                Some(Reason::NoManifest)
-            };
-            drop(held);
-            if let Some(reason) = reason {
-                let _held = self.writing().await;
-                if entry.is(&identity) {
-                    evict(&entry, reason);
-                }
-            }
-        }
-    }
-
-    /// Copies `entry` to `target` through staging, checked against its manifest. Answers why the
-    /// entry must be evicted, if it must, and `Err` when no staging folder could be made.
-    async fn copy_entry(&self, entry: &StoreEntry, target: &Path) -> Result<Option<Reason>, ()> {
-        let staging = verified_tree::new_staging(&self.staging(), "copy").map_err(|error| {
-            tracing::warn!("Playwright cache: could not stage a browser copy: {error}");
-        })?;
-        let copy = staging.join("entry");
-        let (source, manifest, staged) = (entry.dir.clone(), entry.manifest.clone(), copy.clone());
-        let checked =
-            tokio::task::spawn_blocking(move || copy_checked(&source, &manifest, &staged))
-                .await
-                .unwrap_or_else(|error| Err(CopyError::Target(io::Error::other(error))));
-        let reason = match checked {
-            Ok(()) => {
-                if let Err(error) = fs::rename(&copy, target) {
-                    tracing::warn!(
-                        "Playwright cache: could not give the runner the browser {} at {}: {error}",
-                        entry.name,
-                        target.display()
-                    );
-                }
-                None
-            }
-            Err(CopyError::Source(reason)) => Some(reason),
-            Err(CopyError::Target(error)) => {
-                tracing::warn!(
-                    "Playwright cache: could not copy the browser {} to {}: {error}",
-                    entry.name,
-                    target.display()
-                );
-                None
-            }
-        };
-        let _ = remove_tree(&staging).await;
-        Ok(reason)
-    }
-
-    /// Start's part, with the shared lock held by the caller until `docker create`: creates the
-    /// runner's own folder when Prepare made none, answering its arguments. Never fails: a folder
-    /// that cannot be created is logged and the runner gets no arguments.
+    /// Start's part, with the shared lock held by the caller until `docker start` has set up the
+    /// mounts: creates the runner's own folder, answering its arguments ([`Self::runner_args`]).
+    /// Never fails: a folder that cannot be created is logged and the runner gets no arguments.
     pub(crate) fn start_args(&self, environment: PreparedEnvironmentId) -> Vec<String> {
         let folder = self.runner_folder(environment);
         match shared_folder(&self.runners_root(), &folder) {
@@ -341,7 +301,8 @@ impl PlaywrightCache {
     }
 
     /// Of a runner container's mount sources, its own folder: the one that is a direct child of
-    /// `runners/`.
+    /// `runners/`. The read-only mounts of store entries (`store/<name>`) are never it, so Cleanup
+    /// never harvests from, makes readable or removes a store entry.
     pub(crate) fn mounted_folder(&self, mounts: &[&str]) -> Option<PathBuf> {
         let root = self.runners_root();
         mounts
@@ -418,10 +379,11 @@ impl PlaywrightCache {
 /// The hourly pass. The Docker side, the container listing, is
 /// [`crate::docker::check_playwright_cache`].
 impl PlaywrightCache {
-    /// Re-hashes every store entry under the shared lock, and evicts, under the exclusive lock and
-    /// only if it is still the same entry, one that does not match (`hash-mismatch`), has no
-    /// manifest (`no-manifest`) or was harvested over 30 days ago by its manifest's mtime
-    /// (`expired`). Then removes orphan manifests and stale staging.
+    /// Re-hashes every store entry under the shared lock, and evicts ([`Self::evict`]), under the
+    /// exclusive lock and only if it is still the same entry, one that does not match
+    /// (`hash-mismatch`), has no manifest (`no-manifest`) or was harvested over 30 days ago by its
+    /// manifest's mtime (`expired`). Then removes orphan manifests and stale staging. Jobs cannot
+    /// write the store (it is mounted read-only), so this is its only re-hash.
     pub(crate) async fn verify_and_expire(&self, summary: &mut PassSummary) {
         let now = SystemTime::now();
         for entry in self.store_entries() {
@@ -460,7 +422,7 @@ impl PlaywrightCache {
             if let Some(reason) = reason {
                 let _held = self.writing().await;
                 if entry.is(&identity) {
-                    summary.add(evict(&entry, reason));
+                    summary.add(self.evict(&entry, reason));
                 }
             }
         }
@@ -502,7 +464,8 @@ impl PlaywrightCache {
 
     /// Over the limit, evicts store entries oldest harvest first (by the manifest's mtime), until
     /// under 90% of it (`over-cap`). Only `store/` is measured and evicted from: runners' own
-    /// folders and staging never count, and nothing outside `playwright-cache/` is ever touched.
+    /// folders, staging and evicted entries still mounted (`evicted/`) never count, and nothing
+    /// outside `playwright-cache/` is ever touched.
     pub(crate) async fn enforce_cap(&self, summary: &mut PassSummary) {
         let store = self.store();
         let mut used = tokio::task::spawn_blocking(move || tree_bytes(&store))
@@ -536,13 +499,123 @@ impl PlaywrightCache {
                 }
                 let _held = self.writing().await;
                 if is_real_dir(&entry.dir) && entry.is(&identity) {
-                    let freed = evict(&entry, Reason::OverCap);
+                    let freed = self.evict(&entry, Reason::OverCap);
                     used = used.saturating_sub(freed);
                     summary.add(freed);
                 }
             }
         }
         summary.used_bytes = used;
+    }
+}
+
+/// A store entry evicted while a runner container may still mount it: its folder, moved aside into
+/// `evicted/`, and the store path runners mounted it from.
+pub(crate) struct Eviction {
+    name: String,
+    folder: PathBuf,
+    source: PathBuf,
+}
+
+impl Eviction {
+    /// `store/<browser>-<revision>`: the source a runner container's mount of it names. Docker
+    /// keeps reporting the source as it was configured after the folder is moved aside.
+    pub(crate) fn source(&self) -> &Path {
+        &self.source
+    }
+}
+
+/// Eviction (#357): an entry leaves the store at once, its files only once no runner mounts them.
+impl PlaywrightCache {
+    /// With the exclusive lock held by the caller: takes `entry` out of the store, logging why,
+    /// and answers its bytes. Its folder is renamed into `evicted/<name>-<id>` and its manifest
+    /// deleted, so no new Start mounts it. Nothing in it is deleted in place: a runner container
+    /// may have it mounted, and a bind mount keeps referring to the renamed folder
+    /// ([`Self::remove_unmounted_evictions`] deletes it later). A folder that cannot be moved aside
+    /// stays in the store with no manifest, so no Start mounts it and the next pass tries again;
+    /// then it answers 0.
+    fn evict(&self, entry: &StoreEntry, reason: Reason) -> u64 {
+        let bytes = entry.bytes();
+        let aside =
+            self.evicted()
+                .join(format!("{}-{}", entry.name, uuid::Uuid::new_v4().simple()));
+        let moved =
+            fs::create_dir_all(self.evicted()).and_then(|()| fs::rename(&entry.dir, &aside));
+        let _ = fs::remove_file(&entry.manifest);
+        match moved {
+            Ok(()) => {
+                tracing::info!(
+                    "Playwright cache: evicted the browser {} ({}), {bytes} bytes out of the store; its files are deleted once no runner mounts it",
+                    entry.name,
+                    reason.as_str()
+                );
+                bytes
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "Playwright cache: evicted the browser {} ({}) but could not move its folder aside: {error}; it stays in the store with no manifest, so no runner gets it, and the next pass tries again",
+                    entry.name,
+                    reason.as_str()
+                );
+                0
+            }
+        }
+    }
+
+    /// The evicted entries waiting in `evicted/`. Only the hourly pass adds to it.
+    pub(crate) fn evictions(&self) -> Vec<Eviction> {
+        children(&self.evicted())
+            .into_iter()
+            .filter(|folder| is_real_dir(folder))
+            .filter_map(|folder| {
+                let aside = file_name(&folder)?;
+                let name = aside
+                    .rsplit_once('-')
+                    .map_or(aside.as_str(), |(name, _)| name)
+                    .to_owned();
+                Some(Eviction {
+                    source: self.store().join(&name),
+                    name,
+                    folder,
+                })
+            })
+            .collect()
+    }
+
+    /// Deletes each of `evictions` whose source no container of the agent mounts. `mounted` holds
+    /// the sources that a container of the agent, in any state, mounts, listed after `evictions`
+    /// was: a container created since then mounts the store's current entry of that name, if any,
+    /// never an evicted folder, so matching by name only ever keeps a folder longer. Needs no lock:
+    /// only the pass that calls it evicts. Logs what it deleted and what still waits.
+    pub(crate) async fn remove_unmounted_evictions(
+        &self,
+        evictions: Vec<Eviction>,
+        mounted: &HashSet<PathBuf>,
+    ) {
+        let mut waiting = 0_usize;
+        for eviction in evictions {
+            if mounted.contains(&eviction.source) {
+                waiting += 1;
+                continue;
+            }
+            match remove_tree(&eviction.folder).await {
+                Ok(()) => tracing::info!(
+                    "Playwright cache: deleted the evicted browser {}: no runner mounts it any more",
+                    eviction.name
+                ),
+                Err(error) => tracing::warn!(
+                    "Playwright cache: could not delete the evicted browser {} at {}: {error}",
+                    eviction.name,
+                    eviction.folder.display()
+                ),
+            }
+        }
+        if waiting > 0 {
+            tracing::info!(
+                "Playwright cache: {waiting} evicted browsers wait in {} until no runner mounts them; they do not count against the limit",
+                self.evicted().display()
+            );
+        }
     }
 }
 
@@ -559,16 +632,4 @@ fn complete_installs(folder: &Path) -> Vec<(String, PathBuf)> {
             complete.then_some((name, install))
         })
         .collect()
-}
-
-/// Deletes a store entry and its manifest, logging why, and answers the bytes freed.
-fn evict(entry: &StoreEntry, reason: Reason) -> u64 {
-    let bytes = entry.bytes();
-    entry.remove();
-    tracing::info!(
-        "Playwright cache: evicted the browser {} ({}), {bytes} bytes freed",
-        entry.name,
-        reason.as_str()
-    );
-    bytes
 }
