@@ -1221,6 +1221,82 @@ async fn a_finding_keeps_its_first_sighting_and_clears_once_fixed() -> Result<()
     harness.finish().await
 }
 
+/// Amended brief, (d) "`since`: the first sighting, kept across scans while
+/// the finding persists". A day GitHub would not answer is not a fix: a scan
+/// that could not read a repository keeps its last findings and their
+/// `first_seen_at` (both the finding's concern and the could-not-scan concern
+/// are live), and when it is read again and still bad, the finding's first
+/// sighting is still the first scan's.
+#[tokio::test]
+async fn a_could_not_scan_day_keeps_the_last_findings_and_their_first_sighting() -> Result<()> {
+    let harness = Harness::new(true).await?;
+    let first = now_millis();
+    harness
+        .recent(
+            "acme/a",
+            first,
+            fixture("bad-ungated-cache")?,
+            Mode::Readable,
+        )
+        .await?;
+    let finding = "cache-gate:acme/a:.github/workflows/ci.yml:build:1:CG1";
+    let unscanned = "cache-gate-unscanned:acme/a";
+
+    harness.scan(first).await?;
+    let found = harness.stored_of("acme/a").await?;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].first_seen_at, first);
+
+    harness.github.set_mode("acme/a", Mode::Gone);
+    let second = first + DAY;
+    harness.scan(second).await?;
+    let row = harness.scan_row("acme/a").await?;
+    assert_eq!(
+        row.as_ref().map(|row| (row.0.as_str(), row.3)),
+        Some(("unscanned", Some(second))),
+        "{row:?}"
+    );
+    let kept = harness.stored_of("acme/a").await?;
+    assert_eq!(
+        kept.iter()
+            .map(|finding| finding.first_seen_at)
+            .collect::<Vec<_>>(),
+        [first],
+        "the finding survives a day it could not be read, with its first sighting: {kept:?}"
+    );
+    let concerns = harness.concerns().await?;
+    assert_eq!(
+        keys(&concerns),
+        BTreeSet::from([finding.to_owned(), unscanned.to_owned()]),
+        "{concerns:#?}"
+    );
+
+    harness.github.set_mode("acme/a", Mode::Readable);
+    let third = second + DAY;
+    harness.scan(third).await?;
+    assert_eq!(
+        harness.scan_row("acme/a").await?.map(|row| row.0),
+        Some("scanned".to_owned())
+    );
+    let again = harness.stored_of("acme/a").await?;
+    assert_eq!(
+        again
+            .iter()
+            .map(|finding| finding.first_seen_at)
+            .collect::<Vec<_>>(),
+        [first],
+        "read again and still bad, the first sighting is still the first scan's: {again:?}"
+    );
+    let concerns = harness.concerns().await?;
+    assert_eq!(
+        keys(&concerns),
+        BTreeSet::from([finding.to_owned()]),
+        "{concerns:#?}"
+    );
+    assert_eq!(concerns[0].since, Some(first));
+    harness.finish().await
+}
+
 /// Brief, "Concern seam" (a): "The same pass deletes repositories that have
 /// left the 30-day set." A repository whose last `GridOps` job is 40 days old
 /// loses its rows, and is not read.

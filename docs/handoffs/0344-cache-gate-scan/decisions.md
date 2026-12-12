@@ -110,3 +110,12 @@
 - **Assumed:** O keeps "could not scan keeps the last findings and their `first_seen_at`", as F decided in round 1.
 - **Hedged:** if O wants an unreadable day to clear findings instead, change the behaviour and its test together and say so in the PR.
 - **Evidence:** read `cache_gate.rs` (the guard constants and where they are enforced) and `record_unscanned`, which only upserts `cache_gate_scans`.
+
+## T (Phase 7 rework after S, TEST-ONLY) -- 2026-12-12
+- **Decided:** added the three tests S named; no production code changed.
+  - Size guard: `a_file_over_the_size_limit_is_a_parse_error_and_the_other_files_are_still_checked`. It pins both sides of `MAX_FILE_BYTES` (a workflow at the limit is read, one byte over is one parse error), and a sibling is checked either way.
+  - Alias guard: `an_alias_bomb_is_a_parse_error_and_a_legitimate_alias_is_still_checked`. A file under 2 KB of nested aliases is one parse error, and a small anchor/alias workflow still gives its two findings.
+  - Keep-findings: `a_could_not_scan_day_keeps_the_last_findings_and_their_first_sighting`, in the reconciler scan tests.
+- **Assumed:** O keeps F's behaviour that an unreadable day keeps the last findings (the test pins it; if O reverses it, change both together and say so in the PR).
+- **Hedged:** none.
+- **Evidence:** each test was shown to fail when its behaviour is removed (see handoff-T-green.md). Production was reverted after each mutation with `git checkout --`.

@@ -22,7 +22,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
-use gridops_core::cache_gate::{Report, StoredFinding, Unscanned, check, concerns};
+use gridops_core::cache_gate::{MAX_FILE_BYTES, Report, StoredFinding, Unscanned, check, concerns};
 use gridops_core::fleet_health::{Concern, ConcernSubject, Severity};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -299,6 +299,130 @@ fn an_unparsable_file_is_a_parse_error_and_the_other_files_are_still_checked() -
             error.file
         );
     }
+    Ok(())
+}
+
+/// A workflow padded with a trailing comment to exactly `length` bytes.
+fn padded_to(workflow: &[u8], length: usize) -> Vec<u8> {
+    let mut bytes = workflow.to_vec();
+    bytes.extend_from_slice(b"\n#");
+    bytes.resize(length, b'x');
+    bytes
+}
+
+/// The checker's untrusted-input guard on size (`MAX_FILE_BYTES`): a workflow
+/// one byte over it is one parse error for that file and is not read, while
+/// the same workflow at the limit is read, and a sibling file is checked
+/// either way. The padded workflow has a CG1 finding, so a checker that read
+/// it anyway would report one.
+#[test]
+fn a_file_over_the_size_limit_is_a_parse_error_and_the_other_files_are_still_checked() -> Result<()>
+{
+    let sibling = case_files("bad-ungated-cache")?;
+    let workflow = sibling[0].1.clone();
+    let with_big = |length: usize| {
+        let mut files = sibling.clone();
+        files.push((
+            ".github/workflows/big.yml".to_owned(),
+            padded_to(&workflow, length),
+        ));
+        check(&files)
+    };
+    let findings_of = |report: &Report, file: &str| {
+        report
+            .findings
+            .iter()
+            .filter(|finding| finding.file == file)
+            .count()
+    };
+
+    let at_limit = with_big(MAX_FILE_BYTES);
+    assert!(
+        at_limit.parse_errors.is_empty(),
+        "a file at the limit is read: {:?}",
+        at_limit.parse_errors
+    );
+    assert_eq!(findings_of(&at_limit, ".github/workflows/big.yml"), 1);
+
+    let over = with_big(MAX_FILE_BYTES + 1);
+    assert_eq!(
+        findings_of(&over, ".github/workflows/big.yml"),
+        0,
+        "a file over the limit is not read"
+    );
+    assert_eq!(
+        findings_of(&over, ".github/workflows/ci.yml"),
+        1,
+        "the sibling file is still checked"
+    );
+    assert_eq!(over.parse_errors.len(), 1, "{:?}", over.parse_errors);
+    assert_eq!(over.parse_errors[0].file, ".github/workflows/big.yml");
+    assert!(
+        !over.parse_errors[0].message.trim().is_empty(),
+        "the parse error says why"
+    );
+    Ok(())
+}
+
+/// The checker's untrusted-input guard on alias expansion ("billion laughs"):
+/// a small file whose nested aliases expand to far more than the limit's
+/// nodes is one parse error for that file and is not expanded, while a
+/// legitimate workflow that shares a mapping through an anchor and an alias
+/// is still read through the alias. The bomb has a CG1 finding too, so a
+/// checker that expanded it would report one.
+#[test]
+fn an_alias_bomb_is_a_parse_error_and_a_legitimate_alias_is_still_checked() -> Result<()> {
+    let steps = "    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-node@v4\n        with:\n          node-version: 22\n          cache: npm\n";
+    // Each level holds nine aliases of the one before: 9^5 times nine
+    // scalars, past the limit from a file of a few hundred bytes.
+    let mut bomb = String::from("x-bomb:\n  a: &a [x, x, x, x, x, x, x, x, x]\n");
+    let mut previous = 'a';
+    for level in ['b', 'c', 'd', 'e'] {
+        let aliases = vec![format!("*{previous}"); 9].join(", ");
+        writeln!(bomb, "  {level}: &{level} [{aliases}]")?;
+        previous = level;
+    }
+    let aliases = vec![format!("*{previous}"); 9].join(", ");
+    writeln!(bomb, "  f: [{aliases}]")?;
+    assert!(
+        bomb.len() < 2_000,
+        "the bomb is small: {} bytes",
+        bomb.len()
+    );
+    let bomb = format!("on: push\n{bomb}jobs:\n  build:\n{steps}");
+    let shared = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-node@v4\n        with: &node\n          node-version: 22\n          cache: npm\n      - uses: actions/setup-node@v4\n        with: *node\n";
+    let report = check(&[
+        (".github/workflows/bomb.yml".to_owned(), bomb.into_bytes()),
+        (
+            ".github/workflows/shared.yml".to_owned(),
+            shared.as_bytes().to_vec(),
+        ),
+    ]);
+
+    assert_eq!(
+        found(&report),
+        [
+            Expected {
+                file: ".github/workflows/shared.yml".to_owned(),
+                job: "build".to_owned(),
+                step: 0,
+                rule: "CG1".to_owned(),
+            },
+            Expected {
+                file: ".github/workflows/shared.yml".to_owned(),
+                job: "build".to_owned(),
+                step: 1,
+                rule: "CG1".to_owned(),
+            },
+        ],
+        "the alias bomb gives no finding; the shared mapping is read through its alias"
+    );
+    assert_eq!(report.parse_errors.len(), 1, "{:?}", report.parse_errors);
+    assert_eq!(report.parse_errors[0].file, ".github/workflows/bomb.yml");
+    assert!(
+        !report.parse_errors[0].message.trim().is_empty(),
+        "the parse error says why"
+    );
     Ok(())
 }
 
