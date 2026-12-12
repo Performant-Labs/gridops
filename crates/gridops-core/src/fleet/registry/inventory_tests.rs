@@ -113,15 +113,7 @@ mod tests {
                 runtime_identity: None,
             }],
             interactive_sessions: Vec::new(),
-            samples: vec![ObservedSample {
-                domain_local_key: text("root")?,
-                observed_at: must(WireTimestamp::from_millis(1_000), "time")?,
-                coverage: SampleCoverage::Partial,
-                cpu_used_millis: None,
-                memory_used_mib: None,
-                disk_free_bytes: None,
-                uptime_seconds: None,
-            }],
+            samples: vec![bare_sample("root", 1_000, SampleCoverage::Partial)?],
         })
     }
 
@@ -561,15 +553,25 @@ mod tests {
     }
 
     fn inventory_sample(domain: &str) -> Result<ObservedSample> {
-        Ok(ObservedSample {
-            domain_local_key: text(domain)?,
-            observed_at: must(WireTimestamp::from_millis(2_000), "sample time")?,
-            coverage: SampleCoverage::Partial,
-            cpu_used_millis: None,
-            memory_used_mib: None,
-            disk_free_bytes: None,
-            uptime_seconds: None,
-        })
+        bare_sample(domain, 2_000, SampleCoverage::Partial)
+    }
+
+    /// A sample with no readings, built from its wire form so it compiles
+    /// whatever optional fields `ObservedSample` gains (#363's I/O fields).
+    fn bare_sample(
+        domain: &str,
+        observed_at: i64,
+        coverage: SampleCoverage,
+    ) -> Result<ObservedSample> {
+        Ok(serde_json::from_value(serde_json::json!({
+            "domain_local_key": domain,
+            "observed_at": must(WireTimestamp::from_millis(observed_at), "sample time")?,
+            "coverage": coverage,
+            "cpu_used_millis": null,
+            "memory_used_mib": null,
+            "disk_free_bytes": null,
+            "uptime_seconds": null,
+        }))?)
     }
 
     mod inventory_regression_tests {

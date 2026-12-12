@@ -1779,4 +1779,165 @@ mod tests {
         );
         seeded.close().await
     }
+
+    /// #363: the root samples `seed_io_window` writes, every 30 s from 16
+    /// minutes before `NOW` (one exactly at `NOW - 15 min`) to 30 s before it.
+    const IO_NEWEST: i64 = NOW - 30 * SECOND;
+
+    /// #363: replaces `name`'s samples with a loaded host's, every 30 s from
+    /// `NOW - span` up to `IO_NEWEST`: each with `full avg300` 6.50 % (the
+    /// other five PSI values set too) and the newest naming two disks, the
+    /// busier (`nvme0n1`, 78 %) listed second.
+    async fn seed_io_window(seeded: &Seeded, name: &str, span: i64) -> Result<()> {
+        let host = seeded.fleet.host(name)?;
+        sqlx::query("DELETE FROM host_samples WHERE host_id=?")
+            .bind(&host.id)
+            .execute(&seeded.db)
+            .await?;
+        let mut samples = Vec::new();
+        let mut at = IO_NEWEST;
+        while at >= NOW - span {
+            samples.push(SampleSeed::at(at));
+            at -= 30 * SECOND;
+        }
+        samples.reverse();
+        testdata::insert_samples(&seeded.db, host, &samples).await?;
+        sqlx::query(
+            "UPDATE host_samples SET io_some_avg10_basis_points=1234,io_some_avg60_basis_points=900,
+                    io_some_avg300_basis_points=801,io_full_avg10_basis_points=700,
+                    io_full_avg60_basis_points=680,io_full_avg300_basis_points=650,io_disks_json='[]'
+              WHERE host_id=?",
+        )
+        .bind(&host.id)
+        .execute(&seeded.db)
+        .await?;
+        sqlx::query("UPDATE host_samples SET io_disks_json=? WHERE host_id=? AND observed_at=?")
+            .bind(
+                serde_json::json!([
+                    {"device": "sda", "await_micros": 2_000, "util_basis_points": 3_000},
+                    {"device": "nvme0n1", "await_micros": 13_000, "util_basis_points": 7_800}
+                ])
+                .to_string(),
+            )
+            .bind(&host.id)
+            .bind(IO_NEWEST)
+            .execute(&seeded.db)
+            .await?;
+        Ok(())
+    }
+
+    /// #363: sets `full avg300` of `name`'s sample at `at`.
+    async fn set_io_full_avg300(
+        seeded: &Seeded,
+        name: &str,
+        at: i64,
+        basis_points: Option<i64>,
+    ) -> Result<()> {
+        let updated = sqlx::query(
+            "UPDATE host_samples SET io_full_avg300_basis_points=? WHERE host_id=? AND observed_at=?",
+        )
+        .bind(basis_points)
+        .bind(seeded.id(name)?)
+        .bind(at)
+        .execute(&seeded.db)
+        .await?;
+        anyhow::ensure!(updated.rows_affected() == 1, "no sample of {name} at {at}");
+        Ok(())
+    }
+
+    /// The `io-pressure` concerns at `NOW`.
+    async fn io_concerns(seeded: &Seeded) -> Result<Vec<Concern>> {
+        let (_, _, concerns) = collect_live(&seeded.db, NOW).await?;
+        Ok(concerns
+            .into_iter()
+            .filter(|concern| concern.key.starts_with("io-pressure:"))
+            .collect())
+    }
+
+    /// #363 (gridops#352), the brief's "a test raises and clears the
+    /// concern": I/O pressure (`full avg300`) at or over 5.00 % in every root
+    /// sample of the last 15 minutes raises `io-pressure:<host>` on that
+    /// machine, keyed by the machine, naming it and its busiest disk in the
+    /// newest sample. The machine's live stats carry the newest sample's
+    /// values. The concern is computed afresh on each read, so a newest sample
+    /// under 5.00 % clears it.
+    #[tokio::test]
+    async fn io_pressure_held_high_for_fifteen_minutes_raises_a_concern_and_a_calm_sample_clears_it()
+    -> Result<()> {
+        let seeded = Seeded::new().await?;
+        let host_i = seeded.id("host-i")?;
+        seed_io_window(&seeded, "host-i", 16 * MINUTE).await?;
+        // Exactly 5.00 % is high.
+        set_io_full_avg300(&seeded, "host-i", NOW - 8 * MINUTE, Some(500)).await?;
+
+        let concerns = io_concerns(&seeded).await?;
+        let key = format!("io-pressure:{host_i}");
+        let [concern] = concerns.as_slice() else {
+            anyhow::bail!("one io-pressure concern, on host-i: {concerns:?}");
+        };
+        assert_eq!(concern.key, key);
+        assert!(
+            matches!(&concern.subject, ConcernSubject::Host(host) if *host == host_i),
+            "{concern:?}"
+        );
+        let text = format!("{} {}", concern.title, concern.detail);
+        assert!(text.contains("host-i"), "names the machine: {concern:?}");
+        assert!(
+            concern.detail.contains("nvme0n1") && !concern.detail.contains("sda"),
+            "names the busiest disk, by util: {concern:?}"
+        );
+
+        let stats = serde_json::to_value(host_stats(&seeded, "host-i").await?)?;
+        assert_eq!(
+            stats["ioPressure"],
+            serde_json::json!({
+                "someAvg10BasisPoints": 1234, "someAvg60BasisPoints": 900, "someAvg300BasisPoints": 801,
+                "fullAvg10BasisPoints": 700, "fullAvg60BasisPoints": 680, "fullAvg300BasisPoints": 650
+            }),
+            "{stats}"
+        );
+        assert_eq!(
+            stats["ioDisks"],
+            serde_json::json!([
+                {"device": "sda", "awaitMicros": 2_000, "utilBasisPoints": 3_000},
+                {"device": "nvme0n1", "awaitMicros": 13_000, "utilBasisPoints": 7_800}
+            ]),
+            "{stats}"
+        );
+        // A machine whose agent reports no I/O has unknown values.
+        let calm = serde_json::to_value(host_stats(&seeded, "Host-J").await?)?;
+        assert_eq!(calm["ioPressure"], Value::Null, "{calm}");
+        assert_eq!(calm["ioDisks"], serde_json::json!([]), "{calm}");
+
+        // The newest sample is just under 5.00 %: cleared.
+        set_io_full_avg300(&seeded, "host-i", IO_NEWEST, Some(499)).await?;
+        let concerns = io_concerns(&seeded).await?;
+        assert!(concerns.is_empty(), "cleared: {concerns:?}");
+        seeded.close().await
+    }
+
+    /// #363, A ruling 5: the concern needs the whole window. A sample with no
+    /// I/O reading (an older agent's, a kernel without PSI) never counts as
+    /// high, and five minutes of high samples, or one, are not fifteen.
+    #[tokio::test]
+    async fn io_pressure_raises_no_concern_from_an_unknown_sample_or_a_short_window() -> Result<()>
+    {
+        let seeded = Seeded::new().await?;
+        // A full window with one unknown sample in it.
+        seed_io_window(&seeded, "host-i", 16 * MINUTE).await?;
+        set_io_full_avg300(&seeded, "host-i", NOW - 7 * MINUTE, None).await?;
+        let concerns = io_concerns(&seeded).await?;
+        assert!(concerns.is_empty(), "an unknown sample: {concerns:?}");
+
+        // High, but only for the last five minutes.
+        seed_io_window(&seeded, "host-i", 5 * MINUTE).await?;
+        let concerns = io_concerns(&seeded).await?;
+        assert!(concerns.is_empty(), "five minutes: {concerns:?}");
+
+        // One high sample.
+        seed_io_window(&seeded, "host-i", 30 * SECOND).await?;
+        let concerns = io_concerns(&seeded).await?;
+        assert!(concerns.is_empty(), "one sample: {concerns:?}");
+        seeded.close().await
+    }
 }

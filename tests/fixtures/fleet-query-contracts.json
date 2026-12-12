@@ -42,7 +42,27 @@
           "cpuUsedMillis": null,
           "memoryUsedMib": 0,
           "diskFreeBytes": 500000000,
-          "uptimeSeconds": null
+          "uptimeSeconds": null,
+          "ioPressure": {
+            "someAvg10BasisPoints": 1234,
+            "someAvg60BasisPoints": 900,
+            "someAvg300BasisPoints": 801,
+            "fullAvg10BasisPoints": 700,
+            "fullAvg60BasisPoints": 680,
+            "fullAvg300BasisPoints": 650
+          },
+          "ioDisks": [
+            {
+              "device": "nvme0n1",
+              "awaitMicros": 13000,
+              "utilBasisPoints": 7800
+            },
+            {
+              "device": "sda",
+              "awaitMicros": null,
+              "utilBasisPoints": 0
+            }
+          ]
         },
         "inventoryEvidence": {
           "state": "current",
@@ -277,7 +297,27 @@
           "cpuUsedMillis": null,
           "memoryUsedMib": 0,
           "diskFreeBytes": 500000000,
-          "uptimeSeconds": null
+          "uptimeSeconds": null,
+          "ioPressure": {
+            "someAvg10BasisPoints": 1234,
+            "someAvg60BasisPoints": 900,
+            "someAvg300BasisPoints": 801,
+            "fullAvg10BasisPoints": 700,
+            "fullAvg60BasisPoints": 680,
+            "fullAvg300BasisPoints": 650
+          },
+          "ioDisks": [
+            {
+              "device": "nvme0n1",
+              "awaitMicros": 13000,
+              "utilBasisPoints": 7800
+            },
+            {
+              "device": "sda",
+              "awaitMicros": null,
+              "utilBasisPoints": 0
+            }
+          ]
         },
         {
           "domainId": "00000004-0000-4000-8000-000000000001",
@@ -288,7 +328,9 @@
           "cpuUsedMillis": 100,
           "memoryUsedMib": null,
           "diskFreeBytes": null,
-          "uptimeSeconds": 60
+          "uptimeSeconds": 60,
+          "ioPressure": null,
+          "ioDisks": []
         },
         {
           "domainId": null,
@@ -299,7 +341,9 @@
           "cpuUsedMillis": null,
           "memoryUsedMib": null,
           "diskFreeBytes": null,
-          "uptimeSeconds": null
+          "uptimeSeconds": null,
+          "ioPressure": null,
+          "ioDisks": []
         }
       ],
       "nextCursor": null

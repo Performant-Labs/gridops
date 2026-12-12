@@ -403,6 +403,10 @@ pub(super) async fn active_machine_on(
 }
 
 /// The machine's agent, with its journal in `journal`.
+#[allow(
+    clippy::needless_update,
+    reason = "#363: the measurement gains I/O fields, which stay unknown here"
+)]
 pub(super) fn supervisor(
     origin: &str,
     journal: Journal,
@@ -421,6 +425,8 @@ pub(super) fn supervisor(
                 uptime_seconds: Some(60),
                 disk_total_bytes: Some(500_u64 * 1024 * 1024 * 1024),
                 disk_free_bytes: Some(250_u64 * 1024 * 1024 * 1024),
+                // #363: no I/O reading, whichever fields it gains.
+                ..Default::default()
             })
             .with_runtime(runtime, Trust::default()),
     )

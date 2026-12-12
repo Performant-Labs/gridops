@@ -174,3 +174,96 @@ async fn observation_foreign_keys_and_sample_provenance_are_host_scoped() -> Res
     assert!(snapshot_update.is_err());
     db.close().await
 }
+
+/// The I/O columns of every root `ObservedSample`'s row (#363, A ruling 3).
+/// They are nullable so an older agent's sample stores NULL, not a 0 that
+/// would read as "no pressure".
+const IO_PRESSURE_COLUMNS: [&str; 6] = [
+    "io_some_avg10_basis_points",
+    "io_some_avg60_basis_points",
+    "io_some_avg300_basis_points",
+    "io_full_avg10_basis_points",
+    "io_full_avg60_basis_points",
+    "io_full_avg300_basis_points",
+];
+
+/// #363, A ruling 3: `host_samples` holds the I/O pressure as six nullable
+/// integers in hundredths of a percent (0 to 10 000) and the disks as
+/// `io_disks_json`, NULL or a JSON array; the table refuses anything else.
+#[tokio::test]
+async fn host_samples_hold_io_pressure_in_basis_points_and_the_disks_as_a_json_array() -> Result<()>
+{
+    let db = Database::new().await?;
+    let columns: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT name,type,\"notnull\" FROM pragma_table_info('host_samples') ORDER BY cid",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    for (name, kind) in IO_PRESSURE_COLUMNS
+        .iter()
+        .map(|name| (*name, "INTEGER"))
+        .chain([("io_disks_json", "TEXT")])
+    {
+        assert!(
+            columns.contains(&(name.to_owned(), kind.to_owned(), 0)),
+            "host_samples has no nullable {kind} column {name}: {columns:?}"
+        );
+    }
+
+    let host = "10000000-0000-4000-8000-000000000001";
+    let root = "11000000-0000-4000-8000-000000000001";
+    sqlx::query("INSERT INTO fleet_hosts (id,name,host_os,architecture,created_at,updated_at) VALUES (?,'host-a','linux','x64',1,1)")
+        .bind(host).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO host_resource_domains (id,host_id,parent_domain_id,name,cpu_millis,memory_mib,disk_bytes) VALUES (?,?,NULL,'root-a',0,0,0)")
+        .bind(root).bind(host).execute(&db.pool).await?;
+    let insert = |column: &'static str, value: Value| {
+        let pool = db.pool.clone();
+        async move {
+            // `column` is one of this test's constants.
+            let statement = format!(
+                "INSERT INTO host_samples (host_id,domain_id,host_epoch,observed_at,received_at,coverage,{column}) VALUES (?,?,1,1,1,'partial',?)"
+            );
+            let query = sqlx::query(sqlx::AssertSqlSafe(statement))
+                .bind(host)
+                .bind(root);
+            let query = match value {
+                Value::Int(value) => query.bind(value),
+                Value::Text(value) => query.bind(value),
+                Value::Null => query.bind(None::<String>),
+            };
+            query.execute(&pool).await.map(|_| ())
+        }
+    };
+    for column in IO_PRESSURE_COLUMNS {
+        for accepted in [0, 650, 10_000] {
+            insert(column, Value::Int(accepted)).await?;
+        }
+        insert(column, Value::Null).await?;
+        for refused in [-1, 10_001] {
+            assert!(
+                insert(column, Value::Int(refused)).await.is_err(),
+                "{column} accepted {refused}"
+            );
+        }
+    }
+    for accepted in [
+        r#"[]"#,
+        r#"[{"device":"nvme0n1","await_micros":13000,"util_basis_points":7800}]"#,
+    ] {
+        insert("io_disks_json", Value::Text(accepted)).await?;
+    }
+    for refused in ["not json", r#"{"device":"sda"}"#] {
+        assert!(
+            insert("io_disks_json", Value::Text(refused)).await.is_err(),
+            "io_disks_json accepted {refused}"
+        );
+    }
+    db.close().await
+}
+
+/// A value to bind in the I/O column check.
+enum Value {
+    Int(i64),
+    Text(&'static str),
+    Null,
+}

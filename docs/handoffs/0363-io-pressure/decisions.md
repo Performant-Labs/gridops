@@ -25,3 +25,30 @@
   - Read, UI: `src/routes/_app/fleet.machines.$hostId.tsx` (`MeasurementGroup`), `src/features/fleet-health/machine-detail.tsx`, `types.ts`, `src/features/fleet/query-contracts.ts`, `fleet-ui.tsx` (`PressureBadge`).
   - Read, docs: `docs/design/fleet-health.md` (in full), `docs/fleet-agent.md` (the #331 "Older agents" bullet), `docs/releasing.md`, `docs/release-checklist-template.md`, and the #331 `handoff-A.md` and `decisions.md`.
   - Searched for: every `ObservedSample` constructor and `host_samples` reader and writer; `pressure` across code, UI and migrations; existing `/proc/pressure`, `diskstats` and `DockerRootDir` reads (none); the `host_samples` column-order test (`crates/gridops-core/tests/fleet_inventory.rs:66`).
+
+## Phase 4 Tester (T, RED) - 2026-12-12
+- **Decided:** RED is valid. The suite has 13 items: 15 new tests, the shared query fixture, the extended oracle end-to-end test and its oracle (docs/handoffs/0363-io-pressure/handoff-T-red.md).
+  - Protocol, from JSON: (1) byte identity of an older agent's heartbeat, and the round trip; (2) the bounds (10 000, 8 disks, unique devices) in both requests.
+  - Schema: (3) the seven columns and their CHECKs.
+  - Read shape: (4) `tests/fixtures/fleet-query-contracts.json`, in Rust and zod alike.
+  - Agent pure functions: (5 to 7) the PSI parser and the diskstats reader, including the minimum interval, the first reading, backwards counters and the clamp.
+  - Live concern: (8) raise and clear, on `collect_live`; (9) NULL samples and short windows raise nothing.
+  - Lockstep: (10) the oracle end-to-end test, with I/O fields and one loaded machine.
+  - HTTP: (11) store, read on three routes, replay and admission pressure; (12) the real agent's PSI and the disk behind Docker.
+  - UI: (13) the machine detail's I/O pressure line.
+  - Contract choices 1 to 7 name what the brief and A left open. Among them: the wire and column names in `_basis_points` and `_micros`; read fields always present (`null` and `[]`); the concern's window rules and its position after `disk:`; the `probe::parse_io_pressure` and `DiskIoReader::{new, read}` seam; and `data-testid="live-io-pressure"`.
+- **Assumed:**
+  - The oracle is test code that T owns, as the end-to-end field list is. A's finding 7 listed it with F's lockstep items, so T took the oracle and the end-to-end test and left `fake`, `fixture.json`, OpenAPI and zod to F.
+  - The concern's severity (warning), its `since` (null), its 2-minute coverage slack and its 500-basis-point threshold follow the brief's example. F may choose others from the measured data through O, and T then changes the oracle and the tests.
+  - The recorded a11y fixtures are what the server will send for older-agent samples (`null` and `[]`).
+- **Hedged:**
+  - #12 depends on the host. It needs Linux with PSI, or Docker's root on a block device, and skips with a note otherwise. On the pipeline host both hold, and it expects `sda`.
+  - The Machines page's `MeasurementGroup` rows have no unit test. U walks them.
+  - The a11y Playwright suite was not run in this phase.
+  - The disk list bound of 8 and the reader's minimum interval follow A's examples. The tests accept any minimum interval of more than 1 s and at most 10 s.
+- **Evidence:**
+  - Commands: `cargo fmt --check`; `cargo clippy --workspace --all-targets --keep-going` (the only error is `io_probe`'s unresolved imports); the core lib (453 passed); the targeted `cargo test` runs and `npx vitest run`, with the failures quoted in the handoff.
+  - A stub copy in the stage temp dir, since removed, with the interface and no behaviour, showed a behavioural failure for #2, #5 to #8 and #10 to #12.
+  - A minimal implementation on that copy passed #1 to #11, and matched the oracle at both moments.
+  - Three mutations failed #1, #6 and #9.
+  - A hand check of `/var/lib/docker`: dev 8:1, `sda1`, so the disk is `sda`.

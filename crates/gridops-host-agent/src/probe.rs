@@ -322,6 +322,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(
+        clippy::needless_update,
+        reason = "#363: the measurement gains I/O fields, which stay unknown here"
+    )]
     fn disk_reaches_the_domain_budget_and_the_sample() -> anyhow::Result<()> {
         use gridops_core::fleet::protocol::primitives::WireTimestamp as Timestamp;
         let measurement = Measurement {
@@ -332,6 +336,8 @@ mod tests {
             uptime_seconds: Some(60),
             disk_total_bytes: Some(1_000_000_000_000),
             disk_free_bytes: Some(400_000_000_000),
+            // #363: no I/O reading, whichever fields it gains.
+            ..Measurement::default()
         };
         let domain = root_domain("io", measurement)?;
         assert_eq!(
