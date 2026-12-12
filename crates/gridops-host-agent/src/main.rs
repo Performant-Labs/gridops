@@ -550,6 +550,10 @@ fn runner_cache() -> Option<RunnerCache> {
 /// Runs the runner cache's pass every hour, for as long as the agent runs. A
 /// failed pass is logged and tried again the next hour.
 async fn check_runner_cache_hourly(cache: RunnerCache) {
+    // A store of the layout before #365 becomes units now, not at the first pass an hour from
+    // now: until then no Start could mount its tools. One entry is converted at a time under the
+    // exclusive lock, so a Start meanwhile mounts the units converted so far.
+    cache.convert_old_store().await;
     let mut hourly = tokio::time::interval(Duration::from_hours(1));
     hourly.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first tick is immediate; the first pass is an hour after the start.

@@ -54,7 +54,7 @@ use crate::package_cache::{
 use crate::playwright_cache::{self as playwright, PlaywrightCache, Prefetch};
 use crate::runner_cache::{self, RunnerCache};
 use crate::tree::{is_direct_child, is_real_dir, link_out_of, remove_tree};
-use crate::verified_tree::PassSummary;
+use crate::verified_tree::{self, PassSummary};
 
 const LABEL: &str = "io.gridops.fleet.environment";
 /// Where the container that deletes the integrity pass's evictions sees the cache's `cargo/`.
@@ -162,13 +162,7 @@ impl DockerRuntime {
                 return refusal.answer();
             }
         }
-        if let Some(cache) = self
-            .runner_cache
-            .as_ref()
-            .filter(|_| !prepare.target.is_gitlab())
-        {
-            cache.fill_runner_tools(prepared_environment_id).await;
-        }
+        // The runner cache has no part here: Start mounts the tool store's units read-only (#365).
         if let Some(cache) = self
             .playwright_cache
             .as_ref()
@@ -281,7 +275,8 @@ impl DockerRuntime {
         if let Some(cache) = self.git_cache.as_ref().filter(|cache| cache.is_up()) {
             args.extend(cache.runner_args());
         }
-        // In a fixed order: the runner cache's lock, then the Playwright cache's.
+        // In a fixed order: the runner cache's lock, then the Playwright cache's. Both are held
+        // shared until `docker start` has set up the store mounts they name.
         let runner_cache = self
             .add_runner_cache(&mut args, environment, shared, &image)
             .await;
@@ -294,17 +289,19 @@ impl DockerRuntime {
         args.extend([image.clone(), "/bin/bash".into(), "-lc".into(), script]);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let created = docker(&args).await;
-        drop(runner_cache);
         let Ok(id) = created else {
             drop(playwright_cache);
+            drop(runner_cache);
             // No container holds the folders, so no Cleanup could ever find them.
             remove_shared_folders(&folders, &image).await;
             return failed(FailureCode::Runtime, true);
         };
         let fed = feed_secret(&id, &secret).await;
-        // Docker sets up the read-only mounts of the Playwright store's entries at `docker start`,
-        // not at create: until then no eviction may move one aside (#357).
+        // Docker sets up the read-only mounts of the Playwright store's entries and of the tool
+        // store's units at `docker start`, not at create: until then no eviction may move one
+        // aside (#357, #365).
         drop(playwright_cache);
+        drop(runner_cache);
         if fed.is_err() {
             let _ = docker(&["rm", "-f", &id]).await;
             remove_shared_folders(&folders, &image).await;
@@ -839,10 +836,11 @@ async fn remove_container(name: &str) -> anyhow::Result<()> {
 
 /// The verified runner cache (#299).
 impl DockerRuntime {
-    /// GitHub runner containers get `cache` (see [`RunnerCache::runner_args`]): Prepare fills each
-    /// runner's own tool folder, Start mounts it and the action archives, and Cleanup reads the
-    /// worker log and harvests the tools. GitLab runners never get it. A cache error never fails a
-    /// runner: it is logged, and the runner goes on without that part of the cache.
+    /// GitHub runner containers get `cache` (see [`RunnerCache::runner_args`]): Start mounts the
+    /// action archives and each verified tool-store unit read-only into the runner's tool cache,
+    /// nothing being copied (#365), and Cleanup reads the worker log and harvests the tools the
+    /// job added. GitLab runners never get it. A cache error never fails a runner: it is logged,
+    /// and the runner goes on without that part of the cache.
     #[must_use]
     pub fn with_runner_cache(mut self, cache: RunnerCache) -> Self {
         self.runner_cache = Some(cache);
@@ -850,19 +848,20 @@ impl DockerRuntime {
     }
 
     /// A GitHub Start's part of the runner cache, when the agent has one: deletes the archives
-    /// that no longer match their SHA-256, then, under the cache's lock (answered, to hold until
-    /// `docker create`), creates the runner's folders and adds their arguments to `args`. A runner
-    /// sharing the socket gets its prepared tool folder as `<work folder>/_tool` instead.
+    /// that no longer match their SHA-256 (which takes the cache's exclusive lock, so first), then, under
+    /// its shared lock (answered, to hold until `docker start` has set up the mounts), creates the
+    /// runner's folders and the units' mount points and adds their arguments to `args`. A runner
+    /// sharing the socket gets the units in `<work folder>/_tool`.
     async fn add_runner_cache(
         &self,
         args: &mut Vec<String>,
         environment: PreparedEnvironmentId,
         shared: bool,
         image: &str,
-    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    ) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
         let cache = self.runner_cache.as_ref()?;
         cache.verify_archives().await;
-        let held = cache.lock().await;
+        let held = cache.reading().await;
         let work =
             shared.then(|| PathBuf::from(gridops_core::fleet::shared_work_folder(environment)));
         args.extend(cache.start_args(environment, work.as_deref()));
@@ -871,8 +870,8 @@ impl DockerRuntime {
     }
 
     /// After a failed Start: no container holds the runner's tool folder, so no Cleanup could ever
-    /// find it. It holds only the agent's copies unless a job ran, so it is removed directly, and
-    /// through a throwaway container of the runner's image otherwise.
+    /// find it. It holds only the agent's mount points unless a job ran, so it is removed directly,
+    /// and through a throwaway container of the runner's image otherwise.
     async fn remove_runner_tools_after_failed_start(&self, request: &HelperRequest) {
         let (Some(cache), Some(environment)) = (&self.runner_cache, request.environment_id) else {
             return;
@@ -1009,23 +1008,35 @@ async fn remove_runner_folder(folder: &Path, image: Option<&str>, cache: &str) {
 }
 
 /// The hourly pass of the runner cache (#299):
-/// - re-hashes every action archive and tool-store entry and evicts what does not match, what has
+/// - converts tool-store entries of the layout before #365 into units, by renames;
+/// - re-hashes every action archive and tool-store unit and evicts what does not match, what has
 ///   no record, archives not used for 14 days and tools harvested over 30 days ago;
 /// - removes runners' tool folders older than an hour that no container of the agent holds (in
 ///   any state: a stopped one still waits for its Cleanup), listed and moved aside under the
-///   cache's lock so no Start can mount one in between, then deleted outside it;
-/// - evicts over `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB`.
+///   cache's exclusive lock so no Start can mount one in between, then deleted outside it;
+/// - evicts over `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB`;
+/// - deletes the evicted units no container of the agent (in any state) mounts any more (#365):
+///   eviction moves a unit aside into `evicted/`, as a runner may have it mounted read-only.
 ///
 /// It logs every eviction and one summary line. A Docker listing that fails skips only the
-/// runner folders, and is answered as the error.
+/// runner folders, or only the deletion of evicted units, and is answered as the error.
 pub async fn check_runner_cache(cache: &RunnerCache) -> anyhow::Result<()> {
     let mut summary = PassSummary::default();
+    cache.convert_old_entries(&mut summary).await;
     cache.verify_and_expire(&mut summary).await;
     let removed = remove_stale_runner_tools(cache).await;
     if let Ok(count) = &removed {
         summary.runner_folders_removed = *count;
     }
     cache.enforce_cap(&mut summary).await;
+    let evictions = cache.evictions();
+    let deleted = match mounted_evictions(&evictions).await {
+        Ok(mounted) => {
+            cache.remove_unmounted_evictions(evictions, &mounted).await;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    };
     tracing::info!(
         "Runner cache {}: {} entries evicted ({} bytes freed), {} runner tool folders removed; {} of {} bytes used",
         cache.root().display(),
@@ -1035,13 +1046,13 @@ pub async fn check_runner_cache(cache: &RunnerCache) -> anyhow::Result<()> {
         summary.used_bytes,
         cache.max_bytes()
     );
-    removed.map(|_| ())
+    removed.map(|_| ()).and(deleted)
 }
 
 /// See [`check_runner_cache`]: answers how many folders were moved aside this pass.
 async fn remove_stale_runner_tools(cache: &RunnerCache) -> anyhow::Result<usize> {
     let moved = {
-        let _held = cache.lock().await;
+        let _held = cache.writing().await;
         let owned = owned_environments().await?;
         cache.move_stale_runner_tools_aside(&owned)?
     };
@@ -1165,7 +1176,14 @@ pub async fn check_playwright_cache(cache: &PlaywrightCache) -> anyhow::Result<(
         summary.runner_folders_removed = *count;
     }
     cache.enforce_cap(&mut summary).await;
-    let deleted = remove_unmounted_evictions(cache).await;
+    let evictions = cache.evictions();
+    let deleted = match mounted_evictions(&evictions).await {
+        Ok(mounted) => {
+            cache.remove_unmounted_evictions(evictions, &mounted).await;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    };
     tracing::info!(
         "Playwright cache {}: {} entries evicted ({} bytes freed), {} runner folders removed; {} of {} bytes used",
         cache.root().display(),
@@ -1178,17 +1196,20 @@ pub async fn check_playwright_cache(cache: &PlaywrightCache) -> anyhow::Result<(
     removed.map(|_| ()).and(deleted)
 }
 
-/// See [`check_playwright_cache`]: lists the evicted browsers, then which of their store paths a
-/// container of the agent mounts, and deletes the others. Lists Docker only when one waits.
-async fn remove_unmounted_evictions(cache: &PlaywrightCache) -> anyhow::Result<()> {
-    let evictions = cache.evictions();
+/// For the hourly passes of both caches that evict while a runner may mount ([`check_runner_cache`],
+/// [`check_playwright_cache`]): of the store paths `evictions` were moved from, those a container
+/// of the agent mounts; the cache then deletes the others. Lists Docker only when one waits.
+async fn mounted_evictions(
+    evictions: &[verified_tree::Eviction],
+) -> anyhow::Result<std::collections::HashSet<PathBuf>> {
     if evictions.is_empty() {
-        return Ok(());
+        return Ok(std::collections::HashSet::new());
     }
-    let sources: Vec<&Path> = evictions.iter().map(playwright::Eviction::source).collect();
-    let mounted = mounted_by_owned_containers(&sources).await?;
-    cache.remove_unmounted_evictions(evictions, &mounted).await;
-    Ok(())
+    let sources: Vec<&Path> = evictions
+        .iter()
+        .map(verified_tree::Eviction::source)
+        .collect();
+    mounted_by_owned_containers(&sources).await
 }
 
 /// Of `sources`, those that a container of the agent, in any state, bind-mounts: `docker ps -a`
@@ -1620,11 +1641,7 @@ impl RuntimeHelper for DockerRuntime {
 }
 
 fn unavailable_backend(runtime: &DockerRuntime) -> Option<ObservedBackend> {
-    let arch = if crate::probe::architecture() == Architecture::Arm64 {
-        "arm64"
-    } else {
-        "x64"
-    };
+    let arch = crate::probe::architecture_name();
     serde_json::from_value(serde_json::json!({
         "local_key": "docker",
         "known_id": null,
