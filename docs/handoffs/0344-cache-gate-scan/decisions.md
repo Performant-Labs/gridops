@@ -119,3 +119,7 @@
 - **Assumed:** O keeps F's behaviour that an unreadable day keeps the last findings (the test pins it; if O reverses it, change both together and say so in the PR).
 - **Hedged:** none.
 - **Evidence:** each test was shown to fail when its behaviour is removed (see handoff-T-green.md). Production was reverted after each mutation with `git checkout --`.
+
+## A (anti-duplication gate, Phase 7, after the S-rework test round) -- 2026-12-12
+- Verdict PASS: the diff since my last PASS (95dd298..26e42d1) is test-only (three tests; no production file changed), so the earlier PASS stands. No parallel path; the new tests reuse the existing helpers.
+- Warns unchanged: `agent.rs` `repository_token` third credential copy; local percent-encoder where the workspace has `url`; inline sync filter in `recent_repositories`.
