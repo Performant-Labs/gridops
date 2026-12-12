@@ -95,3 +95,8 @@
 - **Assumed:** the `fleet_http` failures seen in full-suite runs (host_delete; uncertain; busy_database, release_preflight "database is locked") are load flakes. The host's load average was about 50 on 16 cores from other runs, a different test failed each run, and every one passes when re-run in isolation.
 - **Hedged:** did not run the base commit's `fleet_http` under the same load to prove the flakes pre-exist.
 - **Evidence:** handoff-T-green.md.
+
+## A (Phase 7, anti-duplication gate)
+- **Decided:** PASS. F extended `retry`'s dispatch into one `process_stored` (used by `retry`, the processor and the sweep), kept one `mark_delivery_processed` and one `mark_delivery_failed`, reused `delete_in_batches` for the payload clear, and shared the retention consts in `gridops_core::retention`. No parallel path.
+- **Hedged:** the SQL backoff and the reconciler's Rust `github_cleanup_backoff_ms` are two copies of one shape, which A's Phase 3 ruling asked for. Sharing one helper is an optional follow-up.
+- **Evidence:** handoff-A-dup.md.
