@@ -95,3 +95,11 @@
 - **Assumed:** T's six per-package commands in handoff-T-green.md "Blocking issues" are the right way to confirm GREEN, because the full workspace run takes longer than the 10-minute background limit.
 - **Hedged:** F did not re-run Tier 1 this round, because the sentinel read YELLOW (19:20 UTC). The round-1 results stand only because the production diff has not changed since 6c1608c.
 - **Evidence:** `git diff --stat 6c1608c..HEAD` touches only `crates/gridops-core/tests/fleet_schema.rs`, `crates/gridops-host-agent/tests/io_probe.rs`, `decisions.md` and `handoff-T-green.md`. The machine sentinel's state read `YELLOW` (since 17:00:02 UTC).
+
+## T (Phase 7, GREEN, round 2) - 2026-12-12
+- **Decided:**
+  - Returned PASS. All six per-package commands pass, as do fmt, clippy, lint, tsc and vitest (767). The earlier `fleet_schema` repair is now verified (17 of 17).
+  - Treated one workspace-run failure, `fleet::health::tests::concurrent_misses_on_every_window_share_one_live_reading`, as a load flake and not as a blocker.
+- **Assumed:** The flake is not caused by this change. It uses a fake source and a fixed 200 ms sleep, and `health.rs` is not in the diff. This is backed by 5 of 5 isolated passes, one pass in the 207-test bin run, and a 50-test `fleet::health` group pass.
+- **Hedged:** I did not run the Playwright a11y suite (Tier 3). The Machines page I/O rows have no unit test, so U has to walk them.
+- **Evidence:** Mutation check: `IO_FULL_AVG300_HIGH` 500 to 501 makes the raise-and-clear test fail with "one io-pressure concern, on host-i: []". The file was restored with `git checkout`, and the tree is clean.
