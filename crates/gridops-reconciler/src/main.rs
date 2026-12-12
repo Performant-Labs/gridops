@@ -1,5 +1,7 @@
 mod agent;
 mod builtin_host;
+// #344 (a): the daily cache-gate scan.
+mod cache_gate_scan;
 mod fleet;
 // #197: the fleet health passes (#190, #191, #200, #204).
 mod fleet_health_backfill;
@@ -11,6 +13,9 @@ mod gitlab_lifecycle;
 mod gitlab_poll;
 mod tart_lane;
 
+// #344 (a): the daily cache-gate scan.
+#[cfg(test)]
+mod cache_gate_scan_tests;
 // #197: the fleet health tests. The contract tests are #197's whatever issue
 // fills them in (D-3(e)).
 #[cfg(test)]
@@ -512,6 +517,9 @@ async fn main() -> Result<()> {
     // A prepared runner's start can't wait for the next pass: by then newer
     // prepares are ahead of it on its machine's queue (#318).
     tokio::spawn(fleet::start_worker(reconciler.clone()));
+    // Once a day, jittered: reads every recent repository's workflows from
+    // GitHub, so it never runs in a pass (#344).
+    tokio::spawn(cache_gate_scan::worker(reconciler.clone()));
     run_passes(reconciler).await;
     Ok(())
 }
@@ -4105,6 +4113,18 @@ fn runner_registration_url(
 }
 
 async fn installation_token(app: &Reconciler, installation_id: i64) -> Result<Option<String>> {
+    let Some((app_id, private_key)) = app_credentials(app).await? else {
+        return Ok(None);
+    };
+    app.github
+        .installation_token_with_credentials(installation_id, &app_id, &private_key)
+        .await
+        .map(Some)
+}
+
+/// The `GridOps` App's id and private key (PEM): each its runtime secret,
+/// else `Config`'s. `None` when either is missing.
+async fn app_credentials(app: &Reconciler) -> Result<Option<(String, String)>> {
     let app_id = match runtime_secret(app, "github.app_id").await? {
         Some(value) => Some(value),
         None => app.config.github_app_id().map(ToOwned::to_owned),
@@ -4116,13 +4136,7 @@ async fn installation_token(app: &Reconciler, installation_id: i64) -> Result<Op
             .github_app_private_key()
             .map(|value| value.expose_secret().to_owned()),
     };
-    let Some((app_id, private_key)) = app_id.zip(private_key) else {
-        return Ok(None);
-    };
-    app.github
-        .installation_token_with_credentials(installation_id, &app_id, &private_key)
-        .await
-        .map(Some)
+    Ok(app_id.zip(private_key))
 }
 
 /// The credentials GitLab connection `connection_id` calls GitLab with: its

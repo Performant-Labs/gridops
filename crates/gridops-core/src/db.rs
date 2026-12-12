@@ -344,7 +344,10 @@ mod tests {
         .fetch_one(&pool)
         .await?
         .get::<i64, _>("count");
-        assert_eq!(tables, 81);
+        assert_eq!(tables, 83);
+        // #344: the daily cache-gate scan's latest result per repository.
+        assert!(table_exists(&pool, "cache_gate_scans").await?);
+        assert!(table_exists(&pool, "cache_gate_findings").await?);
         // #259: the fleet placements still to finish, and the sweep that
         // queues those that ended before the queue existed.
         assert!(table_exists(&pool, "placement_finish_queue").await?);

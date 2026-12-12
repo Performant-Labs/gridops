@@ -423,6 +423,9 @@ enough data never raises one.
 | `unmatched-jobs` | critical | queued jobs no pool can run (the Overview's split, `fleet_queue_breakdown`, plus the waiting GitLab jobs no pool will run, #253) |
 | `oldest-queued` | critical over 10 min, warning over 5 min | the oldest queued job's wait, GitHub or GitLab; `detail` names the job and the repository (a GitLab job's project path) |
 | `uncertain:<host>` | warning | the machine has placements in state `uncertain` |
+| `cache-gate:<owner>/<repo>:<file>:<job>:<step>:<rule>` | warning | the latest daily cache-gate scan (#344, `docs/fleet-agent.md` § Skipping a workflow's own dependency cache) found rule CG1, CG2 or CG3 at that step: a `cache_gate_findings` row, mapped by `gridops_core::cache_gate::concerns`. Title names the repository and the rule; `detail` is the rule's message (the fix) as the checker rendered it; no link; `since` is the scan that first found it, kept while later scans still do |
+| `cache-gate-unscanned:<owner>/<repo>` | info | the latest scan could not read the repository (404, 403, a refused token, a rate limit, a timeout): its `cache_gate_scans` row is `unscanned`. `detail` gives the reason; no link; `since` is the first scan of the run that could not read it |
+| `cache-gate-parse-error:<owner>/<repo>:<file>` | warning | the latest scan could not parse that workflow or action file as YAML (a `parse-error` row); `detail` gives the parser's message; no link; `since` is its first sighting |
 
 `title` is short ("host-e is offline"); `detail` is one sentence with the numbers.
 

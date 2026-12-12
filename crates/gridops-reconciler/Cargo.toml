@@ -27,6 +27,7 @@ futures-util.workspace = true
 gridops-agent = { path = "../gridops-agent" }
 gridops-core = { path = "../gridops-core" }
 hex.workspace = true
+rand.workspace = true
 reqwest.workspace = true
 secrecy.workspace = true
 serde.workspace = true

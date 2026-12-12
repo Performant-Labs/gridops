@@ -3,6 +3,7 @@ pub mod autoscaling;
 pub mod bitbucket;
 pub mod build_info;
 pub mod builtin_host;
+pub mod cache_gate;
 pub mod config;
 pub mod crypto;
 pub mod db;

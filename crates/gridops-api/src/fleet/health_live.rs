@@ -23,10 +23,12 @@
 //! `fleet_events_host_kind_time_idx`), the GitLab jobs waiting for a
 //! runner (`gridops_core::autoscaling::waiting_gitlab_jobs`, on the partial index of
 //! active GitLab jobs, #253), the oldest waiting job's name and repository
-//! (by id), and the pool names (a table of a few rows).
+//! (by id), the pool names (a table of a few rows), and the latest cache-gate
+//! scan (#344: a few rows per recently active repository).
 
 use std::collections::{BTreeMap, HashMap};
 
+use gridops_core::cache_gate::{self, StoredFinding, Unscanned};
 use gridops_core::disk;
 use gridops_core::fleet::failure::{PLACEMENT_FAILED_EVENT, PlacementFailureReason};
 use gridops_core::fleet::registry::{COMMAND_UNDELIVERED_EVENT, host_live_reads};
@@ -532,6 +534,10 @@ pub(crate) async fn collect_live(
         });
     }
 
+    // The latest cache-gate scan's findings and unreadable repositories
+    // (#344), as the reconciler's daily scan stored them.
+    concerns.extend(cache_gate_concerns(db).await?);
+
     let names: HashMap<String, String> =
         sqlx::query_as::<_, (String, String)>("SELECT id,name FROM runner_pools")
             .fetch_all(db)
@@ -580,6 +586,60 @@ pub(crate) async fn collect_live(
         running_by_category: fleet_running,
     };
     Ok((fleet, hosts, concerns))
+}
+
+/// The concerns of the latest cache-gate scan (#344): its findings and the
+/// repositories it could not read (`cache_gate_findings`,
+/// `cache_gate_scans`, migration 0061), mapped by
+/// `gridops_core::cache_gate::concerns`. Both tables hold only the latest
+/// scan of the repositories with a `GridOps` job in the last 30 days, so the
+/// reads are small whatever the history.
+async fn cache_gate_concerns(db: &SqlitePool) -> anyhow::Result<Vec<Concern>> {
+    let findings = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            Option<String>,
+            Option<i64>,
+            String,
+            String,
+            i64,
+        ),
+    >(
+        "SELECT repo.full_name,f.file,f.job,f.step,f.rule,f.message,f.first_seen_at
+           FROM cache_gate_findings f JOIN repositories repo ON repo.id=f.repository_id",
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(
+        |(repository, file, job, step, rule, message, first_seen_at)| StoredFinding {
+            repository,
+            file,
+            job,
+            step,
+            rule,
+            message,
+            first_seen_at,
+        },
+    )
+    .collect::<Vec<_>>();
+    let unscanned = sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT repo.full_name,s.reason,s.unscanned_since
+           FROM cache_gate_scans s JOIN repositories repo ON repo.id=s.repository_id
+          WHERE s.outcome='unscanned'",
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(|(repository, reason, since)| Unscanned {
+        repository,
+        reason,
+        since,
+    })
+    .collect::<Vec<_>>();
+    Ok(cache_gate::concerns(&findings, &unscanned))
 }
 
 /// The times of `host_id`'s start failures in `[from, to]`: its
