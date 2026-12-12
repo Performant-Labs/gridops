@@ -31,7 +31,7 @@
 //!   its end (harvest and removal included) before it returns.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     convert::Infallible,
     fmt::Write as _,
     fs, io,
@@ -581,15 +581,43 @@ fn is_succeeded(response: &HelperResponse) -> bool {
     matches!(response, HelperResponse::Succeeded { .. })
 }
 
-/// Plays Docker's answer to Cleanup's `inspect` of the container the last Start created: the
-/// image, then the source of each of its bind mounts.
-fn inspect_like_docker(directory: &Path, environment: PreparedEnvironmentId) -> Result<()> {
+/// The last `docker create`'s arguments.
+fn created_args(directory: &Path) -> Result<Vec<String>> {
     let bytes = fs::read(directory.join("create-args")).context("no container was created")?;
-    let created: Vec<String> = bytes
+    Ok(bytes
         .split(|byte| *byte == 0)
         .filter(|arg| !arg.is_empty())
         .map(|arg| String::from_utf8_lossy(arg).into_owned())
-        .collect();
+        .collect())
+}
+
+/// Of the last runner's `docker create`, the store entries mounted read-only under
+/// `/gridops-playwright/` (#357): each one's name, and its source.
+fn read_only_entry_mounts(directory: &Path) -> Result<BTreeMap<String, String>> {
+    Ok(created_args(directory)?
+        .windows(2)
+        .filter(|pair| pair[0] == "--mount")
+        .filter(|pair| {
+            pair[1].split(',').any(|field| {
+                matches!(
+                    field,
+                    "readonly" | "ro" | "readonly=true" | "ro=true" | "readonly=1" | "ro=1"
+                )
+            })
+        })
+        .filter_map(|pair| {
+            let name = mount_field(&pair[1], &["target", "destination", "dst"])?
+                .strip_prefix("/gridops-playwright/")?;
+            let source = mount_field(&pair[1], &["source", "src"])?;
+            Some((name.to_owned(), source.to_owned()))
+        })
+        .collect())
+}
+
+/// Plays Docker's answer to Cleanup's `inspect` of the container the last Start created: the
+/// image, then the source of each of its bind mounts.
+fn inspect_like_docker(directory: &Path, environment: PreparedEnvironmentId) -> Result<()> {
+    let created = created_args(directory)?;
     let mut answer = format!("{IMAGE}\n");
     for pair in created.windows(2) {
         if pair[0] == "--mount" {
@@ -905,10 +933,10 @@ fn only_the_value_on_turns_the_prefetch_on() {
 /// of that version names the folders; the store lacks two, so the same image installs them, and
 /// they go through the harvest (made readable first: the install leaves a file only its own user
 /// can read) into the store beside the old ones, each with its manifest. The prefetch folder is
-/// removed, and the next runner's Prepare copies `chromium-1229` into its folder.
+/// removed, and the next runner gets `chromium-1229` mounted read-only from the store (#357).
 #[tokio::test]
-async fn a_newer_version_is_prefetched_and_the_next_prepare_copies_it() -> Result<()> {
-    let Some(directory) = stand_in("a_newer_version_is_prefetched_and_the_next_prepare_copies_it")?
+async fn a_newer_version_is_prefetched_and_the_next_runner_mounts_it() -> Result<()> {
+    let Some(directory) = stand_in("a_newer_version_is_prefetched_and_the_next_runner_mounts_it")?
     else {
         return Ok(());
     };
@@ -958,25 +986,32 @@ async fn a_newer_version_is_prefetched_and_the_next_prepare_copies_it() -> Resul
         names_in(&machine.prefetch_root())
     );
 
-    let environment = new_environment()?;
-    let prepared = machine.runtime.call(github_prepare(environment)?).await;
-    ensure!(is_succeeded(&prepared), "prepare: {prepared:?}");
-    let copy = machine
-        .runners_root()
-        .join(environment.to_string())
-        .join("chromium-1229");
+    let entry = machine.store().join("chromium-1229");
     ensure!(
-        fs::read_to_string(copy.join("bin/browser")).ok().as_deref()
+        fs::read_to_string(entry.join("bin/browser"))
+            .ok()
+            .as_deref()
             == Some("chromium-1229 installed by playwright@1.64.0\n"),
-        "the next Prepare must copy the prefetched chromium-1229 into the runner's folder"
+        "the store must hold the prefetched chromium-1229 as Playwright installed it"
     );
     ensure!(
-        fs::read_link(copy.join("bin/browser-alias")).ok() == Some(PathBuf::from("browser")),
+        fs::read_link(entry.join("bin/browser-alias")).ok() == Some(PathBuf::from("browser")),
         "the prefetched install must be stored as Playwright wrote it (links kept as links)"
     );
     ensure!(
-        copy.join(COMPLETE).is_file(),
-        "the copy must keep Playwright's {COMPLETE} marker"
+        entry.join(COMPLETE).is_file(),
+        "the stored install must keep Playwright's {COMPLETE} marker"
+    );
+    let environment = new_environment()?;
+    let prepared = machine.runtime.call(github_prepare(environment)?).await;
+    ensure!(is_succeeded(&prepared), "prepare: {prepared:?}");
+    let started = machine.runtime.call(github_start(environment)?).await;
+    ensure!(is_succeeded(&started), "start: {started:?}");
+    let mounted = read_only_entry_mounts(&directory)?;
+    ensure!(
+        mounted.get("chromium-1229").map(String::as_str) == entry.to_str(),
+        "the next runner must get the prefetched chromium-1229 mounted read-only from {}: {mounted:?}",
+        entry.display()
     );
     Ok(())
 }
@@ -1491,11 +1526,10 @@ async fn a_failed_install_stores_nothing_and_backs_off() -> Result<()> {
         is_succeeded(&started),
         "start after a failed prefetch: {started:?}"
     );
-    let folder = machine.runners_root().join(environment.to_string());
+    let mounted = read_only_entry_mounts(&directory)?;
     ensure!(
-        names_in(&folder) == STORE_1228,
-        "the runner must get the store as it was: {:?}",
-        names_in(&folder)
+        mounted.keys().map(String::as_str).collect::<Vec<_>>() == STORE_1228,
+        "the runner must get the store as it was, each entry mounted read-only: {mounted:?}"
     );
     Ok(())
 }

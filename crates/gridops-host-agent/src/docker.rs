@@ -175,9 +175,9 @@ impl DockerRuntime {
             .filter(|_| !prepare.target.is_gitlab())
         {
             // The image is here now (`ensure_image`), so the prefetch may run in it (#335): an
-            // agent that just started learns it at its first Prepare, not only at a Start.
+            // agent that just started learns it at its first Prepare, not only at a Start. Nothing
+            // is copied: Start mounts the store's browsers read-only (#357).
             cache.remember_image(&image);
-            cache.fill_runner_folder(prepared_environment_id).await;
         }
         succeeded(SuccessEvidence::PreparedEnvironment {
             prepared_environment_id,
@@ -294,14 +294,18 @@ impl DockerRuntime {
         args.extend([image.clone(), "/bin/bash".into(), "-lc".into(), script]);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let created = docker(&args).await;
-        drop(playwright_cache);
         drop(runner_cache);
         let Ok(id) = created else {
+            drop(playwright_cache);
             // No container holds the folders, so no Cleanup could ever find them.
             remove_shared_folders(&folders, &image).await;
             return failed(FailureCode::Runtime, true);
         };
-        if feed_secret(&id, &secret).await.is_err() {
+        let fed = feed_secret(&id, &secret).await;
+        // Docker sets up the read-only mounts of the Playwright store's entries at `docker start`,
+        // not at create: until then no eviction may move one aside (#357).
+        drop(playwright_cache);
+        if fed.is_err() {
             let _ = docker(&["rm", "-f", &id]).await;
             remove_shared_folders(&folders, &image).await;
             return failed(FailureCode::Runtime, true);
@@ -1072,11 +1076,11 @@ async fn owned_environments() -> anyhow::Result<std::collections::HashSet<String
 
 /// The Playwright browser cache (#304).
 impl DockerRuntime {
-    /// GitHub runner containers get `cache` (see [`PlaywrightCache::runner_args`]): Prepare fills
-    /// each runner's own folder with verified copies, Start mounts it, and Cleanup harvests the
-    /// complete installs in it; Prepare and Start remember the runner's image in it. GitLab runners
-    /// never get it. A cache error never fails a runner: it is logged, and the runner goes on
-    /// without cached browsers.
+    /// GitHub runner containers get `cache` (see [`PlaywrightCache::runner_args`]): Start mounts
+    /// each runner's own folder read-write and each verified store entry read-only, nothing being
+    /// copied (#357), and Cleanup harvests the complete installs in the runner's own folder;
+    /// Prepare and Start remember the runner's image in it. GitLab runners never get it. A cache
+    /// error never fails a runner: it is logged, and the runner goes on without cached browsers.
     #[must_use]
     pub fn with_playwright_cache(mut self, cache: PlaywrightCache) -> Self {
         self.playwright_cache = Some(cache);
@@ -1084,8 +1088,8 @@ impl DockerRuntime {
     }
 
     /// A GitHub Start's part of the Playwright cache, when the agent has one: under the cache's
-    /// shared lock (answered, to hold until `docker create`), creates the runner's own folder when
-    /// Prepare made none and adds its arguments to `args`.
+    /// shared lock (answered, to hold until `docker start` has set up the mounts), creates the
+    /// runner's own folder and adds its arguments to `args`.
     async fn add_playwright_cache(
         &self,
         args: &mut Vec<String>,
@@ -1147,10 +1151,12 @@ impl DockerRuntime {
 /// - removes runners' Playwright folders older than an hour that no container of the agent holds
 ///   (in any state), listed and moved aside under the cache's exclusive lock so no Start can mount
 ///   one in between, then deleted outside it;
-/// - evicts over `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB`, oldest harvest first.
+/// - evicts over `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB`, oldest harvest first;
+/// - deletes the evicted browsers no container of the agent (in any state) mounts any more (#357):
+///   eviction moves an entry aside into `evicted/`, as a runner may have it mounted read-only.
 ///
 /// It logs every eviction and one summary line. A Docker listing that fails skips only the runner
-/// folders, and is answered as the error.
+/// folders, or only the deletion of evicted browsers, and is answered as the error.
 pub async fn check_playwright_cache(cache: &PlaywrightCache) -> anyhow::Result<()> {
     let mut summary = PassSummary::default();
     cache.verify_and_expire(&mut summary).await;
@@ -1159,6 +1165,7 @@ pub async fn check_playwright_cache(cache: &PlaywrightCache) -> anyhow::Result<(
         summary.runner_folders_removed = *count;
     }
     cache.enforce_cap(&mut summary).await;
+    let deleted = remove_unmounted_evictions(cache).await;
     tracing::info!(
         "Playwright cache {}: {} entries evicted ({} bytes freed), {} runner folders removed; {} of {} bytes used",
         cache.root().display(),
@@ -1168,7 +1175,51 @@ pub async fn check_playwright_cache(cache: &PlaywrightCache) -> anyhow::Result<(
         summary.used_bytes,
         cache.max_bytes()
     );
-    removed.map(|_| ())
+    removed.map(|_| ()).and(deleted)
+}
+
+/// See [`check_playwright_cache`]: lists the evicted browsers, then which of their store paths a
+/// container of the agent mounts, and deletes the others. Lists Docker only when one waits.
+async fn remove_unmounted_evictions(cache: &PlaywrightCache) -> anyhow::Result<()> {
+    let evictions = cache.evictions();
+    if evictions.is_empty() {
+        return Ok(());
+    }
+    let sources: Vec<&Path> = evictions.iter().map(playwright::Eviction::source).collect();
+    let mounted = mounted_by_owned_containers(&sources).await?;
+    cache.remove_unmounted_evictions(evictions, &mounted).await;
+    Ok(())
+}
+
+/// Of `sources`, those that a container of the agent, in any state, bind-mounts: `docker ps -a`
+/// prints each container's mount sources as configured (a renamed source still by its old path),
+/// joined by `,` (`--no-trunc` keeps them whole). A source is matched whole between separators, so
+/// one with a `,` in it is never missed; a mismatch can only keep a folder longer.
+async fn mounted_by_owned_containers(
+    sources: &[&Path],
+) -> anyhow::Result<std::collections::HashSet<PathBuf>> {
+    let listing = docker(&[
+        "ps",
+        "-a",
+        "--no-trunc",
+        "--filter",
+        &format!("label={LABEL}"),
+        "--format",
+        "{{.Mounts}}",
+    ])
+    .await?;
+    let lines: Vec<String> = listing
+        .lines()
+        .map(|line| format!(",{},", line.trim()))
+        .collect();
+    Ok(sources
+        .iter()
+        .filter(|source| {
+            let wanted = format!(",{},", source.display());
+            lines.iter().any(|line| line.contains(&wanted))
+        })
+        .map(|source| source.to_path_buf())
+        .collect())
 }
 
 /// See [`check_playwright_cache`]: answers how many folders were moved aside this pass.

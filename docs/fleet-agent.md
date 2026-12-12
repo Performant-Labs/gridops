@@ -1145,11 +1145,16 @@ run as a non-root user), mounted read-write at `/gridops-playwright`, and
 `PLAYWRIGHT_BROWSERS_PATH=/gridops-playwright`. GitLab runners and native runners never do. A runner
 whose profile shares the Docker socket gets the same folder and variable.
 
-- *Prepare.* While the runner is being prepared, the agent copies every stored browser into the
-  runner's folder while hashing every file, and keeps only the copies that match their manifest.
-  An entry that does not match, or has no manifest, is evicted from the store and not copied.
-- *The job.* Playwright finds the browsers its version needs in that folder, or downloads the
-  missing ones into it, as it would without the cache.
+- *Start.* Besides its own folder, the runner gets each stored browser that has its manifest
+  bind-mounted **read-only** at `/gridops-playwright/<browser>-<revision>`. Nothing is copied:
+  Prepare writes nothing into the cache, however large the store is. A job, root included, cannot
+  change a stored browser through its mount, so no runner can damage the store for the next one.
+  The store is verified by the hourly pass instead (see below).
+- *The job.* Playwright treats a mounted browser as installed (it has Playwright's own
+  `INSTALLATION_COMPLETE` marker) and downloads only the ones it lacks, into the runner's own
+  folder, as it would without the cache. Its `DEPENDENCIES_VALIDATED` marker cannot be written into
+  a read-only browser; Playwright then checks the host's dependencies at each launch, which is
+  harmless.
 - *Harvest.* When the agent cleans up the runner, after the container is removed (so no process of
   the job can still write), a throwaway container of the runner's own image first gives everyone
   read access to every file and folder in the runner's folder: the job ran as another user, and
@@ -1160,8 +1165,12 @@ whose profile shares the Docker socket gets the same folder and variable.
   written, and both moved into the store. A partial install, with no marker, is never stored, so a
   half-finished download is never reused. Playwright's `DEPENDENCIES_VALIDATED` marker is left out,
   so the next runner, possibly of another image, runs Playwright's own host-dependency check again.
-  Then the runner's folder is removed.
-- No folder is writable by two running jobs, so concurrent installs never write over each other.
+  The empty folders Docker leaves in the runner's folder where it mounted the stored browsers have
+  no marker and are never harvested; the store's own folders are never read or changed through
+  them. Then the runner's folder is removed, those empty folders included.
+- No folder is writable by two running jobs, so concurrent installs never write over each other:
+  the only folder a job can write is its runner's own, and every stored browser it shares with
+  other runners is read-only.
 
 A runner's own folder belongs to that runner: Cleanup removes it, a failed start removes it, and the
 hourly pass removes one that is older than an hour and whose runner has no container left (a
@@ -1185,6 +1194,9 @@ the systemd unit), on one file system, so every move inside it is a rename:
   the SHA-256 of the list that follows, then every folder, every file with its mode and SHA-256,
   and every link with the SHA-256 of its target. Its time is when the browser was harvested;
 - `runners/<environment id>/`: each runner's own folder;
+- `evicted/<browser>-<revision>-<id>/`: a stored browser the hourly pass evicted while a runner may
+  still have it mounted, kept until no container of the agent mounts it (see below). It does not
+  count against the size limit, so with a long-running persistent runner it can stay for days;
 - `prefetch/<check>/`: the folder of a running [prefetch](#prefetch-of-new-playwright-releases)
   check, the only one its container sees, removed when the check ends;
 - `staging/` and `removing/`: the agent's own work in progress, never counted or mounted.
@@ -1203,16 +1215,16 @@ sudo systemctl daemon-reload && sudo systemctl restart gridops-host-agent
 Runners started after the restart get the cache. It needs the agent to run its runtimes in-process:
 with `GRIDOPS_AGENT_HELPER_SOCKET` set, the agent logs a warning and leaves the cache off. It does not
 need the runner cache, and has its own hourly pass. A failure of the cache (a folder it cannot create,
-a copy that fails) is logged, and the runner starts without cached browsers; it never stops a runner
-from starting or being cleaned up.
+a harvest that fails) is logged, and the runner starts without cached browsers; it never stops a
+runner from starting or being cleaned up.
 
 ### Prefetch of new Playwright releases
 
 When a repository moves to a new Playwright release (Renovate moves to the newest), its browsers
 are new revisions the store lacks, and every job that starts before the first one is harvested
 downloads them, about 4 minutes each on a slow uplink. With `GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH=on`
-the agent installs a new release's browsers into the store itself, so the next runners' Prepare
-copies them like any other stored browser. It is off by default; with it off nothing changes.
+the agent installs a new release's browsers into the store itself, so the next runners get them
+mounted like any other stored browser. It is off by default; with it off nothing changes.
 
 ```sh
 sudo systemctl edit gridops-host-agent
@@ -1296,7 +1308,8 @@ The browsers come from a job: what its `npx playwright install` wrote into the r
 the prefetch on, they may also come from the agent's own prefetch: what Playwright's official
 installer wrote, for the version the agent chose, in a container that sees nothing else; that is
 narrower trust than a job's, and it goes through the same harvest. The manifest protects a stored browser against damage *after* it was harvested (a disk error, a truncated
-file, a change by hand): such an entry is never copied to a runner again. It does not protect against
+file, a change by hand): the next hourly pass evicts such an entry, and no runner started after that
+gets it. Jobs cannot cause that damage, since every runner gets the store read-only. It does not protect against
 a job that planted content in its own folder before the harvest; the next runners on the machine get
 that content. This is the same machine-level trust the [package cache](#trust) and the runner cache's
 tools already accept: turn the cache on only on machines whose jobs are all trusted to the same
@@ -1314,27 +1327,38 @@ Every hour the agent:
 - re-hashes every stored browser, and evicts those that do not match (`hash-mismatch`) or have no
   manifest (`no-manifest`);
 - evicts a stored browser **30 days after it was harvested** (`expired`, from its manifest's time).
-  Prepare copies every stored browser into every runner, so a copy says nothing about which revision
+  Every runner gets every stored browser mounted, so a mount says nothing about which revision
   a job needed, and browsers are not kept by use: a job that still needs that revision downloads it
   again, and the next harvest stores it again, verified;
 - removes runners' folders that no container holds any more, as above;
-- applies the size limit (below).
+- applies the size limit (below);
+- deletes the evicted browsers that no container of the agent mounts any more.
 
-Every eviction is logged at info with the browser, the reason and the bytes freed, followed by one
-summary line for the pass.
+An eviction never deletes a browser a running job may be using. It takes the browser out of the
+store at once (its manifest is deleted, so no runner started after that gets it) and moves its
+folder into `evicted/`, where a runner that has it mounted keeps reading it. The pass deletes it
+once no container of the agent, in any state, mounts it: a stopped container that still waits for
+its cleanup keeps it too. Docker sets the mounts up only when the runner's container starts, so a
+runner's start holds off evictions from the moment it lists the store until its container runs.
+
+Every eviction is logged at info with the browser, the reason and the bytes it takes out of the
+store, followed by one summary line for the pass. Deleting an evicted browser is logged too, and so
+is how many still wait for their runners.
 
 ### Disk use of the browser cache
 
 `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB` (default 10) limits `playwright-cache/store/`. Runners' own
-folders, a prefetch check's folder and the agent's staging are not counted and never cause an
-eviction. While a prefetch installs, its folder holds one more copy of the browsers it installs
+folders, a prefetch check's folder, the agent's staging and evicted browsers still mounted
+(`evicted/`) are not counted and never cause an eviction. While a prefetch installs, its folder holds one more copy of the browsers it installs
 (one release's set of the stored kinds), until the harvest has stored them and the folder is removed. Over the limit, the pass
 evicts the oldest-harvested browsers first until the store is under 90% of the limit (`over-cap`).
 It never deletes anything outside `playwright-cache/`.
 
 The machine's worst case for all four caches is the sum of the four limits (20 + 30 + 10 + 10 GB with
-the defaults), plus one copy of the runner cache's tool store and one copy of the browser store for
-each GitHub runner running at that moment, since Prepare copies each whole store into each runner.
+the defaults), plus one copy of the runner cache's tool store for each GitHub runner running at that
+moment, since Prepare copies that whole store into each runner. The browser store is not copied:
+runners mount it read-only, so it adds only the browsers each job downloads itself and the evicted
+browsers still mounted.
 
 Turning the setting off stops new runners from getting the cache, and stops the pass. The folder stays:
 remove `<state dir>/playwright-cache` by hand (`sudo rm -rf`, since a root job may have written into a

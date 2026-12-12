@@ -1,27 +1,39 @@
 //! The Playwright browser cache (#304): a store of browser builds under
 //! `<state dir>/playwright-cache/store/<browser>-<revision>/`, each with its manifest
-//! `<browser>-<revision>.sha256` beside it, copied into each GitHub runner's own folder in Prepare
-//! (mounted at `/gridops-playwright`, with `PLAYWRIGHT_BROWSERS_PATH` pointing there), harvested
-//! from that folder at Cleanup, and checked by an hourly verify-and-prune pass.
+//! `<browser>-<revision>.sha256` beside it. Each GitHub runner gets its own folder read-write at
+//! `/gridops-playwright` (with `PLAYWRIGHT_BROWSERS_PATH` pointing there) and, since #357, each store
+//! entry that has a manifest bind-mounted read-only at `/gridops-playwright/<browser>-<revision>`:
+//! nothing is copied at Prepare. New installs in the runner's own folder are harvested at Cleanup,
+//! and an hourly pass re-hashes the store and evicts, keeping an evicted entry readable while a
+//! container of the agent still mounts it.
 //!
 //! The Docker side is driven against a stand-in `docker` CLI (its own, so this file merges cleanly
 //! with the other Docker tests). The stand-in records every call, the last `docker create`'s
 //! arguments and, for each `--mount`, what its source held at that moment. It plays one runner
-//! container at a time: `inspect` answers from files the test writes, `rm` writes the job's last
-//! file (when the test asks) into each mount source as the container ends, `ps` lists containers
-//! from a file (all states only with `-a`), and `run` plays the throwaway containers that empty a
-//! folder inside the test's state directory or make it readable (running the agent's own script on
-//! it).
+//! container at a time: `start` creates, as Docker does, an empty mount point in a mount's source
+//! for each mount nested under its target, `inspect` answers from files the test writes, `rm`
+//! writes the job's last file (when the test asks) into each mount source as the container ends,
+//! `ps` lists containers from a file (all states only with `-a`), and `run` plays the throwaway
+//! containers that empty a folder inside the test's state directory or make it readable (running
+//! the agent's own script on it).
 //!
-//! Store entries are never written by hand: each one comes from a harvest at Cleanup, so the tests
-//! fix the manifest's location (`store/<name>.sha256`) and its meaning (the next Prepare copies the
-//! entry, the pass keeps it) but not its text.
+//! The hourly pass learns which store entries are still mounted (#357) from the bind-mount sources
+//! of every container of the agent, in any state (`docker ps -a` with the agent's label), read
+//! either from `docker ps --no-trunc --format` with `{{.Mounts}}` (comma-separated, as Docker prints
+//! them) or from `docker inspect` of the ids `docker ps -a -q` lists (a
+//! `{{range .Mounts}}{{.Source}}` template, `{{json .Mounts}}`, or the whole JSON). Docker reports a
+//! bind mount's source as it was configured, `store/<name>`, even after that folder is renamed. The
+//! stand-in answers each of these forms from `mounts/<environment>`.
+//!
+//! Store entries are written by hand only where a test needs one without a manifest: the others
+//! come from a harvest at Cleanup, so the tests fix the manifest's location (`store/<name>.sha256`)
+//! and its meaning (the next Start mounts the entry, the pass keeps it) but not its text.
 
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
     fs,
-    os::unix::fs::{PermissionsExt as _, symlink},
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, SystemTime},
@@ -79,8 +91,10 @@ const CONTAINER_ID: &str = "fake-container-id";
 /// then one mount source per line), `container/` (the container's file system, for `cp`),
 /// `removed` (written by `rm`), `written-at-exit` (a relative path that `rm` writes, in each mount
 /// source that has its folder, as the job's last write before its container ends), `ps-output`
-/// (`<status> <environment>` per container), `state-dir` (the only tree `run` may empty),
-/// `marker` (what `logs` prints) and `unsupported`.
+/// (`<status> <environment>` per container), `mounts/<environment>` (the bind-mount sources of that
+/// environment's container, one per line, for the hourly pass's listing; the container's id is
+/// `id-<environment>`), `state-dir` (the only tree `run` may empty), `marker` (what `logs` prints)
+/// and `unsupported`.
 const STAND_IN: &str = r#"#!/usr/bin/env bash
 d=$(cd "$(dirname "$0")" && pwd)
 printf '%s\n' "$*" >> "$d/calls"
@@ -102,6 +116,37 @@ case "$cmd" in
       *) exit 0 ;;
     esac ;;
   inspect)
+    # The containers `ps` lists (`id-<environment>`): their mounts, for the hourly pass's listing.
+    ids=(); fmt=; prev=
+    for a in "$@"; do
+      case "$a" in id-*) ids+=("$a") ;; --format=*) fmt=${a#--format=} ;; esac
+      case "$prev" in -f|--format) fmt=$a ;; esac
+      prev=$a
+    done
+    if [ "${#ids[@]}" -gt 0 ]; then
+      json=; sep=
+      for id in "${ids[@]}"; do
+        environment=${id#id-}
+        status=$(awk -v e="$environment" '$2 == e { print $1 }' "$d/ps-output" 2>/dev/null)
+        if [ -z "$status" ]; then echo "Error: No such object: $id" >&2; exit 1; fi
+        sources=(); [ -f "$d/mounts/$environment" ] && mapfile -t sources < "$d/mounts/$environment"
+        mounts=; msep=
+        for src in "${sources[@]}"; do
+          [ -n "$src" ] || continue
+          mounts="$mounts$msep{\"Type\":\"bind\",\"Source\":\"$src\",\"Destination\":\"/gridops-playwright/$(basename "$src")\",\"RW\":true}"; msep=,
+        done
+        case "$fmt" in
+          '') json="$json$sep{\"Id\":\"$id\",\"Config\":{\"Image\":\"registry.example/pl-runner:pinned\",\"Labels\":{\"io.gridops.fleet.environment\":\"$environment\"}},\"State\":{\"Status\":\"$status\"},\"Mounts\":[$mounts]}"; sep=, ;;
+          *'json .Mounts'*) echo "[$mounts]" ;;
+          *.Source*)
+            case "$fmt" in *Config.Image*) echo registry.example/pl-runner:pinned ;; esac
+            for src in "${sources[@]}"; do [ -n "$src" ] && echo "$src"; done ;;
+          *) printf '%s\n' "inspect $*" >> "$d/unsupported"; echo "stand-in docker: unsupported inspect format $fmt" >&2; exit 2 ;;
+        esac
+      done
+      [ -n "$fmt" ] || echo "[$json]"
+      exit 0
+    fi
     case "$*" in
       *'{{.Id}}'*) echo "Error: No such object: ${!#}" >&2; exit 1 ;;
     esac
@@ -131,7 +176,29 @@ case "$cmd" in
     done
     rm -f "$d/removed"
     echo fake-container-id ;;
-  start) cat > /dev/null ;;
+  start)
+    # As Docker does: an empty mount point in a mount's source for each mount nested under its
+    # target (root-owned 0755 on a real host; 0555 here, where the agent is not root). Docker sets
+    # the mounts up before the container runs, and production's feed_secret kills this process
+    # right after closing its stdin, so the mount points are made before stdin is read.
+    if [ -f "$d/create-args" ]; then
+      mapfile -d '' args < "$d/create-args"
+      srcs=(); dsts=(); prev=
+      for a in "${args[@]}"; do
+        if [ "$prev" = --mount ]; then srcs+=("$(source_of "$a" | head -n 1)"); dsts+=("$(target_of "$a" | head -n 1)"); fi
+        prev=$a
+      done
+      for i in "${!dsts[@]}"; do
+        for j in "${!dsts[@]}"; do
+          case "${dsts[$j]}" in
+            "${dsts[$i]}"/?*)
+              point="${srcs[$i]}/${dsts[$j]#"${dsts[$i]}"/}"
+              if [ -d "${srcs[$i]}" ] && [ ! -e "$point" ]; then mkdir -p "$point" && chmod 0555 "$point"; fi ;;
+          esac
+        done
+      done
+    fi
+    cat > /dev/null ;;
   logs) cat "$d/marker" 2>/dev/null ;;
   kill|stop) echo "${!#}" ;;
   rm)
@@ -168,6 +235,15 @@ case "$cmd" in
       [ -n "$environment" ] || continue
       [ "$all" = yes ] || [ "$status" = running ] || continue
       case "$fmt" in
+        *Mounts*)
+          sources=$( [ -f "$d/mounts/$environment" ] && grep -v '^$' "$d/mounts/$environment" | paste -sd, - )
+          line=${fmt//'{{.Mounts}}'/$sources}
+          line=${line//'{{.Label "io.gridops.fleet.environment"}}'/$environment}
+          line=${line//'{{.Labels}}'/io.gridops.fleet.environment=$environment}
+          line=${line//'{{.ID}}'/id-$environment}
+          line=${line//'{{.Names}}'/gridops-$environment}
+          line=${line//'{{.State}}'/$status}
+          printf '%b\n' "$line" ;;
         *Labels*) echo "io.gridops.fleet.environment=$environment" ;;
         *Label*) echo "$environment" ;;
         *) echo "id-$environment" ;;
@@ -636,6 +712,133 @@ fn names_in(folder: &Path) -> Vec<String> {
     names
 }
 
+/// The bytes of every file and link under `root` (folders count nothing); 0 when it is missing.
+fn bytes_under(root: &Path) -> u64 {
+    let mut total = 0;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(metadata) = fs::symlink_metadata(&next) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            if let Ok(entries) = fs::read_dir(&next) {
+                pending.extend(entries.flatten().map(|entry| entry.path()));
+            }
+        } else {
+            total += metadata.len();
+        }
+    }
+    total
+}
+
+/// A folder's identity (device, inode): what a bind mount of it keeps referring to, wherever the
+/// folder is renamed on the same file system.
+fn identity(path: &Path) -> Result<(u64, u64)> {
+    let metadata =
+        fs::symlink_metadata(path).with_context(|| format!("{} is missing", path.display()))?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// The real folder under `root` (or `root` itself) whose identity is `wanted`, never following a
+/// link.
+fn folder_with_identity(root: &Path, wanted: (u64, u64)) -> Option<PathBuf> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(metadata) = fs::symlink_metadata(&next) else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        if (metadata.dev(), metadata.ino()) == wanted {
+            return Some(next);
+        }
+        if let Ok(entries) = fs::read_dir(&next) {
+            pending.extend(entries.flatten().map(|entry| entry.path()));
+        }
+    }
+    None
+}
+
+/// One `--mount` of a `docker create`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mount {
+    kind: Option<String>,
+    source: Option<String>,
+    target: Option<String>,
+    read_only: bool,
+}
+
+impl Mount {
+    fn parse(value: &str) -> Self {
+        let fields = mount_fields(value);
+        Self {
+            kind: mount_field(&fields, &["type"]).map(str::to_owned),
+            source: mount_field(&fields, &["source", "src"]).map(str::to_owned),
+            target: mount_field(&fields, &["target", "destination", "dst"]).map(str::to_owned),
+            read_only: is_read_only(&fields),
+        }
+    }
+
+    /// A read-only bind mount of `source`.
+    fn is_read_only_bind_of(&self, source: &Path) -> bool {
+        self.kind.as_deref() == Some("bind")
+            && self.source.as_deref() == source.to_str()
+            && self.read_only
+    }
+}
+
+/// The Playwright cache's part of a runner's `docker create`, as the flag/value pairs before the
+/// image: each `--mount` whose target is `/gridops-playwright` or under it, and each
+/// `PLAYWRIGHT_BROWSERS_PATH` variable. A `-v` naming `/gridops-playwright` or the cache is an
+/// error: it lets the daemon create a missing source as root.
+fn playwright_pairs(created: &[String]) -> Result<Vec<String>> {
+    let image_at = created
+        .iter()
+        .position(|arg| arg == IMAGE)
+        .with_context(|| format!("no image in {created:?}"))?;
+    let mut pairs = Vec::new();
+    for pair in created[..image_at].windows(2) {
+        match pair[0].as_str() {
+            "--mount" => {
+                let target = Mount::parse(&pair[1]).target.unwrap_or_default();
+                if target == TARGET || target.starts_with(&format!("{TARGET}/")) {
+                    pairs.extend([pair[0].clone(), pair[1].clone()]);
+                }
+            }
+            "-e" | "--env" if pair[1].starts_with(&format!("{VARIABLE}=")) => {
+                pairs.extend([pair[0].clone(), pair[1].clone()]);
+            }
+            "-v" | "--volume" => ensure!(
+                !pair[1].contains("gridops-playwright") && !pair[1].contains("playwright-cache"),
+                "the Playwright cache must mount with --mount, not {} {}: a -v lets the daemon create a missing source as root",
+                pair[0],
+                pair[1]
+            ),
+            _ => {}
+        }
+    }
+    Ok(pairs)
+}
+
+/// Of a runner's `docker create`, the store entries mounted under `/gridops-playwright/`, by name.
+fn entry_mounts(created: &[String]) -> Result<BTreeMap<String, Mount>> {
+    let pairs = playwright_pairs(created)?;
+    Ok(pairs
+        .chunks(2)
+        .filter(|pair| pair[0] == "--mount")
+        .map(|pair| Mount::parse(&pair[1]))
+        .filter_map(|mount| {
+            let name = mount
+                .target
+                .as_deref()?
+                .strip_prefix(&format!("{TARGET}/"))?
+                .to_owned();
+            Some((name, mount))
+        })
+        .collect())
+}
+
 /// Starts a GitHub runner for `environment` and records what Docker would answer to Cleanup's
 /// `inspect` of it. Answers the `docker create` arguments.
 async fn start_for_cleanup(
@@ -803,93 +1006,147 @@ async fn a_github_runner_gets_only_the_playwright_mount_and_variable() -> Result
     Ok(())
 }
 
-/// AC2: Prepare copies each store entry into the runner's own folder while hashing it. An entry
-/// with one changed file, and one with no manifest, are evicted from the store and not copied; a
-/// good one is copied as it was harvested (links kept as links), with Playwright's
-/// `INSTALLATION_COMPLETE` marker in the copy. Start then mounts exactly that folder.
+/// #357 requirement 1: Prepare copies no browser. With 48 MiB of browsers in the store, a GitHub
+/// Prepare leaves under 1 MiB of file contents in `runners/` and `staging/` together: the browsers
+/// reach the runner through read-only mounts at Start, whatever the store holds.
 #[tokio::test]
-async fn prepare_copies_only_browsers_that_match_their_manifest() -> Result<()> {
-    let Some(directory) = stand_in("prepare_copies_only_browsers_that_match_their_manifest")?
+async fn prepare_copies_no_browser_however_large_the_store() -> Result<()> {
+    let Some(directory) = stand_in("prepare_copies_no_browser_however_large_the_store")? else {
+        return Ok(());
+    };
+    let state = directory.join("state");
+    harvest_through_cleanup(&directory, &state, |folder| {
+        for name in [
+            "chromium-1228",
+            "chromium_headless_shell-1228",
+            "firefox-5678",
+        ] {
+            write_browser(folder, name, 16 * MIB, true)?;
+        }
+        Ok(())
+    })
+    .await?;
+    let stored = bytes_under(&store(&state));
+    ensure!(
+        stored >= 48 * MIB_BYTES,
+        "the harvest that sets up this test stored only {stored} bytes: {:?}",
+        names_in(&store(&state))
+    );
+
+    let runtime = cached_runtime(&state);
+    let environment = new_environment()?;
+    let prepared = runtime.call(github_prepare(environment)?).await;
+    ensure!(is_succeeded(&prepared), "prepare: {prepared:?}");
+    let (runners, staging) = (
+        playwright_root(&state).join("runners"),
+        playwright_root(&state).join("staging"),
+    );
+    let written = bytes_under(&runners) + bytes_under(&staging);
+    ensure!(
+        written < MIB_BYTES,
+        "Prepare wrote {written} bytes into runners/ and staging/ with {stored} bytes of browsers in the store: it must copy none of them (runner folder: {:?})",
+        names_in(&runner_folder(&state, environment))
+    );
+    Ok(())
+}
+
+/// #357 requirement 2: Start mounts each store entry that has a manifest read-only at
+/// `/gridops-playwright/<name>` (a `--mount` bind with `readonly` from `store/<name>`, there at
+/// create with Playwright's `INSTALLATION_COMPLETE` marker), beside the runner's own folder, still
+/// mounted read-write at `/gridops-playwright`, and the one `PLAYWRIGHT_BROWSERS_PATH`. An entry
+/// with no manifest (what a crash between harvest's two renames leaves) is not mounted. These are
+/// exactly the arguments `runner_args` answers.
+#[tokio::test]
+async fn start_mounts_each_store_entry_with_a_manifest_read_only() -> Result<()> {
+    let Some(directory) = stand_in("start_mounts_each_store_entry_with_a_manifest_read_only")?
     else {
         return Ok(());
     };
     let state = directory.join("state");
-    let chromium = harvest_through_cleanup(&directory, &state, |folder| {
-        let chromium = write_browser(folder, "chromium-1228", 256 * 1024, true)?;
-        write_browser(folder, "firefox-5678", 256 * 1024, true)?;
-        harvestable(&chromium)
+    let verified = ["chromium-1228", "chromium_headless_shell-1228"];
+    harvest_through_cleanup(&directory, &state, |folder| {
+        for name in verified {
+            write_browser(folder, name, 4096, true)?;
+        }
+        Ok(())
     })
     .await?;
-    let damaged = store_entry(&state, "firefox-5678").join("bin/browser");
-    let mut bytes = fs::read(&damaged).context("harvest did not store firefox-5678")?;
-    bytes[100] ^= 0x01;
-    fs::write(&damaged, bytes)?;
-    // An entry with no manifest: what a crash between harvest's two renames leaves.
     write_browser(&store(&state), "webkit-2100", 4096, true)?;
 
     let runtime = cached_runtime(&state);
     let environment = new_environment()?;
     let prepared = runtime.call(github_prepare(environment)?).await;
     ensure!(is_succeeded(&prepared), "prepare: {prepared:?}");
-    let folder = runner_folder(&state, environment);
-    ensure!(
-        tree(&folder.join("chromium-1228"))? == chromium,
-        "the good entry must be copied as it was harvested"
-    );
-    ensure!(
-        fs::symlink_metadata(folder.join("chromium-1228").join(COMPLETE))
-            .is_ok_and(|metadata| metadata.is_file()),
-        "the copy must hold Playwright's {COMPLETE} marker, or Playwright downloads it again"
-    );
-    for name in ["firefox-5678", "webkit-2100"] {
-        ensure!(
-            fs::symlink_metadata(folder.join(name)).is_err(),
-            "{name} does not match a manifest and was copied into the runner's folder: {:?}",
-            names_in(&folder)
-        );
-        ensure!(
-            fs::symlink_metadata(store_entry(&state, name)).is_err()
-                && fs::symlink_metadata(store_manifest(&state, name)).is_err(),
-            "{name} does not match a manifest and must be evicted from the store: {:?}",
-            names_in(&store(&state))
-        );
-    }
-    ensure!(
-        tree(&store_entry(&state, "chromium-1228"))? == chromium
-            && store_manifest(&state, "chromium-1228").is_file(),
-        "the good entry must stay in the store with its manifest"
-    );
-    ensure!(
-        mode(&folder)? == 0o777,
-        "the runner's Playwright folder must be mode 0777: {:o}",
-        mode(&folder)?
-    );
-
     let started = runtime.call(github_start(environment)?).await;
     ensure!(is_succeeded(&started), "start: {started:?}");
-    let at_create = mounts_at_create(&directory)?;
-    let mounted = at_create
-        .get(TARGET)
-        .cloned()
-        .flatten()
-        .with_context(|| format!("no Playwright folder was mounted: {at_create:?}"))?;
-    for path in [
-        "chromium-1228/bin/browser".to_owned(),
-        format!("chromium-1228/{COMPLETE}"),
-    ] {
+    let created = take_created(&directory);
+
+    let entries = entry_mounts(&created)?;
+    ensure!(
+        entries.keys().map(String::as_str).collect::<Vec<_>>() == verified,
+        "Start must mount exactly the store entries that have a manifest ({verified:?}; webkit-2100 has none) under {TARGET}/: {created:?}"
+    );
+    for (name, mount) in &entries {
         ensure!(
-            mounted.contains(&path),
-            "the runner's Playwright folder must hold what Prepare copied ({path}): {mounted:?}"
+            mount.is_read_only_bind_of(&store_entry(&state, name)),
+            "{name} must be a read-only bind mount of {}, so no job, root included, can change the store: {mount:?}",
+            store_entry(&state, name).display()
         );
     }
+    ensure!(
+        !created.iter().any(|arg| arg.contains("webkit-2100")),
+        "an entry with no manifest must not reach the runner: {created:?}"
+    );
+    let at_create = mounts_at_create(&directory)?;
+    for name in verified {
+        let listing = at_create
+            .get(&format!("{TARGET}/{name}"))
+            .cloned()
+            .flatten()
+            .with_context(|| format!("{name}'s source was missing at create: {at_create:?}"))?;
+        ensure!(
+            listing.contains(&COMPLETE.to_owned()),
+            "{name}'s source must hold Playwright's {COMPLETE} marker at create, or Playwright downloads it again: {listing:?}"
+        );
+    }
+
+    let pairs = playwright_pairs(&created)?;
+    let own: Vec<Mount> = pairs
+        .chunks(2)
+        .filter(|pair| pair[0] == "--mount")
+        .map(|pair| Mount::parse(&pair[1]))
+        .filter(|mount| mount.target.as_deref() == Some(TARGET))
+        .collect();
+    let folder = runner_folder(&state, environment);
+    ensure!(
+        own.len() == 1
+            && own[0].kind.as_deref() == Some("bind")
+            && own[0].source.as_deref() == folder.to_str()
+            && !own[0].read_only,
+        "the runner's own folder {} must stay one read-write bind mount at {TARGET}: {own:?}",
+        folder.display()
+    );
+    let variables: Vec<&String> = pairs
+        .chunks(2)
+        .filter(|pair| matches!(pair[0].as_str(), "-e" | "--env"))
+        .map(|pair| &pair[1])
+        .collect();
+    ensure!(
+        variables == [&format!("{VARIABLE}={TARGET}")],
+        "the runner must get exactly {VARIABLE}={TARGET}: {variables:?}"
+    );
+    ensure!(
+        pairs == cache(&state, PLENTY).runner_args(environment),
+        "Start's Playwright arguments must be exactly runner_args: {pairs:?}"
+    );
     Ok(())
 }
 
 /// AC3 and Design "Harvest at cleanup": after `docker rm`, Cleanup stores each install in the
 /// runner's folder that has Playwright's `INSTALLATION_COMPLETE` marker (one whose marker the job
 /// wrote as its container ended too), leaving out `DEPENDENCIES_VALIDATED`, with a manifest beside
-/// it that verifies: the next Prepare copies every one into another runner. A partial install (no
-/// marker) is not stored, and goes with the runner's folder.
+/// it that verifies: the hourly pass keeps every one and the next runner gets each mounted
+/// read-only. A partial install (no marker) is not stored, and goes with the runner's folder.
 #[tokio::test]
 async fn cleanup_harvests_only_complete_browsers_after_the_container_is_removed() -> Result<()> {
     let Some(directory) =
@@ -957,13 +1214,23 @@ async fn cleanup_harvests_only_complete_browsers_after_the_container_is_removed(
         "Cleanup must remove the runner's folder, partial install and all"
     );
 
+    docker::check_playwright_cache(&cache(&state, PLENTY))
+        .await
+        .map_err(|error| anyhow!("the pass: {error:?}"))?;
     let next = new_environment()?;
-    let prepared = runtime.call(github_prepare(next)?).await;
-    ensure!(is_succeeded(&prepared), "prepare: {prepared:?}");
+    let started = runtime.call(github_start(next)?).await;
+    ensure!(is_succeeded(&started), "start: {started:?}");
+    let mounted = entry_mounts(&take_created(&directory))?;
     for (name, nodes) in &expected {
         ensure!(
-            tree(&runner_folder(&state, next).join(name))? == *nodes,
-            "{name}'s manifest must verify, so the next runner gets a copy"
+            tree(&store_entry(&state, name))? == *nodes,
+            "{name}'s manifest must verify, so the pass keeps it"
+        );
+        ensure!(
+            mounted
+                .get(*name)
+                .is_some_and(|mount| mount.is_read_only_bind_of(&store_entry(&state, name))),
+            "the next runner must get {name} mounted read-only: {mounted:?}"
         );
     }
     Ok(())
@@ -1096,7 +1363,7 @@ fn write_real_chromium(
 /// `deb.deps` and `rpm.deps` readable only by itself, so the agent could not read them and refused
 /// both Chromium installs, harvesting only ffmpeg. Cleanup now first makes the runner's folder
 /// readable with a throwaway container of the runner's image (after `docker rm`), so both
-/// installs are stored whole and verify for the next runner. That step follows no link: a file
+/// installs are stored whole and verify, and the next runner gets both. That step follows no link: a file
 /// outside the folder that a link in it leads to keeps its mode, and that install is still
 /// refused.
 #[tokio::test]
@@ -1161,14 +1428,24 @@ async fn cleanup_harvests_chromium_installs_with_files_only_the_job_user_could_r
         "making the folder readable must not follow a link out of it"
     );
 
+    docker::check_playwright_cache(&cache(&state, PLENTY))
+        .await
+        .map_err(|error| anyhow!("the pass: {error:?}"))?;
     let runtime = cached_runtime(&state);
     let next = new_environment()?;
-    let prepared = runtime.call(github_prepare(next)?).await;
-    ensure!(is_succeeded(&prepared), "prepare: {prepared:?}");
+    let started = runtime.call(github_start(next)?).await;
+    ensure!(is_succeeded(&started), "start: {started:?}");
+    let mounted = entry_mounts(&take_created(&directory))?;
     for (name, nodes) in &expected {
         ensure!(
-            tree(&runner_folder(&state, next).join(name))? == *nodes,
-            "{name}'s manifest must verify, so the next runner gets a copy"
+            tree(&store_entry(&state, name))? == *nodes,
+            "{name}'s manifest must verify, so the pass keeps it"
+        );
+        ensure!(
+            mounted
+                .get(*name)
+                .is_some_and(|mount| mount.is_read_only_bind_of(&store_entry(&state, name))),
+            "the next runner must get {name} mounted read-only: {mounted:?}"
         );
     }
     Ok(())
@@ -1227,6 +1504,185 @@ async fn the_pass_evicts_damaged_unrecorded_and_expired_browsers() -> Result<()>
         "an entry harvested 29 days ago must be kept, however old its folder's mtime: {:?}",
         names_in(&store(&state))
     );
+    Ok(())
+}
+
+/// #357 requirement 4: the runner's own folder holds the mount point Docker made for a mounted
+/// store entry (empty, not writable, no marker) and a browser its job downloaded. Cleanup, though
+/// the container's mount sources now name the store entry, harvests only the download, leaves the
+/// mounted entry as it was (the same folder, files and manifest), and removes the runner's folder,
+/// mount point and all.
+#[tokio::test]
+async fn cleanup_harvests_only_the_new_download_beside_the_mount_points() -> Result<()> {
+    let Some(directory) =
+        stand_in("cleanup_harvests_only_the_new_download_beside_the_mount_points")?
+    else {
+        return Ok(());
+    };
+    let state = directory.join("state");
+    harvest_through_cleanup(&directory, &state, |folder| {
+        write_browser(folder, "chromium-1228", 4096, true).map(|_| ())
+    })
+    .await?;
+    let entry = store_entry(&state, "chromium-1228");
+    let (before, manifest, entry_identity) = (
+        tree(&entry)?,
+        fs::read(store_manifest(&state, "chromium-1228"))?,
+        identity(&entry)?,
+    );
+
+    let runtime = cached_runtime(&state);
+    let environment = new_environment()?;
+    start_for_cleanup(&directory, &runtime, environment).await?;
+    let sources = fs::read_to_string(directory.join("inspect-mounts"))?;
+    ensure!(
+        sources.lines().any(|line| Some(line) == entry.to_str()),
+        "Start must mount the store's chromium-1228 into the runner, so its container's mounts name {}: {sources}",
+        entry.display()
+    );
+    let folder = runner_folder(&state, environment);
+    ensure!(
+        fs::symlink_metadata(folder.join("chromium-1228")).is_ok_and(|metadata| metadata.is_dir())
+            && names_in(&folder.join("chromium-1228")).is_empty(),
+        "the stand-in's start must leave Docker's empty mount point in the runner's folder: {:?}",
+        names_in(&folder)
+    );
+    let firefox = write_browser(&folder, "firefox-5678", 4096, true)?;
+    let downloaded = harvestable(&firefox)?;
+
+    let cleaned = runtime.call(cleanup_request(environment)?).await;
+    ensure!(is_succeeded(&cleaned), "cleanup: {cleaned:?}");
+    ensure!(
+        names_in(&store(&state))
+            == [
+                "chromium-1228",
+                "chromium-1228.sha256",
+                "firefox-5678",
+                "firefox-5678.sha256",
+            ],
+        "Cleanup must harvest the download and nothing else: {:?}",
+        names_in(&store(&state))
+    );
+    ensure!(
+        tree(&store_entry(&state, "firefox-5678"))? == downloaded,
+        "the download must be stored as the job left it"
+    );
+    ensure!(
+        identity(&entry)? == entry_identity
+            && tree(&entry)? == before
+            && fs::read(store_manifest(&state, "chromium-1228"))? == manifest,
+        "Cleanup must leave the mounted store entry exactly as it was"
+    );
+    ensure!(
+        fs::symlink_metadata(&folder).is_err(),
+        "Cleanup must remove the runner's folder, mount point and all: {:?}",
+        names_in(&folder)
+    );
+    Ok(())
+}
+
+/// #357 requirement 5: the hourly pass evicts an expired entry that a container of the agent
+/// mounts (one running, one exited: a container in any state still holds its mounts), and the
+/// folder that mount refers to (the same folder by identity, wherever it now is under
+/// `playwright-cache/`) stays whole and readable; the store no longer offers it (no manifest, and a
+/// new runner does not get it). The entries' folders are three hours old, so parking them in
+/// `staging/` or `removing/` would lose them. Once no container mounts them, the next pass deletes
+/// them.
+#[tokio::test]
+async fn an_evicted_browser_stays_readable_until_no_container_mounts_it() -> Result<()> {
+    let Some(directory) =
+        stand_in("an_evicted_browser_stays_readable_until_no_container_mounts_it")?
+    else {
+        return Ok(());
+    };
+    let state = directory.join("state");
+    let names = ["chromium-1228", "firefox-5678"];
+    harvest_through_cleanup(&directory, &state, |folder| {
+        for name in names {
+            write_browser(folder, name, 64 * 1024, true)?;
+        }
+        Ok(())
+    })
+    .await?;
+    let mut kept = BTreeMap::new();
+    for name in names {
+        kept.insert(
+            name,
+            (
+                identity(&store_entry(&state, name))?,
+                tree(&store_entry(&state, name))?,
+            ),
+        );
+        set_mtime(&store_manifest(&state, name), ago(days(31))?)?;
+        set_mtime(&store_entry(&state, name), ago(Duration::from_hours(3))?)?;
+    }
+    let (running, exited) = (new_environment()?, new_environment()?);
+    fs::create_dir(directory.join("mounts"))?;
+    for (environment, name) in [(running, "chromium-1228"), (exited, "firefox-5678")] {
+        let folder = runner_folder(&state, environment);
+        fs::create_dir_all(folder.join(name))?;
+        fs::write(
+            directory.join("mounts").join(environment.to_string()),
+            format!(
+                "{}\n{}\n",
+                folder.display(),
+                store_entry(&state, name).display()
+            ),
+        )?;
+    }
+    fs::write(
+        directory.join("ps-output"),
+        format!("running {running}\nexited {exited}\n"),
+    )?;
+
+    docker::check_playwright_cache(&cache(&state, PLENTY))
+        .await
+        .map_err(|error| anyhow!("the first pass: {error:?}"))?;
+    for (name, (entry_identity, nodes)) in &kept {
+        ensure!(
+            fs::symlink_metadata(store_manifest(&state, name)).is_err(),
+            "{name} expired and must be evicted: its manifest must go: {:?}",
+            names_in(&store(&state))
+        );
+        let folder = folder_with_identity(&playwright_root(&state), *entry_identity)
+            .with_context(|| {
+                format!(
+                    "{name} was evicted while a container mounts it: its folder must stay (moved aside, never deleted or copied) until no container does; left: {:?}",
+                    files_under(&playwright_root(&state)).unwrap_or_default()
+                )
+            })?;
+        ensure!(
+            tree(&folder)? == *nodes,
+            "{name}'s files must stay whole and readable at {} while a container mounts it",
+            folder.display()
+        );
+    }
+    let runtime = cached_runtime(&state);
+    let started = runtime.call(github_start(new_environment()?)?).await;
+    ensure!(is_succeeded(&started), "start: {started:?}");
+    let created = take_created(&directory);
+    ensure!(
+        !created
+            .iter()
+            .any(|arg| names.iter().any(|name| arg.contains(name))),
+        "an evicted entry must not be mounted into a new runner: {created:?}"
+    );
+
+    fs::remove_file(directory.join("ps-output"))?;
+    docker::check_playwright_cache(&cache(&state, PLENTY))
+        .await
+        .map_err(|error| anyhow!("the second pass: {error:?}"))?;
+    let left = tree(&playwright_root(&state))?;
+    for (name, (_, nodes)) in &kept {
+        let executable = nodes
+            .get("bin/browser")
+            .context("write_browser writes bin/browser")?;
+        ensure!(
+            !left.values().any(|node| node == executable),
+            "once no container mounts {name}, the next pass must delete it: {:?}",
+            left.keys().collect::<Vec<_>>()
+        );
+    }
     Ok(())
 }
 
@@ -1376,8 +1832,8 @@ async fn the_pass_removes_only_stale_playwright_folders_with_no_container() -> R
     Ok(())
 }
 
-/// Engineering rule 3: a Start that fails removes the runner's Playwright folder Prepare filled, as
-/// no container holds it and no Cleanup would ever find it.
+/// Engineering rule 3: a Start that fails removes the runner's Playwright folder, as no container
+/// holds it and no Cleanup would ever find it; the store entry it would have mounted stays.
 #[tokio::test]
 async fn a_failed_start_removes_the_playwright_folder() -> Result<()> {
     let Some(directory) = stand_in("a_failed_start_removes_the_playwright_folder")? else {
@@ -1393,10 +1849,6 @@ async fn a_failed_start_removes_the_playwright_folder() -> Result<()> {
     let prepared = runtime.call(github_prepare(environment)?).await;
     ensure!(is_succeeded(&prepared), "prepare: {prepared:?}");
     let folder = runner_folder(&state, environment);
-    ensure!(
-        folder.join("chromium-1228").join(COMPLETE).exists(),
-        "Prepare must fill the runner's Playwright folder"
-    );
 
     fs::write(directory.join("fail-create"), "")?;
     let started = runtime.call(github_start(environment)?).await;
@@ -1404,6 +1856,14 @@ async fn a_failed_start_removes_the_playwright_folder() -> Result<()> {
     ensure!(
         fs::symlink_metadata(&folder).is_err(),
         "a failed Start must remove the runner's Playwright folder"
+    );
+    ensure!(
+        store_entry(&state, "chromium-1228")
+            .join(COMPLETE)
+            .is_file()
+            && store_manifest(&state, "chromium-1228").is_file(),
+        "a failed Start must leave the store entry it would have mounted alone: {:?}",
+        names_in(&store(&state))
     );
     Ok(())
 }
