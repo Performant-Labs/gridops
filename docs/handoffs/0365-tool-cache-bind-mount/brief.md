@@ -68,3 +68,52 @@ Issue: #365 (epic #346). Rigor: in-session (fast-tracked by the operator).
 ## Public repo
 
 gridops is public. Do not name hosts, tailnets, runners or links in code, commits or docs. Say "a busy host" or "production".
+
+## Amendment after A's plan review (O, 2026-12-11): this section overrides req 2, 3, 5 and 7 where they differ
+
+**Invariant.** Each read-only mount's source is exactly one store unit. That unit is what verification gates, what eviction renames aside whole, what the cap and expiry count, what harvest skips, and what the hourly pass matches against the containers' mount sources. Nothing inside a mounted unit is renamed or deleted while it is in the store.
+
+**The unit is (B): a self-contained per-arch folder.**
+- **Layout:** `tools/store/<tool>/<version>/<arch>/` becomes a unit folder holding `<arch>/` (the tool files) and `<arch>.complete` (empty). The manifest stays beside the unit and covers the unit's `<arch>/` subtree; the marker is not hashed but must exist. Pick and document the exact path names. The unit folder's name must be unambiguous against today's entries and must pass `plain_name`, for example `tools/store/<tool>/<version>/<arch>.unit/`.
+- **Mounting:** the unit is mounted read-only at `<root>/<tool>/<version>`, where `<root>` is `<work>/_tool` for a socket-sharing runner and `/gridops-runner-cache/tools` otherwise. Only the host's arch is mounted, so there is at most one unit per version. A unit without a manifest, or that fails `plain_name`, is not mounted.
+- **Transition of today's store (on disk on a busy host):** a one-time in-place conversion at the first pass, or at agent start, under the exclusive lock.
+  1. Make the unit folder, rename the existing `<arch>/` into it (same filesystem: a rename, no copy), and write the marker.
+  2. Today's entries are never mounted, so nothing is in use.
+  3. An entry that can't be converted is evicted, the same as a mismatch.
+  4. Test it: a store in today's layout becomes mountable units with no bytes copied.
+- **Harvest:** harvest makes units in the new layout. It skips a job's `<tool>/<version>/<arch>` whenever the store already has that unit. It never takes an empty mount point.
+
+**The other-arch case is accepted and documented** (A finding 8). In the runner container, `<root>/<tool>/<version>` is read-only. A job that caches another arch of a stored version (for example `setup-node` with `architecture: x86` on an x64 host), or that calls `cacheDir` for a stored version without `find`, fails with EROFS.
+- That is rare on single-arch hosts. Say so in `docs/fleet-agent.md`.
+- Add that case to T's real check, to show the failure mode and its message.
+- Container jobs are not affected: they see an empty, writable mount-point folder.
+
+**Reuse (A finding 2).** #357's eviction code moves into `verified_tree` and serves both caches:
+- what it moves: the rename into `evicted/` with a unique name, listing what waits, and deleting those whose source is in no container's mounts;
+- the aside folder records its source path unambiguously, for example `evicted/<uuid>/<tool>/<version>/<unit>` or a sidecar, never a flattened name;
+- `docker::mounted_by_owned_containers` is reused, and `docker::remove_unmounted_evictions` becomes generic over the sources;
+- `runner_cache/` gets no second copy of `Eviction`, `evictions` or `remove_unmounted_evictions`;
+- each cache keeps its own lock, log lines and counts;
+- Playwright's behaviour is unchanged, and its tests stay green.
+
+**Lock (A finding 3): option (a).** `RunnerCache.lock` becomes an `RwLock`, like `PlaywrightCache`'s:
+- Start and the re-hash take the shared side;
+- eviction, the transition, the harvest rename and the pass's container listing take the exclusive side;
+- Start drops the runner-cache guard after `feed_secret` (`docker start`), keeping the lock-order comment.
+
+Record this in `decisions.md`.
+
+**Tests, restated in the unit.**
+- "Start mounts each verified unit at `<root>/<tool>/<version>`, read-only, sorted."
+- "No unit is mounted without a manifest, or for another arch."
+- "Eviction while mounted keeps the mounted source readable." It identifies the unit by the source path the container mounts, not only by where the files end up.
+- The marker rule: in the host view of `<work>/_tool`, no `.complete` exists, and every mount point is empty and writable.
+
+A's findings 4–7 and 9 apply as written:
+- one mount decision shared by `runner_args` and `start_args`;
+- mount points created in `RunnerCache` with `shared_folder`, and `move_into_work_folder` removed;
+- `copy_checked` removed on purpose;
+- `store/` and `evicted/` kept out of every Cleanup root list;
+- the full list of stale comments and docs.
+
+The real container-job check and its stop rule are unchanged.
