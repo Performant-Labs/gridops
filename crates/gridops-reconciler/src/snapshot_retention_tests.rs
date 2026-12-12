@@ -9,6 +9,12 @@
 //! one pass deletes at most `BATCH_SIZE * MAX_BATCHES` rows of each, and a
 //! table whose prune fails is logged and does not stop the other tables'
 //! prunes or the pass.
+//!
+//! #343: of webhook deliveries only `processed` ones are pruned: their
+//! payload after `webhookRetentionDays` (default 14), their row after a fixed
+//! 90 days. A `received` or `failed` delivery keeps both whatever its age. No
+//! payload is cleared until the API's webhook sweep (#342) has run once, as
+//! its `lastWebhookSweepAt` setting records.
 
 use super::*;
 use gridops_core::connect_database_path;
@@ -216,12 +222,13 @@ struct Table {
     step: i64,
 }
 
+/// Processed deliveries: the only ones whose rows are deleted (#343).
 const WEBHOOKS: Table = Table {
     name: "webhook_deliveries",
     column: "received_at",
     default_days: 90,
-    columns: "id,event,signature_valid,received_at",
-    values: "lower(hex(randomblob(16))),'push',1,at",
+    columns: "id,event,signature_valid,status,payload,received_at",
+    values: "lower(hex(randomblob(16))),'push',1,'processed','{}',at",
     step: 1,
 };
 const AUDIT: Table = Table {
@@ -379,10 +386,10 @@ async fn a_failing_snapshot_prune_does_not_stop_the_rest_of_the_cleanup() -> Res
     h.finish().await
 }
 
-/// Each table keeps its own window: webhook deliveries
-/// `webhookRetentionDays` (default 90), audit events `auditRetentionDays`
-/// (default 365), and capacity samples, machine samples and reconciler passes
-/// 31 days. (Guard: holds before #222 too; the batching must not move a
+/// Each table keeps its own window: processed webhook deliveries 90 days
+/// (fixed since #343; `webhookRetentionDays` now governs their payloads, see
+/// below), audit events `auditRetentionDays` (default 365), and capacity
+/// samples, machine samples and reconciler passes 31 days. (Guard: holds before #222 too; the batching must not move a
 /// cutoff.) The fleet health tables' 90 days are guarded in one place,
 /// `fleet_health_wiring_tests::retention_keeps_90_days_of_fleet_health_rows`.
 #[tokio::test]
@@ -408,17 +415,16 @@ async fn each_retained_table_keeps_its_own_window() -> Result<()> {
         );
     }
 
-    // The two configurable windows follow their settings.
+    // The configurable window follows its setting; `webhookRetentionDays`
+    // no longer moves the webhook rows' 90 days.
     h.setting("webhookRetentionDays", 10).await?;
     h.setting("auditRetentionDays", 20).await?;
-    for (table, days) in [(WEBHOOKS, 10), (AUDIT, 20)] {
-        h.rows(table, 1, now - days * DAY + HOUR).await?;
-    }
+    h.rows(AUDIT, 1, now - 20 * DAY + HOUR).await?;
     cleanup_retention(&h.app).await?;
     assert_eq!(
         h.stamps(WEBHOOKS).await?,
-        [now - 10 * DAY + HOUR],
-        "webhookRetentionDays 10"
+        [now - 90 * DAY + HOUR],
+        "processed webhook rows keep 90 days whatever webhookRetentionDays says"
     );
     assert_eq!(
         h.stamps(AUDIT).await?,
@@ -498,4 +504,194 @@ async fn a_failing_table_prune_does_not_stop_the_other_tables_or_the_pass() -> R
         h.finish().await?;
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// #343: webhook deliveries
+// ---------------------------------------------------------------------------
+
+impl Harness {
+    /// Inserts a webhook delivery `id` in `status`, received at `at`, with a
+    /// payload.
+    async fn delivery(&self, id: &str, status: &str, at: i64) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO webhook_deliveries (id,event,signature_valid,status,payload,received_at)
+             VALUES (?,'workflow_job',1,?,'{\"zen\":\"kept\"}',?)",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(at)
+        .execute(&self.app.database)
+        .await?;
+        Ok(())
+    }
+
+    /// Every delivery left, by id, and whether it still has its payload.
+    async fn deliveries(&self) -> Result<Vec<(String, bool)>> {
+        Ok(
+            sqlx::query_as("SELECT id,payload IS NOT NULL FROM webhook_deliveries ORDER BY id")
+                .fetch_all(&self.app.database)
+                .await?,
+        )
+    }
+
+    /// Records that the API's webhook sweep has run, as the sweep does after
+    /// each pass (A ruling 7).
+    async fn sweep_has_run(&self) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO settings (key,value,updated_at) VALUES ('lastWebhookSweepAt',?,1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        )
+        .bind(now_millis().to_string())
+        .execute(&self.app.database)
+        .await?;
+        Ok(())
+    }
+}
+
+fn kept(id: &str, payload: bool) -> (String, bool) {
+    (id.to_owned(), payload)
+}
+
+/// The approved rule (#343): a processed delivery's payload is cleared once
+/// it is older than `webhookRetentionDays` (14 when unset, a stored value
+/// respected) and its row is deleted after 90 days. A delivery in `received`
+/// or `failed` keeps its row and its payload however old it is.
+#[tokio::test]
+async fn only_processed_webhook_payloads_are_cleared_after_the_setting_and_their_rows_after_90_days()
+-> Result<()> {
+    let h = Harness::new().await?;
+    h.sweep_has_run().await?;
+    let now = now_millis();
+    for status in ["failed", "processed", "received"] {
+        for days in [13, 15, 91] {
+            h.delivery(&format!("{status}-{days:02}"), status, now - days * DAY)
+                .await?;
+        }
+    }
+
+    cleanup_retention(&h.app).await?;
+
+    assert_eq!(
+        h.deliveries().await?,
+        [
+            kept("failed-13", true),
+            kept("failed-15", true),
+            kept("failed-91", true),
+            kept("processed-13", true),
+            kept("processed-15", false),
+            kept("received-13", true),
+            kept("received-15", true),
+            kept("received-91", true),
+        ],
+        "14 days by default: processed-15 loses its payload, processed-91 its row"
+    );
+
+    // A stored value is respected.
+    h.setting("webhookRetentionDays", 30).await?;
+    h.delivery("processed-29", "processed", now - 29 * DAY)
+        .await?;
+    h.delivery("processed-31", "processed", now - 31 * DAY)
+        .await?;
+    cleanup_retention(&h.app).await?;
+    let left = h.deliveries().await?;
+    assert!(
+        left.contains(&kept("processed-29", true)) && left.contains(&kept("processed-31", false)),
+        "webhookRetentionDays 30: {left:?}"
+    );
+    h.finish().await
+}
+
+/// No payload is cleared until the webhook sweep has had its first pass on
+/// this version (brief req 11, A ruling 7), so the deliveries left
+/// unprocessed before the deploy are handled first.
+#[tokio::test]
+async fn no_webhook_payload_is_cleared_before_the_sweep_has_run() -> Result<()> {
+    let h = Harness::new().await?;
+    let now = now_millis();
+    h.delivery("processed-20", "processed", now - 20 * DAY)
+        .await?;
+
+    cleanup_retention(&h.app).await?;
+    assert_eq!(
+        h.deliveries().await?,
+        [kept("processed-20", true)],
+        "before the sweep has run"
+    );
+
+    h.sweep_has_run().await?;
+    cleanup_retention(&h.app).await?;
+    assert_eq!(
+        h.deliveries().await?,
+        [kept("processed-20", false)],
+        "once the sweep has run"
+    );
+    h.finish().await
+}
+
+/// The payload clear is bounded like the row prunes (#222): after a long gap
+/// one pass clears at most `BATCH_SIZE * MAX_BATCHES` payloads, oldest first,
+/// and the rest goes on the next pass.
+#[tokio::test]
+async fn a_pass_clears_at_most_batch_size_times_max_batches_webhook_payloads() -> Result<()> {
+    let h = Harness::new().await?;
+    h.sweep_has_run().await?;
+    let cap = BATCH_SIZE * i64::from(MAX_BATCHES);
+    let youngest = now_millis() - 30 * DAY;
+    sqlx::query(
+        "INSERT INTO webhook_deliveries (id,event,signature_valid,status,payload,received_at)
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?)
+         SELECT 'bulk-' || i,'workflow_job',1,'processed','{}',? - (i - 1) FROM n",
+    )
+    .bind(cap + 1)
+    .bind(youngest)
+    .execute(&h.app.database)
+    .await?;
+
+    cleanup_retention(&h.app).await?;
+
+    let with_payload: Vec<i64> = sqlx::query_scalar(
+        "SELECT received_at FROM webhook_deliveries WHERE payload IS NOT NULL
+         ORDER BY received_at DESC",
+    )
+    .fetch_all(&h.app.database)
+    .await?;
+    assert_eq!(
+        (with_payload.len(), with_payload.first()),
+        (1, Some(&youngest)),
+        "one pass clears the {cap} oldest of {} old payloads, no more",
+        cap + 1
+    );
+    h.finish().await
+}
+
+/// A payload clear that fails is logged, and the pass's other retention
+/// deletes still run and the cleanup still succeeds, as for the row prunes.
+/// (Guard: holds before #343 too.)
+#[tokio::test]
+async fn a_failing_webhook_payload_clear_does_not_stop_the_rest_of_the_cleanup() -> Result<()> {
+    let h = Harness::new().await?;
+    h.sweep_has_run().await?;
+    let now = now_millis();
+    h.delivery("processed-20", "processed", now - 20 * DAY)
+        .await?;
+    sqlx::raw_sql(
+        "CREATE TRIGGER webhook_payload_test_refuses_updates
+         BEFORE UPDATE ON webhook_deliveries
+         BEGIN SELECT RAISE(ABORT,'webhook updates refused by the test'); END;",
+    )
+    .execute(&h.app.database)
+    .await?;
+    h.rows(PASSES, 1, now - 40 * DAY).await?;
+
+    let result = cleanup_retention(&h.app).await;
+
+    assert!(result.is_ok(), "cleanup returned {result:?}");
+    assert_eq!(
+        h.stamps(PASSES).await?,
+        [0_i64; 0],
+        "the reconciler-pass retention still ran"
+    );
+    assert_eq!(h.deliveries().await?, [kept("processed-20", true)]);
+    h.finish().await
 }

@@ -73,6 +73,8 @@ mod tart_outage;
 mod token_access;
 #[path = "fleet_http/uncertain.rs"]
 mod uncertain;
+#[path = "fleet_http/webhooks.rs"]
+mod webhooks;
 
 struct Fixture {
     process: ApiProcess,
@@ -201,9 +203,20 @@ impl Fixture {
     /// is kept, so if another process answers there once the API is back,
     /// the restart fails and names it rather than moving.
     async fn restart(&mut self, downtime: Duration) -> Result<()> {
+        self.stop()?;
+        tokio::time::sleep(downtime).await;
+        self.start_again().await
+    }
+
+    /// Stops the API; [`Fixture::start_again`] brings it back.
+    fn stop(&mut self) -> Result<()> {
         self.process.0.kill()?;
         self.process.0.wait()?;
-        tokio::time::sleep(downtime).await;
+        Ok(())
+    }
+
+    /// Starts the stopped API again on the same database and address.
+    async fn start_again(&mut self) -> Result<()> {
         let port = self
             .origin
             .rsplit_once(':')

@@ -21,7 +21,7 @@ GridOps is a self-hosted control plane for GitHub Actions and GitLab CI runners.
 - Minute-level available, busy, and queued capacity history with 24-hour, 7-day, and 30-day views
 - Workflow runs, jobs, cancellation, reruns, downloadable logs, and runner log streaming
 - Webhook-driven updates plus installation-token polling for localhost and webhook-outage recovery
-- Signed, idempotent GitHub webhooks with delivery retry and audit history
+- Signed, idempotent GitHub webhooks, acknowledged first and processed in the background, with automatic and manual retry and audit history ([docs/webhooks.md](docs/webhooks.md))
 - SQLite WAL persistence, retention policy, and consistent downloadable backups
 - A continuously running reconciler that repairs desired versus actual runner state
 - A fix agent that diagnoses failed jobs in an isolated sandbox and opens a draft pull request with the fix, using a ChatGPT or Claude subscription or an OpenAI, Anthropic, or OpenRouter API key ([docs/fix-agent.md](docs/fix-agent.md))

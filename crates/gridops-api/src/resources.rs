@@ -20,7 +20,7 @@ use gridops_core::{
     compatible_runner_provider, effective_runner_labels,
     fleet::registry::snapshot_retention,
     job_log::{LogAnnotation, StructuredLogStep, structure_job_log},
-    next_runner_provider, next_runner_repository, now_millis, validate_pool_choice,
+    next_runner_provider, next_runner_repository, now_millis, retention, validate_pool_choice,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -37,6 +37,7 @@ use crate::{
     error::{ApiError, ApiResult},
     oauth::{control_token, upsert_repository, user_access_token},
     state::AppState,
+    webhooks::SWEEP_GRACE_MILLIS,
 };
 
 mod route_security;
@@ -501,6 +502,18 @@ pub async fn overview(
     .bind(&user.id)
     .fetch_one(&state.database)
     .await?;
+    // #342: signed deliveries the background processor has not taken past
+    // the sweep's grace, which the sweep is (re)trying.
+    let waiting_webhooks = sqlx::query_scalar::<_, i64>(
+        r#"SELECT COUNT(*) FROM webhook_deliveries wd
+          WHERE wd.status='received' AND wd.signature_valid=1 AND wd.received_at<?
+            AND (wd.installation_id IS NULL OR EXISTS (SELECT 1 FROM user_installations ui
+              WHERE ui.installation_id=wd.installation_id AND ui.user_id=?))"#,
+    )
+    .bind(now.saturating_sub(SWEEP_GRACE_MILLIS))
+    .bind(&user.id)
+    .fetch_one(&state.database)
+    .await?;
     let mut alerts = Vec::new();
     // Jobs no pool can run are named by their own alerts; this one is for jobs
     // a pool serves that are waiting for it to have capacity.
@@ -551,6 +564,16 @@ pub async fn overview(
                 if failed_webhooks == 1 { "delivery" } else { "deliveries" }
             ),
             "detail": "Polling continues to synchronize Actions data, but delivery failures should be reviewed.",
+            "href": "/webhooks",
+        }));
+    }
+    if waiting_webhooks > 0 {
+        alerts.push(json!({
+            "level": "warning", "title": format!(
+                "{waiting_webhooks} webhook {} waiting to be processed",
+                if waiting_webhooks == 1 { "delivery is" } else { "deliveries are" }
+            ),
+            "detail": "They were received over a minute ago. The webhook sweep processes them, oldest first.",
             "href": "/webhooks",
         }));
     }
@@ -3616,7 +3639,11 @@ pub async fn settings(
         "settings": {
             "logRetentionDays": stored_i64(&stored, "logRetentionDays", 30),
             "logStorageBudgetMb": stored_i64(&stored, "logStorageBudgetMb", 4096),
-            "webhookRetentionDays": stored_i64(&stored, "webhookRetentionDays", 90),
+            "webhookRetentionDays": stored_i64(
+                &stored,
+                retention::WEBHOOK_RETENTION_DAYS_KEY,
+                retention::DEFAULT_WEBHOOK_RETENTION_DAYS,
+            ),
             "auditRetentionDays": stored_i64(&stored, "auditRetentionDays", 365),
             "reconcileIntervalSeconds": stored_i64(&stored, "reconcileIntervalSeconds", 30),
             "githubSyncIntervalSeconds": stored_i64(&stored, "githubSyncIntervalSeconds", 60),
@@ -3668,7 +3695,10 @@ pub async fn save_settings(
     let mut values = vec![
         ("logRetentionDays", json!(input.log_retention_days)),
         ("logStorageBudgetMb", json!(input.log_storage_budget_mb)),
-        ("webhookRetentionDays", json!(input.webhook_retention_days)),
+        (
+            retention::WEBHOOK_RETENTION_DAYS_KEY,
+            json!(input.webhook_retention_days),
+        ),
         ("auditRetentionDays", json!(input.audit_retention_days)),
         (
             "reconcileIntervalSeconds",
