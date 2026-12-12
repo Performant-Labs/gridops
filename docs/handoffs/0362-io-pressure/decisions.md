@@ -39,3 +39,10 @@
 - **Assumed:** Those failures are load flakes; each passed on every isolated re-run, and the change touches none of their code.
 - **Hedged:** Disk discovery has no unit test; F checked by hand on one host. Advisory, not blocking.
 - **Evidence:** Mutating `IO_PRESSURE_FULL_AVG300` 500 to 600 made the raise/clear test fail; the mutation was reverted. `fleet_schema`: 15 passed and 2 failed before, 17 passed after.
+
+## R (Phase 8, combined review)
+
+- **Decided:** PASS, with no `block` finding. F extended `ObservedSample`, `MeasurementReadV1`, `HostLiveStats`, `host_samples` and `collect_live`, so there is no parallel path or duplication. The work matches the brief, and the protocol change follows server-first.
+- **Assumed:** The brief has no Reuse map section, so I checked the extension against F's "Reuse / extend-vs-new" section and the code. The online-only condition for the concern is an accepted documented reading, and not a deviation.
+- **Hedged:** Disk discovery has no automated test. The a11y Playwright suite was not run. Both are `warn` findings for follow-up.
+- **Evidence:** I read the full diff from b1972f3 to 05a14f2 for the API, core, agent, migration, browser and docs. I read handoff-F and handoff-T-green, and did not rerun the tests. T's results stand: fmt, clippy, vitest 766/766, build, and `fleet_schema` 17/17.
