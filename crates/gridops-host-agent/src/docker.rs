@@ -2788,31 +2788,33 @@ mod shared_folder_tests {
     }
     #[test]
     fn creates_the_folder_under_a_fresh_root() -> std::io::Result<()> {
-        let dir = scratch_dir("fresh")?;
+        let dir_temp = scratch_dir("fresh")?;
+        let dir = dir_temp.path();
         let root = dir.join("work");
         let work = root.join("env1");
         create_shared_folder(&root, &work)?;
         assert!(work.is_dir());
-        std::fs::remove_dir_all(&dir)
+        Ok(())
     }
 
     #[test]
     fn moves_an_unwritable_root_aside_and_starts_a_fresh_one() -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let dir = scratch_dir("foreign")?;
+        let dir_temp = scratch_dir("foreign")?;
+        let dir = dir_temp.path();
         let root = dir.join("work");
         std::fs::create_dir_all(&root)?;
         // A root nobody can write to stands in for one the Docker daemon created as root.
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555))?;
         if std::fs::create_dir(root.join("probe")).is_ok() {
             // Running as root: permissions do not apply, so there is nothing to move aside.
-            return std::fs::remove_dir_all(&dir);
+            return Ok(());
         }
         let work = root.join("env1");
         create_shared_folder(&root, &work)?;
         assert!(work.is_dir());
         let mut aside = Vec::new();
-        for entry in std::fs::read_dir(&dir)? {
+        for entry in std::fs::read_dir(dir)? {
             let name = entry?.file_name().to_string_lossy().into_owned();
             if name.starts_with("work.not-ours-") {
                 aside.push(name);
@@ -2822,13 +2824,14 @@ mod shared_folder_tests {
         for name in &aside {
             std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755))?;
         }
-        std::fs::remove_dir_all(&dir)
+        Ok(())
     }
 
-    fn scratch_dir(tag: &str) -> std::io::Result<std::path::PathBuf> {
-        let dir = std::env::temp_dir().join(format!("gridops-work-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
-        Ok(dir)
+    /// A fresh folder, removed when the answer drops. The unwritable root a test leaves is
+    /// empty, so its parent can still remove it.
+    fn scratch_dir(tag: &str) -> std::io::Result<tempfile::TempDir> {
+        tempfile::Builder::new()
+            .prefix(&format!("gridops-work-{tag}-"))
+            .tempdir()
     }
 }

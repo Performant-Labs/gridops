@@ -36,22 +36,23 @@ const MINUTE: i64 = 60 * SECOND;
 const GIB: i64 = 1024 * 1024 * 1024;
 
 struct Seeded {
-    directory: std::path::PathBuf,
     db: SqlitePool,
     fleet: SeededFleet,
+    directory: tempfile::TempDir,
 }
 
 impl Seeded {
     /// The seeded fleet, every machine with a CPU budget reporting a sample
     /// 30 s ago with half its 100 GiB root disk free.
     async fn new() -> Result<Self> {
-        let directory = std::env::temp_dir().join(format!("gridops-live-{}", uuid::Uuid::new_v4()));
-        let db = gridops_core::connect_database_path(&directory.join("db.sqlite")).await?;
+        let directory_temp = tempfile::Builder::new().prefix("gridops-live-").tempdir()?;
+        let db =
+            gridops_core::connect_database_path(&directory_temp.path().join("db.sqlite")).await?;
         let fleet = testdata::seed_fleet(&db).await?;
         let seeded = Self {
-            directory,
             db,
             fleet,
+            directory: directory_temp,
         };
         for host in &seeded.fleet.hosts {
             if host.cpu_budget_millis > 0 {
@@ -79,7 +80,7 @@ impl Seeded {
 
     async fn close(self) -> Result<()> {
         self.db.close().await;
-        std::fs::remove_dir_all(self.directory)?;
+        self.directory.close()?;
         Ok(())
     }
 }
@@ -437,8 +438,10 @@ async fn the_live_read_over_a_week_of_jobs_counts_the_running_and_queued_with_no
 
 async fn the_live_read_over_a_week_of_jobs_counts_the_running_and_queued_with_no_slow_statement_attempt()
 -> Result<()> {
-    let directory =
-        std::env::temp_dir().join(format!("gridops-live-week-{}", uuid::Uuid::new_v4()));
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-live-week-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let db = gridops_core::connect_database_path(&directory.join("db.sqlite")).await?;
     let week = testdata::build_week(&db, NOW).await?;
     assert!(week.jobs >= 50_000, "{} jobs", week.jobs);
@@ -507,6 +510,6 @@ async fn the_live_read_over_a_week_of_jobs_counts_the_running_and_queued_with_no
         .sum();
     assert_eq!(host_i_running, 5, "host-i's five running jobs");
     db.close().await;
-    std::fs::remove_dir_all(directory)?;
+    directory_temp.close()?;
     Ok(())
 }

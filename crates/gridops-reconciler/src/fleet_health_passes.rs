@@ -46,8 +46,10 @@ mod tests {
     /// still writes its hours.
     #[tokio::test]
     async fn a_failing_pass_is_named_and_the_later_ones_still_run() -> Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-fh-passes-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-fh-passes-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let fleet = testdata::seed_fleet(&db).await?;
         testdata::insert_samples(
@@ -67,7 +69,6 @@ mod tests {
             .await?;
         assert!(host_rows > 0, "the machine rollup ran after the failure");
         db.close().await;
-        std::fs::remove_dir_all(directory)?;
         Ok(())
     }
 }

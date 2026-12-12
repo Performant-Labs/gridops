@@ -5,7 +5,6 @@
 //! inferred from DTO-only unit tests.
 
 use std::{
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicI64, Ordering},
@@ -19,7 +18,6 @@ use sqlx::{
     SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
-use uuid::Uuid;
 
 use super::{super::authorization::Principal, RegistryClock, RegistryService};
 use crate::{
@@ -40,9 +38,10 @@ use crate::{
 mod approval_matrix;
 
 struct Fixture {
-    directory: PathBuf,
     pool: SqlitePool,
     service: RegistryService,
+    /// Removed on drop, after everything that uses it.
+    directory: tempfile::TempDir,
 }
 
 #[derive(Debug)]
@@ -66,10 +65,11 @@ impl RegistryClock for QueryClock {
 
 impl Fixture {
     async fn new() -> Result<Self> {
-        let directory = std::env::temp_dir().join(format!("gridops-query-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&directory)?;
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-query-")
+            .tempdir()?;
         let options = SqliteConnectOptions::new()
-            .filename(directory.join("query.sqlite"))
+            .filename(directory.path().join("query.sqlite"))
             .create_if_missing(true)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
@@ -86,9 +86,9 @@ impl Fixture {
         let service =
             RegistryService::new(pool.clone(), Vault::test_with_secret(b"query-test-secret"));
         Ok(Self {
-            directory,
             pool,
             service,
+            directory,
         })
     }
 
@@ -100,7 +100,7 @@ impl Fixture {
 
     async fn close(self) -> Result<()> {
         self.pool.close().await;
-        std::fs::remove_dir_all(self.directory)?;
+        self.directory.close()?;
         Ok(())
     }
 
@@ -109,7 +109,7 @@ impl Fixture {
             .max_connections(2)
             .connect_with(
                 SqliteConnectOptions::new()
-                    .filename(self.directory.join("query.sqlite"))
+                    .filename(self.directory.path().join("query.sqlite"))
                     .foreign_keys(true)
                     .journal_mode(SqliteJournalMode::Wal)
                     .busy_timeout(Duration::from_secs(5)),

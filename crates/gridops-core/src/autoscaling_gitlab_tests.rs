@@ -7,16 +7,14 @@
 
 use super::*;
 use crate::connect_database_path;
-use std::fs;
 
 /// A database with installation 1, repository 10 and its run 20 (for GitHub
 /// jobs), and two GitLab connections, `conn-a` and `conn-b`, then `extra`.
-async fn gitlab_fixture(extra: &str) -> anyhow::Result<(std::path::PathBuf, SqlitePool)> {
-    let directory = std::env::temp_dir().join(format!(
-        "gridops-gitlab-demand-test-{}",
-        uuid::Uuid::new_v4()
-    ));
-    let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
+async fn gitlab_fixture(extra: &str) -> anyhow::Result<(tempfile::TempDir, SqlitePool)> {
+    let directory = tempfile::Builder::new()
+        .prefix("gridops-gitlab-demand-test-")
+        .tempdir()?;
+    let database = connect_database_path(&directory.path().join("gridops.sqlite")).await?;
     sqlx::raw_sql(
         r#"
         INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
@@ -122,9 +120,9 @@ async fn demand(database: &SqlitePool, pool: &str) -> anyhow::Result<i64> {
     Ok(assigned_queued_jobs(database, pool).await?)
 }
 
-async fn finish(directory: std::path::PathBuf, database: SqlitePool) -> anyhow::Result<()> {
+async fn finish(directory: tempfile::TempDir, database: SqlitePool) -> anyhow::Result<()> {
     database.close().await;
-    fs::remove_dir_all(directory)?;
+    directory.close()?;
     Ok(())
 }
 

@@ -94,21 +94,24 @@ fn buckets(indexes: &[usize]) -> Vec<i64> {
 }
 
 struct Harness {
-    directory: std::path::PathBuf,
     db: SqlitePool,
     fleet: SeededFleet,
+    // Last, so the folder is removed after everything that uses it is dropped.
+    _temp: tempfile::TempDir,
 }
 
 impl Harness {
     async fn new() -> Result<Self> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-job-rollup-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-job-rollup-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let fleet = testdata::seed_fleet(&db).await?;
         Ok(Self {
-            directory,
             db,
             fleet,
+            _temp: directory_temp,
         })
     }
 
@@ -118,7 +121,6 @@ impl Harness {
 
     async fn finish(self) -> Result<()> {
         self.db.close().await;
-        std::fs::remove_dir_all(self.directory)?;
         Ok(())
     }
 }
@@ -475,8 +477,10 @@ async fn seven_days_of_50000_jobs_roll_up_with_no_long_write_transaction() -> Re
 }
 
 async fn attempt_seven_days_of_50000_jobs_roll_up_with_no_long_write_transaction() -> Result<()> {
-    let directory =
-        std::env::temp_dir().join(format!("gridops-job-rollup-week-{}", uuid::Uuid::new_v4()));
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-job-rollup-week-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
     let week = testdata::build_week(&db, NOW).await?;
     speed_check::check(&db, async {
@@ -496,6 +500,5 @@ async fn attempt_seven_days_of_50000_jobs_roll_up_with_no_long_write_transaction
         "every job of the week in exactly one row"
     );
     db.close().await;
-    std::fs::remove_dir_all(directory)?;
     Ok(())
 }

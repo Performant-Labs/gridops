@@ -42,6 +42,7 @@ gridops-host-agent = { path = "../gridops-host-agent" }
 gridops-reconciler = { path = "../gridops-reconciler" }
 log.workspace = true
 rsa = { version = "0.9", features = ["getrandom"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

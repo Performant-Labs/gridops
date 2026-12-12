@@ -45,6 +45,7 @@ axum.workspace = true
 # GitLab lifecycle tests (#139).
 gridops-core = { path = "../gridops-core", features = ["test-support"] }
 rsa = { version = "0.9", features = ["getrandom"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

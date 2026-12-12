@@ -19,7 +19,7 @@
 //! that connection's GitLab instance". The connections here use host-only
 //! base URLs, so the trailing-slash form `Url` gives them is unambiguous.
 
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow};
 use axum::{
@@ -83,16 +83,9 @@ struct Harness {
     vault: Vault,
     gitlab: FakeGitLab,
     database: SqlitePool,
-    path: PathBuf,
     admin: String,
-}
-
-impl Drop for Harness {
-    fn drop(&mut self) {
-        for suffix in ["", "-shm", "-wal"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
-        }
-    }
+    /// Holds the database; removed with everything in it on drop.
+    _directory: tempfile::TempDir,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -217,10 +210,10 @@ fn error_text(body: &Value) -> String {
 }
 
 async fn harness() -> Result<Harness> {
-    let path = std::env::temp_dir().join(format!(
-        "gridops-gitlab-webhook-{}.sqlite",
-        uuid::Uuid::new_v4()
-    ));
+    let path_temp = tempfile::Builder::new()
+        .prefix("gridops-gitlab-webhook-")
+        .tempdir()?;
+    let path = path_temp.path().join("db.sqlite");
     let database = gridops_core::connect_database_path(&path).await?;
     // The manager is unreachable: a test that reaches it fails fast.
     let config = Config::from_env()?
@@ -251,8 +244,8 @@ async fn harness() -> Result<Harness> {
         vault,
         gitlab,
         database,
-        path,
         admin: String::new(),
+        _directory: path_temp,
     };
     harness.admin = harness.sign_in_admin().await?;
     Ok(harness)

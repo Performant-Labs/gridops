@@ -71,14 +71,8 @@ pub(super) struct Harness {
     pub(super) member: String,
     vault: Vault,
     path: PathBuf,
-}
-
-impl Drop for Harness {
-    fn drop(&mut self) {
-        for suffix in ["", "-shm", "-wal"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
-        }
-    }
+    /// Holds the database; removed with everything in it on drop.
+    _directory: tempfile::TempDir,
 }
 
 impl Harness {
@@ -93,8 +87,10 @@ impl Harness {
     }
 
     async fn build(fake_source: bool) -> Result<Self> {
-        let path =
-            std::env::temp_dir().join(format!("gridops-health-{}.sqlite", uuid::Uuid::new_v4()));
+        let path_temp = tempfile::Builder::new()
+            .prefix("gridops-health-")
+            .tempdir()?;
+        let path = path_temp.path().join("db.sqlite");
         let database = gridops_core::connect_database_path(&path).await?;
         let config = Config::from_env()?
             .with_base_url(Url::parse(PUBLIC)?)
@@ -128,6 +124,7 @@ impl Harness {
             member: String::new(),
             vault,
             path,
+            _directory: path_temp,
         };
         harness.admin = harness.sign_in("admin-1", 1, "admin").await?;
         harness.member = harness.sign_in("member-1", 2, "member").await?;

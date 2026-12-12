@@ -20,8 +20,10 @@ use super::process_workflow_job;
 #[tokio::test]
 async fn a_github_job_webhook_stores_the_expected_category() -> Result<()> {
     let _serial = testdata::CLASSIFIER_TEST_LOCK.lock().await;
-    let directory =
-        std::env::temp_dir().join(format!("gridops-webhook-category-{}", uuid::Uuid::new_v4()));
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-webhook-category-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
     sqlx::raw_sql(
         r#"
@@ -64,6 +66,6 @@ async fn a_github_job_webhook_stores_the_expected_category() -> Result<()> {
     }
 
     database.close().await;
-    std::fs::remove_dir_all(directory)?;
+    directory_temp.close()?;
     Ok(())
 }

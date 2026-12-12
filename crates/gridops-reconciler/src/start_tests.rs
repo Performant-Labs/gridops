@@ -6,7 +6,6 @@
 use super::*;
 use gridops_core::{connect_database_path, gitlab::fake::FakeGitLab};
 use rsa::pkcs1::{EncodeRsaPrivateKey as _, LineEnding};
-use std::fs;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicU64},
@@ -526,7 +525,8 @@ pub(crate) struct Setup {
     pub(crate) github_removals: GitHubRemovals,
     /// How GitHub answers runner registrations.
     pub(crate) github_registrations: Arc<GitHubRegistrations>,
-    directory: std::path::PathBuf,
+    // Last, so the folder is removed after everything that uses it is dropped.
+    _temp: tempfile::TempDir,
 }
 
 impl Setup {
@@ -534,8 +534,10 @@ impl Setup {
     /// (`pool-linux`), each wanting one runner, plus the pools in `extra`
     /// (SQL), with the built-in host on.
     pub(crate) async fn new(extra: &str, watch_interval: Duration) -> Result<Self> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-starts-test-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-starts-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let (manager_url, manager) = fake_manager().await?;
         let (github_url, github_removals, github_registrations) = fake_github().await?;
@@ -585,7 +587,7 @@ impl Setup {
             gitlab,
             github_removals,
             github_registrations,
-            directory,
+            _temp: directory_temp,
         })
     }
 
@@ -625,7 +627,6 @@ impl Setup {
 
     pub(crate) async fn finish(self) -> Result<()> {
         self.app.database.close().await;
-        fs::remove_dir_all(self.directory)?;
         Ok(())
     }
 }

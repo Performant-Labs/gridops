@@ -228,10 +228,10 @@ fn an_update_checks_gitlab_target_ids_like_a_create() -> Result<()> {
 
 #[tokio::test]
 async fn saving_a_gitlab_pools_fleet_settings_links_no_github_target() -> Result<()> {
-    let path = std::env::temp_dir().join(format!(
-        "gridops-gitlab-pools-{}.sqlite",
-        uuid::Uuid::new_v4()
-    ));
+    let path_temp = tempfile::Builder::new()
+        .prefix("gridops-gitlab-pools-")
+        .tempdir()?;
+    let path = path_temp.path().join("db.sqlite");
     let database = gridops_core::connect_database_path(&path).await?;
     sqlx::raw_sql(
         "INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
@@ -297,8 +297,6 @@ async fn saving_a_gitlab_pools_fleet_settings_links_no_github_target() -> Result
     .context("profiles")?;
     assert_eq!(profiles, 1, "the save itself succeeded");
     database.close().await;
-    for suffix in ["", "-shm", "-wal"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-    }
+    path_temp.close()?;
     Ok(())
 }

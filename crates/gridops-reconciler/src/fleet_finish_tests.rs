@@ -5,20 +5,20 @@
 use super::*;
 use gridops_core::connect_database_path;
 use gridops_core::fleet_health::testdata::{self, SeededFleet};
-use std::fs;
 
 struct Harness {
     app: Reconciler,
     fleet: SeededFleet,
-    directory: std::path::PathBuf,
+    // Last, so the folder is removed after everything that uses it is dropped.
+    _temp: tempfile::TempDir,
 }
 
 impl Harness {
     async fn new() -> Result<Self> {
-        let directory = std::env::temp_dir().join(format!(
-            "gridops-fleet-finish-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-fleet-finish-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let fleet = testdata::seed_fleet(&database).await?;
         let config = Config::from_env()?;
@@ -39,7 +39,7 @@ impl Harness {
         Ok(Self {
             app,
             fleet,
-            directory,
+            _temp: directory_temp,
         })
     }
 
@@ -138,7 +138,6 @@ impl Harness {
 
     async fn finish(self) -> Result<()> {
         self.app.database.close().await;
-        fs::remove_dir_all(self.directory)?;
         Ok(())
     }
 }

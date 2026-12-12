@@ -199,8 +199,14 @@ jobs:
         # signature the trait dictates, so it is allowed rather than rewritten.
         run: cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl
 
+      - name: Test the temporary-folder leak check
+        run: sh scripts/test-check-temp-leaks.sh
+
+      # #370: the tests run with TMPDIR set to a fresh, empty directory, and
+      # the step fails if they leave anything in it (a test temporary folder
+      # that is never removed fills the runner host over time).
       - name: Run Rust tests
-        run: cargo test --workspace --locked
+        run: sh scripts/check-temp-leaks.sh cargo test --workspace --locked
 
       # The Rust tests build without a number. This checks the path a numbered build takes: the environment reaches the binary.
       - name: Check the build number reaches the agent

@@ -629,8 +629,10 @@ mod tests {
     /// after it: a retired machine gets no more 0-minute rows.
     #[tokio::test]
     async fn an_hour_has_rows_only_for_the_machines_that_existed_in_it() -> Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-host-hours-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-host-hours-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let db = crate::connect_database_path(&directory.join("db.sqlite")).await?;
         for (id, enrollment, lifecycle, created, retired, deleted) in [
             ("a-active", "approved", "active", 1, None, None),
@@ -704,7 +706,7 @@ mod tests {
             ]
         );
         db.close().await;
-        std::fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
 }

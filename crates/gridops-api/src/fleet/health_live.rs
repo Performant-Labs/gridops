@@ -763,8 +763,6 @@ mod tests {
     //! disk alarm's source and heartbeat rule (item 5), and busy runners with
     //! no `current_job_id` (item 6).
 
-    use std::path::PathBuf;
-
     use anyhow::Result;
     use gridops_core::fleet_health::{
         JobCategory, Severity, speed_check,
@@ -781,23 +779,25 @@ mod tests {
     const GIB: i64 = 1024 * 1024 * 1024;
 
     struct Seeded {
-        directory: PathBuf,
         db: SqlitePool,
         fleet: SeededFleet,
+        directory: tempfile::TempDir,
     }
 
     impl Seeded {
         /// The seeded fleet, each budgeted machine with a sample (and so a
         /// heartbeat) 30 s ago and half its root disk free.
         async fn new() -> Result<Self> {
-            let directory =
-                std::env::temp_dir().join(format!("gridops-live-240-{}", uuid::Uuid::new_v4()));
-            let db = gridops_core::connect_database_path(&directory.join("db.sqlite")).await?;
+            let directory_temp = tempfile::Builder::new()
+                .prefix("gridops-live-240-")
+                .tempdir()?;
+            let db = gridops_core::connect_database_path(&directory_temp.path().join("db.sqlite"))
+                .await?;
             let fleet = testdata::seed_fleet(&db).await?;
             let seeded = Self {
-                directory,
                 db,
                 fleet,
+                directory: directory_temp,
             };
             for host in &seeded.fleet.hosts {
                 if host.cpu_budget_millis > 0 {
@@ -832,7 +832,7 @@ mod tests {
 
         async fn close(self) -> Result<()> {
             self.db.close().await;
-            std::fs::remove_dir_all(self.directory)?;
+            self.directory.close()?;
             Ok(())
         }
     }
@@ -908,8 +908,10 @@ mod tests {
 
     async fn the_live_path_passes_the_speed_check_however_long_the_placement_history_attempt()
     -> Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-live-history-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-live-history-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let path = directory.join("db.sqlite");
         let db = gridops_core::connect_database_path(&path).await?;
         let week = testdata::build_week(&db, NOW).await?;
@@ -966,7 +968,7 @@ mod tests {
             "every job of the history is finished"
         );
         db.close().await;
-        std::fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
 
@@ -1645,8 +1647,10 @@ mod tests {
     async fn the_live_path_does_not_read_gitlab_history_or_old_failures() -> Result<()> {
         use gridops_core::fleet::failure::PlacementFailureReason as Reason;
 
-        let directory =
-            std::env::temp_dir().join(format!("gridops-live-253-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-live-253-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let path = directory.join("db.sqlite");
         let db = gridops_core::connect_database_path(&path).await?;
         let fleet = testdata::seed_fleet(&db).await?;
@@ -1680,7 +1684,7 @@ mod tests {
             Some(1)
         );
         db.close().await;
-        std::fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
 
@@ -1712,8 +1716,10 @@ mod tests {
             );
         }
 
-        let directory =
-            std::env::temp_dir().join(format!("gridops-live-timings-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-live-timings-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let db = gridops_core::connect_database_path(&directory.join("db.sqlite")).await?;
         testdata::build_week(&db, NOW).await?;
         host_live_reads(&db, NOW).await?;
@@ -1736,7 +1742,7 @@ mod tests {
         summary("fleet_queue_breakdown", queue);
         summary("collect_live", live);
         db.close().await;
-        std::fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
 
         let harness = Harness::new().await?;
         let uri = format!("{HEALTH}?window=24h");

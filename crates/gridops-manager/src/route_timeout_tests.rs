@@ -78,10 +78,10 @@ async fn stand_in_agent(
 /// the Tart runner that `tart_runner_request` starts.
 async fn manager_in_front_of(agent: Url) -> anyhow::Result<String> {
     // Nothing listens here: these tests never reach Docker.
-    let socket = std::env::temp_dir().join(format!(
-        "gridops-route-timeout-test-{}.sock",
-        uuid::Uuid::new_v4()
-    ));
+    let socket_temp = tempfile::Builder::new()
+        .prefix("gridops-route-timeout-test-")
+        .tempdir()?;
+    let socket = socket_temp.path().join("docker.sock");
     std::fs::write(&socket, "")?;
     let docker =
         Docker::connect_with_socket(&socket.to_string_lossy(), 2, bollard::API_DEFAULT_VERSION)?;
@@ -132,7 +132,12 @@ async fn manager_in_front_of(agent: Url) -> anyhow::Result<String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base_url = format!("http://{}", listener.local_addr()?);
     let app = router(state);
-    tokio::spawn(async move { axum::serve(listener, app).await });
+    // The socket's folder lives as long as the server: until the runtime
+    // drops the task at the end of the test.
+    tokio::spawn(async move {
+        let _socket_folder = socket_temp;
+        axum::serve(listener, app).await
+    });
     Ok(base_url)
 }
 
@@ -399,7 +404,6 @@ async fn a_docker_runner_start_with_a_long_image_pull_still_starts() -> anyhow::
         anyhow::Ok((status, response.text().await?))
     })
     .await?;
-    let _ = std::fs::remove_file(&docker);
     let body = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
     assert_eq!(status, StatusCode::CREATED, "{text}");
     assert_eq!(body["id"], crate::stand_in_docker::CONTAINER_ID, "{body}");
