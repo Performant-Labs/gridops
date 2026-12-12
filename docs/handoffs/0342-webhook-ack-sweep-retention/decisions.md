@@ -38,3 +38,30 @@
     - issue #343 body and comment (`gh issue view 343`).
   - Checked: both crates' `Cargo.toml` for the dependency direction, and every reader of `webhook_deliveries` and `webhookRetentionDays`.
   - Format precedent: `docs/handoffs/0335-prefetch-image-at-prepare/handoff-A.md` and its `decisions.md`.
+
+## Phase 4 Tests RED (T) - 2026-12-12T04:20:01+00:00
+- **Decided:** RED is valid (docs/handoffs/0342-webhook-ack-sweep-retention/handoff-T-red.md). Eight test files are staged; there is no production change.
+  - Two binaries are compile-RED on four names: `retention::clear_webhook_payloads`, `retention::WEBHOOK_PAYLOAD_CLEAR_BATCH`, `webhooks::sweep::run_pass` and `AppState::start_webhook_processor`.
+  - Six tests are runtime-RED on today's code: four in the reconciler, the 14-day settings default and the restart pickup.
+  - Index names: two partial indexes on `received_at`, `webhook_deliveries_processed_received_idx` (`WHERE status='processed'`) and `webhook_deliveries_payload_prune_idx` (`WHERE status='processed' AND payload IS NOT NULL`). I chose these over A's composite option, so the existing `(<column><?)` plan pin applies unchanged.
+  - The marker key is `lastWebhookSweepAt`; any stored value counts.
+  - The sweep's first pass runs when the processor starts, which the restart test needs within 15 s.
+  - Each failed processing counts as one attempt, including the inline GitLab failure.
+  - Every new restart and wait helper lives in the test fixtures. `fleet_http`'s `restart` is split into `stop` and `start_again`, and its behaviour is unchanged.
+- **Assumed:**
+  - The grace is under one hour.
+  - The retry limit is 2 to 30 attempts.
+  - A pass takes at least 3 due rows.
+  - The overview alert's title starts with "1 webhook delivery " and contains "waiting".
+  - `AppState::new` starts no processing.
+- **Hedged:**
+  - `rejected`/`dismissed` pruning (A finding 10) and whether a manual `retry` counts as an attempt are left unpinned.
+  - One-processor-at-a-time, the per-pass log line, the docs and the UI label are Phase 6 review items, not tests.
+  - The background-processor test is compile-RED only: at runtime today it passes, because processing is still inline.
+- **Evidence:**
+  - Compile and runtime RED on 40e2629 plus the staged tests.
+  - Stub A (names only, today's behaviour): every compile-RED test fails on an assertion except the processor guard.
+  - Stub B (working sketch): all affected suites pass, and clippy 1.98.1 `--all-targets -D warnings` is clean.
+  - 11 mutations (M3-M13) were each caught.
+  - Stub B confirmed A's ruling-6 hazard. Even with both partial indexes, the plain statements plan through `webhook_deliveries_status_idx` plus a temp B-tree; `INDEXED BY` fixes it.
+  - Both stubs and the scratch script were removed, and the production files have no diff from HEAD.

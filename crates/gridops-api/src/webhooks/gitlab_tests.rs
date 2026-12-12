@@ -78,6 +78,8 @@ const T: i64 = 1_795_000_000_000;
 
 struct Harness {
     router: Router,
+    /// The state the router serves, for the webhook sweep (#342).
+    state: AppState,
     vault: Vault,
     gitlab: FakeGitLab,
     database: SqlitePool,
@@ -232,7 +234,7 @@ async fn harness() -> Result<Harness> {
         .with_gitlab(Arc::new(gitlab.clone()));
     let router = crate::public_routes()
         .merge(crate::session_routes())
-        .with_state(state);
+        .with_state(state.clone());
     sqlx::raw_sql(
         r#"
         INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
@@ -245,6 +247,7 @@ async fn harness() -> Result<Harness> {
     .await?;
     let mut harness = Harness {
         router,
+        state,
         vault,
         gitlab,
         database,
@@ -1564,6 +1567,50 @@ async fn a_failed_delivery_is_retried_through_the_gitlab_arm() -> Result<()> {
 
     let (status, body) = h.retry(&id).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(h.delivery_status(&id).await?, "processed");
+    let row = h.job_a(100).await?;
+    assert_eq!(
+        (row.status.as_str(), row.tag_list.as_str()),
+        ("pending", r#"["docker"]"#)
+    );
+    assert_eq!(h.job_lookups(), vec![url(GITLAB_A)?, url(GITLAB_A)?]);
+    Ok(())
+}
+
+/// #342, A ruling 1: the sweep re-processes a failed GitLab delivery through
+/// the GitLab arm, on the connection its id records, as `retry` does; GitHub's
+/// processing would mark it `processed` with nothing recorded. The failure in
+/// the request counts one attempt.
+#[tokio::test]
+async fn a_failed_delivery_is_swept_through_the_gitlab_arm() -> Result<()> {
+    let h = harness().await?;
+    h.connection_a().await?;
+    h.gitlab_job(GITLAB_A, PROJECT, 100, &["docker"])?;
+    h.gitlab.fail_next(
+        &url(GITLAB_A)?,
+        FakeMethod::Job,
+        GitLabError::Upstream("down".into()),
+    );
+    let key = h
+        .deliver(SECRET_A, &job_event(100, "pending", Some(T)))
+        .await?;
+    let id = accepted_id(CONN_A, &key);
+    assert_eq!(h.delivery_status(&id).await?, "failed");
+    let attempts: i64 = sqlx::query_scalar("SELECT attempts FROM webhook_deliveries WHERE id=?")
+        .bind(&id)
+        .fetch_one(&h.database)
+        .await?;
+    assert_eq!(attempts, 1, "the failure in the request is one attempt");
+
+    sqlx::query("UPDATE webhook_deliveries SET next_attempt_at=? WHERE id=?")
+        .bind(gridops_core::now_millis() - 1)
+        .bind(&id)
+        .execute(&h.database)
+        .await?;
+    if let Err(error) = super::sweep::run_pass(&h.state).await {
+        return Err(anyhow!("the sweep pass failed: {error:?}"));
+    }
+
     assert_eq!(h.delivery_status(&id).await?, "processed");
     let row = h.job_a(100).await?;
     assert_eq!(

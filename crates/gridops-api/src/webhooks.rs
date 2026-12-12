@@ -1043,6 +1043,10 @@ fn array<'a>(object: &'a Map<String, Value>, key: &str) -> &'a [Value] {
 #[cfg(test)]
 mod gitlab_tests;
 
+// #342: acknowledge first, the background processor and the sweep (T-owned mount).
+#[cfg(test)]
+mod sweep_tests;
+
 // #190's contract test (#197-owned mount, D-3(e)).
 #[cfg(test)]
 mod category_contract_tests;

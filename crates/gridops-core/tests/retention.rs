@@ -38,12 +38,16 @@ struct Expected {
 
 const fn expected(table: RetentionTable) -> Expected {
     match table {
+        // #343: only `processed` deliveries are deleted, so the rows the
+        // tests age out are processed ones, and their batches walk the
+        // partial index on processed rows' `received_at` (A ruling 6): the
+        // status index would read every processed row, most of the table.
         RetentionTable::WebhookDeliveries => Expected {
             table: "webhook_deliveries",
-            index: "webhook_deliveries_received_idx",
+            index: "webhook_deliveries_processed_received_idx",
             column: "received_at",
-            insert_columns: "id,event,signature_valid,received_at",
-            insert_values: "lower(hex(randomblob(16))),'push',1,?",
+            insert_columns: "id,event,signature_valid,status,payload,received_at",
+            insert_values: "lower(hex(randomblob(16))),'push',1,'processed','{}',?",
         },
         RetentionTable::AuditEvents => Expected {
             table: "audit_events",
@@ -414,4 +418,153 @@ fn every_prune_is_bounded_to_forty_batches_of_five_hundred_with_a_pause_between(
     assert_eq!(snapshot_retention::BATCH_SIZE, BATCH_SIZE);
     assert_eq!(snapshot_retention::MAX_BATCHES, MAX_BATCHES);
     assert_eq!(snapshot_retention::BATCH_PAUSE, BATCH_PAUSE);
+}
+
+// ---------------------------------------------------------------------------
+// #343: webhook deliveries. Only a `processed` delivery is ever pruned: its
+// payload after `webhookRetentionDays`, its row after a fixed 90 days. A
+// delivery in `received` or `failed` keeps its payload and its row whatever
+// its age, so the sweep (#342) can still process it.
+// ---------------------------------------------------------------------------
+
+/// Inserts a webhook delivery in `status`, received at `at`, with a payload
+/// (or none).
+async fn delivery(db: &Db, status: &str, at: i64, payload: Option<&str>) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO webhook_deliveries (id,event,signature_valid,status,payload,received_at)
+         VALUES (lower(hex(randomblob(16))),'workflow_job',1,?,?,?)",
+    )
+    .bind(status)
+    .bind(payload)
+    .bind(at)
+    .execute(&db.pool)
+    .await?;
+    Ok(())
+}
+
+/// Every delivery left, oldest first: its status, when it was received, and
+/// whether it still has its payload.
+async fn deliveries(db: &Db) -> Result<Vec<(String, i64, bool)>> {
+    Ok(sqlx::query_as(
+        "SELECT status,received_at,payload IS NOT NULL FROM webhook_deliveries
+         ORDER BY received_at,status",
+    )
+    .fetch_all(&db.pool)
+    .await?)
+}
+
+/// The row prune deletes a delivery only once it is `processed`: one that is
+/// `received` or `failed` has not been handled yet, and stays however old it
+/// is (today's prune deletes by age whatever the status).
+#[tokio::test]
+async fn the_webhook_row_prune_deletes_only_processed_deliveries() -> Result<()> {
+    let db = Db::new().await?;
+    let old = CUTOFF - DAY;
+    for status in ["received", "failed", "processed"] {
+        delivery(&db, status, old, Some("{}")).await?;
+    }
+
+    retention::prune(
+        &db.pool,
+        RetentionTable::WebhookDeliveries,
+        CUTOFF,
+        BATCH_SIZE,
+        MAX_BATCHES,
+    )
+    .await?;
+
+    assert_eq!(
+        deliveries(&db).await?,
+        [
+            ("failed".to_owned(), old, true),
+            ("received".to_owned(), old, true),
+        ],
+        "only the processed delivery is deleted"
+    );
+    db.close().await
+}
+
+/// The payload clear empties the payload of `processed` deliveries received
+/// before the cutoff (a delivery exactly at it keeps its payload), oldest
+/// first, at most `batch_size * max_batches` per call, and returns how many it
+/// cleared. Every row stays. A `received` or `failed` delivery keeps its
+/// payload whatever its age, and one already cleared is not counted again.
+#[tokio::test]
+async fn the_webhook_payload_clear_empties_only_old_processed_payloads_oldest_first() -> Result<()>
+{
+    let db = Db::new().await?;
+    // Five old processed deliveries, inserted youngest first, so insertion
+    // (rowid) order is the reverse of age.
+    for days in 1..=5 {
+        delivery(&db, "processed", CUTOFF - days * DAY, Some("{}")).await?;
+    }
+    delivery(&db, "processed", CUTOFF, Some("{}")).await?;
+    delivery(&db, "processed", RECENT, Some("{}")).await?;
+    // Older than all of them, but not processed, or already cleared.
+    let oldest = CUTOFF - 10 * DAY;
+    delivery(&db, "received", oldest, Some("{}")).await?;
+    delivery(&db, "failed", oldest, Some("{}")).await?;
+    delivery(&db, "processed", oldest - DAY, None).await?;
+
+    let row = |status: &str, at: i64, payload: bool| (status.to_owned(), at, payload);
+    let processed_with = |cleared: i64| -> Vec<(String, i64, bool)> {
+        let mut rows = vec![
+            row("processed", oldest - DAY, false),
+            row("failed", oldest, true),
+            row("received", oldest, true),
+        ];
+        for days in (1..=5).rev() {
+            rows.push(row("processed", CUTOFF - days * DAY, days <= 5 - cleared));
+        }
+        rows.push(row("processed", CUTOFF, true));
+        rows.push(row("processed", RECENT, true));
+        rows
+    };
+
+    // Two full batches of two: the call stops at max_batches.
+    assert_eq!(
+        retention::clear_webhook_payloads(&db.pool, CUTOFF, 2, 2).await?,
+        4,
+        "two batches of two"
+    );
+    assert_eq!(
+        deliveries(&db).await?,
+        processed_with(4),
+        "the four oldest processed payloads went first"
+    );
+    // The last old one, then nothing left to clear.
+    assert_eq!(
+        retention::clear_webhook_payloads(&db.pool, CUTOFF, 2, 2).await?,
+        1,
+        "the rest"
+    );
+    assert_eq!(
+        retention::clear_webhook_payloads(&db.pool, CUTOFF, 2, 2).await?,
+        0,
+        "nothing left"
+    );
+    assert_eq!(deliveries(&db).await?, processed_with(5));
+    db.close().await
+}
+
+/// Each payload-clearing batch finds its rows through a partial index of
+/// processed deliveries that still have a payload (A ruling 6), so a batch
+/// reads neither the rows it already cleared nor the unprocessed ones, and
+/// no step scans the table: the clear runs inside the write lock, over the
+/// largest table in the database.
+#[tokio::test]
+async fn the_webhook_payload_clear_finds_its_rows_through_its_partial_index() -> Result<()> {
+    let db = Db::new().await?;
+    let plan = db.plan(retention::WEBHOOK_PAYLOAD_CLEAR_BATCH).await?;
+    assert!(
+        plan.iter()
+            .any(|step| step.starts_with("SEARCH webhook_deliveries USING ")
+                && step.ends_with("INDEX webhook_deliveries_payload_prune_idx (received_at<?)")),
+        "the payload clear must search through webhook_deliveries_payload_prune_idx: {plan:?}"
+    );
+    assert!(
+        plan.iter().all(|step| !step.starts_with("SCAN ")),
+        "the payload clear scans a table: {plan:?}"
+    );
+    db.close().await
 }

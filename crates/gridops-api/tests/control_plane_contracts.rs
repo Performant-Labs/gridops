@@ -205,6 +205,25 @@ impl ApiFixture {
             .await
     }
 
+    /// The status webhook delivery `id` settles in. Since #342 the API
+    /// answers a delivery first and processes it in the background, so this
+    /// waits up to ten seconds for it to leave `received`.
+    async fn settled_delivery(database: &SqlitePool, id: &str) -> Result<String> {
+        let status = || {
+            sqlx::query_scalar::<_, String>("SELECT status FROM webhook_deliveries WHERE id=?")
+                .bind(id)
+                .fetch_one(database)
+        };
+        for _ in 0..200 {
+            let current = status().await?;
+            if current != "received" {
+                return Ok(current);
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        Ok(status().await?)
+    }
+
     async fn post_webhook_event(
         &self,
         delivery: &str,
@@ -901,12 +920,10 @@ async fn a_workflow_job_webhook_syncs_an_org_scope_repository_instead_of_rejecti
         .await?;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
 
-    let delivery_status = sqlx::query_scalar::<_, String>(
-        "SELECT status FROM webhook_deliveries WHERE id='delivery-unsynced'",
-    )
-    .fetch_one(&database)
-    .await?;
-    assert_eq!(delivery_status, "processed");
+    assert_eq!(
+        ApiFixture::settled_delivery(&database, "delivery-unsynced").await?,
+        "processed"
+    );
 
     let full_name =
         sqlx::query_scalar::<_, String>("SELECT full_name FROM repositories WHERE id=99")
@@ -2200,6 +2217,10 @@ async fn a_rerun_clears_the_queue_alert_that_names_its_job() -> Result<()> {
         )
         .await?;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        ApiFixture::settled_delivery(&database, "delivery-rerun").await?,
+        "processed"
+    );
 
     let status = sqlx::query_scalar::<_, String>("SELECT status FROM workflow_jobs WHERE id=1000")
         .fetch_one(&database)
@@ -2227,6 +2248,10 @@ async fn a_rerun_clears_the_queue_alert_that_names_its_job() -> Result<()> {
         )
         .await?;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        ApiFixture::settled_delivery(&database, "delivery-late-attempt-1").await?,
+        "processed"
+    );
     let run = sqlx::query_as::<_, (i64, String)>(
         "SELECT run_attempt,status FROM workflow_runs WHERE id=100",
     )
@@ -2279,6 +2304,10 @@ async fn a_rerun_job_arriving_before_its_run_event_reopens_the_completed_run() -
         )
         .await?;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        ApiFixture::settled_delivery(&database, "delivery-stale-queued").await?,
+        "processed"
+    );
     let run = sqlx::query_as::<_, (i64, String)>(
         "SELECT run_attempt,status FROM workflow_runs WHERE id=100",
     )
@@ -2297,6 +2326,10 @@ async fn a_rerun_job_arriving_before_its_run_event_reopens_the_completed_run() -
         )
         .await?;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        ApiFixture::settled_delivery(&database, "delivery-rerun-job").await?,
+        "processed"
+    );
     let run = sqlx::query_as::<_, (i64, String, Option<String>)>(
         "SELECT run_attempt,status,conclusion FROM workflow_runs WHERE id=100",
     )
