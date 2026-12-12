@@ -89,3 +89,14 @@
     - `db::tests::fresh_database_applies_every_migration` pins 81 tables and now sees 83 because of 0060. It is flagged for T to bump, as 07a25a8 and 36dbc1a did.
     - A `fleet_http` release-preflight test that passed in the first full run and 3 of 3 alone: a load flake.
   - Facts outside the diff are in evidence.md.
+
+## T (Phase 7, GREEN + Tier 2)
+- **Decided:**
+  - Bumped `db::tests::fresh_database_applies_every_migration` to 83 tables and asserted both new tables exist (F's flag; the test is mine to repair, production is unchanged).
+  - Added one core test, `a_gate_in_a_steps_if_needs_a_detect_step_before_it`: no vendored fixture reaches CG3 through a step's `if`, and a mutation that dropped that path passed the whole suite.
+- **Assumed:** the fleet_http release-preflight failure F saw is a load flake; it passed in this run's full workspace pass.
+- **Hedged:** none new. A's warnings 5 and 6 and the open `<cache>` slot stay with O.
+- **Evidence:**
+  - Full workspace run, `--no-fail-fast`: every target ok (core lib 453, reconciler bin 190, api bin 197, core cache_gate 9).
+  - clippy and `fmt --check` clean.
+  - Mutations: rate-limit detection forced false fails `a_rate_limit_stops_the_pass_and_is_could_not_scan`; CG3-through-`if` disabled fails the new test. Both reverted.

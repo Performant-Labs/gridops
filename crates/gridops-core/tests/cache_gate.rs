@@ -302,6 +302,43 @@ fn an_unparsable_file_is_a_parse_error_and_the_other_files_are_still_checked() -
     Ok(())
 }
 
+/// `rules.md` CG3: the gate "in any input or its `if`" needs a detect step
+/// earlier in the same job. The fixtures only reach it through an input, so
+/// this pins the `if` path, and that a detect step before it clears it.
+#[test]
+fn a_gate_in_a_steps_if_needs_a_detect_step_before_it() -> Result<()> {
+    let detect =
+        "      - run: echo \"GRIDOPS_HOST_CACHE=${GRIDOPS_HOST_CACHE:-off}\" >> \"$GITHUB_ENV\"\n";
+    let cache = "      - uses: actions/cache@v4\n        if: ${{ env.GRIDOPS_HOST_CACHE != 'on' }}\n        with:\n          path: ~/.cargo\n          key: k\n";
+    let workflow = |steps: &str| {
+        vec![(
+            ".github/workflows/ci.yml".to_owned(),
+            format!("on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n{steps}")
+                .into_bytes(),
+        )]
+    };
+
+    let without = check(&workflow(cache));
+    assert_eq!(
+        found(&without),
+        [Expected {
+            file: ".github/workflows/ci.yml".to_owned(),
+            job: "build".to_owned(),
+            step: 0,
+            rule: "CG3".to_owned(),
+        }],
+        "a gated `if` with no detect step before it is CG3 (and only CG3)"
+    );
+
+    let with = check(&workflow(&format!("{detect}{cache}")));
+    assert_eq!(
+        found(&with),
+        [],
+        "a detect step before it clears the finding"
+    );
+    Ok(())
+}
+
 // The concern mapping (brief, "Concern seam" (b) and (d)).
 
 const REPOSITORY: &str = "acme/widgets";
