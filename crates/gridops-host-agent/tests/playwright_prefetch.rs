@@ -1861,3 +1861,46 @@ async fn an_unsafe_or_oversized_registry_answer_starts_no_container() -> Result<
     }
     Ok(())
 }
+
+/// #357: an entry evicted while a runner mounts it leaves an empty mount point named after it in
+/// that runner's own folder. That is no download, so it triggers no check while the eviction waits
+/// in `evicted/`; once the eviction is gone, the same folder is a sighting like any other, which
+/// shows it is the evicted name that held it back.
+#[tokio::test]
+async fn a_mount_point_of_an_evicted_entry_triggers_no_check() -> Result<()> {
+    let Some(directory) = stand_in("a_mount_point_of_an_evicted_entry_triggers_no_check")? else {
+        return Ok(());
+    };
+    let machine = Machine::new(&directory).await?;
+    machine.harvest(&STORE_1228).await?;
+    machine.pins(&PINS_1228)?;
+    machine.registry.version("1.63.0");
+    let prefetch = machine.prefetch();
+    round(&prefetch).await;
+    ensure!(
+        machine.registry.reads() == 1,
+        "the start-time check must read the registry: {:?}",
+        machine.registry.requests()
+    );
+
+    let evicted = machine.state.join("playwright-cache").join("evicted");
+    write_browser(&evicted, "chromium-1229-0123456789abcdef0123456789abcdef")?;
+    let folder = machine.runners_root().join(new_environment()?.to_string());
+    fs::create_dir_all(folder.join("chromium-1229"))?;
+    round(&prefetch).await;
+    round(&prefetch).await;
+    ensure!(
+        machine.registry.reads() == 1,
+        "the mount point of an entry waiting in evicted/ must not read as a download: {:?}",
+        machine.registry.requests()
+    );
+
+    fs::remove_dir_all(&evicted)?;
+    round(&prefetch).await;
+    ensure!(
+        machine.registry.reads() == 2,
+        "with no eviction of that name, the same folder is a revision the store lacks: {:?}",
+        machine.registry.requests()
+    );
+    Ok(())
+}
