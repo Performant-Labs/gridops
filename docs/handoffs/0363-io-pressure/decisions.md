@@ -89,3 +89,9 @@
 - **Evidence:**
   - `cargo fmt --all -- --check` is clean. `cargo clippy --workspace --all-targets --locked -- -D warnings` finished clean after the repairs.
   - I compared every `evidence.md` excerpt with the source, and all match.
+
+## Phase 6 Feature Implementor (F), rework round 2 - 2026-12-12
+- **Decided:** No production change. T-green's only finding says that no production-code change is needed; the open item is T's GREEN re-run. F reports `done: false, testOnly: true` so that the round goes back to T, and does not report `done` on an unchanged diff.
+- **Assumed:** T's six per-package commands in handoff-T-green.md "Blocking issues" are the right way to confirm GREEN, because the full workspace run takes longer than the 10-minute background limit.
+- **Hedged:** F did not re-run Tier 1 this round, because the sentinel read YELLOW (19:20 UTC). The round-1 results stand only because the production diff has not changed since 6c1608c.
+- **Evidence:** `git diff --stat 6c1608c..HEAD` touches only `crates/gridops-core/tests/fleet_schema.rs`, `crates/gridops-host-agent/tests/io_probe.rs`, `decisions.md` and `handoff-T-green.md`. The machine sentinel's state read `YELLOW` (since 17:00:02 UTC).

@@ -1,4 +1,26 @@
-# Handoff-F: Phase 6 - Host I/O pressure and disk latency in host samples and fleet health (#363, copy of gridops#352)
+# Handoff-F: Phase 6 (rework round 2) - Host I/O pressure and disk latency (#363, copy of gridops#352)
+
+**Date:** 2026-12-12
+**Branch:** ab/352-in-session (F 6c1608c, T-green 1206875)
+**Issue:** #363
+
+## Round 2: rework from T-green, nothing for F to change
+
+T-green returned BLOCK with one finding. That finding says itself that no production-code change is needed: "No finding in F's production code needs to change, and F has nothing to address." The open item is T's GREEN re-run, which the machine sentinel stopped.
+
+- **What I changed this round:** no production file. `git diff --stat 6c1608c..HEAD` shows only T's two repaired tests (`crates/gridops-core/tests/fleet_schema.rs`, `crates/gridops-host-agent/tests/io_probe.rs`), plus T's handoff and `decisions.md`. So the production diff is the one T's static Tier 2 review passed.
+- **The two test repairs:** these are the ones I flagged in round 1 under "Tests that look wrong (for T)", and T applied them as given. I did not touch them.
+- **Tier 1 self-check this round:** not run. At 19:20 UTC the machine sentinel's state read `YELLOW` (since 17:00, updated 19:19:57). The operator's rule is that nothing new starts locally while YELLOW, so I started no build or test. The round-1 results below still describe the production code, which has not changed.
+- **Routing:** the open finding needs no production change, so I report `done: false, testOnly: true` and do not report `done` on an unchanged diff. The next step is T's per-package GREEN run when the sentinel reads GREEN, in T's six commands (handoff-T-green.md, "Blocking issues").
+
+## Tests that look wrong (for T), round 2
+
+None new. Both round-1 items are repaired. This round's finding is test-side only (the GREEN re-run). It does not touch production code.
+
+---
+
+# Round 1 record (unchanged production code)
+
 
 **Date:** 2026-12-12
 **Branch:** ab/352-in-session (brief 7ce961d, A be9c714, T-red 03f3120, code base b1972f3)
