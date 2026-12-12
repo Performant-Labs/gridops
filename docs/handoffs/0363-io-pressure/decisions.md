@@ -130,3 +130,9 @@
 - **Assumed:** Three cases are enough: the usual host, the 8-disk limit, and a width other than the 296 px side panel. A separate dark-theme or 360 px case would duplicate `mobile.spec.ts`.
 - **Hedged:** Browser runs used the cached Chromium 1248 through a scratch config in the stage temp dir (the pinned 1255 is not installed). Rust was not re-run: the diff since the last T-green touches only one TSX file.
 - **Evidence:** Against the pre-fix component built into a scratch dist: 3 of 3 FAIL (`I/O pressure: needs 242px of 159px`, `Disk I/O: needs 386px of 159px`, 1707 px with eight disks). On F's code: 3 of 3 pass; full `tests/a11y` 244 of 244; vitest 767; lint and build clean.
+
+## T (Phase 7, round 4, test-only rework)
+- **Decided:** deleted the "a desktop with eight disks" case from `tests/a11y/machine-io-rows.spec.ts` (S: duplicate signal of the 1280 px two-disk case and the 768 px eight-disk case); kept the other two.
+- **Assumed:** S's six-regression finding holds; I did not repeat the mutation matrix, only checked the two kept cases still fail on the pre-fix component.
+- **Hedged:** none.
+- **Evidence:** head 2 of 2 and full browser suite 243 of 243 pass; pre-fix `6c1608c` 2 of 2 fail with "needs 242px of 159px", "needs 386px of 159px", "needs 1707px of 632px".

@@ -8,7 +8,8 @@
  * `clientWidth`) and that the full text is also its `title`. Run after `npm run build`.
  *
  * The measurement is made up (the recording's host has no I/O data): the brief's loaded host, with
- * a full avg300 of 6.5 % and two disks, and then the eight disks a sample may carry at most.
+ * a full avg300 of 6.5 % and two disks at desktop width, and the eight disks a sample may carry at
+ * most at tablet width.
  */
 import { expect, test } from "@playwright/test";
 
@@ -32,7 +33,6 @@ const loadedMeasurement = (ioDisks: typeof TWO_DISKS): EditAnswer => (path, body
 
 const CASES = [
   { name: "a desktop with two disks", width: 1280, disks: TWO_DISKS },
-  { name: "a desktop with eight disks", width: 1280, disks: EIGHT_DISKS },
   { name: "a tablet with eight disks", width: 768, disks: EIGHT_DISKS },
 ];
 

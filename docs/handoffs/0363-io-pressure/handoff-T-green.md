@@ -1,10 +1,25 @@
-# Handoff-T-green: Phase 7 (round 3, after S REWORK) - Host I/O pressure and disk latency (#363, copy of gridops#352)
+# Handoff-T-green: Phase 7 (round 4, after S test-only REWORK) - Host I/O pressure and disk latency (#363, copy of gridops#352)
 
 **Date:** 2026-12-12
 **Branch:** ab/352-in-session
 **Issue:** #363
 **Handoff-F reviewed:** docs/handoffs/0363-io-pressure/handoff-F.md (rework round 3)
 **Handoff-T-red:** docs/handoffs/0363-io-pressure/handoff-T-red.md
+
+## Round 4: test-only rework (S cycle 2 finding, test quality)
+
+S found `tests/a11y/machine-io-rows.spec.ts` case "a desktop with eight disks" (1280 px) a duplicate-signal sibling: whenever it failed under six deliberate regressions, "a desktop with two disks" (1280) or "a tablet with eight disks" (768) failed too, and it runs the same branch at the same width as the two-disk case with a larger data value.
+
+**Changed (test only):** deleted that one `CASES` entry and adjusted the header comment (the eight-disk limit is now named as the tablet case). `tests/a11y/README.md` is unchanged (it already says "1280 and 768 px"). No production code changed.
+
+**Verified (build env and process guard, cached Chromium 1248):**
+- Head: `machine-io-rows.spec.ts` 2 of 2 PASS. The whole browser suite 243 of 243 PASS (was 244; one fewer case).
+- Pre-fix component (`6c1608c` built into a scratch copy outside the worktree): 2 of 2 FAIL for the right reason: `I/O pressure: needs 242px of 159px`, `Disk I/O: needs 386px of 159px` (1280, two disks), `Disk I/O: needs 1707px of 632px` (768, eight disks).
+- eslint `--max-warnings=0` on the spec and `tsc --noEmit` clean. Rust and vitest not re-run: no file they cover changed this round.
+
+The "three cases" count in the Tier 2 test-quality line below is now two.
+
+---
 
 ## Status: GREEN, no blocking issue
 
