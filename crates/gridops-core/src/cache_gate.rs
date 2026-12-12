@@ -358,7 +358,10 @@ fn is_detect_step(step: &Yaml) -> bool {
 
 /// The findings of one job's steps, in step order and rule order.
 fn check_steps(file: &str, job: &str, steps: &[Yaml], findings: &mut Vec<Finding>) {
-    let mut detected = false;
+    // A composite actions steps inherit the calling jobs environment, so
+    // its detect step is in the calling workflow: CG3 does not apply inside
+    // it (rules.md, fixture good-composite-gated-no-detect).
+    let mut detected = job == COMPOSITE_JOB;
     for (index, step) in steps.iter().enumerate() {
         if step.as_hash().is_none() {
             continue;

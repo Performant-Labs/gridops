@@ -1012,7 +1012,7 @@ steps are reported as job `(composite)`.
 |---|---|
 | CG1 | An ungated cache: a setup action's `cache:` that is set, not `false` and not gated; `setup-go` v4+ with no `cache:`; or an `actions/cache` step whose `if:` is not the gate. |
 | CG2 | setup-node's package-manager cache left on: v5+ with no `package-manager-cache:` (a ref that is not a version, such as a SHA, counts as the newest), or one that is neither `false` nor gated. |
-| CG3 | A gate with no detect step before it in the same job: the gate is always open there. |
+| CG3 | A gate with no detect step before it in the same job: the gate is always open there. Not applied inside a composite action, which inherits the calling job's environment: its detect step goes in the calling workflow, before the step that uses the action. |
 
 #### The daily scan
 

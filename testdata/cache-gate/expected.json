@@ -6,6 +6,7 @@
   "good-actions-cache-gated": [],
   "good-setup-go-gated": [],
   "good-composite-action": [],
+  "good-composite-gated-no-detect": [],
   "bad-ungated-cache": [
     {"file": ".github/workflows/ci.yml", "job": "build", "step": 1, "rule": "CG1"}
   ],

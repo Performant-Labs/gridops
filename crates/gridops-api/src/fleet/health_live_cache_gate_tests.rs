@@ -1,5 +1,5 @@
 //! #344 (a), "Concern seam" (c): `collect_live` reads the latest cache-gate
-//! scan (migration 0060's `cache_gate_scans` and `cache_gate_findings`) and
+//! scan (migration 0061's `cache_gate_scans` and `cache_gate_findings`) and
 //! adds exactly the concerns `gridops_core::cache_gate::concerns` maps those
 //! rows to. They are live concerns, so they show in every window. The
 //! tables cascade from `repositories`: a repository that is gone takes its

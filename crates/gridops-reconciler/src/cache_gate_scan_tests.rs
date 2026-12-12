@@ -20,7 +20,7 @@
 //!   `GET /repos/{owner}/{repo}`. Every answer carries GitHub's
 //!   `x-ratelimit-*` headers, so a plain 403 has a non-zero
 //!   `x-ratelimit-remaining`.
-//! - Migration 0060's tables, as the brief's "Concern seam" (a) and A's
+//! - Migration 0061's tables, as the brief's "Concern seam" (a) and A's
 //!   warnings 1 to 3 settle them (only these columns are read or written
 //!   here):
 //!   - `cache_gate_scans(repository_id, scanned_at, outcome, reason,

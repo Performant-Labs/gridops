@@ -5,7 +5,7 @@
 //! through GitHub's contents API (`.github/workflows/*.yml|yaml` and
 //! `.github/actions/**/action.yml|yaml`), checked with
 //! `gridops_core::cache_gate::check`, and its result stored as the latest
-//! scan (`cache_gate_scans`, `cache_gate_findings`, migration 0060). The API
+//! scan (`cache_gate_scans`, `cache_gate_findings`, migration 0061). The API
 //! maps those rows to live concerns.
 //!
 //! Each repository is read with a token minted for it alone, with

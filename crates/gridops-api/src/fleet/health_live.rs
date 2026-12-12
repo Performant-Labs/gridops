@@ -590,7 +590,7 @@ pub(crate) async fn collect_live(
 
 /// The concerns of the latest cache-gate scan (#344): its findings and the
 /// repositories it could not read (`cache_gate_findings`,
-/// `cache_gate_scans`, migration 0060), mapped by
+/// `cache_gate_scans`, migration 0061), mapped by
 /// `gridops_core::cache_gate::concerns`. Both tables hold only the latest
 /// scan of the repositories with a `GridOps` job in the last 30 days, so the
 /// reads are small whatever the history.
