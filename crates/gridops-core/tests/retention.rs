@@ -112,7 +112,8 @@ const fn expected(table: RetentionTable) -> Expected {
 
 struct Db {
     pool: SqlitePool,
-    directory: std::path::PathBuf,
+    /// Removed on drop, after everything that uses it.
+    directory: tempfile::TempDir,
 }
 
 impl Db {
@@ -120,9 +121,10 @@ impl Db {
     /// installation and a runner pool (capacity samples) and a host (machine
     /// samples).
     async fn new() -> Result<Self> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-retention-{}", uuid::Uuid::new_v4()));
-        let pool = connect_database_path(&directory.join("db.sqlite")).await?;
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-retention-")
+            .tempdir()?;
+        let pool = connect_database_path(&directory.path().join("db.sqlite")).await?;
         sqlx::raw_sql(
             "INSERT INTO installations (id,account_id,account_login,account_type,target_type,
                                         repository_selection,created_at,updated_at)
@@ -139,7 +141,7 @@ impl Db {
 
     async fn close(self) -> Result<()> {
         self.pool.close().await;
-        std::fs::remove_dir_all(self.directory)?;
+        self.directory.close()?;
         Ok(())
     }
 

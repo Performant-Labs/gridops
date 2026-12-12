@@ -55,7 +55,7 @@ Known problems in the current release are in the README's
   [docs/webhooks.md](docs/webhooks.md#retention). (#343)
 - **Upgrade GridOps before its fleet agents.** An agent from this release
   reports the machine's I/O pressure and disk use with each sample, and an
-  older GridOps refuses a sample from a newer agent. Migration `0061` adds
+  older GridOps refuses a sample from a newer agent. Migration `0062` adds
   seven nullable columns to `host_samples` (a schema change only; the table
   is not rewritten). (#352, #363)
 

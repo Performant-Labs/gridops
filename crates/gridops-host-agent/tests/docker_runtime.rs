@@ -52,9 +52,10 @@ async fn a_runner_is_reported_gone_only_when_docker_says_so() -> Result<()> {
     let Some(directory) = std::env::var_os("STAND_IN_DOCKER") else {
         // The runtime runs `docker` from PATH, which a test can't change for
         // its own process, so it reruns itself with the stand-in first.
-        let directory =
-            std::env::temp_dir().join(format!("gridops-docker-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&directory)?;
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-docker-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let script = directory.join("docker");
         fs::write(&script, STAND_IN)?;
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
@@ -69,7 +70,6 @@ async fn a_runner_is_reported_gone_only_when_docker_says_so() -> Result<()> {
             )
             .env("STAND_IN_DOCKER", &directory)
             .status()?;
-        fs::remove_dir_all(&directory)?;
         ensure!(status.success(), "the run with the stand-in Docker failed");
         return Ok(());
     };
@@ -176,9 +176,10 @@ esac
 #[tokio::test]
 async fn a_runner_container_is_created_with_the_flags_its_image_needs() -> Result<()> {
     let Some(_directory) = std::env::var_os("STAND_IN_DOCKER_CREATE") else {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-docker-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&directory)?;
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-docker-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let script = directory.join("docker");
         fs::write(&script, CREATE_RECORDING_STAND_IN)?;
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
@@ -194,7 +195,6 @@ async fn a_runner_container_is_created_with_the_flags_its_image_needs() -> Resul
             .env("STAND_IN_DOCKER_CREATE", &directory)
             .status()?;
         let recorded = fs::read_to_string(directory.join("create-args")).unwrap_or_default();
-        fs::remove_dir_all(&directory)?;
         ensure!(status.success(), "the run with the stand-in Docker failed");
         ensure!(
             recorded.contains("--cap-add CHOWN")
@@ -367,8 +367,10 @@ fn with_creates_recording_stand_in(test: &str, variable: &str) -> Result<Option<
     if let Some(directory) = std::env::var_os(variable) {
         return Ok(Some(PathBuf::from(directory)));
     }
-    let directory = std::env::temp_dir().join(format!("gridops-docker-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&directory)?;
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-docker-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let script = directory.join("docker");
     fs::write(&script, CREATES_RECORDING_STAND_IN)?;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
@@ -380,7 +382,6 @@ fn with_creates_recording_stand_in(test: &str, variable: &str) -> Result<Option<
         )
         .env(variable, &directory)
         .output()?;
-    fs::remove_dir_all(&directory)?;
     ensure!(
         output.status.success(),
         "the run with the stand-in Docker failed\n--- stdout\n{}\n--- stderr\n{}",

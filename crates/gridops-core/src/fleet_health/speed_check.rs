@@ -957,8 +957,10 @@ mod tests {
     /// so that a busy disk's stall inside it is the machine's.
     #[tokio::test]
     async fn a_write_statement_is_timed_however_small() -> anyhow::Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-speed-check-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-speed-check-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let pool = crate::connect_database_path(&directory.join("db.sqlite")).await?;
         let state = database(pool.connect_options().get_filename())
             .ok_or_else(|| anyhow::anyhow!("the pool is not instrumented"))?;
@@ -980,7 +982,7 @@ mod tests {
         assert_eq!(state.in_flight.load(Ordering::SeqCst), 0);
         drop(conn);
         pool.close().await;
-        std::fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
 
@@ -995,8 +997,10 @@ mod tests {
             // No `schedstat` (macOS): the clock is all there is.
             return Ok(());
         }
-        let directory =
-            std::env::temp_dir().join(format!("gridops-speed-check-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-speed-check-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let pool = crate::connect_database_path(&directory.join("db.sqlite")).await?;
         let mut holder = pool.acquire().await?;
         let mut waiter = pool.acquire().await?;
@@ -1029,7 +1033,7 @@ mod tests {
         );
         drop((holder, waiter));
         pool.close().await;
-        std::fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
 
@@ -1153,8 +1157,10 @@ mod tests {
     /// once the wait for its log line runs out, rather than passing quietly.
     #[tokio::test]
     async fn a_statement_that_never_logs_fails_the_check() -> anyhow::Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-speed-check-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-speed-check-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let pool = crate::connect_database_path(&directory.join("db.sqlite")).await?;
         let state = database(pool.connect_options().get_filename())
             .ok_or_else(|| anyhow::anyhow!("the pool is not instrumented"))?;
@@ -1162,7 +1168,7 @@ mod tests {
         let outcome = check(&pool, async { Ok(()) }).await;
         let in_flight = state.in_flight.swap(0, Ordering::SeqCst);
         pool.close().await;
-        std::fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         let error = match outcome {
             Ok(()) => anyhow::bail!("a statement that never logged passed the check"),
             Err(error) => format!("{error:#}"),
@@ -1177,8 +1183,10 @@ mod tests {
     /// that one must go on waiting for its own statements.
     #[tokio::test]
     async fn a_check_that_gives_up_leaves_a_running_checks_count_alone() -> anyhow::Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-speed-check-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-speed-check-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let pool = crate::connect_database_path(&directory.join("db.sqlite")).await?;
         let state = database(pool.connect_options().get_filename())
             .ok_or_else(|| anyhow::anyhow!("the pool is not instrumented"))?;
@@ -1194,7 +1202,7 @@ mod tests {
         let (running, (gave_up, left)) = tokio::join!(still_running, gives_up);
         let after = state.in_flight.load(Ordering::SeqCst);
         pool.close().await;
-        std::fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         assert!(gave_up.is_err(), "the check that gave up passed");
         assert!(running.is_err(), "the still-running check passed");
         assert_eq!(

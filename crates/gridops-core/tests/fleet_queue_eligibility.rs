@@ -11,8 +11,6 @@
 //! host always is. Every view of the queue (the scaler's demand, the
 //! ownership the Overview shows, GitHub's and GitLab's) changes together.
 
-use std::path::PathBuf;
-
 use anyhow::{Context as _, Result};
 use gridops_core::{
     assigned_queued_jobs, autoscaling::waiting_gitlab_jobs, connect_database_path, now_millis,
@@ -28,8 +26,9 @@ const PINNED_PROFILE: &str = "31600000-0000-4000-8000-0000000000a1";
 const UNCERTAIN: &str = "31600000-0000-4000-8000-0000000000c1";
 
 struct Queue {
-    directory: PathBuf,
     db: SqlitePool,
+    /// Removed on drop, after everything that uses it.
+    directory: tempfile::TempDir,
 }
 
 /// An approved, active machine that is online, with work authority and a
@@ -68,9 +67,10 @@ impl Queue {
     /// `conn-a`, and their fleet targets; host-i and host-e (Linux x64 Docker)
     /// and a Mac (macOS arm64 Tart); then `extra`.
     async fn new(extra: &str) -> Result<Self> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-316-queue-{}", uuid::Uuid::new_v4()));
-        let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-316-queue-")
+            .tempdir()?;
+        let db = connect_database_path(&directory.path().join("gridops.sqlite")).await?;
         let mut sql = String::from(
             r#"
             INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
@@ -96,7 +96,7 @@ impl Queue {
         }
         sql.push_str(extra);
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&db).await?;
-        Ok(Self { directory, db })
+        Ok(Self { db, directory })
     }
 
     /// An uncertain placement of `linux-host-i` for `target` on host-i: the cleanup
@@ -200,7 +200,7 @@ impl Queue {
 
     async fn close(self) -> Result<()> {
         self.db.close().await;
-        std::fs::remove_dir_all(self.directory).context("removing the test database")
+        self.directory.close().context("removing the test database")
     }
 }
 

@@ -39,7 +39,7 @@ async fn independent_pool(fixture: &Fixture) -> Result<SqlitePool> {
         .test_before_acquire(false)
         .connect_with(
             SqliteConnectOptions::new()
-                .filename(fixture.directory.join("inventory.sqlite"))
+                .filename(fixture.directory.path().join("inventory.sqlite"))
                 .foreign_keys(true)
                 .journal_mode(SqliteJournalMode::Wal)
                 .busy_timeout(Duration::from_secs(5)),
@@ -721,7 +721,7 @@ async fn original_receipts_remain_equal_after_interleaving_and_reopen() -> Resul
         first_heartbeat
     );
 
-    let directory = fixture.directory.clone();
+    let directory = fixture.directory.path().to_path_buf();
     let clock = fixture.clock.clone();
     fixture.pool.close().await;
     let reopened_pool = connect_database_path(&directory.join("inventory.sqlite")).await?;
@@ -745,7 +745,6 @@ async fn original_receipts_remain_equal_after_interleaving_and_reopen() -> Resul
         first_handshake
     );
     reopened_pool.close().await;
-    std::fs::remove_dir_all(directory)?;
     Ok(())
 }
 

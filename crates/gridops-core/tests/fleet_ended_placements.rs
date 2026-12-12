@@ -38,24 +38,26 @@ use uuid::Uuid;
 static MADE: AtomicI64 = AtomicI64::new(0);
 
 struct Database {
-    directory: std::path::PathBuf,
     path: std::path::PathBuf,
     db: SqlitePool,
     fleet: SeededFleet,
+    /// Removed on drop, after everything that uses it.
+    directory: tempfile::TempDir,
 }
 
 impl Database {
     async fn new() -> Result<Self> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-ended-placements-{}", Uuid::new_v4()));
-        let path = directory.join("db.sqlite");
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-ended-placements-")
+            .tempdir()?;
+        let path = directory.path().join("db.sqlite");
         let db = connect_database_path(&path).await?;
         let fleet = testdata::seed_fleet(&db).await?;
         Ok(Self {
-            directory,
             path,
             db,
             fleet,
+            directory,
         })
     }
 
@@ -103,7 +105,7 @@ impl Database {
 
     async fn close(self) -> Result<()> {
         self.db.close().await;
-        std::fs::remove_dir_all(self.directory)?;
+        self.directory.close()?;
         Ok(())
     }
 }

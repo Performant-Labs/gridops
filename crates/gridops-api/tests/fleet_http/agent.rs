@@ -11,8 +11,12 @@ use tokio::sync::oneshot;
 use super::{inventory::control_plane, placement::eventually, *};
 
 async fn agent(f: &Fixture) -> Result<(Supervisor, Journal)> {
-    let journal =
-        Journal::open(&f.directory.join(format!("agent-{}.sqlite", Uuid::new_v4()))).await?;
+    let journal = Journal::open(
+        &f.directory
+            .path()
+            .join(format!("agent-{}.sqlite", Uuid::new_v4())),
+    )
+    .await?;
     let supervisor = Supervisor::new(
         Client::new(&f.origin)?,
         journal.clone(),

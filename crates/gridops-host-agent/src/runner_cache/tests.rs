@@ -34,23 +34,18 @@ const OTHER_ARCH: &str = if cfg!(target_arch = "aarch64") {
 /// Far above anything a test writes.
 const PLENTY: u64 = 10 * 1024 * 1024 * 1024;
 
-/// A temporary folder, removed when it is dropped.
-struct Scratch(PathBuf);
+/// A temporary folder, removed when it is dropped: its path, and the guard that removes it.
+struct Scratch(
+    PathBuf,
+    #[expect(dead_code, reason = "held only to remove the folder on drop")] tempfile::TempDir,
+);
 
 impl Scratch {
     fn new(tag: &str) -> Result<Self> {
-        let path = std::env::temp_dir().join(format!(
-            "gridops-runner-cache-unit-{tag}-{}",
-            uuid::Uuid::new_v4()
-        ));
-        fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let folder = tempfile::Builder::new()
+            .prefix(&format!("gridops-runner-cache-unit-{tag}-"))
+            .tempdir()?;
+        Ok(Self(folder.path().to_path_buf(), folder))
     }
 }
 

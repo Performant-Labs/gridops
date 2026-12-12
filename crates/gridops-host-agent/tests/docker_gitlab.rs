@@ -189,9 +189,10 @@ fn stand_in(test: &str) -> Result<Option<PathBuf>> {
     }
     // The runtime runs `docker` from PATH, which a test can't change for its
     // own process, so it reruns itself with the stand-in first.
-    let directory =
-        std::env::temp_dir().join(format!("gridops-gitlab-docker-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&directory)?;
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-gitlab-docker-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let script = directory.join("docker");
     fs::write(&script, STAND_IN)?;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
@@ -204,7 +205,6 @@ fn stand_in(test: &str) -> Result<Option<PathBuf>> {
         .env("STAND_IN_GITLAB_DOCKER", &directory)
         .output()?;
     let unsupported = fs::read_to_string(directory.join("unsupported")).unwrap_or_default();
-    fs::remove_dir_all(&directory)?;
     ensure!(
         output.status.success(),
         "{test} failed with the stand-in Docker\n--- stdout\n{}\n--- stderr\n{}\n--- docker calls the stand-in could not answer\n{unsupported}",

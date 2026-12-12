@@ -431,7 +431,7 @@ async fn waiter_pool(f: &Fixture) -> Result<SqlitePool> {
         .test_before_acquire(false)
         .connect_with(
             SqliteConnectOptions::new()
-                .filename(f.directory.join("registry.sqlite"))
+                .filename(f.directory.path().join("registry.sqlite"))
                 .foreign_keys(true)
                 .journal_mode(SqliteJournalMode::Wal)
                 .busy_timeout(Duration::from_secs(5)),

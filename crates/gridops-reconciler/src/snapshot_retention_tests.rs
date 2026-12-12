@@ -19,7 +19,6 @@
 use super::*;
 use gridops_core::connect_database_path;
 use gridops_core::fleet::registry::snapshot_retention::{BATCH_SIZE, MAX_BATCHES};
-use std::fs;
 
 const DAY: i64 = 86_400_000;
 const HOUR: i64 = 3_600_000;
@@ -30,17 +29,18 @@ const CURRENT: i64 = 100;
 
 struct Harness {
     app: Reconciler,
-    directory: std::path::PathBuf,
+    // Last, so the folder is removed after everything that uses it is dropped.
+    _temp: tempfile::TempDir,
 }
 
 impl Harness {
     /// A reconciler over a fresh database with one host, its open session,
     /// and that session's current snapshot, received 400 days ago.
     async fn new() -> Result<Self> {
-        let directory = std::env::temp_dir().join(format!(
-            "gridops-snapshot-retention-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-snapshot-retention-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
         sqlx::query(
             "INSERT INTO fleet_hosts (id,name,host_os,architecture,created_at,updated_at)
@@ -90,14 +90,16 @@ impl Harness {
                 tart_lane::SLOT_WATCH_INTERVAL,
             )),
         };
-        let harness = Self { app, directory };
+        let harness = Self {
+            app,
+            _temp: directory_temp,
+        };
         harness.snapshot(CURRENT, now_millis() - 400 * DAY).await?;
         Ok(harness)
     }
 
     async fn finish(self) -> Result<()> {
         self.app.database.close().await;
-        fs::remove_dir_all(self.directory)?;
         Ok(())
     }
 

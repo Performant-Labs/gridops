@@ -268,7 +268,6 @@ async fn docker_work_goes_ahead_while_a_tart_start_is_held() -> anyhow::Result<(
     tart.open.send_replace(true);
     let (status, body) = tokio::time::timeout(NOT_BLOCKED, tart_start).await???;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    let _ = std::fs::remove_file(&docker);
     Ok(())
 }
 
@@ -300,6 +299,5 @@ async fn two_tart_starts_still_take_turns() -> anyhow::Result<()> {
     }
     assert_eq!(tart.arrived.load(Ordering::SeqCst), 2);
     assert_eq!(tart.most_at_once.load(Ordering::SeqCst), 1);
-    let _ = std::fs::remove_file(&docker);
     Ok(())
 }

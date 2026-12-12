@@ -3,7 +3,7 @@
 
 use std::{
     fs,
-    path::PathBuf,
+    path::Path,
     process::{Child, Command, Stdio},
     time::Duration,
 };
@@ -80,7 +80,6 @@ mod webhooks;
 
 struct Fixture {
     process: ApiProcess,
-    directory: PathBuf,
     database: SqlitePool,
     client: Client,
     origin: String,
@@ -90,6 +89,10 @@ struct Fixture {
     manager: Option<String>,
     /// Extra environment the API process starts with, kept for restarts.
     env: Vec<(String, String)>,
+    /// The database and the API's log. Declared after `process`, so the API
+    /// is stopped before the folder is removed; removed on drop whether the
+    /// test passed, failed or panicked (#370).
+    directory: tempfile::TempDir,
 }
 
 /// The token the API presents to a test's runner manager.
@@ -105,7 +108,7 @@ impl Drop for ApiProcess {
 }
 
 fn start_api(
-    directory: &std::path::Path,
+    directory: &Path,
     origin: &str,
     manager: Option<&str>,
     env: &[(String, String)],
@@ -166,8 +169,10 @@ impl Fixture {
     }
 
     async fn start(manager: Option<String>, env: Vec<(String, String)>) -> Result<Self> {
-        let directory = std::env::temp_dir().join(format!("gridops-fleet-http-{}", Uuid::new_v4()));
-        fs::create_dir(&directory)?;
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-fleet-http-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         // Unique to this fixture, so no other API knows it (#124). The
         // cookie splits on the first `.`, which a simple UUID never holds.
         let session = format!("fleet-http-session-{}", Uuid::new_v4().simple());
@@ -191,12 +196,12 @@ impl Fixture {
         Ok(Self {
             process: ApiProcess(child),
             database,
-            directory,
             client,
             origin,
             cookie,
             manager,
             env,
+            directory: directory_temp,
         })
     }
 
@@ -225,14 +230,19 @@ impl Fixture {
             .and_then(|(_, port)| port.parse().ok())
             .with_context(|| format!("no port in {}", self.origin))?;
         let (child, _) = api_process::start(&self.client, [Some(port)], &self.cookie, |origin| {
-            start_api(&self.directory, origin, self.manager.as_deref(), &self.env)
+            start_api(
+                self.directory.path(),
+                origin,
+                self.manager.as_deref(),
+                &self.env,
+            )
         })
         .await
         .with_context(|| {
             format!(
                 "the API did not come back on {}; see {}",
                 self.origin,
-                self.directory.join("api.log").display()
+                self.directory.path().join("api.log").display()
             )
         })?;
         self.process = ApiProcess(child);
@@ -319,6 +329,47 @@ async fn other_admin_cookie(f: &Fixture) -> Result<String> {
         "gridops_session={token}.{}",
         URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
     ))
+}
+
+/// #370: a fixture's folder (its database and the API's log) is removed when
+/// the fixture drops: after a test that returns, and after one that panics
+/// while it holds the fixture. A folder left behind per run is what filled a
+/// CI host's temporary directory.
+#[tokio::test]
+async fn a_fleet_fixtures_folder_is_removed_when_it_drops_and_when_its_test_panics() -> Result<()> {
+    let f = Fixture::new().await?;
+    let directory = f.directory.path().to_path_buf();
+    anyhow::ensure!(
+        directory.join("api.log").is_file(),
+        "the API logs into the fixture's folder"
+    );
+    drop(f);
+    anyhow::ensure!(
+        !directory.exists(),
+        "{} was left behind after a drop",
+        directory.display()
+    );
+
+    let f = Fixture::new().await?;
+    let directory = f.directory.path().to_path_buf();
+    let outcome = tokio::spawn(async move { fail_holding(f) }).await;
+    anyhow::ensure!(
+        outcome.is_err_and(|error| error.is_panic()),
+        "the test holding the fixture was meant to panic"
+    );
+    anyhow::ensure!(
+        !directory.exists(),
+        "{} was left behind after a panic",
+        directory.display()
+    );
+    Ok(())
+}
+
+/// Panics, as a failing assertion does, while `fixture` is alive; unwinding
+/// drops it.
+fn fail_holding(fixture: Fixture) {
+    let _held = fixture;
+    std::panic::resume_unwind(Box::new("a test failing while it holds the fixture"));
 }
 
 /// Another fixture's API is the likeliest process to take a fixture's port,
@@ -542,7 +593,7 @@ async fn enrollment_is_one_time_with_metadata_only_retries_and_secret_free_logs(
         let count: i64 = sqlx::query_scalar(query).fetch_one(&f.database).await?;
         assert_eq!(count, 1);
     }
-    let logs = fs::read_to_string(f.directory.join("api.log"))?;
+    let logs = fs::read_to_string(f.directory.path().join("api.log"))?;
     assert!(!logs.contains(code));
     assert!(!logs.contains(credential));
     let session_token = f
@@ -611,7 +662,7 @@ async fn revoked_expired_and_issuer_revoked_enrollments_create_no_host() -> Resu
         let count: i64 = sqlx::query_scalar(query).fetch_one(&f.database).await?;
         assert_eq!(count, 0);
     }
-    let logs = fs::read_to_string(f.directory.join("api.log"))?;
+    let logs = fs::read_to_string(f.directory.path().join("api.log"))?;
     assert!(!logs.contains(revoked["code"].as_str().context("missing code")?));
     assert!(!logs.contains(&expired_code));
     assert!(!logs.contains(denied["code"].as_str().context("missing code")?));
@@ -783,7 +834,7 @@ async fn enrollment_database_failure_is_redacted_and_rolls_back_consumption() ->
         .execute(&f.database)
         .await?;
     assert_eq!(f.consume(code).await?.status(), StatusCode::CREATED);
-    let logs = fs::read_to_string(f.directory.join("api.log"))?;
+    let logs = fs::read_to_string(f.directory.path().join("api.log"))?;
     assert!(!logs.contains(code));
     assert!(!logs.contains("database-sentinel-do-not-return"));
     Ok(())
@@ -872,7 +923,7 @@ async fn recovery_issues_a_code_and_replaces_the_credential_only_when_consumed()
         .fetch_one(&f.database)
         .await?;
     assert_eq!(count, 1);
-    let logs = fs::read_to_string(f.directory.join("api.log"))?;
+    let logs = fs::read_to_string(f.directory.path().join("api.log"))?;
     for secret in [code, recovery_code, old_credential, new_credential] {
         assert!(!logs.contains(secret));
     }
@@ -1089,7 +1140,7 @@ async fn rotation_uses_separate_agent_auth_and_replay_does_not_extend_overlap() 
         "forbidden",
     )
     .await?;
-    let logs = fs::read_to_string(f.directory.join("api.log"))?;
+    let logs = fs::read_to_string(f.directory.path().join("api.log"))?;
     for secret in [code, old, next.as_str()] {
         assert!(!logs.contains(secret));
     }

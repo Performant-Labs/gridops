@@ -59,14 +59,16 @@ pub(crate) struct Recorded {
 }
 
 /// Starts the engine on the current Tokio runtime; answers the path of its
-/// socket, which the caller removes.
+/// socket. The socket's folder belongs to the engine's task and is removed
+/// when the runtime drops it at the end of the test, passed or not (#370).
 pub(crate) fn start(images: Images) -> anyhow::Result<PathBuf> {
-    let socket = std::env::temp_dir().join(format!(
-        "gridops-stand-in-docker-{}.sock",
-        uuid::Uuid::new_v4()
-    ));
+    let socket_temp = tempfile::Builder::new()
+        .prefix("gridops-stand-in-docker-")
+        .tempdir()?;
+    let socket = socket_temp.path().join("docker.sock");
     let listener = UnixListener::bind(&socket)?;
     tokio::spawn(async move {
+        let _socket_folder = socket_temp;
         while let Ok((stream, _)) = listener.accept().await {
             tokio::spawn(serve_connection(stream, images.clone()));
         }

@@ -25,10 +25,12 @@
 //! `(host_id, observed_at, id)` index, #363), the GitLab jobs waiting for a
 //! runner (`gridops_core::autoscaling::waiting_gitlab_jobs`, on the partial index of
 //! active GitLab jobs, #253), the oldest waiting job's name and repository
-//! (by id), and the pool names (a table of a few rows).
+//! (by id), the pool names (a table of a few rows), and the latest cache-gate
+//! scan (#344: a few rows per recently active repository).
 
 use std::collections::{BTreeMap, HashMap};
 
+use gridops_core::cache_gate::{self, StoredFinding, Unscanned};
 use gridops_core::disk;
 use gridops_core::fleet::failure::{PLACEMENT_FAILED_EVENT, PlacementFailureReason};
 use gridops_core::fleet::registry::{COMMAND_UNDELIVERED_EVENT, host_live_reads};
@@ -589,6 +591,10 @@ pub(crate) async fn collect_live(
         });
     }
 
+    // The latest cache-gate scan's findings and unreadable repositories
+    // (#344), as the reconciler's daily scan stored them.
+    concerns.extend(cache_gate_concerns(db).await?);
+
     let names: HashMap<String, String> =
         sqlx::query_as::<_, (String, String)>("SELECT id,name FROM runner_pools")
             .fetch_all(db)
@@ -637,6 +643,60 @@ pub(crate) async fn collect_live(
         running_by_category: fleet_running,
     };
     Ok((fleet, hosts, concerns))
+}
+
+/// The concerns of the latest cache-gate scan (#344): its findings and the
+/// repositories it could not read (`cache_gate_findings`,
+/// `cache_gate_scans`, migration 0061), mapped by
+/// `gridops_core::cache_gate::concerns`. Both tables hold only the latest
+/// scan of the repositories with a `GridOps` job in the last 30 days, so the
+/// reads are small whatever the history.
+async fn cache_gate_concerns(db: &SqlitePool) -> anyhow::Result<Vec<Concern>> {
+    let findings = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            Option<String>,
+            Option<i64>,
+            String,
+            String,
+            i64,
+        ),
+    >(
+        "SELECT repo.full_name,f.file,f.job,f.step,f.rule,f.message,f.first_seen_at
+           FROM cache_gate_findings f JOIN repositories repo ON repo.id=f.repository_id",
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(
+        |(repository, file, job, step, rule, message, first_seen_at)| StoredFinding {
+            repository,
+            file,
+            job,
+            step,
+            rule,
+            message,
+            first_seen_at,
+        },
+    )
+    .collect::<Vec<_>>();
+    let unscanned = sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT repo.full_name,s.reason,s.unscanned_since
+           FROM cache_gate_scans s JOIN repositories repo ON repo.id=s.repository_id
+          WHERE s.outcome='unscanned'",
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(|(repository, reason, since)| Unscanned {
+        repository,
+        reason,
+        since,
+    })
+    .collect::<Vec<_>>();
+    Ok(cache_gate::concerns(&findings, &unscanned))
 }
 
 /// The times of `host_id`'s start failures in `[from, to]`: its
@@ -799,8 +859,6 @@ mod tests {
     //! disk alarm's source and heartbeat rule (item 5), and busy runners with
     //! no `current_job_id` (item 6).
 
-    use std::path::PathBuf;
-
     use anyhow::Result;
     use gridops_core::fleet_health::{
         JobCategory, Severity, speed_check,
@@ -817,23 +875,25 @@ mod tests {
     const GIB: i64 = 1024 * 1024 * 1024;
 
     struct Seeded {
-        directory: PathBuf,
         db: SqlitePool,
         fleet: SeededFleet,
+        directory: tempfile::TempDir,
     }
 
     impl Seeded {
         /// The seeded fleet, each budgeted machine with a sample (and so a
         /// heartbeat) 30 s ago and half its root disk free.
         async fn new() -> Result<Self> {
-            let directory =
-                std::env::temp_dir().join(format!("gridops-live-240-{}", uuid::Uuid::new_v4()));
-            let db = gridops_core::connect_database_path(&directory.join("db.sqlite")).await?;
+            let directory_temp = tempfile::Builder::new()
+                .prefix("gridops-live-240-")
+                .tempdir()?;
+            let db = gridops_core::connect_database_path(&directory_temp.path().join("db.sqlite"))
+                .await?;
             let fleet = testdata::seed_fleet(&db).await?;
             let seeded = Self {
-                directory,
                 db,
                 fleet,
+                directory: directory_temp,
             };
             for host in &seeded.fleet.hosts {
                 if host.cpu_budget_millis > 0 {
@@ -868,7 +928,7 @@ mod tests {
 
         async fn close(self) -> Result<()> {
             self.db.close().await;
-            std::fs::remove_dir_all(self.directory)?;
+            self.directory.close()?;
             Ok(())
         }
     }
@@ -944,8 +1004,10 @@ mod tests {
 
     async fn the_live_path_passes_the_speed_check_however_long_the_placement_history_attempt()
     -> Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-live-history-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-live-history-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let path = directory.join("db.sqlite");
         let db = gridops_core::connect_database_path(&path).await?;
         let week = testdata::build_week(&db, NOW).await?;
@@ -1002,7 +1064,7 @@ mod tests {
             "every job of the history is finished"
         );
         db.close().await;
-        std::fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
 
@@ -1681,8 +1743,10 @@ mod tests {
     async fn the_live_path_does_not_read_gitlab_history_or_old_failures() -> Result<()> {
         use gridops_core::fleet::failure::PlacementFailureReason as Reason;
 
-        let directory =
-            std::env::temp_dir().join(format!("gridops-live-253-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-live-253-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let path = directory.join("db.sqlite");
         let db = gridops_core::connect_database_path(&path).await?;
         let fleet = testdata::seed_fleet(&db).await?;
@@ -1716,7 +1780,7 @@ mod tests {
             Some(1)
         );
         db.close().await;
-        std::fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
         Ok(())
     }
 
@@ -1748,8 +1812,10 @@ mod tests {
             );
         }
 
-        let directory =
-            std::env::temp_dir().join(format!("gridops-live-timings-{}", uuid::Uuid::new_v4()));
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-live-timings-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
         let db = gridops_core::connect_database_path(&directory.join("db.sqlite")).await?;
         testdata::build_week(&db, NOW).await?;
         host_live_reads(&db, NOW).await?;
@@ -1772,7 +1838,7 @@ mod tests {
         summary("fleet_queue_breakdown", queue);
         summary("collect_live", live);
         db.close().await;
-        std::fs::remove_dir_all(directory)?;
+        directory_temp.close()?;
 
         let harness = Harness::new().await?;
         let uri = format!("{HEALTH}?window=24h");

@@ -289,9 +289,10 @@ fn stand_in(test: &str) -> Result<Option<PathBuf>> {
     }
     // The runtime runs `docker` from PATH, which a test can't change for its own process, so it
     // reruns itself with the stand-in first.
-    let directory =
-        std::env::temp_dir().join(format!("gridops-runner-cache-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&directory)?;
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-runner-cache-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let script = directory.join("docker");
     fs::write(&script, STAND_IN)?;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
@@ -312,7 +313,6 @@ fn stand_in(test: &str) -> Result<Option<PathBuf>> {
     let calls = fs::read_to_string(directory.join("calls")).unwrap_or_default();
     let unsupported = fs::read_to_string(directory.join("unsupported")).unwrap_or_default();
     make_writable(&directory);
-    fs::remove_dir_all(&directory)?;
     ensure!(
         output.status.success(),
         "{test} failed with the stand-in Docker\n--- stdout\n{}\n--- stderr\n{}\n--- docker calls\n{calls}\n--- docker calls the stand-in could not answer\n{unsupported}",
@@ -322,24 +322,26 @@ fn stand_in(test: &str) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// A temporary folder for a test that needs no Docker, removed when it is dropped.
-struct Scratch(PathBuf);
+/// A temporary folder for a test that needs no Docker, removed when it is dropped: its path, and
+/// the guard that removes it.
+struct Scratch(
+    PathBuf,
+    #[expect(dead_code, reason = "held only to remove the folder on drop")] tempfile::TempDir,
+);
 
 impl Scratch {
     fn new(tag: &str) -> Result<Self> {
-        let path = std::env::temp_dir().join(format!(
-            "gridops-runner-cache-{tag}-{}",
-            uuid::Uuid::new_v4()
-        ));
-        fs::create_dir(&path)?;
-        Ok(Self(path))
+        let folder = tempfile::Builder::new()
+            .prefix(&format!("gridops-runner-cache-{tag}-"))
+            .tempdir()?;
+        Ok(Self(folder.path().to_path_buf(), folder))
     }
 }
 
 impl Drop for Scratch {
+    /// Runs before the guard drops, so the guard can remove what the test made read-only.
     fn drop(&mut self) {
         make_writable(&self.0);
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -1961,12 +1963,22 @@ async fn a_socket_runner_is_harvested_from_its_work_folder_and_its_log_read_from
 /// AC9 (untrusted job output): the worker log is written by the job, so the read is bounded. A
 /// `_diag` log naming more distinct, valid actions than `MAX_WORKER_LOG_ACTIONS` (each twice, so
 /// de-duplication is exercised too) is answered with exactly that many. Count-based: no timing.
-#[tokio::test]
-async fn a_worker_log_naming_more_actions_than_the_bound_is_read_only_up_to_the_bound() -> Result<()>
-{
+///
+/// The cache builds the actions it reads in the background, on the runtime's blocking threads.
+/// The test's own runtime is dropped before the folder: that waits for those threads, so nothing
+/// writes into the folder while it is removed.
+#[test]
+fn a_worker_log_naming_more_actions_than_the_bound_is_read_only_up_to_the_bound() -> Result<()> {
     let scratch = Scratch::new("worker-log-bound")?;
-    let state = scratch.0.join("state");
-    let diag = scratch.0.join("_diag");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(worker_log_bound(&scratch.0))
+}
+
+async fn worker_log_bound(folder: &Path) -> Result<()> {
+    let state = folder.join("state");
+    let diag = folder.join("_diag");
     fs::create_dir_all(&diag)?;
     let bound = runner_cache::MAX_WORKER_LOG_ACTIONS;
     let mut log = String::new();
@@ -1991,7 +2003,7 @@ async fn a_worker_log_naming_more_actions_than_the_bound_is_read_only_up_to_the_
     );
 
     // Under the bound, every distinct action is counted once however often it is named.
-    let small = scratch.0.join("small");
+    let small = folder.join("small");
     fs::create_dir_all(&small)?;
     fs::write(
         small.join("Worker_20261210-091402-utc.log"),

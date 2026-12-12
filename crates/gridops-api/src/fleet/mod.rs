@@ -31,6 +31,9 @@ mod health_contract_tests;
 mod health_db_copy_timings;
 #[cfg(test)]
 mod health_e2e_tests;
+// #344 (a): the cache-gate scan's live concerns.
+#[cfg(test)]
+mod health_live_cache_gate_tests;
 #[cfg(test)]
 mod health_live_contract_tests;
 #[cfg(test)]

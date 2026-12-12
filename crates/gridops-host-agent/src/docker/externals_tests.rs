@@ -106,7 +106,8 @@ fn the_cache_name_is_the_image_ids_hex_and_always_one_path_component() {
 /// id that gives no name is a Docker error.
 #[test]
 fn the_start_check_finds_the_cache_or_refuses_retryably_naming_the_id_and_path() -> Result<()> {
-    let root = scratch("start-check")?;
+    let root_temp = scratch("start-check")?;
+    let root = root_temp.path().to_path_buf();
     fs::create_dir_all(root.join(HEX))?;
     fs::create_dir_all(root.join(format!("{HEX_B}.partial")))?;
 
@@ -144,7 +145,6 @@ fn the_start_check_finds_the_cache_or_refuses_retryably_naming_the_id_and_path()
         "{}",
         describe(refusal)
     );
-    fs::remove_dir_all(&root)?;
     Ok(())
 }
 
@@ -337,7 +337,7 @@ fn the_runner_root_gets_every_entry_of_the_image_dot_entries_included() -> Resul
         );
     }
     runner.root_is_a_runner_linked_to_the_cache()?;
-    runner.remove()
+    Ok(())
 }
 
 /// Decision 4 / A warn 1, JIT: after reading the secret, the script makes the runner root a copy
@@ -373,7 +373,7 @@ fn a_shared_jit_runner_runs_from_its_runner_root_with_externals_linked_to_the_ca
         stdout.contains("GRIDOPS JOB LOG job.log") && stdout.contains("job output from"),
         "the job log in the runner root was not forwarded: {stdout}"
     );
-    runner.remove()
+    Ok(())
 }
 
 /// Decision 4 / A warn 1, persistent: `config.sh` runs in the runner root (so `.runner` and
@@ -408,7 +408,7 @@ fn a_shared_persistent_runner_is_configured_and_run_from_its_runner_root() -> Re
         !runner.image.join(".runner").exists() && runner.image_is_untouched()?,
         "the image's own runner directory was configured or changed"
     );
-    runner.remove()
+    Ok(())
 }
 
 /// Item 4: a runner that does not share the socket runs as before, in the image's own directory,
@@ -443,7 +443,6 @@ fn a_runner_that_does_not_share_the_socket_still_runs_in_the_images_directory() 
             entries(&runner.root)?.is_empty(),
             "{mode:?}: an unshared runner wrote a runner root"
         );
-        runner.remove()?;
     }
     Ok(())
 }
@@ -498,7 +497,7 @@ fn the_runner_resolves_its_tool_cache_to_the_work_folder_whatever_the_image_sets
         "the runner in {} would use {effective} as its tool cache, not {work_tool}; its .env:\n{env_file}",
         ran_in.display()
     );
-    runner.remove()
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1373,11 +1372,11 @@ fn canonical(path: &Path) -> Result<PathBuf> {
     fs::canonicalize(path).context(format!("{}", path.display()))
 }
 
-fn scratch(tag: &str) -> Result<PathBuf> {
-    let directory =
-        std::env::temp_dir().join(format!("gridops-externals-{tag}-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&directory)?;
-    Ok(directory)
+/// A fresh folder, removed when the answer drops.
+fn scratch(tag: &str) -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix(&format!("gridops-externals-{tag}-"))
+        .tempdir()?)
 }
 
 /// Whether this machine is safe for a test that drives the real `StateDirectory` paths: not root,
@@ -1451,6 +1450,8 @@ struct RunnerDirs {
     cache: PathBuf,
     root: PathBuf,
     work: PathBuf,
+    /// Removes `base` when the directories drop.
+    _temp: tempfile::TempDir,
 }
 
 static SCRIPT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1474,13 +1475,15 @@ echo '{}' > .runner
 
 impl RunnerDirs {
     fn new(tag: &str) -> Result<Self> {
-        let base = scratch(&format!("runner-{tag}"))?;
+        let temp = scratch(&format!("runner-{tag}"))?;
+        let base = temp.path().to_path_buf();
         let dirs = Self {
             image: base.join("image"),
             cache: base.join("externals").join(HEX),
             root: base.join("runners/env"),
             work: base.join("work/env"),
             base,
+            _temp: temp,
         };
         fs::create_dir_all(dirs.image.join("bin"))?;
         fs::write(dirs.image.join("bin/Runner.Listener"), "listener")?;
@@ -1588,11 +1591,12 @@ impl RunnerDirs {
         Ok(fs::symlink_metadata(self.image.join("externals"))?.is_dir()
             && fs::read_to_string(self.image.join("externals/node24/bin/node"))? == "image copy")
     }
+}
 
-    fn remove(&self) -> Result<()> {
+impl Drop for RunnerDirs {
+    /// Runs before `_temp` drops, so it can remove what the script made read-only.
+    fn drop(&mut self) {
         make_writable(&self.base);
-        fs::remove_dir_all(&self.base)?;
-        Ok(())
     }
 }
 
@@ -1951,7 +1955,8 @@ fn stand_in(test: &str) -> Result<Option<PathBuf>> {
     }
     // The runtime runs `docker` from PATH, which a test can't change for its own process, so it
     // reruns itself with the stand-in first.
-    let directory = scratch("docker")?;
+    let directory_temp = scratch("docker")?;
+    let directory = directory_temp.path().to_path_buf();
     let script = directory.join("docker");
     fs::write(&script, STAND_IN)?;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
@@ -1969,7 +1974,6 @@ fn stand_in(test: &str) -> Result<Option<PathBuf>> {
     let unsupported = fs::read_to_string(directory.join("unsupported")).unwrap_or_default();
     let calls = fs::read_to_string(directory.join("calls")).unwrap_or_default();
     make_writable(&directory);
-    fs::remove_dir_all(&directory)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     ensure!(
         output.status.success() && stdout.contains("1 passed"),
@@ -1984,7 +1988,8 @@ fn stand_in(test: &str) -> Result<Option<PathBuf>> {
 /// reads.
 #[test]
 fn the_stand_in_answers_like_docker_29() -> Result<()> {
-    let directory = scratch("stand-in-check")?;
+    let directory_temp = scratch("stand-in-check")?;
+    let directory = directory_temp.path().to_path_buf();
     let script = directory.join("docker");
     fs::write(&script, STAND_IN)?;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
@@ -2021,6 +2026,5 @@ fn the_stand_in_answers_like_docker_29() -> Result<()> {
         "{error}"
     );
     make_writable(&directory);
-    fs::remove_dir_all(&directory)?;
     Ok(())
 }

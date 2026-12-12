@@ -896,7 +896,8 @@ mod tests {
             /// The manager's start locks, to see when a start lets go of one.
             provision_locks: crate::ProvisionLocks,
             start: Arc<StandInStart>,
-            socket: std::path::PathBuf,
+            /// Holds the Docker socket path nothing listens on; removed on drop.
+            _socket_folder: tempfile::TempDir,
         }
 
         impl TestManager {
@@ -961,10 +962,10 @@ mod tests {
                 let agent_url = format!("http://{}/", listener.local_addr()?);
                 tokio::spawn(async move { axum::serve(listener, agent).await });
 
-                let socket = std::env::temp_dir().join(format!(
-                    "gridops-vm-slot-test-{}.sock",
-                    uuid::Uuid::new_v4()
-                ));
+                let socket_temp = tempfile::Builder::new()
+                    .prefix("gridops-vm-slot-test-")
+                    .tempdir()?;
+                let socket = socket_temp.path().join("docker.sock");
                 std::fs::write(&socket, "")?;
                 let reservations = Reservations::default();
                 let provision_locks = crate::ProvisionLocks::default();
@@ -1015,7 +1016,7 @@ mod tests {
                     reservations,
                     provision_locks,
                     start,
-                    socket,
+                    _socket_folder: socket_temp,
                 })
             }
 
@@ -1127,12 +1128,6 @@ mod tests {
                     body["code"].as_str().unwrap_or_default().to_owned(),
                     body["error"].as_str().unwrap_or_default().to_owned(),
                 ))
-            }
-        }
-
-        impl Drop for TestManager {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.socket);
             }
         }
 

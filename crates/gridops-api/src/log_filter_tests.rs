@@ -94,8 +94,10 @@ fn is_slow_warning(event: &Captured) -> bool {
 #[tokio::test]
 async fn a_statement_running_past_100_ms_is_logged_as_a_slow_statement_warning() -> Result<()> {
     install();
-    let directory =
-        std::env::temp_dir().join(format!("gridops-slow-statement-{}", uuid::Uuid::new_v4()));
+    let directory_temp = tempfile::Builder::new()
+        .prefix("gridops-slow-statement-")
+        .tempdir()?;
+    let directory = directory_temp.path().to_path_buf();
     let pool = gridops_core::connect_database_path(&directory.join("db.sqlite")).await?;
     // Counts higher until the statement runs for at least 200 ms: past the
     // 100 ms threshold, well short of sqlx's default 1 s on any machine.
@@ -134,7 +136,6 @@ async fn a_statement_running_past_100_ms_is_logged_as_a_slow_statement_warning()
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     pool.close().await;
-    let _ = std::fs::remove_dir_all(directory);
 
     assert!(
         !warnings.is_empty(),

@@ -1,0 +1,13 @@
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: ${{ env.GRIDOPS_HOST_CACHE != 'on' && 'npm' || '' }}
+          package-manager-cache: ${{ env.GRIDOPS_HOST_CACHE != 'on' }}
+      - name: Detect the GridOps host package cache
+        shell: bash
+        run: echo "GRIDOPS_HOST_CACHE=${GRIDOPS_HOST_CACHE:-off}" >> "$GITHUB_ENV"

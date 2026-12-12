@@ -219,8 +219,12 @@ async fn the_agent_reports_the_hosts_io_pressure_and_the_disk_behind_docker() ->
     }
     let f = Fixture::new().await?;
     control_plane(&f).await?;
-    let journal =
-        Journal::open(&f.directory.join(format!("agent-{}.sqlite", Uuid::new_v4()))).await?;
+    let journal = Journal::open(
+        &f.directory
+            .path()
+            .join(format!("agent-{}.sqlite", Uuid::new_v4())),
+    )
+    .await?;
     let supervisor = Supervisor::new(Client::new(&f.origin)?, journal.clone(), "io-host".into())
         .with_heartbeat(Duration::from_millis(200));
     let code = f.issue("io-pressure-agent").await?;

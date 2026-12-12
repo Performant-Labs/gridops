@@ -1,0 +1,5 @@
+on: push
+jobs:
+  ci:
+    uses: Performant-Labs/playbook/.github/workflows/ci-reusable.yml@main
+    secrets: inherit

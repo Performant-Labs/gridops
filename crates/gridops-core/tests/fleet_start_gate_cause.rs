@@ -17,21 +17,23 @@ use uuid::Uuid;
 const MINUTE: i64 = 60_000;
 
 struct Database {
-    directory: std::path::PathBuf,
     db: SqlitePool,
     fleet: SeededFleet,
+    /// Removed on drop, after everything that uses it.
+    directory: tempfile::TempDir,
 }
 
 impl Database {
     async fn new() -> Result<Self> {
-        let directory =
-            std::env::temp_dir().join(format!("gridops-start-gate-cause-{}", Uuid::new_v4()));
-        let db = connect_database_path(&directory.join("db.sqlite")).await?;
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-start-gate-cause-")
+            .tempdir()?;
+        let db = connect_database_path(&directory.path().join("db.sqlite")).await?;
         let fleet = testdata::seed_fleet(&db).await?;
         Ok(Self {
-            directory,
             db,
             fleet,
+            directory,
         })
     }
 
@@ -59,7 +61,7 @@ impl Database {
 
     async fn close(self) -> Result<()> {
         self.db.close().await;
-        std::fs::remove_dir_all(self.directory)?;
+        self.directory.close()?;
         Ok(())
     }
 }

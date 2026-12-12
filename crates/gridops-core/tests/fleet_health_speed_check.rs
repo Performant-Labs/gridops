@@ -24,16 +24,17 @@ use gridops_core::{
 };
 use sqlx::SqlitePool;
 
-async fn database() -> Result<(std::path::PathBuf, SqlitePool)> {
-    let directory =
-        std::env::temp_dir().join(format!("gridops-speed-check-{}", uuid::Uuid::new_v4()));
-    let pool = connect_database_path(&directory.join("db.sqlite")).await?;
+async fn database() -> Result<(tempfile::TempDir, SqlitePool)> {
+    let directory = tempfile::Builder::new()
+        .prefix("gridops-speed-check-")
+        .tempdir()?;
+    let pool = connect_database_path(&directory.path().join("db.sqlite")).await?;
     Ok((directory, pool))
 }
 
-async fn close(directory: std::path::PathBuf, pool: SqlitePool) -> Result<()> {
+async fn close(directory: tempfile::TempDir, pool: SqlitePool) -> Result<()> {
     pool.close().await;
-    std::fs::remove_dir_all(directory)?;
+    directory.close()?;
     Ok(())
 }
 

@@ -141,17 +141,20 @@ mod tests {
     const NOW: i64 = 1_800_000_000_000;
 
     struct Harness {
-        directory: std::path::PathBuf,
         db: SqlitePool,
         fleet: SeededFleet,
+        // Last, so the folder is removed after everything that uses it is dropped.
+        _temp: tempfile::TempDir,
     }
 
     impl Harness {
         /// The seeded fleet with 30 jobs and a day of samples on host-i in the
         /// hours before `NOW`.
         async fn new() -> Result<Self> {
-            let directory =
-                std::env::temp_dir().join(format!("gridops-snapshot-{}", uuid::Uuid::new_v4()));
+            let directory_temp = tempfile::Builder::new()
+                .prefix("gridops-snapshot-")
+                .tempdir()?;
+            let directory = directory_temp.path().to_path_buf();
             let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
             let fleet = testdata::seed_fleet(&db).await?;
             let host_i = fleet.host("host-i")?.clone();
@@ -174,9 +177,9 @@ mod tests {
                 .collect();
             testdata::insert_samples(&db, &host_i, &samples).await?;
             Ok(Self {
-                directory,
                 db,
                 fleet,
+                _temp: directory_temp,
             })
         }
 
@@ -219,7 +222,6 @@ mod tests {
 
         async fn finish(self) -> Result<()> {
             self.db.close().await;
-            std::fs::remove_dir_all(self.directory)?;
             Ok(())
         }
     }

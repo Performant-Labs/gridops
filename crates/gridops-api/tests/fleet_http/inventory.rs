@@ -365,7 +365,7 @@ async fn acknowledged_rotation_continues_observations_without_resetting_identity
     .fetch_one(&f.database)
     .await?;
     assert_eq!(final_state, (1, 2, None));
-    let logs = fs::read_to_string(f.directory.join("api.log"))?;
+    let logs = fs::read_to_string(f.directory.path().join("api.log"))?;
     for secret in [&old_secret, &next_secret] {
         assert!(!logs.contains(secret));
     }
@@ -721,7 +721,7 @@ async fn approval_uses_current_receipt_after_sequence_jump_or_reconnect() -> Res
             "revision_conflict",
         )
         .await?;
-        let logs = fs::read_to_string(f.directory.join("api.log"))?;
+        let logs = fs::read_to_string(f.directory.path().join("api.log"))?;
         assert!(!logs.contains("private-approval-fault"));
     }
     Ok(())
@@ -784,7 +784,7 @@ async fn observation_failure_rolls_back_children_and_returns_redacted_retryable_
             .await?,
     )
     .await?;
-    let logs = fs::read_to_string(f.directory.join("api.log"))?;
+    let logs = fs::read_to_string(f.directory.path().join("api.log"))?;
     assert!(!logs.contains(&secret));
     assert!(!logs.contains("inventory-private-database-sentinel"));
     Ok(())
