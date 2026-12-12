@@ -89,3 +89,9 @@
 - **Evidence:**
   - Tier 1: `cargo fmt --check` clean; `cargo +1.98.1 clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl` clean; core `retention` 10/10; reconciler bin 187/187; `gridops-api` bin 205 passed (4 ignored as before); `control_plane_contracts` 42/42; `fleet_http` 177/177; `gridops-core` all suites pass except `fleet_schema` 14/17 (the three upgrade tests, test-only fix for T).
   - Unchanged-source facts: docs/handoffs/0342-webhook-ack-sweep-retention/evidence.md.
+
+## T (Phase 7, GREEN + Tier 2)
+- **Decided:** repaired the three `fleet_schema` upgrade guards as F described (test-only: `ADDED_BY_0050` 5 -> 6 with the `webhook_deliveries` clauses, plus the `webhook_deliveries` entry in `LEGACY_ADDED_COLUMNS`, `FLEET_ADDED_COLUMNS` and the inline 0048-rebuild list). `fleet_schema` is 17/17.
+- **Assumed:** the `fleet_http` failures seen in full-suite runs (host_delete; uncertain; busy_database, release_preflight "database is locked") are load flakes. The host's load average was about 50 on 16 cores from other runs, a different test failed each run, and every one passes when re-run in isolation.
+- **Hedged:** did not run the base commit's `fleet_http` under the same load to prove the flakes pre-exist.
+- **Evidence:** handoff-T-green.md.

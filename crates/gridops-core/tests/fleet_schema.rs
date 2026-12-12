@@ -191,7 +191,7 @@ const CATEGORY_0050: &str = "category TEXT\n  CHECK (category IS NULL OR categor
 /// The column clauses `ALTER TABLE ... ADD COLUMN` in 0050 (#197), 0053 and
 /// #310's migration, 0055 (#318) and 0056 (#316) append to a table's
 /// stored definition, in order.
-const ADDED_BY_0050: [(&str, &[&str]); 5] = [
+const ADDED_BY_0050: [(&str, &[&str]); 6] = [
     ("workflow_jobs", &[CATEGORY_0050]),
     (
         "gitlab_jobs",
@@ -222,6 +222,15 @@ const ADDED_BY_0050: [(&str, &[&str]); 5] = [
             "max_pending_prepares INTEGER CHECK (max_pending_prepares IS NULL OR max_pending_prepares >= 1)",
             "refused_command_count INTEGER NOT NULL DEFAULT 0",
             "cleans_by_placement INTEGER NOT NULL DEFAULT 0",
+        ],
+    ),
+    // 0060 (#342): how many times a delivery was processed and failed, and
+    // when the sweep may try it again.
+    (
+        "webhook_deliveries",
+        &[
+            "attempts INTEGER NOT NULL DEFAULT 0",
+            "next_attempt_at INTEGER",
         ],
     ),
 ];
@@ -327,6 +336,15 @@ const LEGACY_ADDED_COLUMNS: AddedColumns = &[
     ),
     // #197, 0050: NULL until #190's backfill classifies the job.
     ("workflow_jobs", &[("category", "TEXT", None)]),
+    // 0060 (#342): no attempt yet for any existing delivery, and none is
+    // waiting on a backoff.
+    (
+        "webhook_deliveries",
+        &[
+            ("attempts", "INTEGER", Some(0)),
+            ("next_attempt_at", "INTEGER", None),
+        ],
+    ),
 ];
 
 const FLEET_ADDED_COLUMNS: AddedColumns = &[
@@ -371,6 +389,15 @@ const FLEET_ADDED_COLUMNS: AddedColumns = &[
             ("max_pending_prepares", "INTEGER", None),
             ("refused_command_count", "INTEGER", Some(0)),
             ("cleans_by_placement", "INTEGER", Some(0)),
+        ],
+    ),
+    // 0060 (#342): no attempt yet for any existing delivery, and none is
+    // waiting on a backoff.
+    (
+        "webhook_deliveries",
+        &[
+            ("attempts", "INTEGER", Some(0)),
+            ("next_attempt_at", "INTEGER", None),
         ],
     ),
 ];
@@ -1536,6 +1563,14 @@ async fn the_0048_rebuild_keeps_every_target_and_reference() -> Result<()> {
                     ("max_pending_prepares", "INTEGER", None),
                     ("refused_command_count", "INTEGER", Some(0)),
                     ("cleans_by_placement", "INTEGER", Some(0)),
+                ],
+            ),
+            // 0060 (#342).
+            (
+                "webhook_deliveries",
+                &[
+                    ("attempts", "INTEGER", Some(0)),
+                    ("next_attempt_at", "INTEGER", None),
                 ],
             ),
         ],
