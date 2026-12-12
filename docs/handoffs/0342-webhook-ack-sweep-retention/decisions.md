@@ -1,0 +1,40 @@
+# Decision journal: #342 + #343 Acknowledge webhooks first, sweep unprocessed deliveries, prune only processed payloads
+
+## Phase 3 Architecture (A, up-front plan review) - 2026-12-12T03:29:47+00:00
+- **Decided:** PASS. No block findings; 11 warn findings, 8 of them rulings (docs/handoffs/0342-webhook-ack-sweep-retention/handoff-A.md).
+  - (1) The background worker, the sweep and `retry` all re-process a stored delivery through one function extracted from `retry` (`webhooks.rs:177-245`). It dispatches GitLab rows to `gitlab::reprocess` by `recorded_connection`. `receive_gitlab` keeps processing inside the request. Its leftover rows are swept through the shared function.
+  - (2) The sweep runs in the API process. The reconciler does not depend on `gridops-api`, and processing takes `&AppState`.
+  - (3) One task owns automatic processing. It reads a bounded mpsc channel of delivery ids (`receive` uses `try_send`) and runs the sweep on an interval in the same loop. The task re-checks the row's status before processing. Its handle lives on `AppState`, it is started from `main` like `start_speed_refresher`, and tests swap it through a `with_*` builder. The code goes in a child module of `webhooks`.
+  - (4) Retry columns `attempts` and `next_attempt_at`, as in `github_runner_cleanup`, added with `ALTER TABLE ADD COLUMN` in migration 0060. Backoff has the same shape as `github_cleanup_backoff_ms`. There is one `mark_delivery_failed` and one `mark_delivery_processed` writer (the latter clears `error`), used by every path.
+  - (5) Retention: `RetentionTable::WebhookDeliveries` gains `status='processed'` and a fixed 90-day cutoff. The payload clear is a closed `const` UPDATE run through `delete_in_batches`; the payload is set to NULL, with no column migration. Shared `WEBHOOK_RETENTION_DAYS_KEY` and `DEFAULT_WEBHOOK_RETENTION_DAYS = 14` consts in `gridops_core::retention` are used by both `resources.rs:3619` and reconciler `main.rs:3410`.
+  - (6) A partial index for the clear (`status='processed' AND payload IS NOT NULL`), and a partial or composite index for the delete. Both index names are pinned in `tests/retention.rs`.
+  - (7) Ordering across processes: the sweep upserts a `settings` marker (e.g. `lastWebhookSweepAt`), as `lastGithubSyncAt` is kept. The reconciler's payload clear runs only once the marker is set.
+  - (8) Visibility: the stale-`received` count goes next to `failed_webhooks` in the overview alerts (`resources.rs:494-556`). Fleet health has no webhook state.
+  - (9) A bad signature is still recorded and then marked `rejected`, as today, and the existing test checks it. The sweep selects only `signature_valid=1`.
+  - (10) For O: read literally, `rejected` and `dismissed` rows are never deleted. Build the brief as written and confirm with the operator.
+  - (11) Doc, UI and comment updates: the settings label, `retention.rs` docs, the test doc comment, and a new webhook section modelled on `docs/fleet-api.md` "Inventory snapshot retention".
+- **Assumed:**
+  - With no `survey.md`, the objects the brief names plus the ones the rulings name serve as the Reuse map, including at Phase 7.
+  - One API process serves the database, so one in-process sweep is one processor. Two API replicas would need a row claim; not checked against the deploy files.
+  - In SQLite, `ALTER TABLE ADD COLUMN` with a constant default only changes the schema, so it does not rewrite the 2.4 GB table.
+  - Building the new partial index reads every row, including overflow pages, because `received_at` comes after `payload` in the column order. Its duration in production is not measured.
+- **Hedged:**
+  - Ruling 6 offers the delete a partial or a composite index; either is acceptable once its name is pinned in the plan test.
+  - Ruling 7 makes gating the 90-day delete on the marker optional, since req 7 already protects unprocessed rows.
+  - Whether a manual `retry` counts as an attempt or resets the count is left to F, recorded in `decisions.md`.
+  - Ruling 3 leaves room for a processor trait if T's "blocking or failing processor" test cannot be written against the queue handle.
+- **Evidence:**
+  - Read in full: the brief, `crates/gridops-core/src/retention.rs`, `crates/gridops-core/src/fleet/registry/snapshot_retention.rs`.
+  - Read in part:
+    - `crates/gridops-api/src/webhooks.rs` (`receive`, `retry`, `dismiss_failed`, `process`, the marks, `verify_signature`, the test module);
+    - `webhooks/gitlab.rs` (`receive_gitlab`, `recorded_connection`, `reprocess`);
+    - `crates/gridops-api/src/main.rs` (startup and routes), `state.rs` (`AppState`), `fleet/health.rs` (`start_speed_refresher`);
+    - `resources.rs` (overview alerts, `webhook_deliveries`, `webhook_delivery`, settings), `auth.rs:164`;
+    - reconciler `main.rs` (`cleanup_retention`, `prune_retained_table`, `retry_github_runner_cleanup`, `github_cleanup_backoff_ms`, `lastGithubSyncAt`), `gitlab_lifecycle.rs:805-825`;
+    - `crates/gridops-core/tests/retention.rs`, reconciler `snapshot_retention_tests.rs:370-430`;
+    - `crates/gridops-api/tests/control_plane_contracts.rs:470-540, 880-930`;
+    - migrations `0001` (`webhook_deliveries`), `0009`, `0034`, `0041`, `0043`, `0052`;
+    - `docs/fleet-api.md:660-690`, `src/routes/settings.general.tsx`;
+    - issue #343 body and comment (`gh issue view 343`).
+  - Checked: both crates' `Cargo.toml` for the dependency direction, and every reader of `webhook_deliveries` and `webhookRetentionDays`.
+  - Format precedent: `docs/handoffs/0335-prefetch-image-at-prepare/handoff-A.md` and its `decisions.md`.
