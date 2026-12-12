@@ -453,7 +453,8 @@ whose profile shares the socket, the agent therefore:
   runs from that folder. The copy is the runner's `bin` and scripts: about 85 MB in 272 files per runner
   start.
 - **Keeps the tool cache in the work folder** (`<work folder>/_tool`), not in the image's
-  `/opt/hostedtoolcache`.
+  `/opt/hostedtoolcache`. With the [runner cache](#runner-cache) on, the stored tools are mounted
+  read-only into it.
 
 The agent removes the runner root with the work folder when the runner is cleaned up. It never removes a
 cache that an image on the machine still uses. Each image's cache takes about 600 MB (9,122 files) under
@@ -1076,30 +1077,55 @@ so jobs cannot write to it.
   is deleted (logged at info), so that runner downloads the action itself; its worker log names the
   action again, which queues a fresh build.
 
-**Tools.** The agent keeps a store of the tool folders setup actions leave behind
-(`tools/store/<tool>/<version>/<arch>/`, the layout of `@actions/tool-cache`), each with a manifest
-`<arch>.sha256`: a first line holding the SHA-256 of the list that follows, then every folder,
-every file with its mode and SHA-256, and every link with the SHA-256 of its target.
+**Tools.** The agent keeps a store of the tool folders setup actions leave behind, one **unit** per
+tool, version and architecture: `tools/store/<tool>/<version>/<arch>.unit/` holds `<arch>/` (the
+files, in the layout of `@actions/tool-cache`) and the empty `<arch>.complete` marker that
+`@actions/tool-cache` checks. Beside it is its manifest `<arch>.unit.sha256`: a first line holding
+the SHA-256 of the list that follows, then every folder, every file with its mode and SHA-256, and
+every link with the SHA-256 of its target, in `<arch>/`. The marker is not hashed, but a unit without
+it fails the check. `<arch>` is named as Node's `os.arch()` names it (`x64`, `arm64`).
 
-- *Per runner.* Each runner gets its own folder, `tools/runners/<environment id>` (mode 0777, as are
-  its `<tool>/` and `<tool>/<version>/` folders, since a job may run as a non-root user), mounted at
-  `/gridops-runner-cache/tools` and named by `RUNNER_TOOL_CACHE` and `AGENT_TOOLSDIRECTORY`. While
-  the runner is being prepared, the agent copies each store entry into it while hashing every file,
-  keeps only the copies that match their manifest, and writes the `<arch>.complete` marker that
-  `@actions/tool-cache` checks. An entry that does not match is evicted from the store and not copied.
-  A runner whose profile shares the Docker socket already keeps its tool cache in its work folder's
-  `_tool`: the agent moves the prepared folder there when the runner starts, and adds no second pair
-  of variables.
+- *Per runner, nothing copied.* When the runner starts, each unit of the machine's own architecture
+  that has its manifest is bind-mounted **read-only** at `<tool cache>/<tool>/<version>`, so a setup
+  action finds `<version>/<arch>` and `<version>/<arch>.complete` there and uses the cached tool. No
+  job, root included, can change the store. The tool cache is:
+  - for a runner that does not share the Docker socket, its own folder
+    `tools/runners/<environment id>`, mounted read-write at `/gridops-runner-cache/tools` and named by
+    `RUNNER_TOOL_CACHE` and `AGENT_TOOLSDIRECTORY`;
+  - for a runner whose profile shares the Docker socket, its work folder's `_tool`, which already is
+    its tool cache: the agent adds no second pair of variables.
+
+  The agent makes the tool cache, each `<tool>/` and each `<tool>/<version>/` mount point itself,
+  mode 0777, before it creates the container, so Docker never makes one as root. On the machine
+  itself, where the mounts do not exist, they are empty folders with no marker. A **container job**
+  (`container:` in a workflow) of a socket-sharing runner gets the work folder from the machine, not
+  through the runner's mounts, so it sees only those empty folders: a clean cache miss, and a folder
+  it can download into. Its jobs work as without the cache.
+- *Another architecture of a stored version.* Inside the runner, `<tool>/<version>` is read-only.
+  A job that installs another architecture of a version the store has (for example `setup-node` with
+  `architecture: x86` on an x64 machine) fails with `ENOENT: no such file or directory, mkdir
+  '<tool cache>/node/<version>/x86'`, and an action that caches a stored version without looking it up
+  first fails with `EROFS: read-only file system, rmdir '<tool cache>/node/<version>/x64'`. This is rare
+  on machines of one architecture. Container jobs are not affected. Units of another architecture
+  (`arm64` on an x64 machine, or an `x86` or `amd64` a third-party action named) are stored but never
+  mounted: they count against the limit and expire after 30 days.
 - *Harvest.* When the agent cleans up a runner, after the container is removed (so no process of the
   job can still write), a throwaway container of the runner's own image first gives everyone read
   access to every file and folder in the runner's tool cache (the job ran as another user, and may
-  leave files only that user can read). It follows no link and changes nothing else. Then each
-  `<tool>/<version>/<arch>` in the runner's tool cache that has its `.complete` marker and is not in
-  the store yet is copied, while hashed, into an agent-owned staging
-  folder, its manifest written, and both moved into the store. Harvest never follows a link: it
-  refuses a whole entry that holds an absolute link, a link that leads outside the entry, or
-  anything that is not a file, folder or link. Then the runner's folder is removed.
+  leave files only that user can read). It follows no link and changes nothing else. The cleanup
+  sees the tool cache as the machine does, without the mounts. Each `<tool>/<version>/<arch>` in it
+  that has its `.complete` marker, and whose unit the store does not have yet, is copied, while
+  hashed, into an agent-owned staging folder, made a unit there with its manifest, and moved into
+  the store. An empty mount point has no marker, so it is never taken, and a container job's own
+  download of a stored version is not stored again. Harvest never follows a link: it refuses a
+  whole entry that holds an absolute link, a link that leads outside the entry, or anything that is
+  not a file, folder or link. Then the runner's folder is removed, mount points and all; the store is
+  never among the folders a cleanup harvests from, makes readable or removes.
 - No folder is writable by two running jobs, so jobs never write over each other.
+- *A store from before.* An agent that finds tools in the earlier layout
+  (`tools/store/<tool>/<version>/<arch>/` beside `<arch>.sha256`) converts them into units when it
+  starts, and again at each hourly pass, by renames: nothing is copied. An entry it cannot convert is
+  removed.
 
 A runner's own folder belongs to that runner: Cleanup removes it, a failed start removes it, and the
 hourly pass removes one that is older than an hour and whose runner has no container left (a
@@ -1118,7 +1144,7 @@ sudo systemctl daemon-reload && sudo systemctl restart gridops-host-agent
 
 Runners started after the restart get the cache. It needs the agent to run its runtimes in-process:
 with `GRIDOPS_AGENT_HELPER_SOCKET` set, the agent logs a warning and leaves the cache off. A failure
-of the cache (a folder it cannot create, a copy that fails) is logged, and the runner starts without
+of the cache (a folder it cannot create, a mount point it cannot make) is logged, and the runner starts without
 that part of the cache; it never stops a runner from starting or being cleaned up.
 
 ### Integrity and trust
@@ -1127,7 +1153,8 @@ that part of the cache; it never stops a runner from starting or being cleaned u
   the runner asked for, so the archive is exactly that commit. Its SHA-256 then guards it on disk.
 - **Tools** come from a job: what a setup action wrote into the runner's tool cache. The manifest
   protects a stored tool against damage *after* it was harvested (a disk error, a truncated file, a
-  change by hand): such an entry is never copied to a runner again. It does not protect against a job
+  change by hand): such a unit is evicted at the next hourly pass. Jobs cannot write the store (it is
+  mounted read-only), so that pass is its only re-hash, and a Start only lists it. It does not protect against a job
   that planted content in its own tool cache before the harvest; the next runners on the machine get
   that content. This is the same machine-level trust the [package cache](#trust) already accepts:
   turn the cache on only on machines whose jobs are all trusted to the same degree.
@@ -1137,7 +1164,10 @@ that part of the cache; it never stops a runner from starting or being cleaned u
 Every hour the agent:
 
 - re-hashes every action archive and every stored tool, and evicts those that do not match
-  (`hash-mismatch`) or have no `.sha256` or manifest (`no-manifest`);
+  (`hash-mismatch`) or have no `.sha256` or manifest (`no-manifest`). An evicted unit is renamed into
+  `runner-cache/evicted/<tool>/<version>/` at once, so no new runner gets it, and its files are
+  deleted at a later pass, once no container of the agent (in any state) mounts it: a running job
+  never loses a tool it has;
 - evicts an action archive no runner has looked up for 14 days (`unused`). Each cleanup refreshes
   `<sha>.tar.gz.used` for every action named by a `Check if action archive` line in the runner's
   worker log, cached or not; `.used` is also written when the archive is built. If a runner version
@@ -1155,8 +1185,8 @@ summary line for the pass.
 ### Disk use
 
 `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` (default 10) limits what the pass can evict: `runner-cache/actions/`
-and `runner-cache/tools/store/`. Runners' own tool folders and the agent's staging are not counted and
-never cause an eviction. Over the limit, the pass evicts action archives least recently used first,
+and `runner-cache/tools/store/`. Runners' own tool folders, the agent's staging and evicted units still
+mounted (`evicted/`) are not counted and never cause an eviction. Over the limit, the pass evicts action archives least recently used first,
 then stored tools oldest harvest first, until the cache is under 90% of the limit (`over-cap`). It
 never deletes anything outside `runner-cache/`: the Git cache, the package cache and the Playwright
 browser cache keep their own limits (`GRIDOPS_AGENT_GIT_CACHE_MAX_GB`,
@@ -1408,10 +1438,9 @@ evicts the oldest-harvested browsers first until the store is under 90% of the l
 It never deletes anything outside `playwright-cache/`.
 
 The machine's worst case for all four caches is the sum of the four limits (20 + 30 + 10 + 10 GB with
-the defaults), plus one copy of the runner cache's tool store for each GitHub runner running at that
-moment, since Prepare copies that whole store into each runner. The browser store is not copied:
-runners mount it read-only, so it adds only the browsers each job downloads itself and the evicted
-browsers still mounted.
+the defaults). Neither the runner cache's tool store nor the browser store is copied: runners mount
+them read-only, so they add only what each job downloads itself and the evicted tools and browsers
+still mounted.
 
 Turning the setting off stops new runners from getting the cache, and stops the pass. The folder stays:
 remove `<state dir>/playwright-cache` by hand (`sudo rm -rf`, since a root job may have written into a

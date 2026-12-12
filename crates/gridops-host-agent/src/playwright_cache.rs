@@ -46,7 +46,7 @@ use crate::tree::{
     shared_folder, still_is, tree_bytes, with_suffix,
 };
 use crate::verified_tree::{
-    self, CopyError, PassSummary, Reason, place_harvest, stage_harvest, verify_entry,
+    self, CopyError, Eviction, PassSummary, Reason, place_harvest, stage_harvest, verify_entry,
 };
 
 pub(crate) use prefetch::{Check, Version, pinned_folders, prefetch_args};
@@ -509,22 +509,6 @@ impl PlaywrightCache {
     }
 }
 
-/// A store entry evicted while a runner container may still mount it: its folder, moved aside into
-/// `evicted/`, and the store path runners mounted it from.
-pub(crate) struct Eviction {
-    name: String,
-    folder: PathBuf,
-    source: PathBuf,
-}
-
-impl Eviction {
-    /// `store/<browser>-<revision>`: the source a runner container's mount of it names. Docker
-    /// keeps reporting the source as it was configured after the folder is moved aside.
-    pub(crate) fn source(&self) -> &Path {
-        &self.source
-    }
-}
-
 /// Eviction (#357): an entry leaves the store at once, its files only once no runner mounts them.
 impl PlaywrightCache {
     /// With the exclusive lock held by the caller: takes `entry` out of the store, logging why,
@@ -536,11 +520,7 @@ impl PlaywrightCache {
     /// then it answers 0.
     fn evict(&self, entry: &StoreEntry, reason: Reason) -> u64 {
         let bytes = entry.bytes();
-        let aside =
-            self.evicted()
-                .join(format!("{}-{}", entry.name, uuid::Uuid::new_v4().simple()));
-        let moved =
-            fs::create_dir_all(self.evicted()).and_then(|()| fs::rename(&entry.dir, &aside));
+        let moved = verified_tree::move_aside(&self.store(), &self.evicted(), &entry.name);
         let _ = fs::remove_file(&entry.manifest);
         match moved {
             Ok(()) => {
@@ -564,22 +544,7 @@ impl PlaywrightCache {
 
     /// The evicted entries waiting in `evicted/`. Only the hourly pass adds to it.
     pub(crate) fn evictions(&self) -> Vec<Eviction> {
-        children(&self.evicted())
-            .into_iter()
-            .filter(|folder| is_real_dir(folder))
-            .filter_map(|folder| {
-                let aside = file_name(&folder)?;
-                let name = aside
-                    .rsplit_once('-')
-                    .map_or(aside.as_str(), |(name, _)| name)
-                    .to_owned();
-                Some(Eviction {
-                    source: self.store().join(&name),
-                    name,
-                    folder,
-                })
-            })
-            .collect()
+        verified_tree::evictions(&self.store(), &self.evicted(), 1)
     }
 
     /// Deletes each of `evictions` whose source no container of the agent mounts. `mounted` holds
@@ -592,13 +557,11 @@ impl PlaywrightCache {
         evictions: Vec<Eviction>,
         mounted: &HashSet<PathBuf>,
     ) {
-        let mut waiting = 0_usize;
-        for eviction in evictions {
-            if mounted.contains(&eviction.source) {
-                waiting += 1;
-                continue;
-            }
-            match remove_tree(&eviction.folder).await {
+        let waiting = verified_tree::remove_unmounted(
+            &self.evicted(),
+            evictions,
+            mounted,
+            |eviction, removed| match removed {
                 Ok(()) => tracing::info!(
                     "Playwright cache: deleted the evicted browser {}: no runner mounts it any more",
                     eviction.name
@@ -608,8 +571,9 @@ impl PlaywrightCache {
                     eviction.name,
                     eviction.folder.display()
                 ),
-            }
-        }
+            },
+        )
+        .await;
         if waiting > 0 {
             tracing::info!(
                 "Playwright cache: {waiting} evicted browsers wait in {} until no runner mounts them; they do not count against the limit",

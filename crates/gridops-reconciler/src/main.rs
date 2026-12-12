@@ -3411,11 +3411,14 @@ async fn runners(app: &Reconciler, pool_id: &str) -> Result<Vec<Runner>> {
 
 /// How long the fleet health rollups and snapshots are kept (#197).
 const FLEET_HEALTH_RETENTION_DAYS: i64 = 90;
+/// How long a processed webhook delivery's row is kept (#343): the old
+/// default of `webhookRetentionDays`, which now governs only its payload. A
+/// delivery that is not processed is never deleted.
+const WEBHOOK_ROW_RETENTION_DAYS: i64 = 90;
 
 async fn cleanup_retention(app: &Reconciler) -> Result<()> {
     let now = now_millis();
-    let webhook_cutoff =
-        now - setting_i64(&app.database, "webhookRetentionDays", 90).await * 86_400_000;
+    let webhook_cutoff = now - WEBHOOK_ROW_RETENTION_DAYS * 86_400_000;
     let audit_cutoff =
         now - setting_i64(&app.database, "auditRetentionDays", 365).await * 86_400_000;
     let capacity_cutoff = now - 31 * 86_400_000;
@@ -3470,8 +3473,45 @@ async fn cleanup_retention(app: &Reconciler) -> Result<()> {
         };
         prune_retained_table(app, table, cutoff).await;
     }
+    clear_webhook_payloads(app, now).await;
     prune_inventory_snapshots(app, now).await;
     Ok(())
+}
+
+/// Clears the payloads of processed webhook deliveries older than
+/// `webhookRetentionDays` (#343) in bounded batches, keeping their rows. It
+/// waits for the API's webhook sweep (#342) to have recorded a pass, so the
+/// deliveries left unprocessed before the sweep was deployed are processed
+/// first (no unprocessed payload is ever cleared anyway). A failure is logged
+/// and does not fail the pass: what is left goes on the next pass, as does
+/// anything past the per-pass cap.
+async fn clear_webhook_payloads(app: &Reconciler, now: i64) {
+    match setting_exists(&app.database, retention::WEBHOOK_SWEEP_MARKER_KEY).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            tracing::warn!(error = ?error, "could not read the webhook sweep marker");
+            return;
+        }
+    }
+    let days = setting_i64(
+        &app.database,
+        retention::WEBHOOK_RETENTION_DAYS_KEY,
+        retention::DEFAULT_WEBHOOK_RETENTION_DAYS,
+    )
+    .await;
+    match retention::clear_webhook_payloads(
+        &app.database,
+        now - days * 86_400_000,
+        retention::BATCH_SIZE,
+        retention::MAX_BATCHES,
+    )
+    .await
+    {
+        Ok(0) => {}
+        Ok(cleared) => tracing::info!(cleared, "cleared old webhook payloads"),
+        Err(error) => tracing::warn!(error = ?error, "could not clear old webhook payloads"),
+    }
 }
 
 /// Deletes the rows of one retained table older than `cutoff` in bounded
@@ -4037,6 +4077,15 @@ async fn setting_i64(database: &SqlitePool, key: &str, fallback: i64) -> i64 {
         .flatten()
         .and_then(|row| serde_json::from_str::<i64>(row.get::<&str, _>("value")).ok())
         .unwrap_or(fallback)
+}
+
+/// Whether `settings` holds a row for `key`, whatever its value.
+async fn setting_exists(database: &SqlitePool, key: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, i64>("SELECT 1 FROM settings WHERE key=?")
+        .bind(key)
+        .fetch_optional(database)
+        .await
+        .map(|row| row.is_some())
 }
 
 async fn setting_bool(database: &SqlitePool, key: &str, fallback: bool) -> bool {

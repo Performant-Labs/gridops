@@ -1,7 +1,7 @@
 //! The verified runner cache (#299), under `<state dir>/runner-cache`: the action archives a GitHub
 //! runner reads instead of downloading each action (`ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE`), a store
-//! of tool versions copied into each runner's own tool cache (`RUNNER_TOOL_CACHE`), and the hourly
-//! verify-and-prune pass over both.
+//! of tool versions each runner gets bind-mounted read-only into its tool cache
+//! (`RUNNER_TOOL_CACHE`; #365: nothing is copied), and the hourly verify-and-prune pass over both.
 //!
 //! The rule for every entry: it is checked against a SHA-256 recorded when it was made, and one
 //! that does not match is evicted, so a job never runs on unverified content and never fails over
@@ -12,11 +12,29 @@
 //!   archive is built with git from exactly the commit a runner looked up
 //!   ([`RunnerCache::build_archive`]); which ones a runner looked up comes from its worker log
 //!   ([`parse_worker_log`]).
-//! - `tools/store/<tool>/<version>/<arch>/`, beside it the manifest `<arch>.sha256`: one line per
-//!   folder, file (its mode and SHA-256) and link (the SHA-256 of its target), sorted by path,
-//!   after a first line holding the SHA-256 of those lines. Its mtime is when it was harvested.
-//! - `tools/runners/<environment>/`: one runner's own tool cache, filled in Prepare with verified
-//!   copies and harvested into the store at Cleanup.
+//! - `tools/store/<tool>/<version>/<arch>.unit/`, one unit: `<arch>/`, the tool's files as a job's
+//!   `@actions/tool-cache` left them, and `<arch>.complete`, the empty marker the toolkit checks.
+//!   Beside it the manifest `<arch>.unit.sha256`: one line per folder, file (its mode and SHA-256)
+//!   and link (the SHA-256 of its target) of `<arch>/`, sorted by path, after a first line holding
+//!   the SHA-256 of those lines; the marker is not hashed, but a unit without it fails the check.
+//!   Its mtime is when the unit was harvested. `<arch>` is named as Node's `os.arch()` names it
+//!   (`x64`, `arm64`). The unit is the one folder Start mounts, the pass verifies, expires, counts
+//!   and evicts, and harvest skips, so nothing inside a mounted unit is ever renamed or deleted.
+//!   The layout before #365, `<arch>/` beside `<arch>.sha256`, is converted in place by renames
+//!   ([`RunnerCache::convert_old_store`]).
+//! - A runner's tool cache: Start mounts each unit of the host's arch that has its manifest
+//!   read-only at `<root>/<tool>/<version>`, so the toolkit finds `<version>/<arch>` and
+//!   `<version>/<arch>.complete` there. `<root>` is `<work folder>/_tool` for a runner that shares
+//!   the Docker socket, and otherwise the runner's own folder `tools/runners/<environment>/`,
+//!   mounted read-write at `/gridops-runner-cache/tools`. The agent makes `<root>`, each `<tool>/`
+//!   and each `<tool>/<version>/` mount point itself, mode 0777, before `docker create`. On the
+//!   host, where the mounts do not exist and where a container job started through the socket
+//!   looks, they are empty, writable folders with no marker: a clean cache miss. A job may add a
+//!   version there; Cleanup harvests it into the store.
+//! - `evicted/<tool>/<version>/<arch>.unit-<id>/`: a unit the pass evicted while a runner may still
+//!   mount it. Eviction renames it here (a bind mount keeps referring to the renamed folder); a
+//!   later pass deletes it once no container of the agent, in any state, mounts its store path. It
+//!   never counts against the cap.
 //! - `staging/` and `removing/`: the agent's own work in progress, never counted or mounted.
 //!
 //! This module needs no Docker. The Docker side (the mounts at Start, reading the worker log and
@@ -35,14 +53,14 @@ use std::{
 use anyhow::{Context as _, Result};
 use gridops_core::fleet::ids::PreparedEnvironmentId;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::tree::{
     children, file_name, hex, is_direct_child, is_real_dir, modified, older_than, remove_tree,
     remove_tree_blocking, shared_folder, still_is, touch, tree_bytes, with_suffix,
 };
 use crate::verified_tree::{
-    self, CopyError, PassSummary, Reason, copy_checked, place_harvest, stage_harvest, verify_entry,
+    self, CopyError, Eviction, PassSummary, Reason, place_harvest, stage_harvest, verify_entry,
 };
 
 /// The cache's folder in the state directory.
@@ -55,6 +73,10 @@ pub const BYTES_PER_GB: u64 = 1024 * 1024 * 1024;
 const ACTIONS_TARGET: &str = "/gridops-runner-cache/actions";
 /// Where a runner that does not share the Docker socket sees its own tool cache.
 const TOOLS_TARGET: &str = "/gridops-runner-cache/tools";
+/// What a tool-store unit's folder name adds to its `<arch>`.
+const UNIT: &str = ".unit";
+/// What `@actions/tool-cache`'s marker of a finished `<arch>` adds to its name.
+const MARKER: &str = ".complete";
 /// The only upstream of action archives in production.
 const GITHUB: &str = "https://github.com";
 /// An archive not used for this long is evicted.
@@ -145,19 +167,29 @@ fn parse_lookup(line: &str) -> Option<ActionRef> {
 enum Mount {
     /// The action archives, read-only, with `ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE`.
     Archives,
-    /// The runner's own tool folder, with `RUNNER_TOOL_CACHE` and `AGENT_TOOLSDIRECTORY`.
+    /// The runner's own tool folder, read-write, with `RUNNER_TOOL_CACHE` and
+    /// `AGENT_TOOLSDIRECTORY`.
     Tools,
+    /// Each store unit, read-only, over its mount point in the runner's tool cache (#365).
+    Units,
 }
 
-/// The parts a runner gets: a runner sharing the Docker socket (`shared`) already keeps its tool
-/// cache in `<work folder>/_tool`, so it gets the archives only. The one place this is decided,
-/// for both [`RunnerCache::runner_args`] and Start.
+/// The parts a runner gets, in order: a runner sharing the Docker socket (`shared`) already keeps
+/// its tool cache in `<work folder>/_tool`, so it gets no own tool folder, only the units mounted
+/// there. The one place this is decided, for both [`RunnerCache::runner_args`] and Start.
 fn mounts(shared: bool) -> &'static [Mount] {
     if shared {
-        &[Mount::Archives]
+        &[Mount::Archives, Mount::Units]
     } else {
-        &[Mount::Archives, Mount::Tools]
+        &[Mount::Archives, Mount::Tools, Mount::Units]
     }
+}
+
+/// A runner's tool cache: `host`, the folder on the host that holds the units' mount points, and
+/// `target`, the same folder as the runner container sees it.
+struct ToolRoot {
+    host: PathBuf,
+    target: String,
 }
 
 /// Where Cleanup finds a runner's worker log.
@@ -265,8 +297,10 @@ impl Archive {
     }
 }
 
-/// A tool-store entry and its manifest.
+/// A tool-store unit, `<tool>/<version>/<arch>.unit`, and its manifest; or, for the conversion
+/// only, an entry of the layout before #365, `<tool>/<version>/<arch>` and `<arch>.sha256`.
 struct StoreEntry {
+    /// `<tool>/<version>/<arch>`, for log lines.
     name: String,
     tool: String,
     version: String,
@@ -280,8 +314,18 @@ impl StoreEntry {
         verified_tree::entry_bytes(&self.dir, &self.manifest)
     }
 
-    fn remove(&self) {
-        verified_tree::remove_entry(&self.dir, &self.manifest);
+    /// The unit's path relative to the store, `<tool>/<version>/<arch>.unit`: the name its
+    /// eviction records.
+    fn relative(&self) -> String {
+        format!("{}/{}/{}{UNIT}", self.tool, self.version, self.arch)
+    }
+
+    /// The unit's folder as it is now, to tell later whether it is still the same one: a harvest
+    /// that replaced an evicted unit made a new folder.
+    fn identity(&self) -> Option<fs::Metadata> {
+        fs::symlink_metadata(&self.dir)
+            .ok()
+            .filter(fs::Metadata::is_dir)
     }
 }
 
@@ -292,11 +336,17 @@ pub struct RunnerCache {
     root: PathBuf,
     max_bytes: u64,
     upstream: String,
-    /// Held per entry while it is verified, evicted, copied or put in place, around Start's
-    /// "create the runner's folders, then `docker create`", and while the hourly pass lists the
-    /// containers and moves stale runner folders aside. Never across a whole re-hash, so a Start
-    /// waits for one entry at most.
-    lock: Arc<Mutex<()>>,
+    /// Held shared by Start from listing the store units it mounts until `docker start` has set up
+    /// those mounts, so no unit is moved out of the store between being named and being mounted,
+    /// by Start's check of the archives while it hashes one, and by the pass while it re-hashes one
+    /// unit. Held exclusively, one entry at a time, to evict (move a unit into `evicted/`, delete
+    /// an archive, Start's check included), to convert a store entry of the layout before #365, to
+    /// rename a harvest or a built archive into place and to record an archive's use, while the
+    /// pass checks an archive, and while the hourly pass lists the containers and moves stale
+    /// runner folders aside. Never across a whole re-hash, so a Start waits for one entry at most.
+    /// Tokio's lock is not re-entrant: Start checks the archives, which may take the exclusive
+    /// side, before it takes the shared side it keeps, never under it.
+    lock: Arc<RwLock<()>>,
     /// The image of the last GitHub runner started with the cache: a throwaway container from it
     /// removes what a root job left in a runner's folder.
     image: Arc<StdMutex<Option<String>>>,
@@ -316,7 +366,7 @@ impl RunnerCache {
             },
             max_bytes,
             upstream: GITHUB.to_owned(),
-            lock: Arc::new(Mutex::new(())),
+            lock: Arc::new(RwLock::new(())),
             image: Arc::new(StdMutex::new(None)),
             queue: Arc::new(StdMutex::new(Queue::default())),
         }
@@ -366,25 +416,93 @@ impl RunnerCache {
         self.root.join("removing")
     }
 
+    fn evicted(&self) -> PathBuf {
+        self.root.join("evicted")
+    }
+
     /// What `docker create` gives a GitHub runner, as adjacent flag/value pairs: the action
     /// archives read-only at `/gridops-runner-cache/actions` with
-    /// `ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE`, and, unless the runner shares the Docker socket
-    /// (`shared`: its tool cache is already `<work folder>/_tool`), its own tool folder
-    /// read-write at `/gridops-runner-cache/tools` with `RUNNER_TOOL_CACHE` and
-    /// `AGENT_TOOLSDIRECTORY`. Every mount uses `--mount`, so the daemon never creates a missing
-    /// source as root.
+    /// `ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE`; unless the runner shares the Docker socket (`shared`),
+    /// its own tool folder read-write at `/gridops-runner-cache/tools` with `RUNNER_TOOL_CACHE` and
+    /// `AGENT_TOOLSDIRECTORY`; then each store unit of the host's arch that has its manifest,
+    /// sorted by `<tool>/<version>`, bind-mounted read-only (`readonly`, which holds for a root
+    /// job too) at `<root>/<tool>/<version>` (#365). `<root>` is `/gridops-runner-cache/tools`, or
+    /// for a runner sharing the socket its tool cache `<work folder>/_tool`, whose variables
+    /// `shared_socket_args` sets. Every mount uses `--mount`, so the daemon never creates a
+    /// missing source as root. Lists the store but hashes nothing: the hourly pass verifies it, and
+    /// no job can write it.
     /// Start builds its arguments from the same decision, dropping a part it could not set up.
     pub fn runner_args(&self, environment: PreparedEnvironmentId, shared: bool) -> Vec<String> {
-        mounts(shared)
+        let work =
+            shared.then(|| PathBuf::from(gridops_core::fleet::shared_work_folder(environment)));
+        self.args(environment, work.as_deref(), |_, _, _| true)
+    }
+
+    /// The arguments of every part [`mounts`] gives the runner whose work folder is `work` (when it
+    /// shares the socket) and for which `set_up` answers true.
+    fn args(
+        &self,
+        environment: PreparedEnvironmentId,
+        work: Option<&Path>,
+        mut set_up: impl FnMut(Mount, &ToolRoot, &[StoreEntry]) -> bool,
+    ) -> Vec<String> {
+        let root = self.tool_root(environment, work);
+        let units = self.mountable_units();
+        mounts(work.is_some())
             .iter()
-            .flat_map(|&mount| self.mount_args(mount, environment))
+            .filter(|&&mount| set_up(mount, &root, &units))
+            .flat_map(|&mount| self.mount_args(mount, &root, &units))
             .collect()
     }
 
-    fn mount_args(&self, mount: Mount, environment: PreparedEnvironmentId) -> Vec<String> {
+    /// The tool cache of the runner whose work folder is `work` (when it shares the socket):
+    /// `<work>/_tool`, the same path on the host and in the container; else its own folder,
+    /// `tools/runners/<environment>`, seen at `/gridops-runner-cache/tools`.
+    fn tool_root(&self, environment: PreparedEnvironmentId, work: Option<&Path>) -> ToolRoot {
+        match work {
+            Some(work) => {
+                let host = work.join("_tool");
+                ToolRoot {
+                    target: host.display().to_string(),
+                    host,
+                }
+            }
+            None => ToolRoot {
+                host: self.runner_tools(environment),
+                target: TOOLS_TARGET.to_owned(),
+            },
+        }
+    }
+
+    fn mount_args(&self, mount: Mount, root: &ToolRoot, units: &[StoreEntry]) -> Vec<String> {
         match mount {
             Mount::Archives => self.archive_args(),
-            Mount::Tools => self.tool_args(environment),
+            Mount::Tools => vec![
+                "--mount".into(),
+                format!(
+                    "type=bind,source={},target={TOOLS_TARGET}",
+                    root.host.display()
+                ),
+                "-e".into(),
+                format!("RUNNER_TOOL_CACHE={TOOLS_TARGET}"),
+                "-e".into(),
+                format!("AGENT_TOOLSDIRECTORY={TOOLS_TARGET}"),
+            ],
+            Mount::Units => units
+                .iter()
+                .flat_map(|unit| {
+                    [
+                        "--mount".into(),
+                        format!(
+                            "type=bind,source={},target={}/{}/{},readonly",
+                            unit.dir.display(),
+                            root.target,
+                            unit.tool,
+                            unit.version
+                        ),
+                    ]
+                })
+                .collect(),
         }
     }
 
@@ -400,23 +518,14 @@ impl RunnerCache {
         ]
     }
 
-    fn tool_args(&self, environment: PreparedEnvironmentId) -> Vec<String> {
-        vec![
-            "--mount".into(),
-            format!(
-                "type=bind,source={},target={TOOLS_TARGET}",
-                self.runner_tools(environment).display()
-            ),
-            "-e".into(),
-            format!("RUNNER_TOOL_CACHE={TOOLS_TARGET}"),
-            "-e".into(),
-            format!("AGENT_TOOLSDIRECTORY={TOOLS_TARGET}"),
-        ]
+    /// The shared side of the lock (see the field).
+    pub(crate) async fn reading(&self) -> RwLockReadGuard<'_, ()> {
+        self.lock.read().await
     }
 
-    /// The cache's lock (see the field), owned so a caller can hold it across `docker create`.
-    pub(crate) async fn lock(&self) -> OwnedMutexGuard<()> {
-        Arc::clone(&self.lock).lock_owned().await
+    /// The exclusive side of the lock (see the field).
+    pub(crate) async fn writing(&self) -> RwLockWriteGuard<'_, ()> {
+        self.lock.write().await
     }
 
     /// Remembers the image of a runner started with the cache.
@@ -529,7 +638,7 @@ impl RunnerCache {
         let digest = tokio::task::spawn_blocking(move || hash_file(&hashed)).await??;
         let record = staging.join("archive.sha256");
         fs::write(&record, format!("{digest}  {}.tar.gz\n", action.sha))?;
-        let _held = self.lock().await;
+        let _held = self.writing().await;
         if let Some(folder) = archive.path.parent() {
             fs::create_dir_all(folder)?;
         }
@@ -553,7 +662,7 @@ impl RunnerCache {
         let actions = tokio::task::spawn_blocking(move || read_worker_logs(&folder)).await??;
         for action in &actions {
             let archive = Archive::at(self.archive_path(action));
-            let _held = self.lock().await;
+            let _held = self.writing().await;
             if archive.path.is_file() && archive.record.is_file() {
                 if let Err(error) = touch(&archive.used) {
                     tracing::warn!(
@@ -644,15 +753,26 @@ impl RunnerCache {
         found
     }
 
-    /// Start's check of every archive before a runner is created, one at a time under the lock:
-    /// an archive whose SHA-256 does not match its `.sha256`, that cannot be read, or that has no
-    /// `.sha256`, is deleted, so the runner downloads that action from GitHub itself. Its next
-    /// worker log names it again, which queues it to be built afresh.
+    /// Start's check of every archive before a runner is created, one at a time, before Start
+    /// takes the shared lock it keeps (the lock is not re-entrant): an archive whose SHA-256 does
+    /// not match its `.sha256`, that cannot be read, or that has no `.sha256`, is deleted, so the
+    /// runner downloads that action from GitHub itself. Its next worker log names it again, which
+    /// queues it to be built afresh. Each archive is hashed under the shared lock, so one Start's
+    /// check never waits for another's `docker start`, and deleted under the exclusive lock, only
+    /// if it is still the same file: an archive built meanwhile is kept.
     pub(crate) async fn verify_archives(&self) {
         for archive in self.archives() {
-            let _held = self.lock().await;
-            if let Some(reason) = check_archive(&archive).await {
-                evict_archive(&archive, reason);
+            let held = self.reading().await;
+            let Ok(identity) = fs::symlink_metadata(&archive.path) else {
+                continue;
+            };
+            let reason = check_archive(&archive).await;
+            drop(held);
+            if let Some(reason) = reason {
+                let _held = self.writing().await;
+                if still_is(&archive.path, &identity) {
+                    evict_archive(&archive, reason);
+                }
             }
         }
     }
@@ -660,27 +780,34 @@ impl RunnerCache {
 
 /// The tool store.
 impl RunnerCache {
-    /// Every entry of the store that has its folder, with the path its manifest has or would have.
-    fn store_entries(&self) -> Vec<StoreEntry> {
+    /// Every folder two levels under the store's `<tool>/<version>/`, read as a unit (`unit`: its
+    /// name ends in `.unit`) or as an entry of the layout before #365 (not `unit`), with the path
+    /// its manifest has or would have. Links are never followed.
+    fn store_folders(&self, unit: bool) -> Vec<StoreEntry> {
         let mut found = Vec::new();
         for tool in children(&self.store()) {
             for version in children(&tool).into_iter().filter(|path| is_real_dir(path)) {
-                for arch in children(&version)
+                for dir in children(&version)
                     .into_iter()
                     .filter(|path| is_real_dir(path))
                 {
-                    let (Some(tool_name), Some(version_name), Some(arch_name)) =
-                        (file_name(&tool), file_name(&version), file_name(&arch))
+                    let (Some(tool_name), Some(version_name), Some(dir_name)) =
+                        (file_name(&tool), file_name(&version), file_name(&dir))
                     else {
                         continue;
                     };
+                    let arch = match (dir_name.strip_suffix(UNIT), unit) {
+                        (Some(arch), true) => arch.to_owned(),
+                        (None, false) => dir_name,
+                        _ => continue,
+                    };
                     found.push(StoreEntry {
-                        name: format!("{tool_name}/{version_name}/{arch_name}"),
+                        name: format!("{tool_name}/{version_name}/{arch}"),
                         tool: tool_name,
                         version: version_name,
-                        manifest: with_suffix(&arch, ".sha256"),
-                        arch: arch_name,
-                        dir: arch,
+                        manifest: with_suffix(&dir, ".sha256"),
+                        arch,
+                        dir,
                     });
                 }
             }
@@ -688,74 +815,44 @@ impl RunnerCache {
         found
     }
 
-    /// Prepare's fill of a GitHub runner's own tool folder, `tools/runners/<environment>` (mode
-    /// 0777, as are its `<tool>/` and `<tool>/<version>/`, since a non-root job may add to them):
-    /// each store entry is copied into it while every file is hashed, under the lock, and kept
-    /// only when the copy matches the entry's manifest. Then its `<arch>.complete` marker, which
-    /// `@actions/tool-cache` checks, is written. An entry that does not match is evicted from the
-    /// store and not copied. Failures are logged, and the runner starts with what was copied.
-    pub(crate) async fn fill_runner_tools(&self, environment: PreparedEnvironmentId) {
-        let folder = self.runner_tools(environment);
-        if let Err(error) = shared_folder(&self.runner_tools_root(), &folder) {
-            tracing::warn!(
-                "Runner cache: could not create the runner tool folder {}: {error}; the runner starts without cached tools",
-                folder.display()
-            );
-            return;
-        }
-        for entry in self.store_entries() {
-            let version = folder.join(&entry.tool).join(&entry.version);
-            if version.join(format!("{}.complete", entry.arch)).exists() {
-                continue;
-            }
-            let _held = self.lock().await;
-            if !is_real_dir(&entry.dir) || !entry.manifest.is_file() {
-                continue;
-            }
-            let staging = match self.new_staging("copy") {
-                Ok(staging) => staging,
-                Err(error) => {
-                    tracing::warn!("Runner cache: could not stage a tool copy: {error}");
-                    return;
-                }
-            };
-            let copy = staging.join("entry");
-            let (source, manifest, target) =
-                (entry.dir.clone(), entry.manifest.clone(), copy.clone());
-            let checked =
-                tokio::task::spawn_blocking(move || copy_checked(&source, &manifest, &target))
-                    .await
-                    .unwrap_or_else(|error| Err(CopyError::Target(io::Error::other(error))));
-            match checked {
-                Ok(()) => {
-                    if let Err(error) = place_runner_tool(&folder, &version, &entry.arch, &copy) {
-                        tracing::warn!(
-                            "Runner cache: could not give the runner {} the tool {}: {error}",
-                            folder.display(),
-                            entry.name
-                        );
-                    }
-                }
-                Err(CopyError::Source(reason)) => {
-                    evict_tool(&entry, reason);
-                }
-                Err(CopyError::Target(error)) => tracing::warn!(
-                    "Runner cache: could not copy the tool {} for the runner {}: {error}",
-                    entry.name,
-                    folder.display()
-                ),
-            }
-            let _ = remove_tree(&staging).await;
-        }
+    /// Every unit of the store, with the path its manifest has or would have.
+    fn store_entries(&self) -> Vec<StoreEntry> {
+        self.store_folders(true)
     }
 
-    /// Harvest from a cleaned-up runner's tool cache (the folder holding `<tool>/<version>/<arch>`):
-    /// each entry with its `<arch>.complete` marker that the store does not have is copied, never
-    /// following a link, while every file is hashed, into an agent-owned staging folder; its
-    /// manifest is written; and both are renamed into the store. An entry holding an absolute
-    /// link, a link that resolves outside it, or anything that is not a file, folder or link is
-    /// refused whole. Answers how many entries were stored. Run after `docker rm`, so no process
-    /// of the job can still write.
+    /// The units a runner gets mounted, sorted by `<tool>/<version>`: each of the host's arch
+    /// (as Node's `os.arch()` names it, so at most one per version), whose tool and version names
+    /// the store takes (so no `,` reaches a `--mount` value), and that has its manifest. One
+    /// without a manifest (a crash between a harvest's two renames, or an eviction that could not
+    /// move it aside) is left for the hourly pass.
+    fn mountable_units(&self) -> Vec<StoreEntry> {
+        let arch = crate::probe::architecture_name();
+        let mut units: Vec<StoreEntry> = self
+            .store_entries()
+            .into_iter()
+            .filter(|unit| {
+                unit.arch == arch
+                    && plain_name(&unit.tool)
+                    && plain_name(&unit.version)
+                    && fs::symlink_metadata(&unit.manifest).is_ok_and(|metadata| metadata.is_file())
+            })
+            .collect();
+        units
+            .sort_by(|left, right| (&left.tool, &left.version).cmp(&(&right.tool, &right.version)));
+        units
+    }
+
+    /// Harvest from a cleaned-up runner's tool cache (the folder holding `<tool>/<version>/<arch>`,
+    /// in the host's view, where the units' mounts do not exist): each entry with its
+    /// `<arch>.complete` marker, and whose unit the store does not have, is copied, never following
+    /// a link, while every file is hashed, into an agent-owned staging folder; there it becomes a
+    /// unit, the files as `<arch>/` beside an empty `<arch>.complete`; its manifest is written; and
+    /// both are renamed into the store under the exclusive lock. An empty mount point has no
+    /// marker, so it is never taken; a container job's own download of a stored version is
+    /// skipped, as is an `<arch>` ending in `.unit`. An entry holding an absolute link, a link that
+    /// resolves outside it, or anything that is not a file, folder or link is refused whole.
+    /// Answers how many units were stored. Run after `docker rm`, so no process of the job can
+    /// still write.
     pub async fn harvest(&self, tool_cache: &Path) -> Result<usize> {
         let mut stored = 0;
         if !is_real_dir(tool_cache) {
@@ -763,21 +860,29 @@ impl RunnerCache {
         }
         for (tool, version, arch, entry) in complete_entries(tool_cache) {
             let name = format!("{tool}/{version}/{arch}");
-            let target = self.store().join(&tool).join(&version).join(&arch);
+            let folder = self.store().join(&tool).join(&version);
+            let target = folder.join(format!("{arch}{UNIT}"));
             let manifest = with_suffix(&target, ".sha256");
-            if fs::symlink_metadata(&target).is_ok() || fs::symlink_metadata(&manifest).is_ok() {
+            // The unit, or an entry of the layout before #365 the conversion has not reached.
+            let stored_already = [&target, &manifest, &folder.join(&arch)]
+                .iter()
+                .any(|path| fs::symlink_metadata(path).is_ok());
+            if stored_already {
                 continue;
             }
             let staging = self.new_staging("harvest").with_context(|| {
                 format!("creating a staging folder in {}", self.staging().display())
             })?;
-            let (source, staged) = (entry.clone(), staging.clone());
-            let copied = tokio::task::spawn_blocking(move || stage_harvest(&source, &staged, &[]))
-                .await
-                .unwrap_or_else(|error| Err(CopyError::Target(io::Error::other(error))));
+            let (source, staged, unit_arch) = (entry.clone(), staging.clone(), arch.clone());
+            let copied = tokio::task::spawn_blocking(move || {
+                stage_harvest(&source, &staged, &[])?;
+                stage_unit(&staged, &unit_arch).map_err(CopyError::Target)
+            })
+            .await
+            .unwrap_or_else(|error| Err(CopyError::Target(io::Error::other(error))));
             match copied {
                 Ok(()) => {
-                    let _held = self.lock().await;
+                    let _held = self.writing().await;
                     match place_harvest(&staging, &target, &manifest) {
                         Ok(true) => {
                             stored += 1;
@@ -790,6 +895,7 @@ impl RunnerCache {
                             tracing::warn!(
                                 "Runner cache: could not store the tool {name}: {error}"
                             );
+                            // Under the exclusive lock, and with no manifest: no Start named it.
                             let _ = remove_tree_blocking(&target);
                             let _ = fs::remove_file(&manifest);
                         }
@@ -807,33 +913,71 @@ impl RunnerCache {
         }
         Ok(stored)
     }
+
+    /// Converts the store's entries of the layout before #365 (`<tool>/<version>/<arch>/` beside
+    /// `<arch>.sha256`, which no runner ever mounted) into units, one at a time under the exclusive
+    /// lock, by renames on one file system, copying nothing: makes `<arch>.unit/`, renames
+    /// `<arch>/` into it, writes the empty `<arch>.complete`, and renames the manifest to
+    /// `<arch>.unit.sha256` last, so a unit is never listed by a manifest before it is whole. The
+    /// manifest lists `<arch>/` as before, so the unit verifies against it unchanged. An entry that
+    /// cannot be converted (no manifest, a name the store does not take, a unit already there, or
+    /// a rename that fails) is deleted in place and counted in `summary` as an eviction. The agent
+    /// runs it at start, so Starts mount the store from then on, and each hourly pass runs it again.
+    pub(crate) async fn convert_old_entries(&self, summary: &mut PassSummary) {
+        let mut converted = 0_usize;
+        for entry in self.store_folders(false) {
+            let _held = self.writing().await;
+            if !is_real_dir(&entry.dir) {
+                continue;
+            }
+            let bytes = entry.bytes();
+            match convert(&entry) {
+                Ok(()) => converted += 1,
+                Err(error) => {
+                    verified_tree::remove_entry(&entry.dir, &entry.manifest);
+                    summary.add(bytes);
+                    tracing::info!(
+                        "Runner cache: evicted the tool {} of the layout before #365, {bytes} bytes freed: it could not become a unit: {error}",
+                        entry.name
+                    );
+                }
+            }
+        }
+        if converted > 0 {
+            tracing::info!(
+                "Runner cache: converted {converted} tools of the layout before #365 into units in {}, copying nothing",
+                self.store().display()
+            );
+        }
+    }
+
+    /// [`Self::convert_old_entries`], for the agent's start: a host upgraded from the layout before
+    /// #365 mounts its tools from the first Start on, not only after the first hourly pass.
+    pub async fn convert_old_store(&self) {
+        self.convert_old_entries(&mut PassSummary::default()).await;
+    }
 }
 
 /// Start and the runner's own folders.
 impl RunnerCache {
-    /// Start's part, with the lock held by the caller until `docker create`: creates `actions/`
-    /// (mounted read-only, so it must exist) and the runner's own tool folder when Prepare made
-    /// none, answering the arguments for what is there. A runner sharing the socket (`work` is its
-    /// work folder) instead gets the prepared folder renamed to `<work>/_tool`. Never fails: a
-    /// part that cannot be set up is logged and left out.
+    /// Start's part, with the shared lock held by the caller until `docker start` has set up the
+    /// mounts: creates `actions/` (mounted read-only, so it must exist), the runner's own tool
+    /// folder unless it shares the socket (`work` is then its work folder), and the mount point of
+    /// each unit it gets, answering the arguments for what is there ([`Self::runner_args`]).
+    /// Nothing is copied or moved. Never fails: a part that cannot be set up is logged and left
+    /// out.
     pub(crate) fn start_args(
         &self,
         environment: PreparedEnvironmentId,
         work: Option<&Path>,
     ) -> Vec<String> {
-        let args = mounts(work.is_some())
-            .iter()
-            .filter(|&&mount| self.set_up(mount, environment))
-            .flat_map(|&mount| self.mount_args(mount, environment))
-            .collect();
-        if let Some(work) = work {
-            move_into_work_folder(&self.runner_tools(environment), &work.join("_tool"));
-        }
-        args
+        self.args(environment, work, |mount, root, units| {
+            self.set_up(mount, root, units)
+        })
     }
 
-    /// Creates the source of `mount` for Start, answering whether it is there.
-    fn set_up(&self, mount: Mount, environment: PreparedEnvironmentId) -> bool {
+    /// Creates what `mount` needs on the host for Start, answering whether it is there.
+    fn set_up(&self, mount: Mount, root: &ToolRoot, units: &[StoreEntry]) -> bool {
         match mount {
             Mount::Archives => match fs::create_dir_all(self.actions()) {
                 Ok(()) => true,
@@ -845,19 +989,26 @@ impl RunnerCache {
                     false
                 }
             },
-            Mount::Tools => {
-                let folder = self.runner_tools(environment);
-                match shared_folder(&self.runner_tools_root(), &folder) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        tracing::warn!(
-                            "Runner cache: could not create the runner tool folder {}: {error}; the runner starts without cached tools",
-                            folder.display()
-                        );
-                        false
-                    }
+            Mount::Tools => match shared_folder(&self.runner_tools_root(), &root.host) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(
+                        "Runner cache: could not create the runner tool folder {}: {error}; the runner starts without cached tools",
+                        root.host.display()
+                    );
+                    false
                 }
-            }
+            },
+            Mount::Units => match make_mount_points(&root.host, units) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(
+                        "Runner cache: could not make the tool cache's mount points in {}: {error}; the runner starts without cached tools",
+                        root.host.display()
+                    );
+                    false
+                }
+            },
         }
     }
 
@@ -873,15 +1024,19 @@ impl RunnerCache {
 
 /// The hourly pass. The Docker side, the container listing, is [`crate::docker::check_runner_cache`].
 impl RunnerCache {
-    /// Re-hashes every archive and tool-store entry, evicting those that do not match
-    /// (`hash-mismatch`) or have nothing recorded (`no-manifest`), archives not looked up for 14
-    /// days (`unused`; with no `.used`, 14 days after they were built: `expired`), and tools
-    /// harvested over 30 days ago (`expired`). Also removes orphan `.sha256` and `.used` files,
-    /// orphan manifests, empty folders and stale staging. Each entry is checked under the lock.
+    /// Re-hashes every archive and tool-store unit, evicting those that do not match
+    /// (`hash-mismatch`; a unit also when it holds anything but `<arch>/` and its marker) or have
+    /// nothing recorded (`no-manifest`), archives not looked up for 14 days (`unused`; with no
+    /// `.used`, 14 days after they were built: `expired`), and units harvested over 30 days ago
+    /// (`expired`). Also removes orphan `.sha256` and `.used` files, orphan manifests, empty
+    /// folders and stale staging. An archive is checked under the exclusive lock; a unit is
+    /// re-hashed under the shared lock, so a Start never waits for its hash, and evicted
+    /// ([`Self::evict`]) under the exclusive lock, only if it is still the same unit. Jobs cannot
+    /// write the store (it is mounted read-only), so this is its only re-hash.
     pub(crate) async fn verify_and_expire(&self, summary: &mut PassSummary) {
         let now = SystemTime::now();
         for archive in self.archives() {
-            let _held = self.lock().await;
+            let _held = self.writing().await;
             let reason = match check_archive(&archive).await {
                 Some(reason) => Some(reason),
                 None => match archive.last_use() {
@@ -899,7 +1054,10 @@ impl RunnerCache {
             }
         }
         for entry in self.store_entries() {
-            let _held = self.lock().await;
+            let held = self.reading().await;
+            let Some(identity) = entry.identity() else {
+                continue;
+            };
             let reason = if !entry.manifest.is_file() {
                 Some(Reason::NoManifest)
             } else if modified(&entry.manifest)
@@ -907,8 +1065,13 @@ impl RunnerCache {
             {
                 Some(Reason::Expired)
             } else {
-                let (dir, manifest) = (entry.dir.clone(), entry.manifest.clone());
-                match tokio::task::spawn_blocking(move || verify_entry(&dir, &manifest)).await {
+                let (dir, arch, manifest) = (
+                    entry.dir.clone(),
+                    entry.arch.clone(),
+                    entry.manifest.clone(),
+                );
+                match tokio::task::spawn_blocking(move || verify_unit(&dir, &arch, &manifest)).await
+                {
                     Ok(Ok(())) => None,
                     Ok(Err(CopyError::Source(reason))) => Some(reason),
                     Ok(Err(CopyError::Target(error))) => {
@@ -927,15 +1090,20 @@ impl RunnerCache {
                     }
                 }
             };
+            drop(held);
             if let Some(reason) = reason {
-                summary.add(evict_tool(&entry, reason));
+                let _held = self.writing().await;
+                if still_is(&entry.dir, &identity) {
+                    summary.add(self.evict(&entry, reason));
+                }
             }
         }
-        let _held = self.lock().await;
+        let _held = self.writing().await;
         self.sweep_orphans(now).await;
     }
 
-    /// Companions with no archive, manifests with no entry, empty folders and stale staging.
+    /// Companions with no archive, manifests with no unit (`<arch>.unit.sha256` with no
+    /// `<arch>.unit/`), empty folders and stale staging.
     async fn sweep_orphans(&self, now: SystemTime) {
         for folder in children(&self.actions())
             .into_iter()
@@ -977,7 +1145,7 @@ impl RunnerCache {
         verified_tree::remove_stale_staging(&self.staging(), now).await;
     }
 
-    /// Under the lock, with `owned` the environments that have a container of the agent (in any
+    /// Under the exclusive lock, with `owned` the environments that have a container of the agent (in any
     /// state): renames each runner tool folder older than an hour whose environment is not among
     /// them to `removing/`, answering how many. The caller then removes everything in `removing/`
     /// outside the lock ([`Self::removal_leftovers`]).
@@ -1004,10 +1172,10 @@ impl RunnerCache {
         children(&self.removing())
     }
 
-    /// Over the limit, evicts action archives least recently used first, then tool entries oldest
+    /// Over the limit, evicts action archives least recently used first, then tool units oldest
     /// harvest first, until under 90% of it (`over-cap`). Only `actions/` and `tools/store/` are
-    /// measured and evicted from: runners' own folders and staging never count, and nothing
-    /// outside `runner-cache/` is ever touched.
+    /// measured and evicted from: runners' own folders, staging and evicted units still mounted
+    /// (`evicted/`) never count, and nothing outside `runner-cache/` is ever touched.
     pub(crate) async fn enforce_cap(&self, summary: &mut PassSummary) {
         let (actions, store) = (self.actions(), self.store());
         let mut used = tokio::task::spawn_blocking(move || {
@@ -1043,7 +1211,7 @@ impl RunnerCache {
                 if used <= target {
                     break;
                 }
-                let _held = self.lock().await;
+                let _held = self.writing().await;
                 if archive.path.is_file() && still_is(&archive.path, &identity) {
                     let freed = evict_archive(&archive, Reason::OverCap);
                     used = used.saturating_sub(freed);
@@ -1054,7 +1222,7 @@ impl RunnerCache {
                 .store_entries()
                 .into_iter()
                 .filter_map(|entry| {
-                    let identity = std::fs::symlink_metadata(&entry.dir).ok()?;
+                    let identity = entry.identity()?;
                     Some((
                         modified(&entry.manifest).unwrap_or(SystemTime::UNIX_EPOCH),
                         entry,
@@ -1067,9 +1235,9 @@ impl RunnerCache {
                 if used <= target {
                     break;
                 }
-                let _held = self.lock().await;
+                let _held = self.writing().await;
                 if is_real_dir(&entry.dir) && still_is(&entry.dir, &identity) {
-                    let freed = evict_tool(&entry, Reason::OverCap);
+                    let freed = self.evict(&entry, Reason::OverCap);
                     used = used.saturating_sub(freed);
                     summary.add(freed);
                 }
@@ -1079,22 +1247,156 @@ impl RunnerCache {
     }
 }
 
-/// A socket runner's tool cache is `<work folder>/_tool`: the prepared folder is renamed there
-/// (one rename on one file system). If that fails (`EXDEV` or any other error), the runner
-/// gets an empty `_tool` and the prepared folder is removed.
-fn move_into_work_folder(folder: &Path, tools: &Path) {
-    if !is_real_dir(folder) {
-        return;
+/// Eviction (#365, as #357 does for the Playwright cache): a unit leaves the store at once, its
+/// files only once no runner mounts them.
+impl RunnerCache {
+    /// With the exclusive lock held by the caller: takes `entry` out of the store, logging why, and
+    /// answers its bytes. Its unit is renamed into `evicted/<tool>/<version>/<arch>.unit-<id>` and
+    /// its manifest deleted, so no new Start mounts it. Nothing in it is deleted in place: a runner
+    /// container may have it mounted, and a bind mount keeps referring to the renamed folder
+    /// ([`Self::remove_unmounted_evictions`] deletes it later). A unit that cannot be moved aside
+    /// stays in the store with no manifest, so no Start mounts it and the next pass tries again;
+    /// then it answers 0.
+    fn evict(&self, entry: &StoreEntry, reason: Reason) -> u64 {
+        let bytes = entry.bytes();
+        let moved = verified_tree::move_aside(&self.store(), &self.evicted(), &entry.relative());
+        let _ = fs::remove_file(&entry.manifest);
+        match moved {
+            Ok(()) => {
+                tracing::info!(
+                    "Runner cache: evicted the tool {} ({}), {bytes} bytes out of the store; its files are deleted once no runner mounts them",
+                    entry.name,
+                    reason.as_str()
+                );
+                bytes
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "Runner cache: evicted the tool {} ({}) but could not move its unit aside: {error}; it stays in the store with no manifest, so no runner gets it, and the next pass tries again",
+                    entry.name,
+                    reason.as_str()
+                );
+                0
+            }
+        }
     }
-    if let Err(error) = fs::rename(folder, tools) {
-        tracing::warn!(
-            "Runner cache: could not move {} to {}: {error}; the runner starts with an empty tool cache",
-            folder.display(),
-            tools.display()
-        );
-        let _ = remove_tree_blocking(folder);
-        let _ = fs::create_dir_all(tools);
+
+    /// The evicted units waiting in `evicted/`. Only the hourly pass adds to it.
+    pub(crate) fn evictions(&self) -> Vec<Eviction> {
+        verified_tree::evictions(&self.store(), &self.evicted(), 3)
     }
+
+    /// Deletes each of `evictions` whose source (`tools/store/<tool>/<version>/<arch>.unit`) no
+    /// container of the agent mounts. `mounted` holds the sources that a container of the agent,
+    /// in any state, mounts, listed after `evictions` was: a container created since then mounts
+    /// the store's current unit of that name, if any, never an evicted folder, so matching by
+    /// path only ever keeps a folder longer. Needs no lock: only the pass that calls it evicts.
+    /// Logs what it deleted and what still waits.
+    pub(crate) async fn remove_unmounted_evictions(
+        &self,
+        evictions: Vec<Eviction>,
+        mounted: &HashSet<PathBuf>,
+    ) {
+        let waiting = verified_tree::remove_unmounted(
+            &self.evicted(),
+            evictions,
+            mounted,
+            |eviction, removed| match removed {
+                Ok(()) => tracing::info!(
+                    "Runner cache: deleted the evicted tool {}: no runner mounts it any more",
+                    eviction.name
+                ),
+                Err(error) => tracing::warn!(
+                    "Runner cache: could not delete the evicted tool {} at {}: {error}",
+                    eviction.name,
+                    eviction.folder.display()
+                ),
+            },
+        )
+        .await;
+        if waiting > 0 {
+            tracing::info!(
+                "Runner cache: {waiting} evicted tools wait in {} until no runner mounts them; they do not count against the limit",
+                self.evicted().display()
+            );
+        }
+    }
+}
+
+/// Makes the mount point of each of `units` in a runner's tool cache `root` on the host:
+/// `<root>/`, `<root>/<tool>/` and `<root>/<tool>/<version>/`, each mode 0777 (a job of any uid
+/// may download into them, or add a version), so Docker never makes one as root. On the host they
+/// stay empty folders: a container job that sees them through the socket finds no marker.
+fn make_mount_points(root: &Path, units: &[StoreEntry]) -> io::Result<()> {
+    if let Some(parent) = root.parent() {
+        shared_folder(parent, root)?;
+    }
+    for unit in units {
+        let tool = root.join(&unit.tool);
+        shared_folder(root, &tool)?;
+        shared_folder(&tool, &tool.join(&unit.version))?;
+    }
+    Ok(())
+}
+
+/// Turns a staged harvest, `<staging>/entry` (the tool's files) beside `<staging>/manifest`, into
+/// a staged unit: `<staging>/entry` becomes the folder holding the files as `<arch>/` beside an
+/// empty `<arch>.complete`. The manifest still lists the files, as the unit's manifest does.
+fn stage_unit(staging: &Path, arch: &str) -> io::Result<()> {
+    let unit = staging.join("unit");
+    fs::create_dir(&unit)?;
+    fs::rename(staging.join("entry"), unit.join(arch))?;
+    fs::write(unit.join(format!("{arch}{MARKER}")), "")?;
+    fs::rename(&unit, staging.join("entry"))
+}
+
+/// The pass's check of the unit `dir`: it holds exactly `<arch>/`, a real folder that matches
+/// `manifest`, and `<arch>.complete`, a regular file.
+fn verify_unit(dir: &Path, arch: &str, manifest: &Path) -> Result<(), CopyError> {
+    let mismatch = || CopyError::Source(Reason::HashMismatch);
+    let marker = format!("{arch}{MARKER}");
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .map_err(|_| mismatch())?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<io::Result<_>>()
+        .map_err(|_| mismatch())?;
+    names.sort();
+    let mut wanted = [arch.to_owned(), marker.clone()];
+    wanted.sort();
+    let shaped = plain_name(arch)
+        && names == wanted
+        && is_real_dir(&dir.join(arch))
+        && fs::symlink_metadata(dir.join(&marker)).is_ok_and(|metadata| metadata.is_file());
+    if !shaped {
+        return Err(mismatch());
+    }
+    verify_entry(&dir.join(arch), manifest)
+}
+
+/// Converts `entry`, of the layout before #365, into its unit (see
+/// [`RunnerCache::convert_old_entries`]). On an error after the unit was made, the unit is
+/// removed again; the caller deletes what is left of the entry.
+fn convert(entry: &StoreEntry) -> io::Result<()> {
+    let unit = with_suffix(&entry.dir, UNIT);
+    let manifest = with_suffix(&unit, ".sha256");
+    if !plain_name(&entry.arch) {
+        return Err(io::Error::other("its arch is not a name the store takes"));
+    }
+    if !fs::symlink_metadata(&entry.manifest).is_ok_and(|metadata| metadata.is_file()) {
+        return Err(io::Error::other("it has no manifest"));
+    }
+    if fs::symlink_metadata(&unit).is_ok() || fs::symlink_metadata(&manifest).is_ok() {
+        return Err(io::Error::other("the store already has its unit"));
+    }
+    fs::create_dir(&unit)?;
+    let moved = fs::rename(&entry.dir, unit.join(&entry.arch))
+        .and_then(|()| fs::write(unit.join(format!("{}{MARKER}", entry.arch)), ""))
+        .and_then(|()| fs::rename(&entry.manifest, &manifest));
+    if moved.is_err() {
+        let _ = remove_tree_blocking(&unit);
+        let _ = fs::remove_file(&manifest);
+    }
+    moved
 }
 
 /// Deletes an archive and its companions, logging why, and answers the bytes freed.
@@ -1104,18 +1406,6 @@ fn evict_archive(archive: &Archive, reason: Reason) -> u64 {
     tracing::info!(
         "Runner cache: evicted the action archive {} ({}), {bytes} bytes freed",
         archive.path.display(),
-        reason.as_str()
-    );
-    bytes
-}
-
-/// Deletes a tool-store entry and its manifest, logging why, and answers the bytes freed.
-fn evict_tool(entry: &StoreEntry, reason: Reason) -> u64 {
-    let bytes = entry.bytes();
-    entry.remove();
-    tracing::info!(
-        "Runner cache: evicted the tool {} ({}), {bytes} bytes freed",
-        entry.name,
         reason.as_str()
     );
     bytes
@@ -1140,21 +1430,9 @@ async fn check_archive(archive: &Archive) -> Option<Reason> {
     }
 }
 
-/// Puts a verified copy in a runner's tool folder as `<version>/<arch>`, with `<arch>.complete`.
-/// The `<tool>/` and `<tool>/<version>/` levels are mode 0777.
-fn place_runner_tool(folder: &Path, version: &Path, arch: &str, copy: &Path) -> io::Result<()> {
-    if let Some(tool) = version.parent() {
-        shared_folder(folder, tool)?;
-    }
-    shared_folder(folder, version)?;
-    let target = version.join(arch);
-    remove_tree_blocking(&target)?;
-    fs::rename(copy, &target)?;
-    fs::write(version.join(format!("{arch}.complete")), "")
-}
-
 /// Every `<tool>/<version>/<arch>` folder under `tool_cache` that has its `<arch>.complete` file,
-/// with plain names; links are never followed.
+/// with plain names and an `<arch>` that does not end in `.unit` (so it is never read as a unit);
+/// links are never followed.
 fn complete_entries(tool_cache: &Path) -> Vec<(String, String, String, PathBuf)> {
     let mut found = Vec::new();
     for tool in children(tool_cache)
@@ -1164,8 +1442,8 @@ fn complete_entries(tool_cache: &Path) -> Vec<(String, String, String, PathBuf)>
         for version in children(&tool).into_iter().filter(|path| is_real_dir(path)) {
             for marker in children(&version) {
                 let arch = file_name(&marker)
-                    .and_then(|name| name.strip_suffix(".complete").map(str::to_owned))
-                    .filter(|arch| plain_name(arch));
+                    .and_then(|name| name.strip_suffix(MARKER).map(str::to_owned))
+                    .filter(|arch| plain_name(arch) && !arch.ends_with(UNIT));
                 let Some(arch) = arch else {
                     continue;
                 };
@@ -1254,3 +1532,6 @@ fn hash_file(path: &Path) -> io::Result<String> {
     io::copy(&mut file, &mut hasher)?;
     Ok(hex(&hasher.finalize()))
 }
+
+#[cfg(test)]
+mod tests;

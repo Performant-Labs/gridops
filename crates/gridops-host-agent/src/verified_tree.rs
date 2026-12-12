@@ -1,8 +1,9 @@
 //! Verified trees, the mechanics the runner cache's tool store ([`crate::runner_cache`], #299) and
 //! the Playwright cache ([`crate::playwright_cache`], #304) share: copying a folder tree while
 //! hashing every file, its manifest (written and checked by one code path), harvesting a runner's
-//! folder into agent-owned staging and renaming it into a store, and the lifecycle of the
-//! per-runner folders and the staging.
+//! folder into agent-owned staging and renaming it into a store, the lifecycle of the per-runner
+//! folders and the staging, and eviction of a store entry a runner container may still mount
+//! (#357, #365): it is renamed aside into `evicted/` and deleted once no container mounts it.
 //!
 //! A manifest lists one line per folder (`d <path>`), file (`f <mode> <sha256> <path>`) and link
 //! (`l <sha256 of its target> <path>`), sorted by path, after a first line holding the SHA-256 of
@@ -228,19 +229,6 @@ fn manifest_matches(manifest: &str, listing: &str) -> bool {
     })
 }
 
-/// Copies the store entry `source` to `target` while hashing it, and checks the copy against
-/// `manifest`. A mismatch is [`CopyError::Source`].
-pub(crate) fn copy_checked(source: &Path, manifest: &Path, target: &Path) -> Result<(), CopyError> {
-    let recorded =
-        fs::read_to_string(manifest).map_err(|_| CopyError::Source(Reason::HashMismatch))?;
-    let listing = copy_tree(source, Some(target), &[])?;
-    if manifest_matches(&recorded, &listing) {
-        Ok(())
-    } else {
-        Err(CopyError::Source(Reason::HashMismatch))
-    }
-}
-
 /// The pass's check of a store entry: hashes it, without copying, against its manifest.
 pub(crate) fn verify_entry(dir: &Path, manifest: &Path) -> Result<(), CopyError> {
     let recorded =
@@ -344,4 +332,103 @@ pub(crate) async fn remove_stale_staging(staging: &Path, now: SystemTime) {
             let _ = remove_tree(&folder).await;
         }
     }
+}
+
+/// A store entry evicted while a runner container may still mount it: its folder, moved aside into
+/// `evicted/`, and the store path runners mounted it from.
+pub(crate) struct Eviction {
+    /// The entry's path relative to the store, `/`-separated: `<browser>-<revision>` for the
+    /// Playwright cache, `<tool>/<version>/<arch>.unit` for the runner cache's tool store.
+    pub(crate) name: String,
+    pub(crate) folder: PathBuf,
+    source: PathBuf,
+}
+
+impl Eviction {
+    /// `<store>/<name>`: the source a runner container's mount of the entry names. Docker keeps
+    /// reporting the source as it was configured after the folder is moved aside.
+    pub(crate) fn source(&self) -> &Path {
+        &self.source
+    }
+}
+
+/// Takes the entry `<store>/<name>` (`name` relative, `/`-separated) out of the store by renaming
+/// it to `<evicted>/<parent of name>/<leaf>-<id>`, so the aside folder records its source without
+/// ambiguity: `evicted/<browser>-<revision>-<id>` for a Playwright entry,
+/// `evicted/<tool>/<version>/<arch>.unit-<id>` for a tool unit. Nothing in it is deleted or
+/// copied: a bind mount keeps referring to the renamed folder. Both folders are in one cache, so
+/// this is one rename on one file system.
+pub(crate) fn move_aside(store: &Path, evicted: &Path, name: &str) -> io::Result<()> {
+    let relative = Path::new(name);
+    let leaf = relative
+        .file_name()
+        .and_then(|leaf| leaf.to_str())
+        .ok_or_else(|| io::Error::other(format!("{name} names no store entry")))?;
+    let parent = evicted.join(relative.parent().unwrap_or_else(|| Path::new("")));
+    fs::create_dir_all(&parent)?;
+    fs::rename(
+        store.join(relative),
+        parent.join(format!("{leaf}-{}", uuid::Uuid::new_v4().simple())),
+    )
+}
+
+/// The evicted entries waiting in `evicted`, each `depth` levels down (1 for the Playwright cache,
+/// 3 for the tool store), with the store path it was moved from. Only real folders count, and
+/// links are never followed. The `-<id>` that [`move_aside`] adds has no `-`, so the last `-` of
+/// the folder's name ends the entry's own name.
+pub(crate) fn evictions(store: &Path, evicted: &Path, depth: usize) -> Vec<Eviction> {
+    let mut found = Vec::new();
+    let mut pending = vec![(evicted.to_path_buf(), String::new(), 0_usize)];
+    while let Some((folder, prefix, level)) = pending.pop() {
+        for child in children(&folder) {
+            let Some(child_name) = file_name(&child).filter(|_| is_real_dir(&child)) else {
+                continue;
+            };
+            if level + 1 < depth {
+                pending.push((child, format!("{prefix}{child_name}/"), level + 1));
+                continue;
+            }
+            let leaf = child_name
+                .rsplit_once('-')
+                .map_or(child_name.as_str(), |(leaf, _)| leaf);
+            let name = format!("{prefix}{leaf}");
+            found.push(Eviction {
+                source: store.join(&name),
+                name,
+                folder: child,
+            });
+        }
+    }
+    found
+}
+
+/// Deletes each of `evictions` whose source is not in `mounted` (the sources that a container of
+/// the agent, in any state, mounts, listed after `evictions` was), then removes the folders of
+/// `evicted` that the deletion left empty. Calls `deleted` with each one it tried and how that
+/// went, and answers how many still wait. Needs no lock: only the hourly pass that calls it evicts.
+pub(crate) async fn remove_unmounted(
+    evicted: &Path,
+    evictions: Vec<Eviction>,
+    mounted: &HashSet<PathBuf>,
+    mut deleted: impl FnMut(&Eviction, io::Result<()>),
+) -> usize {
+    let mut waiting = 0_usize;
+    for eviction in evictions {
+        if mounted.contains(&eviction.source) {
+            waiting += 1;
+            continue;
+        }
+        let removed = remove_tree(&eviction.folder).await;
+        let mut parent = eviction.folder.parent();
+        while let Some(folder) =
+            parent.filter(|folder| folder.starts_with(evicted) && *folder != evicted)
+        {
+            if fs::remove_dir(folder).is_err() {
+                break;
+            }
+            parent = folder.parent();
+        }
+        deleted(&eviction, removed);
+    }
+    waiting
 }

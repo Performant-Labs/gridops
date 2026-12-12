@@ -31,6 +31,15 @@ pub const fn architecture() -> Architecture {
     }
 }
 
+/// The host's architecture as the wire spells it, which is also how Node's `os.arch()`, and so
+/// `@actions/tool-cache`, names it in a runner's tool cache: `x64` or `arm64`.
+pub const fn architecture_name() -> &'static str {
+    match architecture() {
+        Architecture::Arm64 => "arm64",
+        Architecture::X64 => "x64",
+    }
+}
+
 /// The kernel's boot identity, so the server can tell a reboot from a
 /// reconnect. When the OS doesn't expose one, a per-process value is used,
 /// which makes every restart look like a reboot: the conservative choice.
