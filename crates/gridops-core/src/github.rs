@@ -194,6 +194,14 @@ impl GitHubClient {
         Ok(Some((status, response.text().await.unwrap_or_default())))
     }
 
+    /// Sends a GET and answers what GitHub said, whatever the status, for a
+    /// caller that must tell a rate limit, a refusal and a missing path
+    /// apart (the cache-gate scan, #344). An error only when no answer came.
+    pub async fn try_get(&self, path: &str, token: &str) -> Result<GitHubAnswer> {
+        let response = self.api_request(Method::GET, path, token).send().await?;
+        GitHubAnswer::read(response).await
+    }
+
     pub async fn installation_token(&self, installation_id: i64) -> Result<Option<String>> {
         let (Some(app_id), Some(private_key)) = (
             self.config.github_app_id(),
@@ -259,15 +267,55 @@ impl GitHubClient {
         repository: &str,
         permissions: Value,
     ) -> Result<String> {
+        match self
+            .try_scoped_installation_token(
+                installation_id,
+                app_id,
+                private_key,
+                repository,
+                permissions,
+            )
+            .await?
+        {
+            Ok(token) => Ok(token),
+            Err(answer) => bail!(
+                "GitHub API request failed ({}): {}",
+                answer.status,
+                String::from_utf8_lossy(&answer.body)
+                    .chars()
+                    .take(500)
+                    .collect::<String>()
+            ),
+        }
+    }
+
+    /// [`Self::scoped_installation_token`], with GitHub's answer when it
+    /// refused (`Ok(Err(answer))`), so a rate limit is told from a refusal
+    /// (#344). An error only when no answer came, or a bad one.
+    pub async fn try_scoped_installation_token(
+        &self,
+        installation_id: i64,
+        app_id: &str,
+        private_key: &str,
+        repository: &str,
+        permissions: Value,
+    ) -> Result<std::result::Result<String, GitHubAnswer>> {
         let jwt = app_jwt(app_id, private_key)?;
-        let response: InstallationToken = self
-            .post(
+        let response = self
+            .api_request(
+                Method::POST,
                 &format!("/app/installations/{installation_id}/access_tokens"),
                 &jwt,
-                json!({ "repositories": [repository], "permissions": permissions }),
             )
+            .json(&json!({ "repositories": [repository], "permissions": permissions }))
+            .send()
             .await?;
-        Ok(response.token)
+        let answer = GitHubAnswer::read(response).await?;
+        if !answer.status.is_success() {
+            return Ok(Err(answer));
+        }
+        let response: InstallationToken = answer.json().context("invalid GitHub response")?;
+        Ok(Ok(response.token))
     }
 
     /// Asks GitHub for a just-in-time runner configuration.
@@ -429,6 +477,72 @@ fn api_request(
 struct InstallationToken {
     token: String,
     expires_at: String,
+}
+
+/// What GitHub answered, whatever the status ([`GitHubClient::try_get`]).
+/// Its `Debug` leaves the body out: a token's answer carries the token.
+pub struct GitHubAnswer {
+    pub status: StatusCode,
+    /// A rate limit: a 429, or a 403 with `x-ratelimit-remaining: 0` (the
+    /// primary limit) or a `retry-after` (a secondary one). A 403 with
+    /// requests to spare is a refusal, not a limit.
+    pub rate_limited: bool,
+    pub body: Vec<u8>,
+}
+
+impl GitHubAnswer {
+    async fn read(response: reqwest::Response) -> Result<Self> {
+        let status = response.status();
+        let headers = response.headers();
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+        };
+        let rate_limited = status == StatusCode::TOO_MANY_REQUESTS
+            || (status == StatusCode::FORBIDDEN
+                && (header("x-ratelimit-remaining") == Some("0")
+                    || header("retry-after").is_some()));
+        let body = response.bytes().await?.to_vec();
+        Ok(Self {
+            status,
+            rate_limited,
+            body,
+        })
+    }
+
+    /// The body as JSON.
+    pub fn json<T: DeserializeOwned>(&self) -> Result<T> {
+        Ok(serde_json::from_slice(&self.body)?)
+    }
+
+    /// Why GitHub refused, for a person: the status and GitHub's `message`
+    /// (or the start of the body).
+    #[must_use]
+    pub fn reason(&self) -> String {
+        let message = serde_json::from_slice::<Value>(&self.body)
+            .ok()
+            .and_then(|body| body.get("message")?.as_str().map(ToOwned::to_owned))
+            .unwrap_or_else(|| String::from_utf8_lossy(&self.body).into_owned());
+        let message: String = message.trim().chars().take(200).collect();
+        if message.is_empty() {
+            format!("GitHub answered {}", self.status)
+        } else {
+            format!("GitHub answered {}: {message}", self.status)
+        }
+    }
+}
+
+impl std::fmt::Debug for GitHubAnswer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GitHubAnswer")
+            .field("status", &self.status)
+            .field("rate_limited", &self.rate_limited)
+            .field("body_bytes", &self.body.len())
+            .finish()
+    }
 }
 
 /// An installation token [`mint_installation_token`] got, and when GitHub

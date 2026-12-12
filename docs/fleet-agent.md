@@ -968,18 +968,71 @@ agent, and the pass is tried again the next hour.
 
 ### Skipping a workflow's own dependency cache
 
-On a machine with the cache, uploading a dependency cache to GitHub costs uplink time and saves nothing.
-A step can read `GRIDOPS_HOST_CACHE` and copy it into `$GITHUB_ENV`, so later steps can decide with
-`env.GRIDOPS_HOST_CACHE`:
+On a machine with the cache, installs are already served from the machine, and a GitHub Actions cache
+save or restore only costs uplink time: on a high-loss link, 13 to 26 minutes per save, against seconds
+elsewhere. So a workflow that runs on GridOps gates its own caches off there.
+
+The gate is one step. A detect step copies `GRIDOPS_HOST_CACHE` into `$GITHUB_ENV`, and every cache
+step after it in the **same job** reads `env.GRIDOPS_HOST_CACHE` (the variable only exists for the
+steps after the one that writes it):
 
 ```yaml
-- name: Detect the host package cache
+- name: Detect the GridOps host package cache
+  shell: bash
   run: echo "GRIDOPS_HOST_CACHE=${GRIDOPS_HOST_CACHE:-off}" >> "$GITHUB_ENV"
-- uses: actions/setup-node@v4
+- uses: actions/setup-node@v6
   with:
     node-version: 22
     cache: ${{ env.GRIDOPS_HOST_CACHE != 'on' && 'npm' || '' }}
+    package-manager-cache: ${{ env.GRIDOPS_HOST_CACHE != 'on' }}
+- uses: actions/cache@v4
+  if: ${{ env.GRIDOPS_HOST_CACHE != 'on' }}
+  with:
+    path: ~/.cargo
+    key: cargo-${{ hashFiles('Cargo.lock') }}
 ```
+
+- **`cache:`** of `actions/setup-node`, `setup-python`, `setup-java` and `setup-go`: the gated
+  expression, or `false`. `setup-go` v4 and later caches when `cache:` is left out, so it needs one.
+- **`package-manager-cache:`** of `actions/setup-node`: v5 and later turn it on when it is left out.
+  Gate it, or set it to `false`.
+- **`if:`** of `actions/cache`, `actions/cache/restore` and `actions/cache/save`: the gate.
+
+#### The rules
+
+The rules are shared with playbook's checker, which runs them in CI: the canonical copy is playbook's
+[`workflow/cache-gate/rules.md`](https://github.com/Performant-Labs/playbook/blob/main/workflow/cache-gate/rules.md),
+and GridOps keeps a byte-identical copy, with its fixtures, in `testdata/cache-gate/`. Workflows
+(`.github/workflows/*.yml` and `*.yaml`) and composite actions (`.github/actions/**/action.yml` or
+`action.yaml`) are parsed as YAML. Steps are counted from 0 within their job, and a composite action's
+steps are reported as job `(composite)`.
+
+| Rule | Fires on |
+|---|---|
+| CG1 | An ungated cache: a setup action's `cache:` that is set, not `false` and not gated; `setup-go` v4+ with no `cache:`; or an `actions/cache` step whose `if:` is not the gate. |
+| CG2 | setup-node's package-manager cache left on: v5+ with no `package-manager-cache:` (a ref that is not a version, such as a SHA, counts as the newest), or one that is neither `false` nor gated. |
+| CG3 | A gate with no detect step before it in the same job: the gate is always open there. |
+
+#### The daily scan
+
+Once a day, at a jittered time, the reconciler scans every repository that ran a job on a GridOps runner
+in the last 30 days. It reads the files above from the default branch through GitHub's contents API,
+one repository at a time, and checks them. It reports on the Fleet health page, in **Areas of concern**:
+
+- each finding is a warning naming the repository, file, job, step and rule, with the rule's fix as its
+  detail. It clears at the first scan that no longer finds it.
+- a file that is not valid YAML is a warning of its own, with the parser's message.
+- a repository the scan could not read (GitHub answered 404 or 403, refused a token, or rate-limited the
+  scan) is an info concern, "could not scan", with the reason. It is never taken as a pass. A rate limit
+  also stops that day's scan, and the next day's scan starts again.
+
+#### Turning the scan on
+
+There are no settings of its own. The scan uses the GridOps GitHub App the reconciler already holds (its
+id and private key, from the runtime secrets or `GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY`). It mints a
+token for each repository alone that can only read contents. Each installation must have accepted the
+App's **Contents** permission: until it has, its repositories are "could not scan". With no App
+credential the scan is off, and the reconciler logs one line saying so each day.
 
 ## Runner cache
 

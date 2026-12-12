@@ -52,3 +52,40 @@
   - On a throwaway prototype, all 17 passed, and the scan tests passed 3 of 3 runs. Each of 20 prototype mutations was caught by its own test.
   - rustfmt is clean and clippy is clean on the new files.
   - The scratch copy (under /tmp) has been removed.
+
+## Phase 6 (Implement) - F — 2026-12-12
+- **Decided:**
+  - **Scope cap.** The cap is exceeded as written (core, migration, reconciler, API, docs). I did not split: this is one vertical slice that A passed as a unit, and T's RED suite pins every layer, so a split would leave part of a committed contract red.
+  - **Checker:** `gridops_core::cache_gate` (core, pure), with `yaml-rust2` 0.13.2 (default features off) added to `[workspace.dependencies]`. It is YAML 1.2, pure Rust and maintained, and its mappings are a `LinkedHashMap`, so jobs come in document order. I passed over `serde_yaml`, which is published as deprecated. Untrusted input is bounded:
+    - a file over 1 MiB is a parse error;
+    - aliases that expand past 100,000 nodes are a parse error (yaml-rust2 copies an alias's node, so nested aliases are a "billion laughs").
+  - **CG1's `<cache>`:** the step's own `cache` value. For setup-go with no `cache` input, the default `true`. For `actions/cache`, the slot stays as `rules.md` writes it, because the message's own `if:` fix applies there.
+  - **Credential:** one `app_credentials` helper in the reconciler (runtime secret, then `Config`), used by `installation_token` and the scan (A's warning 4). `agent::repository_token` is left as it is: A said it "may", and its error text differs.
+  - **Status-aware GitHub calls:**
+    - `GitHubClient::try_get` and `try_scoped_installation_token` answer a `GitHubAnswer` (status, `rate_limited`, body). Its `Debug` leaves the body out, because a mint's body is the token.
+    - `scoped_installation_token` now delegates to the `try_` form and keeps its error text. So a rate-limited *mint* also stops the pass (A's warning 4).
+    - A rate limit is a 429, or a 403 with `x-ratelimit-remaining: 0` or a `retry-after`.
+  - **Storage:**
+    - Migration 0060 (`cache_gate_scans`, `cache_gate_findings`) adds a CHECK that ties `reason` and `unscanned_since` to the outcome, and a unique identity index.
+    - A scanned repository's rows are replaced in one transaction whose first statement is the scan-row upsert, so it holds the write lock before it reads the `first_seen_at` it carries over.
+  - **Could not scan keeps the last findings:** an unscanned repository's earlier findings, and their first sightings, stay until a scan reads it again. A day GitHub would not answer (a rate limit) is not a fix, and wiping the findings would reset `since`. A's warning 6 (stale rows when the scan is off) is left as is: the "off" line is logged daily, and the rows of a repository that leaves the 30-day set are deleted by any pass that runs.
+  - **Schedule:**
+    - The `cacheGateScanNextAt` settings row is checked every 10 minutes.
+    - The next scan is set before a scan starts, to now + 24 h + 0-2 h jitter, so a restart mid-scan does not rescan at once.
+    - The first scan on a fresh install is 10 min + 0-2 h after start. A failed pass retries in 1 h.
+    - Repositories are read one at a time, each within 120 s, and at most 200 listings and 300 files each (past that: could not scan).
+  - **30-day set:** jobs completed in the window (`workflow_jobs_completed_idx`) whose runner is a `runners` row with a placement (the speed check's join), under the GitHub sync's filter (not archived, installation not suspended).
+- **Assumed:**
+  - GitHub's contents API is read with the JSON media type (base64 content). `encoding: none` (a file over GitHub's JSON limit) is reported as too large, not as empty.
+  - Workflow extensions are matched as written (`.yml` / `.yaml`), as `rules.md` lists them.
+- **Hedged:**
+  - A's warning 5 (cache-gate warnings with an old `since` sorting above today's operational warnings) is not changed. Findings are warnings, as the brief and T's tests say; that is O's product call.
+  - The `<cache>` slot for steps with no cache input is open in `rules.md` (T's "For O"). Part (b) should render it the same way, or the rule should say.
+- **Evidence:**
+  - All 16 of T's tests pass: core 8, reconciler 7, API 1.
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo fmt --all -- --check` are clean.
+  - A scratch probe (removed) showed an alias bomb refused in 0.3 ms, a 1 MiB + 1 file refused, a non-composite action skipped, setup-go v3 clean, and anchors resolved.
+  - The full workspace run (`--no-fail-fast`) is green except two tests:
+    - `db::tests::fresh_database_applies_every_migration` pins 81 tables and now sees 83 because of 0060. It is flagged for T to bump, as 07a25a8 and 36dbc1a did.
+    - A `fleet_http` release-preflight test that passed in the first full run and 3 of 3 alone: a load flake.
+  - Facts outside the diff are in evidence.md.
