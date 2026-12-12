@@ -31,3 +31,11 @@
   - The probe tests pass (5), as do fleet_io_pressure (3), fleet_query_contracts (2), the fleet_http io_pressure tests (3) and vitest (766/766).
   - fmt, clippy (`-A clippy::unused_async_trait_impl`, as in T-red), eslint and `npm run build` with tsc are clean.
   - In the workspace suite, `fleet_schema` fails 2 tests on "host_samples: added columns" (the ledger).
+
+## T (Phase 7, GREEN)
+
+- **Decided:** Repaired the `fleet_schema.rs` upgrade-column ledger myself (F may not edit tests): `host_samples` `io` and `io_full_avg300` added to the clause list (`ADDED_BY_0050`, length 7) and to the three added-columns ledgers. The tests were right; they only lacked the entry every column-adding migration gets.
+- **Decided:** Returned PASS. Three full-workspace failures (`git_cache`, `fleet_http token_access`, F's `fleet_health_backfill`) each passed on re-run alone and in their own binary, and none touches this change.
+- **Assumed:** Those failures are load flakes; each passed on every isolated re-run, and the change touches none of their code.
+- **Hedged:** Disk discovery has no unit test; F checked by hand on one host. Advisory, not blocking.
+- **Evidence:** Mutating `IO_PRESSURE_FULL_AVG300` 500 to 600 made the raise/clear test fail; the mutation was reverted. `fleet_schema`: 15 passed and 2 failed before, 17 passed after.

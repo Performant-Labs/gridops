@@ -191,7 +191,7 @@ const CATEGORY_0050: &str = "category TEXT\n  CHECK (category IS NULL OR categor
 /// The column clauses `ALTER TABLE ... ADD COLUMN` in 0050 (#197), 0053 and
 /// #310's migration, 0055 (#318) and 0056 (#316) append to a table's
 /// stored definition, in order.
-const ADDED_BY_0050: [(&str, &[&str]); 6] = [
+const ADDED_BY_0050: [(&str, &[&str]); 7] = [
     ("workflow_jobs", &[CATEGORY_0050]),
     (
         "gitlab_jobs",
@@ -231,6 +231,14 @@ const ADDED_BY_0050: [(&str, &[&str]); 6] = [
         &[
             "attempts INTEGER NOT NULL DEFAULT 0",
             "next_attempt_at INTEGER",
+        ],
+    ),
+    // 0061 (#362): a host sample's I/O reading, and its `full avg300` copy.
+    (
+        "host_samples",
+        &[
+            "io TEXT CHECK (io IS NULL OR json_valid(io))",
+            "io_full_avg300 INTEGER CHECK (io_full_avg300 BETWEEN 0 AND 10000)",
         ],
     ),
 ];
@@ -345,6 +353,11 @@ const LEGACY_ADDED_COLUMNS: AddedColumns = &[
             ("next_attempt_at", "INTEGER", None),
         ],
     ),
+    // 0061 (#362): no I/O reading for any existing sample.
+    (
+        "host_samples",
+        &[("io", "TEXT", None), ("io_full_avg300", "INTEGER", None)],
+    ),
 ];
 
 const FLEET_ADDED_COLUMNS: AddedColumns = &[
@@ -399,6 +412,11 @@ const FLEET_ADDED_COLUMNS: AddedColumns = &[
             ("attempts", "INTEGER", Some(0)),
             ("next_attempt_at", "INTEGER", None),
         ],
+    ),
+    // 0061 (#362): no I/O reading for any existing sample.
+    (
+        "host_samples",
+        &[("io", "TEXT", None), ("io_full_avg300", "INTEGER", None)],
     ),
 ];
 
@@ -1572,6 +1590,11 @@ async fn the_0048_rebuild_keeps_every_target_and_reference() -> Result<()> {
                     ("attempts", "INTEGER", Some(0)),
                     ("next_attempt_at", "INTEGER", None),
                 ],
+            ),
+            // 0061 (#362).
+            (
+                "host_samples",
+                &[("io", "TEXT", None), ("io_full_avg300", "INTEGER", None)],
             ),
         ],
     )
