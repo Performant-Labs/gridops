@@ -1,15 +1,72 @@
-# Handoff-A: Phase 3 - #365 mount the tool cache read-only instead of copying it at Prepare  (up-front plan review)
+# Handoff-A: Phase 3 - #365 mount the tool cache read-only instead of copying it at Prepare  (up-front plan review, round 2)
 
 **Date:** 2026-12-12
-**Branch:** fix/365-tool-cache-bind-mount (head 7c2b8fa)
-**Brief reviewed:** docs/handoffs/0365-tool-cache-bind-mount/brief.md   **Reuse map:** none (no `survey.md` in this run; the baseline below stands in for it, as in #357)   **Wireframe:** N/A (agent-only change, no UI)
-**Verdict:** BLOCK
+**Branch:** fix/365-tool-cache-bind-mount (head 510047d)
+**Brief reviewed:** docs/handoffs/0365-tool-cache-bind-mount/brief.md (with the "Amendment after A's plan review" section)   **Reuse map:** none (no `survey.md`; the round-1 reuse baseline below stands in for it)   **Wireframe:** N/A (agent-only change, no UI)
+**Verdict:** PASS
 
 ## Summary
 
+PASS. The amendment resolves round 1's only blocking finding.
+- It states the invariant: one store unit is the mount source, and the same unit is what verification gates, eviction renames aside whole, the cap and expiry count, harvest skips and the pass matches against the containers' mounts.
+- It picks layout (B): a per-arch `<arch>.unit/` folder holding `<arch>/` and `<arch>.complete`, mounted at `<root>/<tool>/<version>`, and only for the host's arch.
+- It says how today's store is converted in place, and restates the tests in the unit.
+- It also adopts round 1's warnings 2 (move #357's eviction into `verified_tree`), 3 (`RwLock`, with the guard dropped after `docker start`) and 8 (EROFS for another arch: accepted and documented).
+
+Five new warnings follow. Each is a detail T and F should settle in the tests, not a defect in the plan:
+- the manifest's name next to the unit;
+- Playwright's `evicted/` folder name, which a test pins;
+- how the agent names the host's arch;
+- when the conversion runs;
+- the lock's re-entrancy.
+
+## Resolved findings
+
+The driver could not read round 1's findings, so **B-1** here is round 1's only BLOCK finding: finding 1 of the round-1 review, kept below.
+
+- **[R-1]** **[B-1]** "The brief's example layout mounts a store-side `<tool>/<version>`, while the store verifies, gates and evicts per `<tool>/<version>/<arch>`." The amendment states the invariant word for word and picks unit (B): `tools/store/<tool>/<version>/<arch>.unit/`, holding `<arch>/` and `<arch>.complete`, mounted read-only at `<root>/<tool>/<version>`. Only the host's arch is mounted, so a version has at most one mounted unit, and a unit without a manifest, or one that fails `plain_name`, is not mounted. Eviction renames the whole unit aside. Harvest skips by unit. Today's store is converted in place under the exclusive lock, by rename with no copy, and an entry that cannot be converted is evicted; a test covers this. The tests are restated in the unit, and the eviction test identifies the unit by the source path the container mounts.
+
+## Findings (round 2)
+
+Numbering continues from round 1 (1-9).
+
+| # | Severity | Plan element | Drift dimension | Finding | Suggested fix |
+|---|---|---|---|---|---|
+| 10 | warn | Amendment, Layout: "The manifest stays beside the unit … Pick and document the exact path names" | pattern consistency (store-entry shape) | Both caches find an entry's manifest as `with_suffix(&dir, ".sha256")` (`runner_cache/mod.rs:681`, `playwright_cache.rs:253`). `sweep_orphans` deletes any `X.sha256` whose folder `X` is missing (`runner_cache/mod.rs:972-981`). `place_harvest` refuses when the target or the manifest exists (`verified_tree.rs:272-283`). If the unit is `<arch>.unit/` and its manifest stays `<arch>.sha256`, the current `sweep_orphans` deletes every converted manifest in the same pass, and the next pass evicts every unit as `no-manifest`. A stand-in test that checks only one Start after the conversion would not see this. | Name the manifest `<arch>.unit.sha256` (`with_suffix(unit, ".sha256")`). Then `StoreEntry`, `sweep_orphans`, `entry_bytes` and `place_harvest` keep their shape. In the conversion, rename the old `<arch>.sha256` last, after `<arch>/` and the marker, the same "entry before its manifest" order `place_harvest` uses. If F keeps `<arch>.sha256`, change `sweep_orphans` in the same change. Either way, T pins that a converted unit still has its manifest after a full pass and is mounted at the next Start. Harvest refuses an arch name ending in `.unit`, so a new entry's name can never be read as a unit. |
+| 11 | warn | Amendment, Reuse: the aside folder "for example `evicted/<uuid>/<tool>/<version>/<unit>` or a sidecar" + "Playwright's behaviour is unchanged, and its tests stay green" | reuse / shared seam | Playwright's on-disk aside name is pinned. `tests/playwright_prefetch.rs:1887` writes `evicted/chromium-1229-0123456789abcdef0123456789abcdef` and expects `evicted_names()` (`playwright_cache/prefetch.rs:425-430`) to keep that name held. `evictions()` parses `<name>-<simple uuid>` (`playwright_cache.rs:566-583`). Busy hosts may already have Playwright evictions on disk in that form. If the shared helper used the brief's example layout for both caches, that test would fail and those folders would never be found or deleted. (Correction to round-1 finding 2: `rsplit_once('-')` on a `<leaf>-<simple uuid>` name is exact even though `plain_name` allows `-`, because a simple UUID has no `-`. Only the nesting does not carry over.) | Give the shared helper in `verified_tree` the entry's path relative to the store, and rename to `evicted/<parent of rel>/<leaf>-<simple uuid>`. For Playwright (depth 1) that is exactly today's `evicted/<name>-<uuid>`. For tools it is `evicted/<tool>/<version>/<arch>.unit-<uuid>`. Listing walks the caller's fixed depth (1 or 3) and returns each source's relative path; each cache maps it to `store/<rel>` and writes its own log lines (the `verified_tree` contract: no lock, no log). Sweep the empty `evicted/<tool>/<version>/` folders after deletions. A sidecar also works, as long as Playwright's folder name stays `<name>-<uuid>` and a folder with no sidecar is still read. |
+| 12 | warn | Amendment, Mounting: "Only the host's arch is mounted" | cross-cutting (single source of truth) | The brief does not say how the agent names the host's arch. The store's `<arch>` comes from `@actions/tool-cache` (`os.arch()`: `x64`, `arm64`), not from Rust's `x86_64` or `aarch64`. If the name is wrong, nothing is mounted and every job misses the cache silently. A stand-in test whose fixture uses the same wrong function would still pass. The agent already has the host's arch in `crate::probe::architecture()` (`probe.rs:26-32`), mapped inline to `x64`/`arm64` in `unavailable_backend` (`docker.rs:1623-1627`). | Reuse `probe::architecture()`. Put the `x64`/`arm64` mapping in one helper that `unavailable_backend` also calls, not in a third inline copy. T pins it: a store with `x64.unit` and `arm64.unit` for one version mounts only the host's. Say in `docs/fleet-agent.md` that units under other arch names (`x86`, `amd64` from a third-party action) are never mounted: they count against the cap and expire after 30 days. The copy gave a runner every arch, so this is a change. |
+| 13 | warn | Amendment, Transition: "a one-time in-place conversion at the first pass, or at agent start" | cross-cutting (rollout window) | The first hourly pass runs an hour after agent start (`main.rs:552-557`: "the first pass is an hour after the start"). If the conversion waits for that pass, a busy host mounts no tools for up to an hour after the deploy, which also skews the after-merge "hits the cache" check. Cleanup's harvest in that window finds an old-layout entry but no unit. With finding 10's manifest name it would store a duplicate unit, which the conversion then evicts. | Run the conversion once at agent start, under the exclusive lock, before the hourly loop's first wait (in `check_runner_cache_hourly`, which `main.rs` spawns when the cache is on). A Start that arrives first waits on the lock. If F chooses the first pass instead, harvest must treat an old-layout `<arch>/` that has its manifest as "the store has it". Record the choice in `decisions.md`. |
+| 14 | warn | Amendment, Lock: `RunnerCache.lock` becomes an `RwLock` | cross-cutting (lock order) | Tokio's `RwLock` is not re-entrant. `add_runner_cache` runs `verify_archives`, which deletes archives and so now needs the exclusive side, before it takes the guard it holds through Start (`docker.rs:864-865`). Keeping that order is what prevents a self-deadlock. Moving `verify_archives` under Start's shared guard would hang every Start that finds a bad archive. | Keep `verify_archives` before Start's shared guard, and say so in the lock field's doc comment next to the lock-order comment at `docker.rs:284`. The runner cache's `remove_unmounted_evictions` needs no lock, for the same reason Playwright's does not: only the pass evicts. |
+
+Round 1's findings 4-7 and 9 still apply as written; the brief adopts them. Findings 2, 3 and 8 are now in the brief; finding 11 above refines 2.
+
+### BLOCK findings
+
+None.
+
+## Notes for O
+
+No amendment needed. Hand findings 10-14 to T and F with the brief. T should pin finding 10 (a converted unit keeps its manifest across a full pass), finding 11 (Playwright's `evicted/<name>-<uuid>` test stays green unchanged) and finding 12 (only the host's arch is mounted, named as `os.arch()` names it), because a stand-in Docker cannot catch any of the three.
+
+## Patterns referenced
+
+- `crates/gridops-host-agent/src/runner_cache/mod.rs`: `StoreEntry` / `store_entries` (manifest by `with_suffix`), `sweep_orphans`, `harvest`, `start_args`, `plain_name`
+- `crates/gridops-host-agent/src/playwright_cache.rs` and `playwright_cache/prefetch.rs`: `evict`, `evictions`, `remove_unmounted_evictions`, `evicted_names`, the RwLock contract
+- `crates/gridops-host-agent/tests/playwright_prefetch.rs:1865-1905`: the pinned `evicted/<name>-<uuid>` name
+- `crates/gridops-host-agent/src/verified_tree.rs`: the shared seam's contract, `place_harvest`
+- `crates/gridops-host-agent/src/probe.rs`, `docker.rs` (`add_runner_cache`, `start_runner`, `unavailable_backend`, `mounted_by_owned_containers`), `main.rs` (`check_runner_cache_hourly`)
+
+---
+
+## Round 1 review (2026-12-12, BLOCK; its finding 1 is resolved by the amended brief, findings 2-9 kept as guidance)
+
+**Branch:** fix/365-tool-cache-bind-mount (head 7c2b8fa)
+
+### Summary
+
 BLOCK, on one finding. The right object to extend is `RunnerCache`, changed in place along the lines of #357's `PlaywrightCache`, and the brief points there. But the brief leaves the mount layout to F, and its example layout breaks the rule that makes #357's eviction safe. #357 works because each read-only mount's source is exactly the folder that eviction renames aside, so the bind mount keeps referring to it. The tool store's unit is `tools/store/<tool>/<version>/<arch>/`: one manifest per arch, verified, gated and evicted per arch. The example mounts a store-side `<tool>/<version>` instead, so that unit and the mount no longer match. Renaming an `<arch>` aside out of a mounted `<version>` takes its files away from every running job (req 7). A `<version>` mount also exposes any arch that has no manifest (req 2). T's tests run against a stand-in Docker, so they cannot catch either problem. T also writes RED before F chooses, so the brief has to settle the mount unit. The other eight findings are warnings: the reuse of #357's eviction machinery, the lock window, the single mount decision, dead shared code, and stale docs.
 
-### Reuse baseline (in place of the missing survey.md)
+#### Reuse baseline (in place of the missing survey.md)
 
 | Plan element | Existing object to extend | Where |
 |---|---|---|
@@ -21,7 +78,7 @@ BLOCK, on one finding. The right object to extend is `RunnerCache`, changed in p
 | Lock held until `docker start` has set up store mounts | `PlaywrightCache.lock` (RwLock, Start on the shared side); drop order in `start_runner` | `playwright_cache.rs:122-127`; `docker.rs:284-307` |
 | Harvest from the host view of the tool cache | `RunnerCache::harvest` + `complete_entries` (unchanged in shape) | `runner_cache/mod.rs:759-809, 1158-1186` |
 
-## Findings
+### Findings
 
 | # | Severity | Plan element | Drift dimension | Finding | Suggested fix |
 |---|---|---|---|---|---|
@@ -35,11 +92,11 @@ BLOCK, on one finding. The right object to extend is `RunnerCache`, changed in p
 | 8 | warn | Req 3 under any layout: a read-only mount at `<tool>/<version>` | cross-cutting (runner-side writes) | Whatever unit is chosen, the runner container sees `<tool>/<version>` as read-only. `@actions/tool-cache`'s `cacheDir` runs `rmRF`/`mkdirP` on `<version>/<arch>` and writes `<version>/<arch>.complete`. A job that caches another arch of a stored version (for example `setup-node` with `architecture: x86`), or an action that calls `cacheDir` without calling `find` first, fails with EROFS in the runner. Req 4 covers only the container job's view. | State in the brief what should happen in this case: either accept it and document it in `docs/fleet-agent.md`, or choose a unit that avoids it. If it is in scope, add one such case to T's real check. |
 | 9 | warn | Req 11: docs and comments | naming / docs | Req 11 names only `docs/fleet-agent.md`'s runner cache section and `RunnerCache`'s doc comments. More text describes the copy and the rename than those two. | Also update: `runner_cache/mod.rs` module doc (lines 1-4, 15-19), the `mounts()` doc (152-154), `runner_args` (369-376), the `lock` field (295-299), and `start_args` (814-818); in `docker.rs`, `with_runner_cache` (841-846), `add_runner_cache` (852-855) and `remove_runner_tools_after_failed_start` ("holds only the agent's copies"); in `docs/fleet-agent.md`, line 455 ("Keeps the tool cache in the work folder"), the *Per runner* bullet, "a copy that fails" (1068), "never copied to a runner again" (1077), and the disk-use line "one copy of the runner cache's tool store for each GitHub runner" (1358). Add `evicted/` to the layout and say that evicted bytes do not count against the cap. |
 
-### BLOCK findings
+#### Round 1 blocking finding (resolved, see R-1)
 
 - [correctness] Finding 1. The brief's example layout mounts a store-side `<tool>/<version>`, while the store verifies, gates and evicts per `<tool>/<version>/<arch>`. Renaming an `<arch>` aside out of a mounted version takes its files away from running jobs (breaks req 7), and a version mount exposes arches that have no manifest (breaks req 2). A stand-in Docker cannot catch either. Before T writes RED, the brief must settle the mount unit and state that it is also the eviction, gating and matching unit.
 
-## Notes for O
+### Notes for O
 
 Amend `brief.md`, then start a **fresh** run (never `resumeFromRunId`):
 
@@ -53,7 +110,7 @@ Amend `brief.md`, then start a **fresh** run (never `resumeFromRunId`):
 
 Findings 3 to 7 and 9 are guidance for T and F under any layout. They do not need to be in the brief, but the lock choice in finding 3 must go in `decisions.md`.
 
-## Patterns referenced
+### Patterns referenced
 
 - `crates/gridops-host-agent/src/playwright_cache.rs`: #357's per-entry read-only mounts, `evict` into `evicted/`, `remove_unmounted_evictions`, and the RwLock contract
 - `crates/gridops-host-agent/src/runner_cache/mod.rs`: the object to extend: store unit, `mounts()` / `mount_args` single decision, `fill_runner_tools`, `start_args`, `move_into_work_folder`, harvest
