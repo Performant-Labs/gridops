@@ -22,7 +22,7 @@ use crate::fleet::{
         ObservedBackend, ObservedDomain, ObservedInteractiveSession, ObservedSample,
         SampleCoverage,
     },
-    protocol::primitives::{BrowserCounter, WireTimestamp},
+    protocol::primitives::BrowserCounter,
     registry::{
         ApproveHost, AuthenticatedHost, EnrollmentIssue, InventoryError, OneTimeSecret,
         RecoverHost, RecoveryIssue, RegistryError, RegistryService, RequestRotation,
@@ -206,15 +206,7 @@ fn child_domain(
 }
 
 fn sample_for(domain_local_key: &str, coverage: SampleCoverage) -> Result<ObservedSample> {
-    Ok(ObservedSample {
-        domain_local_key: text(domain_local_key)?,
-        observed_at: WireTimestamp::from_millis(999_999)?,
-        coverage,
-        cpu_used_millis: None,
-        memory_used_mib: None,
-        disk_free_bytes: None,
-        uptime_seconds: None,
-    })
+    bare_sample(domain_local_key, 999_999, coverage)
 }
 
 #[derive(Debug)]

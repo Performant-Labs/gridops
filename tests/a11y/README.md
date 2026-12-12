@@ -16,6 +16,9 @@ answer every `/api/v1` request from `api-fixtures.json`. CI runs them in the web
   An entry's `edit` changes the recorded answers, to check a screen with data the recording lacks
   (long names, every reason a job waits, a Tart pool, log lines). It can also answer a request the
   recording lacks (it gets no body), as for a job's log. All of it is made up.
+- `machine-io-rows.spec.ts` (#363): the machine page's "I/O pressure" and "Disk I/O" rows (a loaded measurement,
+  made up) read in full at 1280 and 768 px, where the side panel's value column is narrow, and carry their text as
+  the `title`. jsdom cannot see a clipped line, and `mobile.spec.ts` only renders phone widths.
 - `mobile-checks.spec.ts`: each of those checks catching its problem on a small test page.
 
 ## Options

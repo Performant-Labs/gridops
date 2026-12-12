@@ -22,12 +22,15 @@ use crate::fleet::{
     ids::{BackendId, CiTargetId, ControlPlaneIncarnation, EventId, HostId, ResourceDomainId},
     protocol::{
         browser::{OpaqueCursor, ResourceAmountDto},
-        primitives::{BrowserCounter, BrowserUint53, ContractError, Sha256Digest, WireTimestamp},
+        inventory::ObservedDiskIo,
+        primitives::{
+            BasisPoints, BrowserCounter, BrowserUint53, ContractError, Sha256Digest, WireTimestamp,
+        },
         query::{
             AllocationReadV1, ApprovalEvidenceV1, ApprovalUnavailableReasonV1, BackendReadV1,
-            BackendSafeReasonV1, CatalogQuery, CheckedTags, CountScope, CoverageV1, DomainReadV1,
-            DuplicateHardwareHostV1, EventQuery, FleetRecordCounts, HostEventKindV1,
-            HostEventReadV1, HostReadV1, InventoryEvidenceV1, MeasurementReadV1,
+            BackendSafeReasonV1, CatalogQuery, CheckedTags, CountScope, CoverageV1, DiskIoReadV1,
+            DomainReadV1, DuplicateHardwareHostV1, EventQuery, FleetRecordCounts, HostEventKindV1,
+            HostEventReadV1, HostReadV1, InventoryEvidenceV1, IoPressureReadV1, MeasurementReadV1,
             ObservedCapacityV1, ObservedDomainKindV1, PlacementFailureReadV1, QueryPage,
             QueryResult, SampleProvenanceV1, SampleQuery, SampleReadV1, StartGateReadV1,
         },
@@ -1379,7 +1382,7 @@ async fn latest_measurement(
     host_id: HostId,
     domain_id: ResourceDomainId,
 ) -> Result<Option<MeasurementReadV1>, QueryError> {
-    let row = sqlx::query("SELECT id,host_id,domain_id,host_epoch,observed_at,received_at,cpu_used_millis,memory_used_mib,disk_free_bytes,uptime_seconds,coverage,authority_session_id,boot_id,control_plane_incarnation FROM host_samples WHERE host_id=? AND domain_id=? ORDER BY id DESC LIMIT 1").bind(host_id.to_string()).bind(domain_id.to_string()).fetch_optional(&mut **tx).await?;
+    let row = sqlx::query("SELECT id,host_id,domain_id,host_epoch,observed_at,received_at,cpu_used_millis,memory_used_mib,disk_free_bytes,uptime_seconds,coverage,authority_session_id,boot_id,control_plane_incarnation,io_some_avg10_basis_points,io_some_avg60_basis_points,io_some_avg300_basis_points,io_full_avg10_basis_points,io_full_avg60_basis_points,io_full_avg300_basis_points,io_disks_json FROM host_samples WHERE host_id=? AND domain_id=? ORDER BY id DESC LIMIT 1").bind(host_id.to_string()).bind(domain_id.to_string()).fetch_optional(&mut **tx).await?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -1467,7 +1470,63 @@ async fn measurement_from_row(
         memory_used_mib: optional_browser(row.get("memory_used_mib"))?,
         disk_free_bytes: optional_browser(row.get("disk_free_bytes"))?,
         uptime_seconds: optional_browser(row.get("uptime_seconds"))?,
+        io_pressure: io_pressure(io_pressure_columns(row))?,
+        io_disks: io_disks(row.get::<Option<String>, _>("io_disks_json").as_deref())?,
     })
+}
+
+/// The I/O pressure columns of a `host_samples` row (#363), in
+/// [`io_pressure`]'s order.
+fn io_pressure_columns(row: &sqlx::sqlite::SqliteRow) -> [Option<i64>; 6] {
+    [
+        "io_some_avg10_basis_points",
+        "io_some_avg60_basis_points",
+        "io_some_avg300_basis_points",
+        "io_full_avg10_basis_points",
+        "io_full_avg60_basis_points",
+        "io_full_avg300_basis_points",
+    ]
+    .map(|column| row.get(column))
+}
+
+/// A sample's I/O pressure (#363): `None` unless all six values are known, so
+/// a partial reading is never shown as a whole one.
+fn io_pressure(columns: [Option<i64>; 6]) -> Result<Option<IoPressureReadV1>, QueryError> {
+    let [
+        Some(some_avg10),
+        Some(some_avg60),
+        Some(some_avg300),
+        Some(full_avg10),
+        Some(full_avg60),
+        Some(full_avg300),
+    ] = columns
+    else {
+        return Ok(None);
+    };
+    let value = |value: i64| -> Result<BasisPoints, QueryError> {
+        Ok(BasisPoints::new(
+            u64::try_from(value).map_err(|_| ContractError::IntegerRange)?,
+        )?)
+    };
+    Ok(Some(IoPressureReadV1 {
+        some_avg10_basis_points: value(some_avg10)?,
+        some_avg60_basis_points: value(some_avg60)?,
+        some_avg300_basis_points: value(some_avg300)?,
+        full_avg10_basis_points: value(full_avg10)?,
+        full_avg60_basis_points: value(full_avg60)?,
+        full_avg300_basis_points: value(full_avg300)?,
+    }))
+}
+
+/// A sample's disks (#363), from `io_disks_json` (the agent's `io_disks`, in
+/// its keys and order); none when the column is NULL.
+fn io_disks(json: Option<&str>) -> Result<Vec<DiskIoReadV1>, QueryError> {
+    let Some(json) = json else {
+        return Ok(Vec::new());
+    };
+    let disks: Vec<ObservedDiskIo> =
+        serde_json::from_str(json).map_err(|_| QueryError::MalformedData)?;
+    Ok(disks.into_iter().map(DiskIoReadV1::from).collect())
 }
 
 fn optional_browser(value: Option<i64>) -> Result<Option<BrowserUint53>, QueryError> {
@@ -1577,6 +1636,8 @@ struct SampleRow {
     authority_session_id: Option<String>,
     boot_id: Option<String>,
     incarnation: Option<String>,
+    io_pressure: [Option<i64>; 6],
+    io_disks: Option<String>,
 }
 
 async fn sample_rows(
@@ -1586,7 +1647,7 @@ async fn sample_rows(
     after: Option<i64>,
     limit: usize,
 ) -> Result<Vec<SampleRow>, QueryError> {
-    let mut sql = "SELECT id,host_id,domain_id,host_epoch,observed_at,received_at,cpu_used_millis,memory_used_mib,disk_free_bytes,uptime_seconds,coverage,authority_session_id,boot_id,control_plane_incarnation FROM host_samples WHERE host_id=? AND received_at>=? AND received_at<?".to_owned();
+    let mut sql = "SELECT id,host_id,domain_id,host_epoch,observed_at,received_at,cpu_used_millis,memory_used_mib,disk_free_bytes,uptime_seconds,coverage,authority_session_id,boot_id,control_plane_incarnation,io_some_avg10_basis_points,io_some_avg60_basis_points,io_some_avg300_basis_points,io_full_avg10_basis_points,io_full_avg60_basis_points,io_full_avg300_basis_points,io_disks_json FROM host_samples WHERE host_id=? AND received_at>=? AND received_at<?".to_owned();
     if request.domain_id.is_some() {
         sql.push_str(" AND domain_id=?");
     }
@@ -1625,6 +1686,8 @@ async fn sample_rows(
                 authority_session_id: row.get("authority_session_id"),
                 boot_id: row.get("boot_id"),
                 incarnation: row.get("control_plane_incarnation"),
+                io_pressure: io_pressure_columns(&row),
+                io_disks: row.get("io_disks_json"),
             })
         })
         .collect()
@@ -1646,6 +1709,8 @@ async fn sample_projection(
         memory_used_mib: optional_browser(row.memory)?,
         disk_free_bytes: optional_browser(row.disk)?,
         uptime_seconds: optional_browser(row.uptime)?,
+        io_pressure: io_pressure(row.io_pressure)?,
+        io_disks: io_disks(row.io_disks.as_deref())?,
     })
 }
 

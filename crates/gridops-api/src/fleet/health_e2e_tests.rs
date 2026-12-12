@@ -175,6 +175,48 @@ async fn insert_samples(db: &SqlitePool, scenario: &Scenario, from: i64, until: 
         samples.reverse();
         testdata::insert_samples(db, host, &samples).await?;
     }
+    io_load(db, scenario).await
+}
+
+/// #363: host-i's agent reports a loaded disk (`full avg300` 6.50 % in every
+/// sample, so an `io-pressure` concern) and host-c's a calm one (0.40 %); the
+/// other machines' agents report no I/O (NULL, as an older agent's). Every
+/// sample names the disks, the busier listed second.
+async fn io_load(db: &SqlitePool, scenario: &Scenario) -> Result<()> {
+    for (name, some, full, disks) in [
+        (
+            "host-i",
+            [1_234, 900, 801],
+            [700, 680, 650],
+            json!([
+                {"device": "sda", "await_micros": 2_000, "util_basis_points": 3_000},
+                {"device": "nvme0n1", "await_micros": 13_000, "util_basis_points": 7_800}
+            ]),
+        ),
+        (
+            "host-c",
+            [90, 80, 70],
+            [50, 45, 40],
+            json!([{"device": "vda", "await_micros": null, "util_basis_points": 0}]),
+        ),
+    ] {
+        sqlx::query(
+            "UPDATE host_samples SET io_some_avg10_basis_points=?,io_some_avg60_basis_points=?,
+                    io_some_avg300_basis_points=?,io_full_avg10_basis_points=?,
+                    io_full_avg60_basis_points=?,io_full_avg300_basis_points=?,io_disks_json=?
+              WHERE host_id=?",
+        )
+        .bind(some[0])
+        .bind(some[1])
+        .bind(some[2])
+        .bind(full[0])
+        .bind(full[1])
+        .bind(full[2])
+        .bind(disks.to_string())
+        .bind(scenario.id(name)?)
+        .execute(db)
+        .await?;
+    }
     Ok(())
 }
 
@@ -1025,6 +1067,8 @@ fn compare(window: &str, at: &'static str, api: &Value, oracle: &Value) -> Resul
             "cpuUsedMillis",
             "memoryUsedMib",
             "diskFreeBytes",
+            "ioPressure",
+            "ioDisks",
             "cpuReservedMillis",
             "memoryReservedMib",
             "startFailuresLastHour",
@@ -1328,6 +1372,21 @@ async fn the_page_matches_the_oracle_on_the_seeded_fleet() -> Result<()> {
     assert!(keys.contains(&format!("disk:{host_c}")), "{keys:?}");
     assert!(!keys.contains(&format!("disk:{host_j}")), "{keys:?}");
     assert!(keys.contains(&format!("host-offline:{host_e}")), "{keys:?}");
+    // #363: host-i's I/O pressure has been over 5 % for the whole window;
+    // host-c's is low and the others report none.
+    assert!(keys.contains(&format!("io-pressure:{host_i}")), "{keys:?}");
+    assert_eq!(
+        keys.iter()
+            .filter(|key| key.starts_with("io-pressure:"))
+            .count(),
+        1,
+        "{keys:?}"
+    );
+    assert_eq!(
+        host(day, &host_i)?["live"]["ioPressure"]["fullAvg300BasisPoints"],
+        650
+    );
+    assert_eq!(host(day, &host_j)?["live"]["ioPressure"], Value::Null);
     // Job 250 ended uncertain, on the machine its slot gives it.
     let uncertain = scenario.id(["host-i", "Host-J", "host-c"][(250 + 250 / 6) % 3])?;
     assert!(keys.contains(&format!("uncertain:{uncertain}")), "{keys:?}");

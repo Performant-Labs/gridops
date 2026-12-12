@@ -118,6 +118,9 @@ pub type PageSize = BoundedInteger<1, 100>;
 pub type EnrollmentDurationMs = BoundedInteger<60_000, 3_600_000>;
 pub type PreparationDurationMs = BoundedInteger<1, 3_600_000>;
 pub type AttemptNumber = BoundedInteger<1, 10>;
+/// Hundredths of a percent, 0 to 100.00 % (#363): a host's I/O pressure and
+/// a disk's utilization, which the agent clamps to 100.00 %.
+pub type BasisPoints = BoundedInteger<0, 10_000>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ContractError {

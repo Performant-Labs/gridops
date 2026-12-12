@@ -57,6 +57,8 @@ use std::{collections::BTreeMap, fmt, str::FromStr};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::fleet::protocol::query::{DiskIoReadV1, IoPressureReadV1};
+
 /// The host and pool key of a job no managed placement ran
 /// (`fleet_health_hourly.host_id` and `pool_id`).
 pub const UNMANAGED: &str = "unmanaged";
@@ -380,6 +382,11 @@ pub struct HostLiveStats {
     pub cpu_used_millis: Option<u32>,
     pub memory_used_mib: Option<u32>,
     pub disk_free_bytes: Option<u64>,
+    /// The same sample's I/O pressure and the disks behind Docker and the
+    /// runner workspaces (#363), as `latestRootMeasurement` reads them:
+    /// `null` and `[]` when the agent reports none.
+    pub io_pressure: Option<IoPressureReadV1>,
+    pub io_disks: Vec<DiskIoReadV1>,
     /// Start failures in the last hour: the machine's `placement_failed`
     /// events that `start_health::is_start_failure` puts on it, as the start
     /// gate and the machine rollup count them (not an operator's release or

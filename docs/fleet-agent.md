@@ -1446,6 +1446,37 @@ Turning the setting off stops new runners from getting the cache, and stops the 
 remove `<state dir>/playwright-cache` by hand (`sudo rm -rf`, since a root job may have written into a
 runner's folder).
 
+## I/O pressure
+
+A machine whose runners share one disk with Docker and the job workspaces can
+be saturated on I/O while its CPU sits mostly idle, and timing-sensitive tests
+then fail there and pass elsewhere. With each sample, the agent reports on
+Linux:
+
+- **I/O pressure**, from `/proc/pressure/io`: the share of time some task
+  (`some`) or every running task (`full`) was stalled on I/O, averaged over
+  10 s, 60 s and 300 s. A kernel without pressure stall information (PSI)
+  has no such file, and the agent reports none.
+- **Disk latency and use** of the whole disks behind Docker's data root
+  (`/var/lib/docker`) and the runner workspaces
+  (`/var/lib/gridops-agent/work`), each once: the mean time an I/O took
+  (await) and the share of the time the disk was busy (util), from
+  `/proc/diskstats`. A partition counts as its disk. The rates cover the
+  time since the agent's previous reading, at least 5 seconds, so the agent's
+  first sample after it starts has none. A Docker daemon configured with
+  another `data-root`, and a folder on a filesystem that is not a block
+  device (an overlay, a tmpfs, a btrfs subvolume), add no disk.
+
+macOS and Windows agents report neither. The values show under **Latest
+measurement** on the machine's page and in the machine's **Now** section on
+**Fleet → Health**, where a machine whose I/O pressure (`full`, 5-minute
+average) stays at 5 % or more for 15 minutes raises an **I/O pressure**
+concern naming the machine and its busiest disk. I/O pressure is not the
+machine's **Pressure** badge: it never stops GridOps placing work there.
+
+Upgrade GridOps before its agents: an older GridOps refuses a sample from a
+newer agent.
+
 ## When runners fail to start on a machine
 
 A machine can look healthy and still fail some of the runners placed on it,

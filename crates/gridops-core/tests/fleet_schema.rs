@@ -192,7 +192,7 @@ const CATEGORY_0050: &str = "category TEXT\n  CHECK (category IS NULL OR categor
 /// The column clauses `ALTER TABLE ... ADD COLUMN` in 0050 (#197), 0053 and
 /// #310's migration, 0055 (#318) and 0056 (#316) append to a table's
 /// stored definition, in order.
-const ADDED_BY_0050: [(&str, &[&str]); 6] = [
+const ADDED_BY_0050: [(&str, &[&str]); 7] = [
     ("workflow_jobs", &[CATEGORY_0050]),
     (
         "gitlab_jobs",
@@ -232,6 +232,19 @@ const ADDED_BY_0050: [(&str, &[&str]); 6] = [
         &[
             "attempts INTEGER NOT NULL DEFAULT 0",
             "next_attempt_at INTEGER",
+        ],
+    ),
+    // 0062 (#363): a sample's I/O pressure and disks.
+    (
+        "host_samples",
+        &[
+            "io_some_avg10_basis_points INTEGER CHECK (io_some_avg10_basis_points BETWEEN 0 AND 10000)",
+            "io_some_avg60_basis_points INTEGER CHECK (io_some_avg60_basis_points BETWEEN 0 AND 10000)",
+            "io_some_avg300_basis_points INTEGER CHECK (io_some_avg300_basis_points BETWEEN 0 AND 10000)",
+            "io_full_avg10_basis_points INTEGER CHECK (io_full_avg10_basis_points BETWEEN 0 AND 10000)",
+            "io_full_avg60_basis_points INTEGER CHECK (io_full_avg60_basis_points BETWEEN 0 AND 10000)",
+            "io_full_avg300_basis_points INTEGER CHECK (io_full_avg300_basis_points BETWEEN 0 AND 10000)",
+            "io_disks_json TEXT CHECK (io_disks_json IS NULL OR (json_valid(io_disks_json) AND json_type(io_disks_json) = 'array'))",
         ],
     ),
 ];
@@ -399,6 +412,19 @@ const FLEET_ADDED_COLUMNS: AddedColumns = &[
         &[
             ("attempts", "INTEGER", Some(0)),
             ("next_attempt_at", "INTEGER", None),
+        ],
+    ),
+    // 0062 (#363): no I/O reading for any existing sample.
+    (
+        "host_samples",
+        &[
+            ("io_some_avg10_basis_points", "INTEGER", None),
+            ("io_some_avg60_basis_points", "INTEGER", None),
+            ("io_some_avg300_basis_points", "INTEGER", None),
+            ("io_full_avg10_basis_points", "INTEGER", None),
+            ("io_full_avg60_basis_points", "INTEGER", None),
+            ("io_full_avg300_basis_points", "INTEGER", None),
+            ("io_disks_json", "TEXT", None),
         ],
     ),
 ];
@@ -1572,6 +1598,19 @@ async fn the_0048_rebuild_keeps_every_target_and_reference() -> Result<()> {
                 &[
                     ("attempts", "INTEGER", Some(0)),
                     ("next_attempt_at", "INTEGER", None),
+                ],
+            ),
+            // 0062 (#363).
+            (
+                "host_samples",
+                &[
+                    ("io_some_avg10_basis_points", "INTEGER", None),
+                    ("io_some_avg60_basis_points", "INTEGER", None),
+                    ("io_some_avg300_basis_points", "INTEGER", None),
+                    ("io_full_avg10_basis_points", "INTEGER", None),
+                    ("io_full_avg60_basis_points", "INTEGER", None),
+                    ("io_full_avg300_basis_points", "INTEGER", None),
+                    ("io_disks_json", "TEXT", None),
                 ],
             ),
         ],

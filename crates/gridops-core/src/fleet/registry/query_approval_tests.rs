@@ -147,15 +147,19 @@ async fn local_inventory_fixture() -> Result<(
         }],
         backends: Vec::new(),
         interactive_sessions: Vec::new(),
-        samples: vec![ObservedSample {
-            domain_local_key: UpstreamText::new("root")?,
-            observed_at: WireTimestamp::from_millis(now)?,
-            coverage: SampleCoverage::Partial,
-            cpu_used_millis: None,
-            memory_used_mib: None,
-            disk_free_bytes: None,
-            uptime_seconds: None,
-        }],
+        // From its wire form, so it compiles whatever optional fields the
+        // sample gains (#363's I/O fields).
+        samples: vec![serde_json::from_value::<ObservedSample>(
+            serde_json::json!({
+                "domain_local_key": "root",
+                "observed_at": WireTimestamp::from_millis(now)?,
+                "coverage": SampleCoverage::Partial,
+                "cpu_used_millis": null,
+                "memory_used_mib": null,
+                "disk_free_bytes": null,
+                "uptime_seconds": null,
+            }),
+        )?],
     };
     fixture
         .service

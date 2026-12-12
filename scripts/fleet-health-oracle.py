@@ -47,6 +47,21 @@ SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
 BOUNDS = [0, 10_000, 30_000, 60_000, 120_000, 300_000, 600_000, 1_200_000, 2_400_000]
 # Start failures that are the machine's fault (the design doc's
 # `is_start_failure`): every agent-reported code but these, and these reasons.
+# The io-pressure concern (#363): `full avg300` at or over this, in
+# hundredths of a percent, in every root sample of the last IO_WINDOW. The
+# samples cover the window when the oldest is at most IO_COVER_SLACK after its
+# start and the newest at most IO_COVER_SLACK before `now`.
+IO_FULL_AVG300_HIGH = 500
+IO_WINDOW = 15 * MINUTE
+IO_COVER_SLACK = 2 * MINUTE
+IO_PRESSURE_FIELDS = [
+    ("someAvg10BasisPoints", "io_some_avg10_basis_points"),
+    ("someAvg60BasisPoints", "io_some_avg60_basis_points"),
+    ("someAvg300BasisPoints", "io_some_avg300_basis_points"),
+    ("fullAvg10BasisPoints", "io_full_avg10_basis_points"),
+    ("fullAvg60BasisPoints", "io_full_avg60_basis_points"),
+    ("fullAvg300BasisPoints", "io_full_avg300_basis_points"),
+]
 MACHINE_FAULT_REASONS = {
     "agent_outcome_unknown",
     "prepare_deadline_expired",
@@ -152,6 +167,25 @@ def disk_alarm(total, free):
     if free < warn:
         return "warning"
     return None
+
+
+def io_pressure(row):
+    """A sample row's I/O pressure as the page reads it: the six PSI values,
+    or None when the agent reported none (#363)."""
+    if row is None or any(row[column] is None for _, column in IO_PRESSURE_FIELDS):
+        return None
+    return {name: row[column] for name, column in IO_PRESSURE_FIELDS}
+
+
+def io_disks(row):
+    """A sample row's disks as the page reads them, in the agent's order; []
+    when it reported none (#363)."""
+    if row is None or row["io_disks_json"] is None:
+        return []
+    return [
+        {"device": disk["device"], "awaitMicros": disk.get("await_micros"), "utilBasisPoints": disk["util_basis_points"]}
+        for disk in json.loads(row["io_disks_json"])
+    ]
 
 
 def is_start_failure(detail_json):
@@ -946,7 +980,9 @@ class Oracle:
             for category, count in running.items():
                 fleet_running[category] = fleet_running.get(category, 0) + count
             newest = self.q(
-                "SELECT cpu_used_millis,memory_used_mib,disk_free_bytes FROM host_samples WHERE host_id=? ORDER BY id DESC LIMIT 1",
+                f"""SELECT cpu_used_millis,memory_used_mib,disk_free_bytes,io_disks_json,
+                           {",".join(column for _, column in IO_PRESSURE_FIELDS)}
+                      FROM host_samples WHERE host_id=? ORDER BY id DESC LIMIT 1""",
                 host["id"],
             )
             # Reserved: the capacity charged on the machine's root domain,
@@ -982,6 +1018,8 @@ class Oracle:
                     "cpuUsedMillis": newest[0]["cpu_used_millis"] if newest else None,
                     "memoryUsedMib": newest[0]["memory_used_mib"] if newest else None,
                     "diskFreeBytes": newest[0]["disk_free_bytes"] if newest else None,
+                    "ioPressure": io_pressure(newest[0] if newest else None),
+                    "ioDisks": io_disks(newest[0] if newest else None),
                 }
             )
             # start-failures (#253): 3 or more in the hour, at least a quarter
@@ -1017,6 +1055,26 @@ class Oracle:
                     alarm = disk_alarm(host["disk"], free[0]["disk_free_bytes"])
                     if alarm:
                         concerns.append({"key": f"disk:{host['id']}", "severity": alarm, "since": None})
+            # io-pressure (#363): every root sample of the last 15 minutes has
+            # `full avg300` at or over 5 %, and they cover the window; a sample
+            # with no reading is never high.
+            window = self.q(
+                """SELECT observed_at,io_full_avg300_basis_points AS io_full FROM host_samples
+                    WHERE host_id=? AND observed_at>=? AND observed_at<=?
+                      AND domain_id IN (SELECT id FROM host_resource_domains WHERE host_id=? AND parent_domain_id IS NULL)
+                    ORDER BY observed_at""",
+                host["id"],
+                now - IO_WINDOW,
+                now,
+                host["id"],
+            )
+            if (
+                len(window) >= 2
+                and window[0]["observed_at"] <= now - IO_WINDOW + IO_COVER_SLACK
+                and window[-1]["observed_at"] >= now - IO_COVER_SLACK
+                and all(row["io_full"] is not None and row["io_full"] >= IO_FULL_AVG300_HIGH for row in window)
+            ):
+                concerns.append({"key": f"io-pressure:{host['id']}", "severity": "warning", "since": None})
             uncertain = self.q(
                 "SELECT COUNT(*) AS n FROM workload_placements WHERE host_id=? AND state='uncertain'", host["id"]
             )[0]["n"]

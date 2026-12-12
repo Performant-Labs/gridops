@@ -895,10 +895,44 @@ async fn insert_samples(
         let domain_id = domains
             .get(sample.domain_local_key.as_str())
             .ok_or(InventoryError::MappingConflict)?;
-        sqlx::query("INSERT INTO host_samples (host_id,domain_id,host_epoch,observed_at,received_at,cpu_used_millis,memory_used_mib,disk_free_bytes,uptime_seconds,coverage,authority_session_id,boot_id,control_plane_incarnation) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
-            .bind(session.host_id.to_string()).bind(domain_id.to_string()).bind(i64::try_from(session.host_epoch.get()).map_err(|_| RegistryError::InvalidRequest("epoch exceeds SQLite integer"))?).bind(sample.observed_at.millis()).bind(now).bind(opt_u64(sample.cpu_used_millis)).bind(opt_u64(sample.memory_used_mib)).bind(opt_u64(sample.disk_free_bytes)).bind(opt_u64(sample.uptime_seconds)).bind(coverage_name(sample.coverage)).bind(session.authority_session_id.to_string()).bind(session.boot_id.as_str()).bind(session.control_plane_incarnation.to_string()).execute(&mut **tx).await?;
+        // #363: the I/O pressure in six columns and the disks as a JSON
+        // array in the wire's keys; NULL when the sample has none.
+        let pressure = sample.io_pressure.map(|pressure| {
+            [
+                pressure.some_avg10_basis_points,
+                pressure.some_avg60_basis_points,
+                pressure.some_avg300_basis_points,
+                pressure.full_avg10_basis_points,
+                pressure.full_avg60_basis_points,
+                pressure.full_avg300_basis_points,
+            ]
+            .map(|value| i64::try_from(value.get()).ok())
+        });
+        let basis_points = |index: usize| pressure.and_then(|values| values[index]);
+        let disks = io_disks_json(sample)?;
+        sqlx::query("INSERT INTO host_samples (host_id,domain_id,host_epoch,observed_at,received_at,cpu_used_millis,memory_used_mib,disk_free_bytes,uptime_seconds,coverage,authority_session_id,boot_id,control_plane_incarnation,io_some_avg10_basis_points,io_some_avg60_basis_points,io_some_avg300_basis_points,io_full_avg10_basis_points,io_full_avg60_basis_points,io_full_avg300_basis_points,io_disks_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(session.host_id.to_string()).bind(domain_id.to_string()).bind(i64::try_from(session.host_epoch.get()).map_err(|_| RegistryError::InvalidRequest("epoch exceeds SQLite integer"))?).bind(sample.observed_at.millis()).bind(now).bind(opt_u64(sample.cpu_used_millis)).bind(opt_u64(sample.memory_used_mib)).bind(opt_u64(sample.disk_free_bytes)).bind(opt_u64(sample.uptime_seconds)).bind(coverage_name(sample.coverage)).bind(session.authority_session_id.to_string()).bind(session.boot_id.as_str()).bind(session.control_plane_incarnation.to_string())
+            .bind(basis_points(0))
+            .bind(basis_points(1))
+            .bind(basis_points(2))
+            .bind(basis_points(3))
+            .bind(basis_points(4))
+            .bind(basis_points(5))
+            .bind(disks)
+            .execute(&mut **tx).await?;
     }
     Ok(())
+}
+
+/// A sample's disks as `host_samples.io_disks_json` holds them (#363): the
+/// wire's `io_disks` array, or NULL when it has none.
+fn io_disks_json(sample: &ObservedSample) -> Result<Option<String>, InventoryError> {
+    if sample.io_disks.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_string(&sample.io_disks).map_err(
+        |_| RegistryError::InvalidRequest("sample disks are not serializable"),
+    )?))
 }
 
 fn canonical_inventory_json(report: &InventoryReport) -> Result<String, InventoryError> {

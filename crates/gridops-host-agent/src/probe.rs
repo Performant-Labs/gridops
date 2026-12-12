@@ -2,12 +2,20 @@
 //! the platform adapters; until then the agent reports only its physical root
 //! domain, and unknown values stay unknown rather than zero.
 
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
 use gridops_core::fleet::{
     domain::{Architecture, ExecutionOs},
     ids::UpstreamText,
     protocol::{
-        inventory::{DomainKind, ObservedCapacity, ObservedDomain, ObservedSample, SampleCoverage},
-        primitives::{BrowserUint53, WireTimestamp},
+        inventory::{
+            DomainKind, ObservedCapacity, ObservedDiskIo, ObservedDomain, ObservedIoPressure,
+            ObservedSample, SampleCoverage,
+        },
+        primitives::{BasisPoints, BrowserUint53, WireTimestamp},
     },
 };
 
@@ -87,6 +95,9 @@ pub struct Measurement {
     /// their logs share with the host.
     pub disk_total_bytes: Option<u64>,
     pub disk_free_bytes: Option<u64>,
+    /// The host's I/O pressure (`/proc/pressure/io`, #363): Linux with PSI
+    /// only.
+    pub io_pressure: Option<ObservedIoPressure>,
 }
 
 /// Reads the root filesystem's total and free bytes: the disk runners and
@@ -138,6 +149,9 @@ pub fn measure() -> Measurement {
                 .and_then(|value| value.split('.').next()?.parse().ok()),
             disk_total_bytes,
             disk_free_bytes,
+            io_pressure: std::fs::read_to_string("/proc/pressure/io")
+                .ok()
+                .and_then(|text| parse_io_pressure(&text)),
         };
     }
     #[cfg(target_os = "macos")]
@@ -173,6 +187,7 @@ pub fn measure() -> Measurement {
             uptime_seconds: None,
             disk_total_bytes,
             disk_free_bytes,
+            io_pressure: None,
         };
     }
     #[cfg(target_os = "windows")]
@@ -203,6 +218,7 @@ pub fn measure() -> Measurement {
             uptime_seconds: None,
             disk_total_bytes: disk_total.map(|bytes| bytes as u64),
             disk_free_bytes: disk_free.map(|bytes| bytes as u64),
+            io_pressure: None,
         };
     }
     #[allow(unreachable_code)]
@@ -314,7 +330,252 @@ pub fn root_sample(
             .uptime_seconds
             .map(BrowserUint53::new)
             .transpose()?,
+        io_pressure: measurement.io_pressure,
+        // The disk rates come from the supervisor's `DiskIoReader`, which
+        // keeps the baseline they need.
+        io_disks: Vec::new(),
     })
+}
+
+/// Reads `/proc/pressure/io` (#363) in hundredths of a percent: `some` (some
+/// task stalled on I/O) and `full` (every non-idle task stalled), each over
+/// 10 s, 60 s and 300 s. `None` when the text is not a whole reading (no
+/// file, a kernel without PSI): unknown, which an idle host's 0.00 is not.
+pub fn parse_io_pressure(text: &str) -> Option<ObservedIoPressure> {
+    let line = |kind: &str| -> Option<[BasisPoints; 3]> {
+        let fields = text
+            .lines()
+            .find_map(|line| line.strip_prefix(kind)?.strip_prefix(' '))?;
+        let average = |name: &str| {
+            fields
+                .split_whitespace()
+                .find_map(|field| field.strip_prefix(name)?.strip_prefix('='))
+                .and_then(percent_basis_points)
+        };
+        Some([average("avg10")?, average("avg60")?, average("avg300")?])
+    };
+    let [some_avg10, some_avg60, some_avg300] = line("some")?;
+    let [full_avg10, full_avg60, full_avg300] = line("full")?;
+    Some(ObservedIoPressure {
+        some_avg10_basis_points: some_avg10,
+        some_avg60_basis_points: some_avg60,
+        some_avg300_basis_points: some_avg300,
+        full_avg10_basis_points: full_avg10,
+        full_avg60_basis_points: full_avg60,
+        full_avg300_basis_points: full_avg300,
+    })
+}
+
+/// A percentage as the kernel prints it (`12.34`) in hundredths of a
+/// percent, read exactly rather than through a float. Digits past the
+/// second decimal are dropped.
+fn percent_basis_points(value: &str) -> Option<BasisPoints> {
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if whole.is_empty() || !whole.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let hundredths = fraction
+        .bytes()
+        .chain(std::iter::repeat(b'0'))
+        .take(2)
+        .fold(0_u64, |total, digit| total * 10 + u64::from(digit - b'0'));
+    let whole = whole.parse::<u64>().ok()?;
+    BasisPoints::new(whole.checked_mul(100)?.checked_add(hundredths)?.min(10_000)).ok()
+}
+
+/// How long after its baseline a `/proc/diskstats` reading must be to give
+/// rates. The agent builds a sample for an inventory and for the heartbeat
+/// that follows it milliseconds later; a rate over that would be noise.
+pub const DISK_IO_MIN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// One disk's cumulative counters from `/proc/diskstats`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiskCounters {
+    /// Reads and writes completed.
+    completed: u64,
+    /// Milliseconds spent on them, queue included.
+    io_millis: u64,
+    /// Milliseconds the disk had I/O in flight (`io_ticks`).
+    busy_millis: u64,
+}
+
+impl DiskCounters {
+    /// The counters of one `/proc/diskstats` line: `major minor name` and the
+    /// kernel's fields after it, of which these are the first ten.
+    fn parse(fields: &[&str]) -> Option<Self> {
+        let field = |index: usize| fields.get(index)?.parse::<u64>().ok();
+        Some(Self {
+            completed: field(3)?.checked_add(field(7)?)?,
+            io_millis: field(6)?.checked_add(field(10)?)?,
+            busy_millis: field(12)?,
+        })
+    }
+}
+
+/// The latency and use of the disks the agent tracks (#363), from two
+/// readings of `/proc/diskstats`: each disk's await (the mean time an I/O
+/// took, in microseconds) and util (the share of the interval it was busy,
+/// in hundredths of a percent, at most 100.00 %).
+///
+/// The supervisor owns one, and only building a sample reads it. A reading
+/// sooner than [`DISK_IO_MIN_INTERVAL`] after the baseline answers the last
+/// rates and keeps the baseline. The first reading gives none, and a disk
+/// whose counters went backwards (a reset, a replaced device) or that is
+/// gone gives none until the next interval: unknown, never 0.
+#[derive(Debug, Clone, Default)]
+pub struct DiskIoReader {
+    /// The whole disks to report, as `/proc/diskstats` names them.
+    devices: Vec<String>,
+    baseline: Option<(Instant, HashMap<String, DiskCounters>)>,
+    last: Vec<ObservedDiskIo>,
+}
+
+impl DiskIoReader {
+    /// A reader of `devices` (whole disks, such as `sda` or `nvme0n1`); a
+    /// partition or any other disk in `/proc/diskstats` is ignored.
+    pub fn new(devices: Vec<String>) -> Self {
+        Self {
+            devices,
+            baseline: None,
+            last: Vec::new(),
+        }
+    }
+
+    /// A reader of the disks behind Docker's data root and the runner
+    /// workspaces on this host (Linux); of none elsewhere.
+    pub fn for_host() -> Self {
+        Self::new(workspace_disks())
+    }
+
+    /// The rates since the baseline, given `diskstats` (the text of
+    /// `/proc/diskstats`) read at `at`.
+    pub fn read(&mut self, at: Instant, diskstats: &str) -> Vec<ObservedDiskIo> {
+        if let Some((since, _)) = &self.baseline {
+            if at.saturating_duration_since(*since) < DISK_IO_MIN_INTERVAL {
+                return self.last.clone();
+            }
+        }
+        let current: HashMap<String, DiskCounters> = diskstats
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                let device = *fields.get(2)?;
+                if !self.devices.iter().any(|tracked| tracked == device) {
+                    return None;
+                }
+                Some((device.to_owned(), DiskCounters::parse(&fields)?))
+            })
+            .collect();
+        let rates = match &self.baseline {
+            None => Vec::new(),
+            Some((since, before)) => {
+                let elapsed_millis = at.saturating_duration_since(*since).as_millis();
+                self.devices
+                    .iter()
+                    .filter_map(|device| {
+                        disk_rates(
+                            device,
+                            before.get(device)?,
+                            current.get(device)?,
+                            elapsed_millis,
+                        )
+                    })
+                    .collect()
+            }
+        };
+        self.baseline = Some((at, current));
+        self.last.clone_from(&rates);
+        rates
+    }
+
+    /// Reads `/proc/diskstats` now. Nothing to read when the reader tracks
+    /// no disk.
+    pub fn sample(&mut self) -> Vec<ObservedDiskIo> {
+        if self.devices.is_empty() {
+            return Vec::new();
+        }
+        let text = std::fs::read_to_string("/proc/diskstats").unwrap_or_default();
+        self.read(Instant::now(), &text)
+    }
+}
+
+/// One disk's rates between two readings `elapsed_millis` apart; `None` when
+/// a counter went backwards.
+fn disk_rates(
+    device: &str,
+    before: &DiskCounters,
+    after: &DiskCounters,
+    elapsed_millis: u128,
+) -> Option<ObservedDiskIo> {
+    let completed = after.completed.checked_sub(before.completed)?;
+    let io_millis = after.io_millis.checked_sub(before.io_millis)?;
+    let busy_millis = after.busy_millis.checked_sub(before.busy_millis)?;
+    let await_micros = if completed == 0 {
+        None
+    } else {
+        Some(
+            BrowserUint53::new(
+                u64::try_from(u128::from(io_millis) * 1_000 / u128::from(completed)).ok()?,
+            )
+            .ok()?,
+        )
+    };
+    let util = (u128::from(busy_millis) * 10_000 / elapsed_millis.max(1)).min(10_000);
+    Some(ObservedDiskIo {
+        device: UpstreamText::new(device).ok()?,
+        await_micros,
+        util_basis_points: BasisPoints::new(u64::try_from(util).ok()?).ok()?,
+    })
+}
+
+/// Docker's default data root, which holds its images, containers and
+/// volumes. A daemon configured with another `data-root` is not followed.
+#[cfg(target_os = "linux")]
+const DOCKER_DATA_ROOT: &str = "/var/lib/docker";
+
+/// The whole disks behind Docker's data root and the runner workspaces
+/// (`SHARED_WORK_ROOT`), each once, as `/proc/diskstats` names them. A path
+/// that is missing or not on a block device (an overlay, a tmpfs, a btrfs
+/// subvolume) adds none.
+#[cfg(target_os = "linux")]
+fn workspace_disks() -> Vec<String> {
+    let mut disks = Vec::new();
+    for path in [DOCKER_DATA_ROOT, gridops_core::fleet::SHARED_WORK_ROOT] {
+        if let Some(disk) = backing_disk(std::path::Path::new(path)) {
+            if !disks.contains(&disk) {
+                disks.push(disk);
+            }
+        }
+    }
+    disks.truncate(gridops_core::fleet::protocol::inventory::MAX_SAMPLE_DISKS);
+    disks
+}
+
+#[cfg(not(target_os = "linux"))]
+fn workspace_disks() -> Vec<String> {
+    Vec::new()
+}
+
+/// The whole disk behind `path`: its filesystem's device, found through
+/// `/sys/dev/block/MAJOR:MINOR`, or the disk a partition is on (util is a
+/// whole-disk measure).
+#[cfg(target_os = "linux")]
+fn backing_disk(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let device = std::fs::metadata(path).ok()?.dev();
+    // glibc's `major` and `minor` of a `dev_t`.
+    let major = ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0x0000_0fff);
+    let minor = ((device >> 12) & 0xffff_ff00) | (device & 0x0000_00ff);
+    let block = std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok()?;
+    let disk = if block.join("partition").exists() {
+        block.parent()?.to_path_buf()
+    } else {
+        block
+    };
+    Some(disk.file_name()?.to_str()?.to_owned())
 }
 
 #[cfg(test)]
@@ -322,6 +583,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(
+        clippy::needless_update,
+        reason = "#363: the measurement gains I/O fields, which stay unknown here"
+    )]
     fn disk_reaches_the_domain_budget_and_the_sample() -> anyhow::Result<()> {
         use gridops_core::fleet::protocol::primitives::WireTimestamp as Timestamp;
         let measurement = Measurement {
@@ -332,6 +597,8 @@ mod tests {
             uptime_seconds: Some(60),
             disk_total_bytes: Some(1_000_000_000_000),
             disk_free_bytes: Some(400_000_000_000),
+            // #363: no I/O reading, whichever fields it gains.
+            ..Measurement::default()
         };
         let domain = root_domain("io", measurement)?;
         assert_eq!(
