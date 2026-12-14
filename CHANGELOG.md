@@ -142,6 +142,17 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **A job can write into a cached tool again.** Since the tool cache stopped
+  copying (#365), each stored tool was mounted read-only, so `npm install
+  --global` with the cached Node failed with `ENOENT … mkdir
+  '<tool cache>/node/<version>/x64/lib/node_modules/…'`, and `pip install`
+  into a cached Python's prefix would fail the same way. Each stored tool is
+  now mounted through an overlay that Docker makes: the stored tool is its
+  read-only lower layer, and the runner's own folder holds what the job
+  writes, so the store still stays exactly as harvested. The overlays go
+  with the runner, and a tool an overlay still uses is never deleted.
+  (#377)
+
 - **The reconciler no longer runs out of memory as the fleet's history
   grows.** Every pass read and finished every fleet placement that had ever
   ended, nearly every placement ever made, so each pass's work and the

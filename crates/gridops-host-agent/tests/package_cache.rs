@@ -131,6 +131,15 @@ case "$cmd" in
       case "$a" in gridops-npm-verify-*) : > "$d/removed-$a" ;; esac
     done
     echo "${!#}" ;;
+  volume)
+    # The overlay volumes of the tool store's units (#377): `ls` answers the names in `volumes`,
+    # `inspect` each one's `o` option from `volume-options`, `prune` is recorded in `pruned`.
+    case "$1" in
+      ls) cat "$d/volumes" 2>/dev/null || true ;;
+      inspect) cat "$d/volume-options" 2>/dev/null || true ;;
+      prune) printf '%s\n' "$*" >> "$d/pruned" ;;
+      *) printf '%s\n' "volume $*" >> "$d/unsupported"; exit 2 ;;
+    esac ;;
   ps|ls)
     n=$(( $(cat "$d/ps-count" 2>/dev/null || echo 0) + 1 ))
     echo "$n" > "$d/ps-count"

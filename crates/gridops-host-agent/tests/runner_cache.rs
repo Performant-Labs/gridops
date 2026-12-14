@@ -71,6 +71,8 @@ const SOCKET: &str = "/var/run/docker.sock";
 const ACTIONS_TARGET: &str = "/gridops-runner-cache/actions";
 /// Where a runner sees its own tool cache.
 const TOOLS_TARGET: &str = "/gridops-runner-cache/tools";
+/// The label of the agent's containers and of its overlay volumes (#377).
+const LABEL: &str = "io.gridops.fleet.environment";
 /// The default cap (10 GB): far above anything a test writes.
 const PLENTY: u64 = 10 * 1024 * 1024 * 1024;
 const MIB: usize = 1024 * 1024;
@@ -173,6 +175,8 @@ case "$cmd" in
     for a in "$@"; do
       if [ "$prev" = --mount ]; then
         src=$(source_of "$a" | head -n 1); dst=$(target_of "$a" | head -n 1)
+        # An overlay volume (#377) has no source: what it shows is its lower folder.
+        [ -n "$src" ] || src=$(printf '%s\n' "$a" | tr ',"' '\n\n' | sed -n -e "s/^volume-opt=o=lowerdir=//p" | head -n 1)
         echo "MOUNT $dst" >> "$d/mounts-at-create"
         if [ -d "$src" ]; then listing "$src" >> "$d/mounts-at-create"; else echo '  !missing' >> "$d/mounts-at-create"; fi
       fi
@@ -228,6 +232,15 @@ case "$cmd" in
     if [ ! -e "$from" ]; then echo "Error response from daemon: Could not find the file $path in container ${src%%:*}" >&2; exit 1; fi
     printf '%s\n' "$path" >> "$d/copied"
     if [ "$dst" = - ]; then tar -C "$(dirname "$from")" -cf - "$(basename "$from")"; else cp -a "$from" "$dst"; fi ;;
+  volume)
+    # The overlay volumes of the tool store's units (#377): `ls` answers the names in `volumes`,
+    # `inspect` each one's `o` option from `volume-options`, `prune` is recorded in `pruned`.
+    case "$1" in
+      ls) cat "$d/volumes" 2>/dev/null || true ;;
+      inspect) cat "$d/volume-options" 2>/dev/null || true ;;
+      prune) printf '%s\n' "$*" >> "$d/pruned" ;;
+      *) printf '%s\n' "volume $*" >> "$d/unsupported"; exit 2 ;;
+    esac ;;
   ps|ls)
     all=no; fmt=; prev=
     for a in "$@"; do
@@ -898,25 +911,103 @@ struct Mount {
     source: Option<String>,
     target: Option<String>,
     read_only: bool,
+    /// For a volume: its `volume-opt` values (`type=overlay`, `o=lowerdir=…`), its
+    /// `volume-label`, its driver and whether it has `volume-nocopy`.
+    volume_opts: Vec<String>,
+    volume_label: Option<String>,
+    volume_driver: Option<String>,
+    nocopy: bool,
+}
+
+/// The fields of a `--mount` value as Docker reads it, as CSV: a field in double quotes may hold
+/// commas, and its quotes are not part of it.
+fn csv_fields(value: &str) -> Vec<String> {
+    let mut fields = vec![String::new()];
+    let mut quoted = false;
+    for c in value.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ',' if !quoted => fields.push(String::new()),
+            c => fields.last_mut().map_or((), |field| field.push(c)),
+        }
+    }
+    fields
 }
 
 impl Mount {
     fn parse(value: &str) -> Self {
         let fields = mount_fields(value);
+        let csv = csv_fields(value);
+        let values = |key: &str| -> Vec<String> {
+            csv.iter()
+                .filter_map(|field| field.strip_prefix(&format!("{key}=")).map(str::to_owned))
+                .collect()
+        };
         Self {
             kind: mount_field(&fields, &["type"]).map(str::to_owned),
             source: mount_field(&fields, &["source", "src"]).map(str::to_owned),
             target: mount_field(&fields, &["target", "destination", "dst"]).map(str::to_owned),
             read_only: is_read_only(&fields),
+            volume_opts: values("volume-opt"),
+            volume_label: values("volume-label").into_iter().next(),
+            volume_driver: values("volume-driver").into_iter().next(),
+            nocopy: csv.iter().any(|field| field == "volume-nocopy"),
         }
     }
 
-    /// A read-only bind mount of `source` at `target`.
-    fn is_read_only_bind(&self, source: &Path, target: &str) -> bool {
-        self.kind.as_deref() == Some("bind")
-            && self.source.as_deref() == source.to_str()
+    /// The overlay option `key` (`lowerdir`, `upperdir`, `workdir`) of a volume.
+    fn overlay_option(&self, key: &str) -> Option<String> {
+        self.volume_opts
+            .iter()
+            .filter_map(|opt| opt.strip_prefix("o="))
+            .flat_map(|o| o.split(','))
+            .find_map(|option| option.strip_prefix(&format!("{key}=")).map(str::to_owned))
+    }
+
+    /// #377: `unit` at `target` through an overlay volume the daemon mounts: the local driver,
+    /// `type=overlay`, `volume-nocopy`, the unit as its only lower folder, and its upper and work
+    /// folders in the runner's overlay folder, `<runner-cache>/tools/overlays/<environment>/
+    /// <tool>/<version>/{upper,work}`, labelled with that environment.
+    fn is_unit_overlay(&self, unit: &Path, target: &str) -> bool {
+        let Some((tool_version, environment)) = target
+            .rsplitn(3, '/')
+            .collect::<Vec<_>>()
+            .get(..2)
+            .map(|parts| {
+                (
+                    format!("{}/{}", parts[1], parts[0]),
+                    self.volume_label.clone(),
+                )
+            })
+        else {
+            return false;
+        };
+        let Some(environment) = environment
+            .and_then(|label| label.strip_prefix(&format!("{LABEL}=")).map(str::to_owned))
+        else {
+            return false;
+        };
+        let overlay = unit
+            .ancestors()
+            .find(|path| path.ends_with("tools"))
+            .map(|tools| {
+                tools
+                    .join("overlays")
+                    .join(&environment)
+                    .join(&tool_version)
+            });
+        let Some(overlay) = overlay else {
+            return false;
+        };
+        self.kind.as_deref() == Some("volume")
             && self.target.as_deref() == Some(target)
-            && self.read_only
+            && self.volume_driver.as_deref() == Some("local")
+            && self.nocopy
+            && self.volume_opts.iter().any(|opt| opt == "type=overlay")
+            && self.volume_opts.iter().any(|opt| opt == "device=overlay")
+            && self.overlay_option("lowerdir").as_deref() == unit.to_str()
+            && self.overlay_option("upperdir").as_deref() == overlay.join("upper").to_str()
+            && self.overlay_option("workdir").as_deref() == overlay.join("work").to_str()
     }
 }
 
@@ -959,6 +1050,13 @@ async fn harvest_tools(
     make_writable(&job);
     fs::remove_dir_all(&job)?;
     Ok(stored)
+}
+
+/// A runner's overlay folder: each unit's upper and work folders (#377).
+fn runner_overlays(state: &Path, environment: PreparedEnvironmentId) -> PathBuf {
+    runner_cache_root(state)
+        .join("tools/overlays")
+        .join(environment.to_string())
 }
 
 fn runner_tools(state: &Path, environment: PreparedEnvironmentId) -> PathBuf {
@@ -1262,11 +1360,11 @@ async fn a_runner_sharing_the_socket_gets_each_unit_read_only_in_its_work_folder
             && units
                 .iter()
                 .zip(expected)
-                .all(|(mount, (tool, version))| mount.is_read_only_bind(
+                .all(|(mount, (tool, version))| mount.is_unit_overlay(
                     &store_unit(&scratch.0, tool, version),
                     &format!("{tools}/{tool}/{version}")
                 )),
-        "a socket runner must get exactly go/1.22.0 and node/20.1.0, in that order, each a read-only bind mount of its {ARCH}.unit at {tools}/<tool>/<version> (node/18.0.0 is {OTHER_ARCH} only): {args:?}"
+        "a socket runner must get exactly go/1.22.0 and node/20.1.0, in that order, each its {ARCH}.unit through a writable overlay at {tools}/<tool>/<version> (node/18.0.0 is {OTHER_ARCH} only): {args:?}"
     );
     ensure!(
         mounts.len() == 1 + expected.len(),
@@ -1590,11 +1688,11 @@ async fn start_mounts_each_verified_unit_of_the_hosts_arch_read_only() -> Result
             && units
                 .iter()
                 .zip(expected)
-                .all(|(mount, (tool, version))| mount.is_read_only_bind(
+                .all(|(mount, (tool, version))| mount.is_unit_overlay(
                     &store_unit(&state, tool, version),
                     &format!("{TOOLS_TARGET}/{tool}/{version}")
                 )),
-        "Start must mount exactly go/1.22.0 and node/20.1.0, in that order, each a read-only bind mount of its {ARCH}.unit at {TOOLS_TARGET}/<tool>/<version> (python has no manifest; node's {OTHER_ARCH}.unit is another arch): {units:?}\n{created:?}"
+        "Start must mount exactly go/1.22.0 and node/20.1.0, in that order, each its {ARCH}.unit through a writable overlay at {TOOLS_TARGET}/<tool>/<version> (python has no manifest; node's {OTHER_ARCH}.unit is another arch): {units:?}\n{created:?}"
     );
     ensure!(
         !created
@@ -1782,13 +1880,20 @@ async fn cleanup_harvests_only_complete_tool_entries_after_the_container_is_remo
     let runtime = DockerRuntime::new(None, None).with_runner_cache(offline_cache(&state, PLENTY));
     let environment = new_environment()?;
     start_for_cleanup(&directory, &runtime, environment).await?;
+    // #377: the runner gets go 1.22.0 through an overlay whose upper folder is its own; what the
+    // job writes into the cached tool lands there.
+    let overlay = runner_cache_root(&state)
+        .join("tools/overlays")
+        .join(environment.to_string());
+    let upper = overlay.join("go/1.22.0/upper");
     ensure!(
-        fs::read_to_string(directory.join("inspect-mounts"))?
-            .lines()
-            .any(|line| Some(line) == go.to_str()),
-        "the runner must have the stored go 1.22.0 mounted, so Cleanup's inspect lists {}",
-        go.display()
+        upper.is_dir() && overlay.join("go/1.22.0/work").is_dir(),
+        "Start must make the runner's overlay folders for the stored go 1.22.0: {:?}",
+        paths_under(&overlay)?
     );
+    let written = upper.join(format!("{ARCH}/lib/node_modules/@scope/pkg"));
+    fs::create_dir_all(&written)?;
+    fs::write(written.join("index.js"), "installed globally by the job\n")?;
     container_worker_log(&directory, &worker_log(&[]))?;
     // What the job's setup actions left in the runner's tool cache.
     let tools = runner_tools(&state, environment);
@@ -1839,6 +1944,28 @@ async fn cleanup_harvests_only_complete_tool_entries_after_the_container_is_remo
         "Cleanup must remove the runner's tool folder"
     );
     ensure!(
+        !overlay.exists(),
+        "Cleanup must remove the runner's overlay folder, writes into the cached tool and all: {:?}",
+        paths_under(&overlay)?
+    );
+    ensure!(
+        !runner_cache_root(&state)
+            .join("tools/store/go/1.22.0")
+            .join(ARCH)
+            .exists()
+            && paths_under(&store_version(&state, "go", "1.22.0"))?
+                .iter()
+                .all(|path| !path.contains("node_modules")),
+        "the job's write into the cached go must never reach the store: {:?}",
+        paths_under(&store_version(&state, "go", "1.22.0"))?
+    );
+    ensure!(
+        fs::read_to_string(directory.join("calls"))?
+            .lines()
+            .any(|call| call == format!("rm -f -v {CONTAINER_ID}")),
+        "Cleanup must remove the container with -v, so its anonymous overlay volumes go too"
+    );
+    ensure!(
         (
             identity(&go)?,
             mode(&go)?,
@@ -1866,8 +1993,8 @@ async fn cleanup_harvests_only_complete_tool_entries_after_the_container_is_remo
     ensure!(
         mounts_under(&created, TOOLS_TARGET)
             .iter()
-            .any(|mount| mount.is_read_only_bind(&unit, &format!("{TOOLS_TARGET}/node/20.1.0"))),
-        "the next runner must get the harvested unit mounted read-only: {created:?}"
+            .any(|mount| mount.is_unit_overlay(&unit, &format!("{TOOLS_TARGET}/node/20.1.0"))),
+        "the next runner must get the harvested unit through an overlay: {created:?}"
     );
     Ok(())
 }
@@ -2328,9 +2455,88 @@ async fn harvest_refuses_entries_with_escaping_links_or_special_files() -> Resul
     Ok(())
 }
 
+/// #377: an evicted unit that only an overlay volume of the agent still has as its lower folder
+/// (no container lists it among its mount sources: Docker shows a volume by name) stays whole
+/// until that volume is gone, and then the next pass deletes it. Each pass first prunes the
+/// agent's overlay volumes that no container uses.
+#[tokio::test]
+async fn an_evicted_unit_stays_while_an_overlay_volume_holds_it() -> Result<()> {
+    let Some(directory) = stand_in("an_evicted_unit_stays_while_an_overlay_volume_holds_it")?
+    else {
+        return Ok(());
+    };
+    let state = directory.join("state");
+    harvest_tools(
+        &offline_cache(&state, PLENTY),
+        &directory,
+        &[("node", "20.1.0", ARCH)],
+        64 * 1024,
+    )
+    .await?;
+    let unit = store_unit(&state, "node", "20.1.0");
+    let (unit_identity, nodes) = (identity(&unit)?, tree(&unit)?);
+    set_mtime(&store_manifest(&state, "node", "20.1.0"), ago(days(31))?)?;
+    for folder in [unit.join(ARCH), unit.clone()] {
+        set_mtime(&folder, ago(Duration::from_hours(3))?)?;
+    }
+    let environment = new_environment()?;
+    let overlay = runner_overlays(&state, environment).join("node/20.1.0");
+    fs::write(directory.join("volumes"), "0a1b2c3d\n")?;
+    fs::write(
+        directory.join("volume-options"),
+        format!(
+            "lowerdir={},upperdir={},workdir={}\n",
+            unit.display(),
+            overlay.join("upper").display(),
+            overlay.join("work").display()
+        ),
+    )?;
+
+    docker::check_runner_cache(&offline_cache(&state, PLENTY))
+        .await
+        .map_err(|error| anyhow!("the first pass: {error:?}"))?;
+    ensure!(
+        fs::read_to_string(directory.join("pruned"))
+            .unwrap_or_default()
+            .lines()
+            .any(|line| line == format!("prune -f --filter label={LABEL}")),
+        "the pass must prune the agent's overlay volumes that no container uses"
+    );
+    ensure!(
+        fs::symlink_metadata(store_manifest(&state, "node", "20.1.0")).is_err(),
+        "the unit expired and must be evicted: {:?}",
+        paths_under(&store_version(&state, "node", "20.1.0"))?
+    );
+    let folder = folder_with_identity(&runner_cache_root(&state), unit_identity).with_context(
+        || {
+            format!(
+                "the evicted unit is an overlay's lower folder: it must stay until that volume is gone; left: {:?}",
+                files_under(&runner_cache_root(&state)).unwrap_or_default()
+            )
+        },
+    )?;
+    ensure!(
+        tree(&folder)? == nodes,
+        "the evicted unit must stay whole while an overlay volume holds it"
+    );
+
+    fs::remove_file(directory.join("volumes"))?;
+    fs::remove_file(directory.join("volume-options"))?;
+    docker::check_runner_cache(&offline_cache(&state, PLENTY))
+        .await
+        .map_err(|error| anyhow!("the second pass: {error:?}"))?;
+    ensure!(
+        folder_with_identity(&runner_cache_root(&state), unit_identity).is_none(),
+        "once no volume holds it, the next pass must delete the evicted unit: {:?}",
+        files_under(&runner_cache_root(&state))?
+    );
+    Ok(())
+}
+
 /// AC10: the pass removes a runner's tool folder that is older than one hour (by its mtime) and
 /// whose environment has no container of the agent; it keeps one whose container is stopped but
-/// not yet cleaned up (`docker ps -a`), and one made in the last hour.
+/// not yet cleaned up (`docker ps -a`), and one made in the last hour. The same holds for each
+/// runner's overlay folder (#377).
 #[tokio::test]
 async fn the_pass_removes_only_stale_tool_folders_with_no_container() -> Result<()> {
     let Some(directory) = stand_in("the_pass_removes_only_stale_tool_folders_with_no_container")?
@@ -2348,6 +2554,15 @@ async fn the_pass_removes_only_stale_tool_folders_with_no_container() -> Result<
         write_tool(&folder, "node", "20.1.0", 4096, true)?;
         fs::write(folder.join(format!("left-by-{environment}")), "")?;
         set_mtime(&folder, ago(age)?)?;
+        // #377: the runner's overlay folder, with a job's write into a cached tool.
+        let overlay = runner_overlays(&state, environment).join("node/20.1.0");
+        fs::create_dir_all(overlay.join("upper/lib"))?;
+        fs::create_dir_all(overlay.join("work"))?;
+        fs::write(
+            overlay.join(format!("upper/lib/overlay-of-{environment}")),
+            "",
+        )?;
+        set_mtime(&runner_overlays(&state, environment), ago(age)?)?;
     }
     fs::write(directory.join("ps-output"), format!("exited {stopped}\n"))?;
 
@@ -2373,11 +2588,29 @@ async fn the_pass_removes_only_stale_tool_folders_with_no_container() -> Result<
             .exists(),
         "a tool folder made in the last hour must be kept"
     );
+    ensure!(
+        !left
+            .iter()
+            .any(|path| path.ends_with(&format!("overlay-of-{orphan}"))),
+        "an overlay folder older than an hour with no container must be removed, like its tool folder (#377): {left:?}"
+    );
+    for (environment, why) in [
+        (stopped, "a stopped container still owns"),
+        (fresh, "a folder made in the last hour keeps"),
+    ] {
+        ensure!(
+            runner_overlays(&state, environment)
+                .join(format!("node/20.1.0/upper/lib/overlay-of-{environment}"))
+                .exists(),
+            "{why} its overlay folder (#377)"
+        );
+    }
     Ok(())
 }
 
 /// AC10: a Start that fails removes the runner's tool folder, mount points and all (#365: Start
-/// makes it), as no container holds it and no Cleanup would ever find it. The store unit it would
+/// makes it), and its overlay folder (#377), as no container holds them and no Cleanup would ever
+/// find them. The store unit it would
 /// have mounted is left as it was.
 #[tokio::test]
 async fn a_failed_start_removes_the_runner_tool_folder() -> Result<()> {
@@ -2401,6 +2634,12 @@ async fn a_failed_start_removes_the_runner_tool_folder() -> Result<()> {
     ensure!(
         !tools.exists(),
         "a failed Start must remove the runner's tool folder"
+    );
+    let overlays = runner_overlays(&state, environment);
+    ensure!(
+        !overlays.exists(),
+        "a failed Start must remove the runner's overlay folder (#377): {:?}",
+        paths_under(&overlays)?
     );
     ensure!(
         tree(&entry)? == kept,
@@ -2676,9 +2915,8 @@ async fn the_pass_converts_the_old_store_into_units_without_copying() -> Result<
     let created = take_created(&directory);
     let units = mounts_under(&created, TOOLS_TARGET);
     ensure!(
-        units.len() == 1
-            && units[0].is_read_only_bind(&unit, &format!("{TOOLS_TARGET}/node/20.1.0")),
-        "the next runner must get exactly the converted unit, read-only: {units:?}"
+        units.len() == 1 && units[0].is_unit_overlay(&unit, &format!("{TOOLS_TARGET}/node/20.1.0")),
+        "the next runner must get exactly the converted unit, through an overlay: {units:?}"
     );
     Ok(())
 }

@@ -999,6 +999,9 @@ steps after the one that writes it):
   Gate it, or set it to `false`.
 - **`if:`** of `actions/cache`, `actions/cache/restore` and `actions/cache/save`: the gate.
 
+A **container job** (`container:` in a workflow) never gets `GRIDOPS_HOST_CACHE`: its detect step writes
+`off`, and its caches run as they do elsewhere.
+
 #### The rules
 
 The rules are shared with playbook's checker, which runs them in CI: the canonical copy is playbook's
@@ -1086,9 +1089,17 @@ every link with the SHA-256 of its target, in `<arch>/`. The marker is not hashe
 it fails the check. `<arch>` is named as Node's `os.arch()` names it (`x64`, `arm64`).
 
 - *Per runner, nothing copied.* When the runner starts, each unit of the machine's own architecture
-  that has its manifest is bind-mounted **read-only** at `<tool cache>/<tool>/<version>`, so a setup
-  action finds `<version>/<arch>` and `<version>/<arch>.complete` there and uses the cached tool. No
-  job, root included, can change the store. The tool cache is:
+  that has its manifest is mounted at `<tool cache>/<tool>/<version>`, so a setup action finds
+  `<version>/<arch>` and `<version>/<arch>.complete` there and uses the cached tool. The mount is an
+  **overlay**: the unit is its read-only lower layer, and the runner's own folder
+  `tools/overlays/<environment id>/<tool>/<version>/` holds its `upper` and `work` layers. A job can
+  write into a cached tool as on GitHub's runners (`npm install --global` with the cached Node, `pip
+  install` into the cached Python's prefix), but its writes land in its own upper layer: no job, root
+  included, can change the store. Docker makes each overlay as an anonymous volume of its `local`
+  driver (`type=overlay`, with `volume-nocopy`), labelled with the runner's environment, so the
+  agent needs no privilege of its own; the volumes go with the container (`docker rm -v`). A unit
+  whose path an overlay option cannot hold (one with a `,`, `:` or `"`) is bind-mounted read-only
+  instead. The tool cache is:
   - for a runner that does not share the Docker socket, its own folder
     `tools/runners/<environment id>`, mounted read-write at `/gridops-runner-cache/tools` and named by
     `RUNNER_TOOL_CACHE` and `AGENT_TOOLSDIRECTORY`;
@@ -1101,14 +1112,11 @@ it fails the check. `<arch>` is named as Node's `os.arch()` names it (`x64`, `ar
   (`container:` in a workflow) of a socket-sharing runner gets the work folder from the machine, not
   through the runner's mounts, so it sees only those empty folders: a clean cache miss, and a folder
   it can download into. Its jobs work as without the cache.
-- *Another architecture of a stored version.* Inside the runner, `<tool>/<version>` is read-only.
-  A job that installs another architecture of a version the store has (for example `setup-node` with
-  `architecture: x86` on an x64 machine) fails with `ENOENT: no such file or directory, mkdir
-  '<tool cache>/node/<version>/x86'`, and an action that caches a stored version without looking it up
-  first fails with `EROFS: read-only file system, rmdir '<tool cache>/node/<version>/x64'`. This is rare
-  on machines of one architecture. Container jobs are not affected. Units of another architecture
-  (`arm64` on an x64 machine, or an `x86` or `amd64` a third-party action named) are stored but never
-  mounted: they count against the limit and expire after 30 days.
+- *Another architecture of a stored version.* A job that installs another architecture of a version
+  the store has (for example `setup-node` with `architecture: x86` on an x64 machine) writes it into
+  its upper layer, so it works, but it is never harvested: it goes with the runner. Units of another
+  architecture (`arm64` on an x64 machine, or an `x86` or `amd64` a third-party action named) are
+  stored but never mounted: they count against the limit and expire after 30 days.
 - *Harvest.* When the agent cleans up a runner, after the container is removed (so no process of the
   job can still write), a throwaway container of the runner's own image first gives everyone read
   access to every file and folder in the runner's tool cache (the job ran as another user, and may
@@ -1119,17 +1127,18 @@ it fails the check. `<arch>` is named as Node's `os.arch()` names it (`x64`, `ar
   the store. An empty mount point has no marker, so it is never taken, and a container job's own
   download of a stored version is not stored again. Harvest never follows a link: it refuses a
   whole entry that holds an absolute link, a link that leads outside the entry, or anything that is
-  not a file, folder or link. Then the runner's folder is removed, mount points and all; the store is
-  never among the folders a cleanup harvests from, makes readable or removes.
+  not a file, folder or link. A job's writes into a mounted unit are in its overlay folder, which
+  harvest never reads. Then the runner's folder and its overlay folder are removed, mount points and
+  all; the store is never among the folders a cleanup harvests from, makes readable or removes.
 - No folder is writable by two running jobs, so jobs never write over each other.
 - *A store from before.* An agent that finds tools in the earlier layout
   (`tools/store/<tool>/<version>/<arch>/` beside `<arch>.sha256`) converts them into units when it
   starts, and again at each hourly pass, by renames: nothing is copied. An entry it cannot convert is
   removed.
 
-A runner's own folder belongs to that runner: Cleanup removes it, a failed start removes it, and the
-hourly pass removes one that is older than an hour and whose runner has no container left (a
-stopped container that still waits for its cleanup keeps it).
+A runner's own folder and its overlay folder belong to that runner: Cleanup removes them, a failed
+start removes them, and the hourly pass removes one that is older than an hour and whose runner has
+no container left (a stopped container that still waits for its cleanup keeps it).
 
 ### Turning it on
 
@@ -1154,7 +1163,8 @@ that part of the cache; it never stops a runner from starting or being cleaned u
 - **Tools** come from a job: what a setup action wrote into the runner's tool cache. The manifest
   protects a stored tool against damage *after* it was harvested (a disk error, a truncated file, a
   change by hand): such a unit is evicted at the next hourly pass. Jobs cannot write the store (it is
-  mounted read-only), so that pass is its only re-hash, and a Start only lists it. It does not protect against a job
+  an overlay's read-only lower layer, or a read-only mount), so that pass is its only re-hash, and a
+  Start only lists it. It does not protect against a job
   that planted content in its own tool cache before the harvest; the next runners on the machine get
   that content. This is the same machine-level trust the [package cache](#trust) already accepts:
   turn the cache on only on machines whose jobs are all trusted to the same degree.
@@ -1166,8 +1176,10 @@ Every hour the agent:
 - re-hashes every action archive and every stored tool, and evicts those that do not match
   (`hash-mismatch`) or have no `.sha256` or manifest (`no-manifest`). An evicted unit is renamed into
   `runner-cache/evicted/<tool>/<version>/` at once, so no new runner gets it, and its files are
-  deleted at a later pass, once no container of the agent (in any state) mounts it: a running job
-  never loses a tool it has;
+  deleted at a later pass, once no container of the agent (in any state) mounts it and no overlay
+  volume of the agent has it as its lower layer: a running job never loses a tool it has. Each pass
+  first prunes the agent's overlay volumes that no container uses (`docker volume prune` by the
+  label);
 - evicts an action archive no runner has looked up for 14 days (`unused`). Each cleanup refreshes
   `<sha>.tar.gz.used` for every action named by a `Check if action archive` line in the runner's
   worker log, cached or not; `.used` is also written when the archive is built. If a runner version

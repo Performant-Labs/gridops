@@ -101,42 +101,16 @@ fn mode(path: &Path) -> Result<u32> {
         & 0o777)
 }
 
-/// The `(source, target, read-only)` of each `--mount` in `args`.
-fn mounts(args: &[String]) -> Vec<(String, String, bool)> {
-    args.windows(2)
-        .filter(|pair| pair[0] == "--mount")
-        .map(|pair| {
-            let fields: Vec<(&str, &str)> = pair[1]
-                .split(',')
-                .map(|field| field.split_once('=').unwrap_or((field, "")))
-                .collect();
-            let field = |keys: &[&str]| {
-                fields
-                    .iter()
-                    .find(|(key, _)| keys.contains(key))
-                    .map(|(_, value)| (*value).to_owned())
-                    .unwrap_or_default()
-            };
-            let read_only = fields
-                .iter()
-                .any(|(key, value)| (*key == "readonly" || *key == "ro") && *value != "false");
-            (
-                field(&["source", "src"]),
-                field(&["target", "destination", "dst"]),
-                read_only,
-            )
-        })
-        .collect()
-}
-
 /// #365 req 2, req 3 (the marker rule), req 4 and A finding 5, a runner sharing the socket: with
 /// `node 20.1.0` and `go 1.22.0` of the host's arch in the store (and `node 18.0.0` of another arch
 /// only), Start makes `<work>/_tool`, each `<tool>/` and each `<tool>/<version>/` mount point itself
 /// before `docker create`, mode 0777 (a job of any uid may write them); in the host's view each
 /// mount point is an empty folder and no `.complete` marker exists anywhere under `<work>/_tool`,
-/// so a container job sees a clean miss. Its arguments mount each unit read-only over its mount
-/// point, `<work>/_tool/<tool>/<version>`, and nothing at `/gridops-runner-cache/tools`. No
-/// per-runner tool folder is made under `tools/runners/`: nothing is copied or moved.
+/// so a container job sees a clean miss. Its arguments mount each unit over its mount point,
+/// `<work>/_tool/<tool>/<version>`, through an overlay volume whose upper and work folders are the
+/// runner's own in `tools/overlays/<environment>/` (#377), and nothing at
+/// `/gridops-runner-cache/tools`. No per-runner tool folder is made under `tools/runners/`: nothing
+/// is copied or moved.
 #[tokio::test]
 async fn a_socket_runner_gets_empty_writable_mount_points_and_no_marker_in_its_work_folder()
 -> Result<()> {
@@ -183,25 +157,55 @@ async fn a_socket_runner_gets_empty_writable_mount_points_and_no_marker_in_its_w
     }
 
     let store = cache.root().join("tools/store");
-    let wanted = [("go", "1.22.0"), ("node", "20.1.0")].map(|(tool, version)| {
-        (
-            store
-                .join(tool)
-                .join(version)
-                .join(format!("{ARCH}.unit"))
-                .display()
-                .to_string(),
-            tools.join(tool).join(version).display().to_string(),
-            true,
-        )
-    });
-    let unit_mounts: Vec<_> = mounts(&args)
-        .into_iter()
-        .filter(|(_, target, _)| target.starts_with(&format!("{}/", tools.display())))
+    let overlays = cache
+        .root()
+        .join("tools/overlays")
+        .join(environment.to_string());
+    let wanted: Vec<String> = [("go", "1.22.0"), ("node", "20.1.0")]
+        .iter()
+        .map(|(tool, version)| {
+            let overlay = overlays.join(tool).join(version);
+            format!(
+                "type=volume,target={}/{tool}/{version},volume-driver=local,volume-nocopy,volume-label=io.gridops.fleet.environment={environment},volume-opt=type=overlay,volume-opt=device=overlay,\"volume-opt=o=lowerdir={},upperdir={},workdir={}\"",
+                tools.display(),
+                store
+                    .join(tool)
+                    .join(version)
+                    .join(format!("{ARCH}.unit"))
+                    .display(),
+                overlay.join("upper").display(),
+                overlay.join("work").display(),
+            )
+        })
+        .collect();
+    let unit_mounts: Vec<String> = args
+        .windows(2)
+        .filter(|pair| {
+            pair[0] == "--mount" && pair[1].contains(&format!("target={}/", tools.display()))
+        })
+        .map(|pair| pair[1].clone())
         .collect();
     ensure!(
         unit_mounts == wanted,
-        "Start must mount each unit read-only over its mount point in the work folder, sorted: {args:?}"
+        "Start must mount each unit, sorted, over its mount point in the work folder through an overlay volume the daemon makes: the unit read-only below, the runner's own upper and work folders above (#377): {args:?}"
+    );
+    let found_overlays = paths(&overlays)?;
+    let expected_overlays: BTreeMap<String, bool> = [
+        "go",
+        "go/1.22.0",
+        "go/1.22.0/upper",
+        "go/1.22.0/work",
+        "node",
+        "node/20.1.0",
+        "node/20.1.0/upper",
+        "node/20.1.0/work",
+    ]
+    .into_iter()
+    .map(|path| (path.to_owned(), true))
+    .collect();
+    ensure!(
+        found_overlays == expected_overlays,
+        "Start must make each unit's empty upper and work folders in the runner's overlay folder, outside its tool cache: {found_overlays:?}"
     );
     ensure!(
         !args
@@ -218,6 +222,225 @@ async fn a_socket_runner_gets_empty_writable_mount_points_and_no_marker_in_its_w
         )
         .is_err(),
         "a socket runner needs no folder of its own under tools/runners: nothing is copied or moved"
+    );
+    Ok(())
+}
+
+/// #377: the lower folders of the agent's overlay volumes, read from `docker volume inspect`'s
+/// `o` options, one volume per line; a line with no `lowerdir` (a volume of another kind) gives
+/// none, and stacked lower folders (`a:b`) each count.
+#[test]
+fn overlay_lower_folders_reads_each_volumes_lowerdir() {
+    let options = "lowerdir=/s/node/20.1.0/x64.unit,upperdir=/o/e/node/20.1.0/upper,workdir=/o/e/node/20.1.0/work\n\
+        \n\
+        size=10m\n\
+        lowerdir=/s/a:/s/b,upperdir=/u,workdir=/w\n";
+    assert_eq!(
+        super::overlay_lower_folders(options),
+        ["/s/node/20.1.0/x64.unit", "/s/a", "/s/b"].map(PathBuf::from)
+    );
+}
+
+/// #377: a unit whose path the overlay's `o` option cannot carry (it would split at a `,` or a
+/// `:`) is not mounted through an overlay, whose options Docker would misread, but read-only as
+/// in #365.
+#[tokio::test]
+async fn a_unit_path_the_overlay_option_cannot_carry_falls_back_to_a_read_only_bind() -> Result<()>
+{
+    let scratch = Scratch::new("odd,path:")?;
+    let cache = RunnerCache::new(scratch.0.join("state"), PLENTY);
+    let job = scratch.0.join("job-tools");
+    write_tool(&job, "node", "20.1.0", ARCH)?;
+    cache
+        .harvest(&job)
+        .await
+        .map_err(|error| anyhow!("harvest: {error:?}"))?;
+    let environment = PreparedEnvironmentId::try_new(uuid::Uuid::new_v4())?;
+    let args = cache.runner_args(environment, false);
+    let unit = cache
+        .root()
+        .join("tools/store/node/20.1.0")
+        .join(format!("{ARCH}.unit"));
+    let wanted = format!(
+        "type=bind,source={},target=/gridops-runner-cache/tools/node/20.1.0,readonly",
+        unit.display()
+    );
+    ensure!(
+        args.contains(&wanted) && !args.iter().any(|arg| arg.contains("type=volume")),
+        "a unit under a path with `,` or `:` must be mounted read-only, never through an overlay: {args:?}"
+    );
+    Ok(())
+}
+
+/// Runs `program` with `args`, answering its stdout; fails with its stderr.
+fn run(program: &str, args: &[&str]) -> Result<String> {
+    let output = std::process::Command::new(program).args(args).output()?;
+    ensure!(
+        output.status.success(),
+        "{program} {args:?} failed\n--- stdout\n{}\n--- stderr\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Every path under `root` with what it is: a file's mode and SHA-256, a link's target, a
+/// folder's mode. Two equal digests mean byte-identical trees.
+fn digest(root: &Path) -> Result<BTreeMap<String, String>> {
+    use sha2::{Digest as _, Sha256};
+    let mut found = BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        for entry in fs::read_dir(&folder)? {
+            let path = entry?.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            let mode = metadata.permissions().mode() & 0o7777;
+            let what = if metadata.file_type().is_symlink() {
+                format!("link {}", fs::read_link(&path)?.display())
+            } else if metadata.is_dir() {
+                pending.push(path.clone());
+                format!("folder {mode:o}")
+            } else {
+                format!("file {mode:o} {:x}", Sha256::digest(fs::read(&path)?))
+            };
+            found.insert(path.strip_prefix(root)?.display().to_string(), what);
+        }
+    }
+    Ok(found)
+}
+
+/// #377 on a real Docker daemon: Node and Python harvested into the store from their official
+/// images, a runner made by Start's own arguments runs `npm install --global` with the cached
+/// Node and `pip install` into the cached Python's prefix. Both succeed, the installs land in the
+/// runner's upper folders, the store is byte-identical afterwards, and `docker run --rm` leaves no
+/// overlay volume behind. Needs Docker and the network: `cargo test -- --ignored`.
+#[tokio::test]
+#[ignore = "needs a real Docker daemon and the network"]
+async fn a_job_installs_into_cached_node_and_python_through_overlays_and_the_store_stays_identical()
+-> Result<()> {
+    let scratch = Scratch::new("real-overlay")?;
+    let job = scratch.0.join("job-tools");
+    let tools = [
+        ("node:24-bookworm-slim", "node", "24.0.0"),
+        ("python:3.12-slim-bookworm", "Python", "3.12.0"),
+    ];
+    for (image, tool, version) in tools {
+        run("docker", &["pull", "-q", image])?;
+        let entry = job.join(tool).join(version).join(ARCH);
+        fs::create_dir_all(&entry)?;
+        let id = run("docker", &["create", image])?.trim().to_owned();
+        let copied = run(
+            "docker",
+            &[
+                "cp",
+                &format!("{id}:/usr/local/."),
+                &entry.display().to_string(),
+            ],
+        );
+        run("docker", &["rm", &id])?;
+        copied?;
+        // The image's own absolute links (yarn, nodejs) are no part of a setup-* download, and
+        // harvest refuses an entry holding one.
+        let mut pending = vec![entry.clone()];
+        while let Some(folder) = pending.pop() {
+            for child in fs::read_dir(&folder)? {
+                let path = child?.path();
+                let metadata = fs::symlink_metadata(&path)?;
+                if metadata.file_type().is_symlink() {
+                    if fs::read_link(&path)?.is_absolute() {
+                        fs::remove_file(&path)?;
+                    }
+                } else if metadata.is_dir() {
+                    pending.push(path);
+                }
+            }
+        }
+        fs::write(
+            job.join(tool)
+                .join(version)
+                .join(format!("{ARCH}.complete")),
+            "",
+        )?;
+    }
+    let cache = RunnerCache::new(scratch.0.join("state"), PLENTY);
+    let stored = cache
+        .harvest(&job)
+        .await
+        .map_err(|error| anyhow!("harvest: {error:?}"))?;
+    ensure!(
+        stored == 2,
+        "both tools must be harvested into the store: {stored}"
+    );
+    let store = cache.root().join("tools/store");
+    let before = digest(&store)?;
+    let environment = PreparedEnvironmentId::try_new(uuid::Uuid::new_v4())?;
+    let args = cache.start_args(environment, None);
+
+    let script = "set -e
+T=/gridops-runner-cache/tools
+export PATH=$T/node/24.0.0/x64/bin:$PATH
+npm install --global --ignore-scripts --no-audit --no-fund is-number@7.0.0
+test -f $T/node/24.0.0/x64/lib/node_modules/is-number/package.json
+$T/Python/3.12.0/x64/bin/python3 -m pip install --no-cache-dir --disable-pip-version-check six==1.16.0
+$T/Python/3.12.0/x64/bin/python3 -c 'import six; print(six.__file__)'";
+    let mut docker_args = vec!["run", "--rm"];
+    docker_args.extend(args.iter().map(String::as_str));
+    docker_args.extend(["python:3.12-slim-bookworm", "bash", "-c", script]);
+    let job_run = run("docker", &docker_args);
+
+    let after = digest(&store);
+    let overlays = cache
+        .root()
+        .join("tools/overlays")
+        .join(environment.to_string());
+    let installed = [
+        overlays.join("node/24.0.0/upper/x64/lib/node_modules/is-number/package.json"),
+        overlays.join("Python/3.12.0/upper/x64/lib/python3.12/site-packages/six.py"),
+    ]
+    .map(|path| path.exists());
+    let volumes = run(
+        "docker",
+        &[
+            "volume",
+            "ls",
+            "-q",
+            "--filter",
+            &format!("label={}={environment}", super::OVERLAY_LABEL),
+        ],
+    );
+    // The job's files are root's: remove them with a container, so the scratch folder can go.
+    let tools_root = cache.root().join("tools");
+    run(
+        "docker",
+        &[
+            "run",
+            "--rm",
+            "-v",
+            &format!("{}:/t", tools_root.display()),
+            "python:3.12-slim-bookworm",
+            "rm",
+            "-rf",
+            "/t/overlays",
+            "/t/runners",
+        ],
+    )?;
+
+    let output = job_run?;
+    ensure!(
+        output.contains("site-packages/six.py"),
+        "the job's installs must succeed: {output}"
+    );
+    ensure!(
+        installed == [true, true],
+        "npm's and pip's installs must land in the runner's upper folders: {installed:?}"
+    );
+    ensure!(
+        after? == before,
+        "the store must be byte-identical after the job wrote into both cached tools"
+    );
+    ensure!(
+        volumes?.trim().is_empty(),
+        "docker run --rm must leave no overlay volume of the runner behind"
     );
     Ok(())
 }
