@@ -77,6 +77,9 @@ const TOOLS_TARGET: &str = "/gridops-runner-cache/tools";
 const UNIT: &str = ".unit";
 /// What `@actions/tool-cache`'s marker of a finished `<arch>` adds to its name.
 const MARKER: &str = ".complete";
+/// The label of every overlay volume the agent makes: the runner's environment, as on its
+/// containers (#377).
+pub const OVERLAY_LABEL: &str = "io.gridops.fleet.environment";
 /// The only upstream of action archives in production.
 const GITHUB: &str = "https://github.com";
 /// An archive not used for this long is evicted.
@@ -170,7 +173,8 @@ enum Mount {
     /// The runner's own tool folder, read-write, with `RUNNER_TOOL_CACHE` and
     /// `AGENT_TOOLSDIRECTORY`.
     Tools,
-    /// Each store unit, read-only, over its mount point in the runner's tool cache (#365).
+    /// Each store unit over its mount point in the runner's tool cache (#365), through a writable
+    /// overlay of the runner's own (#377).
     Units,
 }
 
@@ -190,6 +194,11 @@ fn mounts(shared: bool) -> &'static [Mount] {
 struct ToolRoot {
     host: PathBuf,
     target: String,
+    /// The runner's overlay folder on the host, `tools/overlays/<environment>`: each unit's upper
+    /// and work folders (#377).
+    overlays: PathBuf,
+    /// The runner's environment, which labels its overlay volumes.
+    environment: String,
 }
 
 /// Where Cleanup finds a runner's worker log.
@@ -408,6 +417,18 @@ impl RunnerCache {
         self.runner_tools_root().join(environment.to_string())
     }
 
+    /// `<runner-cache>/tools/overlays`, whose direct children are runners' overlay folders (#377).
+    pub(crate) fn overlays_root(&self) -> PathBuf {
+        self.root.join("tools").join("overlays")
+    }
+
+    /// The overlay folder of the runner of `environment`: `<tool>/<version>/upper` and `work` for
+    /// each unit it gets. A job's writes into a unit land in its `upper`, owned by the job's uid,
+    /// so it is removed like a runner's tool folder.
+    pub(crate) fn runner_overlays(&self, environment: PreparedEnvironmentId) -> PathBuf {
+        self.overlays_root().join(environment.to_string())
+    }
+
     fn staging(&self) -> PathBuf {
         self.root.join("staging")
     }
@@ -459,18 +480,19 @@ impl RunnerCache {
     /// `<work>/_tool`, the same path on the host and in the container; else its own folder,
     /// `tools/runners/<environment>`, seen at `/gridops-runner-cache/tools`.
     fn tool_root(&self, environment: PreparedEnvironmentId, work: Option<&Path>) -> ToolRoot {
-        match work {
+        let (host, target) = match work {
             Some(work) => {
                 let host = work.join("_tool");
-                ToolRoot {
-                    target: host.display().to_string(),
-                    host,
-                }
+                let target = host.display().to_string();
+                (host, target)
             }
-            None => ToolRoot {
-                host: self.runner_tools(environment),
-                target: TOOLS_TARGET.to_owned(),
-            },
+            None => (self.runner_tools(environment), TOOLS_TARGET.to_owned()),
+        };
+        ToolRoot {
+            host,
+            target,
+            overlays: self.runner_overlays(environment),
+            environment: environment.to_string(),
         }
     }
 
@@ -490,18 +512,7 @@ impl RunnerCache {
             ],
             Mount::Units => units
                 .iter()
-                .flat_map(|unit| {
-                    [
-                        "--mount".into(),
-                        format!(
-                            "type=bind,source={},target={}/{}/{},readonly",
-                            unit.dir.display(),
-                            root.target,
-                            unit.tool,
-                            unit.version
-                        ),
-                    ]
-                })
+                .flat_map(|unit| ["--mount".into(), unit_mount(unit, root)])
                 .collect(),
         }
     }
@@ -999,7 +1010,9 @@ impl RunnerCache {
                     false
                 }
             },
-            Mount::Units => match make_mount_points(&root.host, units) {
+            Mount::Units => match make_mount_points(&root.host, units)
+                .and_then(|()| make_overlay_folders(&self.overlays_root(), root, units))
+            {
                 Ok(()) => true,
                 Err(error) => {
                     tracing::warn!(
@@ -1012,13 +1025,16 @@ impl RunnerCache {
         }
     }
 
-    /// The runner's own tool folder, when it exists: to remove after a failed Start.
-    pub(crate) fn runner_tools_present(
-        &self,
-        environment: PreparedEnvironmentId,
-    ) -> Option<PathBuf> {
-        let folder = self.runner_tools(environment);
-        is_real_dir(&folder).then_some(folder)
+    /// The runner's own tool folder and overlay folder, those that exist: to remove after a failed
+    /// Start.
+    pub(crate) fn runner_tools_present(&self, environment: PreparedEnvironmentId) -> Vec<PathBuf> {
+        [
+            self.runner_tools(environment),
+            self.runner_overlays(environment),
+        ]
+        .into_iter()
+        .filter(|folder| is_real_dir(folder))
+        .collect()
     }
 }
 
@@ -1153,17 +1169,19 @@ impl RunnerCache {
         &self,
         owned: &HashSet<String>,
     ) -> io::Result<usize> {
-        verified_tree::move_stale_aside(
-            &self.runner_tools_root(),
-            &self.removing(),
-            owned,
-            |folder| {
+        let mut moved = 0;
+        for (root, kind) in [
+            (self.runner_tools_root(), "tool folder"),
+            (self.overlays_root(), "overlay folder"),
+        ] {
+            moved += verified_tree::move_stale_aside(&root, &self.removing(), owned, |folder| {
                 tracing::info!(
-                    "Runner cache: removing the tool folder {}: no container of its runner, and older than an hour",
+                    "Runner cache: removing the {kind} {}: no container of its runner, and older than an hour",
                     folder.display()
                 );
-            },
-        )
+            })?;
+        }
+        Ok(moved)
     }
 
     /// Everything in `removing/`: runner folders moved aside, this pass or an earlier one whose
@@ -1337,6 +1355,78 @@ fn make_mount_points(root: &Path, units: &[StoreEntry]) -> io::Result<()> {
         shared_folder(&tool, &tool.join(&unit.version))?;
     }
     Ok(())
+}
+
+/// The `--mount` of `unit` at `<root>/<tool>/<version>` (#377): an anonymous volume of the local
+/// driver that the daemon mounts as overlay, the unit read-only below and the runner's own
+/// `upper` and `work` above, so a job may write into a cached tool (`npm install --global`,
+/// `pip install` into a setup-python prefix) while the store itself is never written. The daemon
+/// does the mount, so the agent needs no privilege; `volume-nocopy` keeps Docker from copying the
+/// image's folder into it; the label lets the hourly pass find the volume and its unit. The `o`
+/// option holds commas, so its field is quoted, as `--mount` reads CSV. A path that the option
+/// cannot carry (a `,`, `:`, `"` or line break) falls back to the read-only bind of #365.
+fn unit_mount(unit: &StoreEntry, root: &ToolRoot) -> String {
+    let target = format!("{}/{}/{}", root.target, unit.tool, unit.version);
+    let (upper, work) = overlay_folders(&root.overlays, unit);
+    let paths = [unit.dir.as_path(), upper.as_path(), work.as_path()];
+    let carried = paths.iter().all(|path| {
+        path.to_str()
+            .is_some_and(|path| !path.contains([',', ':', '"', '\n', '\r']))
+    });
+    if !carried {
+        tracing::warn!(
+            "Runner cache: the unit {} or its overlay has a path an overlay option cannot carry; it is mounted read-only",
+            unit.dir.display()
+        );
+        return format!(
+            "type=bind,source={},target={target},readonly",
+            unit.dir.display()
+        );
+    }
+    format!(
+        "type=volume,target={target},volume-driver=local,volume-nocopy,volume-label={OVERLAY_LABEL}={},volume-opt=type=overlay,volume-opt=device=overlay,\"volume-opt=o=lowerdir={},upperdir={},workdir={}\"",
+        root.environment,
+        unit.dir.display(),
+        upper.display(),
+        work.display()
+    )
+}
+
+/// The `upper` and `work` folders of `unit`'s overlay in a runner's overlay folder `overlays`.
+fn overlay_folders(overlays: &Path, unit: &StoreEntry) -> (PathBuf, PathBuf) {
+    let folder = overlays.join(&unit.tool).join(&unit.version);
+    (folder.join("upper"), folder.join("work"))
+}
+
+/// Makes the `upper` and `work` folder of each of `units` in the runner's overlay folder, which
+/// is a direct child of `overlays_root`. They hold nothing yet: the daemon mounts the overlay at
+/// `docker start`.
+fn make_overlay_folders(
+    overlays_root: &Path,
+    root: &ToolRoot,
+    units: &[StoreEntry],
+) -> io::Result<()> {
+    fs::create_dir_all(overlays_root)?;
+    for unit in units {
+        let (upper, work) = overlay_folders(&root.overlays, unit);
+        fs::create_dir_all(&upper)?;
+        fs::create_dir_all(&work)?;
+    }
+    Ok(())
+}
+
+/// The lower folder of every overlay in Docker's `volume inspect` answer of the agent's
+/// volumes, one `o` option per line (`lowerdir=<unit>,upperdir=…,workdir=…`): the units a
+/// runner may still hold through an overlay (#377).
+pub fn overlay_lower_folders(options: &str) -> Vec<PathBuf> {
+    options
+        .lines()
+        .flat_map(|line| line.split(','))
+        .filter_map(|option| option.trim().strip_prefix("lowerdir="))
+        .flat_map(|lower| lower.split(':'))
+        .filter(|lower| !lower.is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
 /// Turns a staged harvest, `<staging>/entry` (the tool's files) beside `<staging>/manifest`, into

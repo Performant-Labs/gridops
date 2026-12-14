@@ -303,7 +303,8 @@ impl DockerRuntime {
         drop(playwright_cache);
         drop(runner_cache);
         if fed.is_err() {
-            let _ = docker(&["rm", "-f", &id]).await;
+            // `-v`: the anonymous overlay volumes of the tool store's units go with it (#377).
+            let _ = docker(&["rm", "-f", "-v", &id]).await;
             remove_shared_folders(&folders, &image).await;
             return failed(FailureCode::Runtime, true);
         }
@@ -876,15 +877,18 @@ impl DockerRuntime {
         let (Some(cache), Some(environment)) = (&self.runner_cache, request.environment_id) else {
             return;
         };
-        let Some(folder) = cache.runner_tools_present(environment) else {
+        let folders = cache.runner_tools_present(environment);
+        if folders.is_empty() {
             return;
-        };
+        }
         let image = request
             .prepared
             .as_ref()
             .map(|prepared| String::from(prepared.image.clone()))
             .or_else(|| cache.image());
-        remove_runner_folder(&folder, image.as_deref(), "Runner cache").await;
+        for folder in folders {
+            remove_runner_folder(&folder, image.as_deref(), "Runner cache").await;
+        }
     }
 
     /// Cleanup's part before `docker rm`: where the runner's tool cache and worker log are, and,
@@ -1029,6 +1033,19 @@ pub async fn check_runner_cache(cache: &RunnerCache) -> anyhow::Result<()> {
         summary.runner_folders_removed = *count;
     }
     cache.enforce_cap(&mut summary).await;
+    // Overlay volumes left by a container removed without `-v` hold their units as lower folders
+    // until they go: only volumes no container uses are pruned (#377).
+    if let Err(error) = docker(&[
+        "volume",
+        "prune",
+        "-f",
+        "--filter",
+        &format!("label={}", runner_cache::OVERLAY_LABEL),
+    ])
+    .await
+    {
+        tracing::warn!("Runner cache: could not prune unused overlay volumes: {error:#}");
+    }
     let evictions = cache.evictions();
     let deleted = match mounted_evictions(&evictions).await {
         Ok(mounted) => {
@@ -1212,10 +1229,12 @@ async fn mounted_evictions(
     mounted_by_owned_containers(&sources).await
 }
 
-/// Of `sources`, those that a container of the agent, in any state, bind-mounts: `docker ps -a`
-/// prints each container's mount sources as configured (a renamed source still by its old path),
-/// joined by `,` (`--no-trunc` keeps them whole). A source is matched whole between separators, so
-/// one with a `,` in it is never missed; a mismatch can only keep a folder longer.
+/// Of `sources`, those that a container of the agent, in any state, bind-mounts, or that an overlay
+/// volume of the agent has as its lower folder: `docker ps -a` prints each container's mount
+/// sources as configured (a renamed source still by its old path), joined by `,` (`--no-trunc`
+/// keeps them whole). A source is matched whole between separators, so one with a `,` in it is
+/// never missed; a mismatch can only keep a folder longer. A volume's sources are its `lowerdir`
+/// ([`overlay_lower_folders`]), whether or not a container still uses it (#377).
 async fn mounted_by_owned_containers(
     sources: &[&Path],
 ) -> anyhow::Result<std::collections::HashSet<PathBuf>> {
@@ -1233,13 +1252,38 @@ async fn mounted_by_owned_containers(
         .lines()
         .map(|line| format!(",{},", line.trim()))
         .collect();
+    let lowers = overlay_lower_folders().await?;
     Ok(sources
         .iter()
         .filter(|source| {
             let wanted = format!(",{},", source.display());
-            lines.iter().any(|line| line.contains(&wanted))
+            lines.iter().any(|line| line.contains(&wanted)) || lowers.contains(**source)
         })
         .map(|source| source.to_path_buf())
+        .collect())
+}
+
+/// The lower folder of every overlay volume of the agent (#377): `docker volume ls` by the label,
+/// then each one's `o` option. A volume removed between the two fails the inspect, and so the
+/// pass, which then deletes nothing: a mismatch can only keep a folder longer.
+async fn overlay_lower_folders() -> anyhow::Result<std::collections::HashSet<PathBuf>> {
+    let names = docker(&[
+        "volume",
+        "ls",
+        "-q",
+        "--filter",
+        &format!("label={}", runner_cache::OVERLAY_LABEL),
+    ])
+    .await?;
+    let names: Vec<&str> = names.split_whitespace().collect();
+    if names.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let mut args = vec!["volume", "inspect", "--format", "{{index .Options \"o\"}}"];
+    args.extend(names);
+    let options = docker(&args).await?;
+    Ok(runner_cache::overlay_lower_folders(&options)
+        .into_iter()
         .collect())
 }
 
@@ -1533,7 +1577,8 @@ impl RuntimeHelper for DockerRuntime {
                     } else {
                         (None, None)
                     };
-                    if docker(&["rm", "-f", &id]).await.is_err() {
+                    // `-v`: the anonymous overlay volumes of the tool store's units go with it (#377).
+                    if docker(&["rm", "-f", "-v", &id]).await.is_err() {
                         if let Some(cleanup) = runner_cache {
                             cleanup.discard().await;
                         }
@@ -1559,6 +1604,16 @@ impl RuntimeHelper for DockerRuntime {
                     }
                     if let Some(cleanup) = runner_cache {
                         cleanup.finish().await;
+                    }
+                    // The runner's overlay folder: its writes into the tool store's units, which
+                    // are never harvested (#377). A root job's files are not the agent's to delete.
+                    if let (Some(cache), Some(environment)) =
+                        (self.runner_cache.as_ref(), request.environment_id)
+                    {
+                        let overlays = cache.runner_overlays(environment);
+                        if is_real_dir(&overlays) {
+                            remove_runner_folder(&overlays, image, "Runner cache").await;
+                        }
                     }
                     if let Some(folder) = &playwright_folder {
                         self.harvest_playwright_folder(folder).await;

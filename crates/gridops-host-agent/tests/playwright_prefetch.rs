@@ -223,6 +223,15 @@ case "$cmd" in
     # already gone, which `docker rm -f` does not report as an error.
     if [ "${!#}" = fake-container-id ]; then touch "$d/removed"; fi
     echo "${!#}" ;;
+  volume)
+    # The overlay volumes of the tool store's units (#377): `ls` answers the names in `volumes`,
+    # `inspect` each one's `o` option from `volume-options`, `prune` is recorded in `pruned`.
+    case "$1" in
+      ls) cat "$d/volumes" 2>/dev/null || true ;;
+      inspect) cat "$d/volume-options" 2>/dev/null || true ;;
+      prune) printf '%s\n' "$*" >> "$d/pruned" ;;
+      *) printf '%s\n' "volume $*" >> "$d/unsupported"; exit 2 ;;
+    esac ;;
   ps|ls)
     all=no; fmt=; prev=
     for a in "$@"; do
