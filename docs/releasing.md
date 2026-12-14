@@ -241,6 +241,28 @@ metadata*: still a valid semver string, still sorts as `0.1.3`, and the fleet
 protocol accepts it (it stores the agent version as opaque text, and
 compatibility is decided by the separate protocol version).
 
+### Deploy the API before agents
+
+Upgrade the production API first, then the agents. An agent negotiates the
+protocol with whichever API it reaches and sends only what that version
+accepts (see [Protocol versions](fleet-api.md#protocol-versions)), so a newer
+agent works against an older API; an older API never learns a newer
+version's fields, so the order still matters for those fields to arrive.
+
+Every agent rollout, a release or a binary staged for a swap, is gated on
+the API in production. Run from the checkout the agent is built from:
+
+```sh
+scripts/agent-compat-gate.sh --api-url https://gridops.example.com
+```
+
+It reads the commit production runs from `/api/health`, builds the API at
+that commit, and runs this checkout's real agent against it (the ignored
+`compat::` test in `crates/gridops-api/tests/fleet_http`). It exits non-zero,
+with the API's `fleet request refused` lines, if that API refuses any
+inventory or heartbeat the agent sends; a swap script stops there (#381).
+`--api-commit <commit>` names the commit instead.
+
 ### Building with a number
 
 `scripts/build-info.sh` is the one place the number is read. It prints

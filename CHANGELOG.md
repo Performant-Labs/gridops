@@ -12,6 +12,9 @@ Known problems in the current release are in the README's
 
 ### Upgrading
 
+- The API's start raises the fleet control plane's protocol maximum to 2
+  (#381); it never lowers it, so an API rolled back to an older build still
+  negotiates version 1. No migration.
 - Migration `0050` adds the fleet health tables (job category rules, the
   hourly job and machine rollups, the recompute list and the score
   snapshots), a nullable `category` on workflow and GitLab jobs, the GitLab
@@ -141,6 +144,14 @@ Known problems in the current release are in the README's
   [Fleet machines](docs/fleet-agent.md#io-pressure). (#352, #363)
 
 ### Fixed
+
+- **A newer agent works against an older API.** #363's I/O readings went out
+  under protocol version 1, so the API in production refused every inventory
+  and heartbeat from a newer agent with a 400, and the host took no work.
+  Version 2 now carries them: the agent sends them only when the API
+  negotiates 2, and the API negotiates the highest version both speak. An
+  opt-in test runs this build's agent against the deployed API binary. Deploy
+  the API before agents. (#381)
 
 - **A job can write into a cached tool again.** Since the tool cache stopped
   copying (#365), each stored tool was mounted read-only, so `npm install

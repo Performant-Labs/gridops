@@ -23,7 +23,7 @@ use gridops_core::fleet::{
         agent::ExpectedAgentSession,
         inventory::{
             HandshakeRequest, HeartbeatRequest, InventoryReport, InventoryRequest, ObservedSample,
-            PendingRotation, ProtocolNegotiation, ProtocolRange,
+            PROTOCOL_CURRENT, PROTOCOL_V1, PendingRotation, ProtocolNegotiation, ProtocolRange,
         },
         primitives::{BrowserCounter, WireTimestamp},
     },
@@ -167,14 +167,21 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
 
     /// The root domain's sample at `observed_at`: the host's measurement and
     /// its disks' rates since the last sample.
-    fn root_sample(&self, observed_at: WireTimestamp) -> Result<ObservedSample, ClientError> {
+    /// On a session of protocol `version`, without the fields that version
+    /// lacks (#381). The disks are read either way, so their rates stay
+    /// relative to the previous sample.
+    fn root_sample(
+        &self,
+        observed_at: WireTimestamp,
+        version: u16,
+    ) -> Result<ObservedSample, ClientError> {
         let mut sample = probe::root_sample(observed_at, (self.measure)()).map_err(internal)?;
         sample.io_disks = self
             .disks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .sample();
-        Ok(sample)
+        Ok(sample.for_protocol(version))
     }
 
     /// Heartbeats more often than the server's lease requires (tests, or a
@@ -266,7 +273,7 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
                     new_id::<OperationId>()?,
                     session_id,
                     boot_id.clone(),
-                    ProtocolRange::new(1, 1).map_err(internal)?,
+                    ProtocolRange::new(PROTOCOL_V1, PROTOCOL_CURRENT).map_err(internal)?,
                     text(AGENT_VERSION)?,
                     // The credential is bound to the host's epoch; the server
                     // reports it, which also covers recovery.
@@ -277,9 +284,18 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
                 .with_cleans_by_placement(),
             )
             .await?;
-        if handshake.negotiated_protocol == ProtocolNegotiation::Incompatible {
+        // The version the server settled on decides what a sample may carry
+        // (#381). An answer outside the range this agent offered is as
+        // incompatible as none.
+        let protocol = match handshake.negotiated_protocol {
+            ProtocolNegotiation::Supported { version } => u16::try_from(version.get())
+                .ok()
+                .filter(|version| (PROTOCOL_V1..=PROTOCOL_CURRENT).contains(version)),
+            ProtocolNegotiation::Incompatible => None,
+        };
+        let Some(protocol) = protocol else {
             return Ok(Stop::Incompatible);
-        }
+        };
         let observed_at = now()?;
         let backends = self.probe.backends().await;
         let offered = backends
@@ -305,7 +321,7 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
             vec![probe::root_domain(&self.name, (self.measure)()).map_err(internal)?],
             backends,
             Vec::new(),
-            vec![self.root_sample(observed_at)?],
+            vec![self.root_sample(observed_at, protocol)?],
         )
         .map_err(internal)?;
         let inventory = self
@@ -325,6 +341,7 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
         tracing::info!(
             session = %activity::short(&session_id.to_string()),
             heartbeat = ?interval,
+            protocol,
             backends = %offered,
             "connected to GridOps as {}",
             self.name
@@ -363,7 +380,7 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
                         vec![probe::root_domain(&self.name, (self.measure)()).map_err(internal)?],
                         self.probe.backends().await,
                         Vec::new(),
-                        vec![self.root_sample(observed_at)?],
+                        vec![self.root_sample(observed_at, protocol)?],
                     )
                     .map_err(internal)?;
                     let request = InventoryRequest::new(new_id::<OperationId>()?, report)
@@ -385,7 +402,7 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
                     boot_id.clone(),
                     BrowserCounter::new(sequence).map_err(internal)?,
                     observed_at,
-                    vec![self.root_sample(observed_at)?],
+                    vec![self.root_sample(observed_at, protocol)?],
                 )
                 .map_err(internal)?;
                 let heartbeat = resend_while_leased("heartbeat", lease_expires_at, || {

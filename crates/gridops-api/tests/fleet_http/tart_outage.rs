@@ -774,6 +774,7 @@ async fn with_an_older_manager_a_failed_start_does_not_name_the_agent_in_its_ans
             ("GITHUB_APP_ID".into(), "1".into()),
             ("GITHUB_APP_PRIVATE_KEY".into(), app_private_key()?),
         ],
+        None,
     )
     .await?;
     seed_docker_pool(&f).await?;

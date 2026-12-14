@@ -20,9 +20,9 @@ use crate::fleet::{
     protocol::{
         inventory::{
             HandshakeRequest, HandshakeResponse, ObservationLease, ObservationSessionState,
-            ProtocolNegotiation,
+            PROTOCOL_CURRENT, ProtocolNegotiation, ProtocolRange,
         },
-        primitives::{BrowserUint53, ProtocolVersion, Sha256Digest, WireTimestamp},
+        primitives::{BrowserUint53, NegotiatedVersion, Sha256Digest, WireTimestamp},
     },
 };
 
@@ -93,9 +93,11 @@ impl RegistryService {
             .map_err(|_| RegistryError::InvalidRequest("protocol range is malformed"))?;
         let protocol_max: u16 = u16::try_from(control.get::<i64, _>("protocol_max"))
             .map_err(|_| RegistryError::InvalidRequest("protocol range is malformed"))?;
-        let compatible =
-            request.supported_protocol.includes(1) && (protocol_min..=protocol_max).contains(&1);
-        if !compatible {
+        // The highest version both sides speak (#381). The control plane's
+        // range admits versions; this build speaks up to `PROTOCOL_CURRENT`.
+        let negotiated = server_range(protocol_min, protocol_max)
+            .and_then(|server| request.supported_protocol.highest_common(server));
+        let Some(negotiated) = negotiated else {
             let received_at = WireTimestamp::from_millis(now)
                 .map_err(|_| RegistryError::InvalidRequest("server clock is outside wire range"))?;
             tx.commit().await?;
@@ -111,7 +113,7 @@ impl RegistryService {
                 lease: None,
                 received_at,
             });
-        }
+        };
         let existing = sqlx::query(
             "SELECT session_id,boot_id,host_epoch,control_plane_incarnation,initial_body_digest,
                     state,last_seen_at,contended_at,lease_expires_at,current_credential_id,current_credential_generation,
@@ -159,6 +161,7 @@ impl RegistryService {
                 }
                 let response = handshake_response_from_row(
                     &row,
+                    negotiated,
                     request.request_id,
                     host_id,
                     epoch,
@@ -276,6 +279,10 @@ impl RegistryService {
             .map_err(|_| RegistryError::InvalidRequest("epoch exceeds SQLite integer"))?;
         let generation_i64 = i64::try_from(authenticated.generation.get())
             .map_err(|_| RegistryError::InvalidRequest("generation exceeds SQLite integer"))?;
+        // `negotiated_protocol` records the version of the commands the
+        // session carries, which is 1 whatever the handshake settled on: a
+        // version above 1 changes only what the agent sends (#381). A replay
+        // settles again on the same version from the same request.
         sqlx::query(
             "INSERT INTO fleet_observation_sessions
              (session_id,host_id,host_epoch,boot_id,control_plane_incarnation,negotiated_protocol,
@@ -344,7 +351,7 @@ impl RegistryService {
             agent_session_id: request.agent_session_id,
             boot_id: request.boot_id,
             negotiated_protocol: ProtocolNegotiation::Supported {
-                version: ProtocolVersion::new(1)
+                version: NegotiatedVersion::new(u64::from(negotiated))
                     .map_err(|_| RegistryError::InvalidRequest("protocol version invalid"))?,
             },
             state: ObservationSessionState::Observing,
@@ -357,6 +364,12 @@ impl RegistryService {
             received_at,
         })
     }
+}
+
+/// The versions this server admits: the control plane's range, capped at
+/// what this build speaks. `None` when they don't overlap.
+fn server_range(protocol_min: u16, protocol_max: u16) -> Option<ProtocolRange> {
+    ProtocolRange::new(protocol_min, protocol_max.min(PROTOCOL_CURRENT)).ok()
 }
 
 fn handshake_digest(request: &HandshakeRequest) -> Result<String, RegistryError> {
@@ -374,6 +387,7 @@ fn epoch_from_row(row: &sqlx::sqlite::SqliteRow, column: &str) -> Result<HostEpo
 
 fn handshake_response_from_row(
     row: &sqlx::sqlite::SqliteRow,
+    negotiated: u16,
     request_id: crate::fleet::ids::OperationId,
     host_id: crate::fleet::ids::HostId,
     epoch: HostEpoch,
@@ -398,7 +412,7 @@ fn handshake_response_from_row(
         agent_session_id: request.agent_session_id,
         boot_id: request.boot_id.clone(),
         negotiated_protocol: ProtocolNegotiation::Supported {
-            version: ProtocolVersion::new(1)
+            version: NegotiatedVersion::new(u64::from(negotiated))
                 .map_err(|_| RegistryError::InvalidRequest("protocol version invalid"))?,
         },
         state: match row
