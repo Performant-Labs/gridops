@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::primitives::{
-    BasisPoints, BrowserCounter, BrowserUint53, ProtocolVersion, Sha256Digest, WireTimestamp,
+    BasisPoints, BrowserCounter, BrowserUint53, NegotiatedVersion, Sha256Digest, WireTimestamp,
 };
 use crate::fleet::{
     Architecture, BackendReadiness, ExecutionOs, RuntimeKind,
@@ -26,6 +26,14 @@ pub const MAX_INVENTORY_SAMPLES: usize = 64;
 /// runner workspaces, which are one or two on a real host.
 pub const MAX_SAMPLE_DISKS: usize = 8;
 pub const MAX_PROTOCOL_VERSION: u16 = u16::MAX;
+/// The first protocol version, which every agent and server speaks.
+pub const PROTOCOL_V1: u16 = 1;
+/// Version 2 (#381): a sample may carry `io_pressure` and `io_disks` (#363).
+/// An agent sends them only on a session that negotiated version 2, so a
+/// server that predates them, and refuses them, never sees them.
+pub const PROTOCOL_IO_SAMPLES: u16 = 2;
+/// The newest version this build speaks, as agent and as server.
+pub const PROTOCOL_CURRENT: u16 = PROTOCOL_IO_SAMPLES;
 
 /// The range advertised by an agent before negotiation with the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +83,14 @@ impl ProtocolRange {
     }
     pub const fn max(self) -> u16 {
         self.max
+    }
+
+    /// The highest version both ranges include, or `None` when they don't
+    /// overlap.
+    #[must_use]
+    pub fn highest_common(self, other: Self) -> Option<u16> {
+        let high = self.max.min(other.max);
+        (high >= self.min.max(other.min)).then_some(high)
     }
 }
 
@@ -145,7 +161,7 @@ impl HandshakeRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProtocolNegotiation {
-    Supported { version: ProtocolVersion },
+    Supported { version: NegotiatedVersion },
     Incompatible,
 }
 
@@ -262,7 +278,8 @@ pub struct ObservedSample {
     /// a host without PSI, leave it out. It is never serialized as `null`, so
     /// an older agent's sample, and the digest of its resent heartbeat,
     /// re-serialize byte for byte. An older server refuses a sample that
-    /// carries it, so the server deploys first.
+    /// carries it, so the agent sends it only on a session that negotiated
+    /// [`PROTOCOL_IO_SAMPLES`] (#381): see [`ObservedSample::for_protocol`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_pressure: Option<ObservedIoPressure>,
     /// The latency and use of the disks behind Docker and the runner
@@ -273,6 +290,19 @@ pub struct ObservedSample {
 }
 
 impl ObservedSample {
+    /// This sample as a session on protocol `version` may carry it: below
+    /// [`PROTOCOL_IO_SAMPLES`], without the I/O fields a server of that
+    /// version refuses (#381). A field added to the sample later must be
+    /// dropped here for every version before its own.
+    #[must_use]
+    pub fn for_protocol(mut self, version: u16) -> Self {
+        if version < PROTOCOL_IO_SAMPLES {
+            self.io_pressure = None;
+            self.io_disks.clear();
+        }
+        self
+    }
+
     /// The checks of one sample that both requests carrying samples apply
     /// (inventory and heartbeat): the disk list is short and names each
     /// device once.

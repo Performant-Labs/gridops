@@ -120,7 +120,7 @@ async fn incompatible_server_and_rejected_credentials_stop_the_agent() -> Result
         .enroll(code["code"].as_str().context("code")?, None)
         .await?;
 
-    sqlx::query("UPDATE fleet_control_plane SET protocol_min=2,protocol_max=2")
+    sqlx::query("UPDATE fleet_control_plane SET protocol_min=3,protocol_max=3")
         .execute(&f.database)
         .await?;
     assert_eq!(

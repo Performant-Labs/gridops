@@ -14,6 +14,9 @@
 //!   and memory make it (A finding 6).
 //! - The real agent, on a Linux host with PSI, reports the host's I/O pressure
 //!   and the disk behind Docker's data root.
+//! - #381: against a server that settles on protocol version 1 (every server
+//!   from before #363 refuses the I/O fields), the real agent leaves them out
+//!   of every sample and keeps its session.
 
 use super::{inventory::*, *};
 
@@ -281,6 +284,84 @@ async fn the_agent_reports_the_hosts_io_pressure_and_the_disk_behind_docker() ->
             .is_some_and(|util| util <= 10_000)),
         "{measurement}"
     );
+    let _ = stop.send(());
+    running.await??;
+    Ok(())
+}
+
+/// #381: the real agent against a server that answers protocol version 1, as
+/// every server from before #363 does (they refuse a sample with I/O fields
+/// with a 400). The agent leaves the fields out of its inventory and every
+/// heartbeat, and its session holds.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_agent_leaves_its_io_readings_out_for_a_server_on_protocol_1() -> Result<()> {
+    use gridops_host_agent::{client::Client, journal::Journal, supervisor::Supervisor};
+    use tokio::sync::oneshot;
+
+    let psi = fs::read_to_string("/proc/pressure/io").is_ok();
+    let docker_disk = backing_disk(std::path::Path::new("/var/lib/docker"));
+    if !psi && docker_disk.is_none() {
+        eprintln!("skipped: the agent would have no I/O readings to leave out");
+        return Ok(());
+    }
+    let f = Fixture::new().await?;
+    control_plane(&f).await?;
+    sqlx::query("UPDATE fleet_control_plane SET protocol_max=1")
+        .execute(&f.database)
+        .await?;
+    let journal = Journal::open(
+        &f.directory
+            .path()
+            .join(format!("agent-{}.sqlite", Uuid::new_v4())),
+    )
+    .await?;
+    let supervisor = Supervisor::new(Client::new(&f.origin)?, journal.clone(), "v1-host".into())
+        .with_heartbeat(Duration::from_millis(200));
+    let code = f.issue("protocol-1-agent").await?;
+    supervisor
+        .enroll(code["code"].as_str().context("code")?, Some("v1-hw"))
+        .await?;
+    let host = journal
+        .identity()
+        .await?
+        .context("identity")?
+        .host_id
+        .to_string();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let running = tokio::spawn(async move {
+        supervisor
+            .run(async {
+                let _ = stopped.await;
+            })
+            .await
+    });
+
+    // The inventory and at least two heartbeats after it.
+    let stored = || async {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM host_samples WHERE host_id=?")
+            .bind(&host)
+            .fetch_one(&f.database)
+            .await?;
+        Ok::<_, anyhow::Error>(count)
+    };
+    super::placement::eventually("the agent's inventory and heartbeats", || async {
+        Ok((stored().await? >= 3).then_some(()))
+    })
+    .await?;
+    assert!(!running.is_finished(), "the agent kept its session");
+    let detail = receipt(get(&f, &format!("/hosts/{host}")).send().await?).await?;
+    let measurement = &detail["item"]["latestRootMeasurement"];
+    assert_eq!(measurement["ioPressure"], Value::Null, "{measurement}");
+    assert_eq!(measurement["ioDisks"], json!([]), "{measurement}");
+    let with_io: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM host_samples
+          WHERE host_id=? AND (io_some_avg10_basis_points IS NOT NULL OR io_disks_json IS NOT NULL)",
+    )
+    .bind(&host)
+    .fetch_one(&f.database)
+    .await?;
+    assert_eq!(with_io, 0, "no sample carried an I/O field");
     let _ = stop.send(());
     running.await??;
     Ok(())

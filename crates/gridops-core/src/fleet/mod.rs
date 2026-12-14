@@ -51,13 +51,20 @@ pub use ids::{
 
 /// Creates the fleet control plane on first start. An existing row keeps its
 /// incarnation and readiness, so restarts never invalidate agent sessions.
+///
+/// Its protocol range is raised to the newest version this build speaks
+/// (#381), never lowered: a build rolled back to an older version still finds
+/// version 1 in the range, which is all an older build negotiates.
 pub async fn ensure_control_plane(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO fleet_control_plane
          (singleton,incarnation,readiness,schema_version,protocol_min,protocol_max,updated_at)
-         VALUES (1,?,'active',1,1,1,?) ON CONFLICT(singleton) DO NOTHING",
+         VALUES (1,?,'active',1,1,?,?)
+         ON CONFLICT(singleton) DO UPDATE SET protocol_max=excluded.protocol_max,updated_at=excluded.updated_at
+          WHERE fleet_control_plane.protocol_max < excluded.protocol_max",
     )
     .bind(uuid::Uuid::new_v4().to_string())
+    .bind(i64::from(protocol::inventory::PROTOCOL_CURRENT))
     .bind(crate::now_millis())
     .execute(pool)
     .await?;

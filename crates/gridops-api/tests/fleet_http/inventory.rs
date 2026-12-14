@@ -527,7 +527,8 @@ async fn observation_routes_enforce_agent_auth_and_strict_payloads_before_mutati
     )
     .await?;
     invalid = body.clone();
-    invalid["supported_protocol"] = json!({"min":2,"max":3});
+    // Above every version this server speaks (it speaks 1 and 2, #381).
+    invalid["supported_protocol"] = json!({"min":3,"max":4});
     let incompatible = receipt(
         agent_post(&f, &host, &secret, "handshake")
             .json(&invalid)
@@ -808,5 +809,84 @@ async fn idle_command_poll_answers_while_another_writer_holds_the_database() -> 
     assert_eq!(body["commands"], json!([]));
     assert!(started.elapsed() < Duration::from_secs(2));
     writer.rollback().await?;
+    Ok(())
+}
+
+/// One handshake of a new host offering `range`, and its replay.
+async fn settled(f: &Fixture, range: Value) -> Result<(Value, Value)> {
+    // Each its own machine, so each handshake opens its own session.
+    let issued = f
+        .issue(&format!("protocol-enrollment-{}", Uuid::new_v4()))
+        .await?;
+    let response = f
+        .client
+        .post(f.url("/agent/enroll"))
+        .json(&json!({
+            "code": issued["code"], "name": "protocol-host", "host_os": "linux", "architecture": "x64",
+            "hardware_fingerprint": format!("protocol-{}", Uuid::new_v4()),
+        }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let enrolled: Value = response.json().await?;
+    let host = enrolled["host_id"].as_str().context("host ID")?.to_owned();
+    let secret = enrolled["credential"]
+        .as_str()
+        .context("credential")?
+        .to_owned();
+    let mut body = handshake_body();
+    body["supported_protocol"] = range;
+    let first = receipt(
+        agent_post(f, &host, &secret, "handshake")
+            .json(&body)
+            .send()
+            .await?,
+    )
+    .await?;
+    let replay = receipt(
+        agent_post(f, &host, &secret, "handshake")
+            .json(&body)
+            .send()
+            .await?,
+    )
+    .await?;
+    Ok((
+        first["negotiated_protocol"].clone(),
+        replay["negotiated_protocol"].clone(),
+    ))
+}
+
+/// #381: the server settles on the highest version both sides speak, so a
+/// new agent learns whether it may send the fields version 2 adds, and a
+/// replayed handshake gets the same answer.
+#[tokio::test]
+async fn handshake_settles_on_the_highest_version_both_sides_speak() -> Result<()> {
+    let f = Fixture::new().await?;
+    control_plane(&f).await?;
+    let max: i64 = sqlx::query_scalar("SELECT protocol_max FROM fleet_control_plane")
+        .fetch_one(&f.database)
+        .await?;
+    assert_eq!(max, 2, "the API's start raised the range to what it speaks");
+    let supported = |version: u16| json!({"state": "supported", "version": version});
+
+    let (first, replay) = settled(&f, json!({"min": 1, "max": 2})).await?;
+    assert_eq!(first, supported(2), "a new agent with this server");
+    assert_eq!(replay, first);
+    let (first, replay) = settled(&f, json!({"min": 1, "max": 1})).await?;
+    assert_eq!(first, supported(1), "an agent from before #381");
+    assert_eq!(replay, first);
+
+    // A control plane that admits only version 1 answers as a server from
+    // before #381 does.
+    sqlx::query("UPDATE fleet_control_plane SET protocol_max=1")
+        .execute(&f.database)
+        .await?;
+    let (first, replay) = settled(&f, json!({"min": 1, "max": 2})).await?;
+    assert_eq!(
+        first,
+        supported(1),
+        "a new agent with an older server's range"
+    );
+    assert_eq!(replay, first);
     Ok(())
 }

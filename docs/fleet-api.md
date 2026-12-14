@@ -619,10 +619,35 @@ spec are parsed by the same wire types as the fixtures in this document.
 
 ## Protocol versions
 
-The server and agent negotiate during the handshake. Version 1 is the only
-version. An agent whose advertised range excludes the server's gets
+The server and agent negotiate during the handshake: the server answers
+`{"state":"supported","version":N}` with the highest version both sides
+speak. An agent whose advertised range excludes the server's gets
 `incompatible` and stays in maintenance until it's upgraded; it never falls
 back to an unversioned transport.
+
+| Version | Adds |
+| --- | --- |
+| 1 | Everything else in this document. |
+| 2 | A sample (inventory and heartbeat) may carry `io_pressure` and `io_disks` (#363). |
+
+A version above 1 adds only fields the agent sends; commands keep
+`protocol_version: 1`, and the session row records 1. An agent sends a
+version's fields only on a session that negotiated that version, so a newer
+agent works against an older server, which refuses a field it doesn't know
+(#381). An agent from before version 2 advertises 1 to 1 and gets 1.
+
+The server's range is the control plane's (`fleet_control_plane`), capped at
+what its build speaks. Its start raises the stored maximum to that, never
+lowers it, so a server rolled back to an older build still finds version 1
+in the range.
+
+A new sample field gets a new version: drop it in
+`ObservedSample::for_protocol` below that version, and list it in the
+exhaustive check in `crates/gridops-core/tests/fleet_protocol_versions.rs`,
+which fails to compile until it is. A field of the handshake request itself can't
+be gated this way, since the handshake is what settles the version: an older
+server refuses one it doesn't know, so a new handshake field needs that
+server deployed first, and the compat check in [Releasing](releasing.md#deploy-the-api-before-agents) proves it.
 
 ## Limits
 

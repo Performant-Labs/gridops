@@ -39,6 +39,8 @@ mod builtin_host;
 mod builtin_host_budget;
 #[path = "fleet_http/busy_database.rs"]
 mod busy_database;
+#[path = "fleet_http/compat.rs"]
+mod compat;
 #[path = "fleet_http/disk_alerts.rs"]
 mod disk_alerts;
 #[path = "fleet_http/host_delete.rs"]
@@ -89,6 +91,9 @@ struct Fixture {
     manager: Option<String>,
     /// Extra environment the API process starts with, kept for restarts.
     env: Vec<(String, String)>,
+    /// The API binary, when it is not this build's: a deployed version, for
+    /// a test that a newer agent works against it (#381).
+    api: Option<std::path::PathBuf>,
     /// The database and the API's log. Declared after `process`, so the API
     /// is stopped before the folder is removed; removed on drop whether the
     /// test passed, failed or panicked (#370).
@@ -100,6 +105,51 @@ const MANAGER_TOKEN: &str = "fleet-http-test-manager-token";
 
 struct ApiProcess(Child);
 
+/// The database in `directory`, created and migrated by the API binary at
+/// `api`: it runs until it answers its health check, which it does only once
+/// its migrations have run, and is stopped. The pool this returns migrates
+/// nothing, so the database stays at that API's schema.
+async fn migrated_by(api: &Path, directory: &Path, env: &[(String, String)]) -> Result<SqlitePool> {
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
+        .local_addr()?
+        .port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let mut child = ApiProcess(start_api(Some(api), directory, &origin, None, env)?);
+    let client = Client::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = child.0.try_wait()? {
+            anyhow::bail!(
+                "{} exited ({status}) before it was healthy; see {}",
+                api.display(),
+                directory.join("api.log").display()
+            );
+        }
+        let healthy = client
+            .get(format!("{origin}/api/health"))
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success());
+        if healthy {
+            break;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "{} was not healthy within 60 s",
+            api.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(child);
+    Ok(sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(directory.join("db.sqlite"))
+                .busy_timeout(Duration::from_secs(5)),
+        )
+        .await?)
+}
+
 impl Drop for ApiProcess {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -108,6 +158,7 @@ impl Drop for ApiProcess {
 }
 
 fn start_api(
+    api: Option<&Path>,
     directory: &Path,
     origin: &str,
     manager: Option<&str>,
@@ -117,7 +168,8 @@ fn start_api(
         .create(true)
         .append(true)
         .open(directory.join("api.log"))?;
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gridops-api"));
+    let mut command =
+        Command::new(api.unwrap_or_else(|| Path::new(env!("CARGO_BIN_EXE_gridops-api"))));
     command.envs(env.iter().map(|(key, value)| (key, value)));
     if let Some(manager) = manager {
         command
@@ -149,12 +201,19 @@ fn start_api(
 
 impl Fixture {
     async fn new() -> Result<Self> {
-        Self::start(None, Vec::new()).await
+        Self::start(None, Vec::new(), None).await
+    }
+
+    /// The API binary at `api` instead of this build's, on a database it
+    /// creates and migrates itself: an older API refuses a database that
+    /// holds migrations it doesn't know.
+    async fn with_api(api: std::path::PathBuf) -> Result<Self> {
+        Self::start(None, Vec::new(), Some(api)).await
     }
 
     /// An API that talks to the runner manager at `manager`.
     async fn with_manager(manager: &str) -> Result<Self> {
-        Self::start(Some(manager.to_owned()), Vec::new()).await
+        Self::start(Some(manager.to_owned()), Vec::new(), None).await
     }
 
     /// An API started with extra environment variables.
@@ -164,11 +223,16 @@ impl Fixture {
             env.iter()
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
                 .collect(),
+            None,
         )
         .await
     }
 
-    async fn start(manager: Option<String>, env: Vec<(String, String)>) -> Result<Self> {
+    async fn start(
+        manager: Option<String>,
+        env: Vec<(String, String)>,
+        api: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
         let directory_temp = tempfile::Builder::new()
             .prefix("gridops-fleet-http-")
             .tempdir()?;
@@ -184,12 +248,15 @@ impl Fixture {
         );
         // Seeded once, before the API starts: every attempt to start it runs
         // on this database, and its identity check needs the session.
-        let database = connect_database_path(&directory.join("db.sqlite")).await?;
+        let database = match &api {
+            None => connect_database_path(&directory.join("db.sqlite")).await?,
+            Some(api) => migrated_by(api, &directory, &env).await?,
+        };
         Self::seed(&database, &session).await?;
         let client = Client::new();
         let (child, origin) =
             api_process::start(&client, std::iter::repeat(None), &cookie, |origin| {
-                start_api(&directory, origin, manager.as_deref(), &env)
+                start_api(api.as_deref(), &directory, origin, manager.as_deref(), &env)
             })
             .await
             .with_context(|| format!("see {}", directory.join("api.log").display()))?;
@@ -201,6 +268,7 @@ impl Fixture {
             cookie,
             manager,
             env,
+            api,
             directory: directory_temp,
         })
     }
@@ -231,6 +299,7 @@ impl Fixture {
             .with_context(|| format!("no port in {}", self.origin))?;
         let (child, _) = api_process::start(&self.client, [Some(port)], &self.cookie, |origin| {
             start_api(
+                self.api.as_deref(),
                 self.directory.path(),
                 origin,
                 self.manager.as_deref(),

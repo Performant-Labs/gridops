@@ -118,6 +118,10 @@ pub type PageSize = BoundedInteger<1, 100>;
 pub type EnrollmentDurationMs = BoundedInteger<60_000, 3_600_000>;
 pub type PreparationDurationMs = BoundedInteger<1, 3_600_000>;
 pub type AttemptNumber = BoundedInteger<1, 10>;
+/// The protocol version a handshake settles on (#381). Wider than
+/// [`ProtocolVersion`], which commands carry and which stays 1: a version
+/// above 1 adds only fields of what the agent sends.
+pub type NegotiatedVersion = BoundedInteger<1, 65_535>;
 /// Hundredths of a percent, 0 to 100.00 % (#363): a host's I/O pressure and
 /// a disk's utilization, which the agent clamps to 100.00 %.
 pub type BasisPoints = BoundedInteger<0, 10_000>;
