@@ -60,7 +60,8 @@ fn sha256(bytes: &[u8]) -> String {
         })
 }
 
-/// The stand-in server: the list at `/dl/`, each archive at `/go/<file>`. Counts the downloads.
+/// The stand-in server: the list at `/dl/`, each archive at `/go/<file>`. Counts the list reads
+/// and the downloads. An empty list answers 500, as a failing go.dev would.
 struct Server {
     base: String,
     downloads: Arc<AtomicUsize>,
@@ -98,7 +99,7 @@ async fn serve(list: String, files: Vec<(String, Vec<u8>)>) -> Result<Server> {
                     .to_owned();
                 let body = if path.starts_with("/dl/") {
                     listed.fetch_add(1, Ordering::SeqCst);
-                    Some(list.into_bytes())
+                    (!list.is_empty()).then(|| list.into_bytes())
                 } else {
                     files
                         .iter()
@@ -113,6 +114,10 @@ async fn serve(list: String, files: Vec<(String, Vec<u8>)>) -> Result<Server> {
                         "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                         body.len()
                     ),
+                    None if path.starts_with("/dl/") => {
+                        "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            .to_owned()
+                    }
                     None => {
                         "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                             .to_owned()
@@ -288,6 +293,10 @@ async fn a_download_that_does_not_match_the_list_stores_nothing_and_backs_off() 
         server.downloads.load(Ordering::SeqCst) == 1,
         "a version whose download failed is not tried again within the hour"
     );
+    ensure!(
+        server.lists.load(Ordering::SeqCst) == 1,
+        "while a request stays unsatisfied, the list read in the last 6 hours is used again"
+    );
     Ok(())
 }
 
@@ -365,6 +374,34 @@ async fn with_the_prefetch_off_cleanup_records_nothing() -> Result<()> {
     ensure!(
         !state.join("runner-cache/go-requests").exists() && cache.go_requests().is_empty(),
         "and no go-requests file is written"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_list_read_is_not_tried_again_within_the_hour() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = dir.path().join("state");
+    let cache = RunnerCache::new(state.clone(), 10 * GB).with_go_prefetch(true);
+    cache.record_go_requests(&work_folder(dir.path())?).await?;
+    let server = serve(String::new(), Vec::new()).await?;
+    let prefetch = GoPrefetch::new(cache.clone()).with_base(&server.base);
+
+    ensure!(
+        prefetch.round().await.is_err(),
+        "a list read answered 500 fails the round"
+    );
+    ensure!(
+        prefetch.round().await.is_err(),
+        "and the next round reports the back-off"
+    );
+    ensure!(
+        server.lists.load(Ordering::SeqCst) == 1,
+        "the list is not read again within the hour after a failed read"
+    );
+    ensure!(
+        server.downloads.load(Ordering::SeqCst) == 0,
+        "nothing is downloaded"
     );
     Ok(())
 }
