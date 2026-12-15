@@ -50,6 +50,7 @@ use crate::helper::{
 use crate::package_cache::{
     self, PackageCache,
     cargo::{self, Eviction},
+    composer,
 };
 use crate::playwright_cache::{self as playwright, PlaywrightCache, Prefetch};
 use crate::runner_cache::{self, RunnerCache};
@@ -59,6 +60,8 @@ use crate::verified_tree::{self, PassSummary};
 const LABEL: &str = "io.gridops.fleet.environment";
 /// Where the container that deletes the integrity pass's evictions sees the cache's `cargo/`.
 const CARGO_DELETION_MOUNT_POINT: &str = "/c/cargo";
+/// Where the throwaway container that deletes Composer evictions sees the Composer cache folder.
+const COMPOSER_DELETION_MOUNT_POINT: &str = "/c/composer";
 /// How many times, 3 s apart, an interrupted start waits for Docker to answer.
 const DOCKER_WAIT_ATTEMPTS: u32 = 20;
 /// How many times, 3 s apart, a cleanup by placement looks for its runner
@@ -601,6 +604,9 @@ async fn remove_package_cache_leftovers(cache: &PackageCache, image: &str) {
 ///   ([`cargo::evictions`]), on a blocking thread. Under the lock, after listing the runners, only
 ///   the candidates are hashed again (Cargo may have replaced one since), and those still failing
 ///   are deleted in one throwaway container ([`delete_cargo_evictions`]). That takes seconds.
+/// - **Composer.** The same way, outside the lock every archive and metadata file is checked
+///   ([`composer::evictions`]), and under it the candidates are checked again and deleted in one
+///   throwaway container ([`delete_composer_evictions`], #391).
 /// - **npm.** Still under the lock, `npm cache verify` runs in its own named container until it
 ///   ends, or until a Start signals ([`PackageCache::starting`]): then the container is removed
 ///   with `docker rm -f` and the lock let go. cacache writes each entry atomically, so a verify cut
@@ -618,9 +624,14 @@ pub async fn verify_package_cache(cache: &PackageCache) -> anyhow::Result<()> {
     };
     let root = cache.root();
     let home = root.join("cargo");
-    let candidates = {
+    let composer_root = root.join(package_cache::COMPOSER);
+    let (candidates, composer_candidates) = {
         let home = home.clone();
-        tokio::task::spawn_blocking(move || cargo::evictions(&home)).await?
+        let composer_root = composer_root.clone();
+        tokio::task::spawn_blocking(move || {
+            (cargo::evictions(&home), composer::evictions(&composer_root))
+        })
+        .await?
     };
     let start = cache.next_start();
     tokio::pin!(start);
@@ -648,7 +659,8 @@ pub async fn verify_package_cache(cache: &PackageCache) -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    let evicted = delete_cargo_evictions(&home, &image, candidates).await;
+    let evicted = delete_cargo_evictions(&home, &image, candidates).await
+        + delete_composer_evictions(&composer_root, &image, composer_candidates).await;
     if start_waiting(start.as_mut()) {
         tracing::info!(
             "Package cache {}: a GitHub Start is waiting, so npm cache verify is put off to the next hour",
@@ -740,6 +752,77 @@ async fn delete_cargo_evictions(home: &Path, image: &str, candidates: Vec<Evicti
         tracing::info!(
             "Package cache {}: {} more entries to evict wait for the next pass",
             home.display(),
+            confirmed.len() - covered
+        );
+    }
+    deleted.len()
+}
+
+/// The Composer half of the integrity pass (#391), under the lock with no runner running, as the
+/// Cargo half: the `candidates` checked again, and those still failing deleted in **one**
+/// throwaway container from `image`, with the Composer cache folder bind-mounted and the paths as
+/// separate arguments after `--`. Answers how many entries it deleted; a failure is logged.
+async fn delete_composer_evictions(
+    root: &Path,
+    image: &str,
+    candidates: Vec<composer::Eviction>,
+) -> usize {
+    if candidates.is_empty() {
+        return 0;
+    }
+    let confirmed = {
+        let walked = root.to_path_buf();
+        match tokio::task::spawn_blocking(move || composer::recheck(&walked, &candidates)).await {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                tracing::warn!(
+                    "Package cache {}: could not check the Composer entries again before deleting them: {error}",
+                    root.display()
+                );
+                return 0;
+            }
+        }
+    };
+    if confirmed.is_empty() {
+        return 0;
+    }
+    let (paths, covered) = composer::deletion_paths(&confirmed);
+    let mount = format!(
+        "type=bind,source={},target={COMPOSER_DELETION_MOUNT_POINT}",
+        root.display()
+    );
+    let mut args = throwaway_run("rm");
+    args.extend([
+        "--mount",
+        &mount,
+        "--workdir",
+        COMPOSER_DELETION_MOUNT_POINT,
+        image,
+        "-rf",
+        "--",
+    ]);
+    args.extend(paths.iter().map(String::as_str));
+    if let Err(error) = docker(&args).await {
+        tracing::warn!(
+            "Package cache {}: could not delete the Composer entries that failed their check: {error:#}",
+            root.display()
+        );
+        return 0;
+    }
+    let deleted = confirmed.get(..covered).unwrap_or_default();
+    for eviction in deleted {
+        tracing::info!(
+            "Package cache {}: evicted {} ({}, {} bytes)",
+            root.display(),
+            eviction.path.display(),
+            eviction.reason,
+            eviction.bytes
+        );
+    }
+    if covered < confirmed.len() {
+        tracing::info!(
+            "Package cache {}: {} more Composer entries to evict wait for the next pass",
+            root.display(),
             confirmed.len() - covered
         );
     }

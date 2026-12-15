@@ -1,16 +1,19 @@
 //! The shared host package cache (#298): `<state dir>/package-cache`, which every GitHub runner
-//! container the agent creates gets read-write at `/gridops-cache`, with `npm_config_cache` and
-//! `CARGO_HOME` pointing its jobs into it, so a machine downloads each npm package and crate once
-//! rather than once per job.
+//! container the agent creates gets read-write at `/gridops-cache`, with `npm_config_cache`,
+//! `CARGO_HOME` and Composer's `COMPOSER_CACHE_FILES_DIR` and `COMPOSER_CACHE_REPO_DIR` (#391)
+//! pointing its jobs into it, so a machine downloads each npm package, crate and Composer archive
+//! once rather than once per job. A `container:` job gets the same variables when its workflow
+//! opts in ([`crate::container_job`]).
 //!
 //! This module holds the parts that need no Docker: the setting, the paths, the folders, the
 //! arguments a runner gets, the size of the cache and the decision to empty it, and for the hourly
-//! integrity pass (#300) the arguments of `npm cache verify` and the Cargo eviction decision
-//! ([`cargo`]). The Docker side (adding the arguments to a Start, listing the running runners,
+//! integrity pass (#300) the arguments of `npm cache verify` and the Cargo and Composer eviction
+//! decisions ([`cargo`], [`composer`]). The Docker side (adding the arguments to a Start, listing the running runners,
 //! emptying the cache, verifying it and deleting its evictions through throwaway containers) is in
 //! [`crate::docker`].
 
 pub mod cargo;
+pub mod composer;
 
 use std::{
     fs, io,
@@ -26,8 +29,12 @@ const MOUNT_POINT: &str = "/gridops-cache";
 const NPM_VERIFY_MOUNT_POINT: &str = "/c/npm";
 /// The cache's folder in the state directory.
 const FOLDER: &str = "package-cache";
+/// Composer's cache folder in the cache: its `files/` (dist archives) and `repo/` (repository
+/// metadata) are shared. Its `vcs/` (Git mirrors, which Composer updates in place) is not: two jobs
+/// updating one mirror at once can fail on Git's ref locks, so it stays in each job's own home.
+pub const COMPOSER: &str = "composer";
 /// The prefix of a cache moved aside to be emptied, beside [`FOLDER`].
-const EMPTYING_PREFIX: &str = "package-cache.emptying-";
+pub(crate) const EMPTYING_PREFIX: &str = "package-cache.emptying-";
 /// The limit when `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB` is not set.
 pub const DEFAULT_MAX_GB: u64 = 30;
 /// Bytes in one GB of `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB`.
@@ -115,21 +122,106 @@ impl PackageCache {
         self.max_bytes
     }
 
-    /// Creates `package-cache`, `package-cache/npm` and `package-cache/cargo`, each with mode 0755,
-    /// when they are missing, and keeps what is in them. The state directory itself is never
-    /// created: a missing one is `NotFound`, an unwritable one `PermissionDenied`.
+    /// Creates `package-cache` and its `npm`, `cargo`, `composer`, `composer/files` and
+    /// `composer/repo`, each with mode 0755, when they are missing, and keeps what is in them. The
+    /// state directory itself is never created: a missing one is `NotFound`, an unwritable one
+    /// `PermissionDenied`.
+    ///
+    /// A `package-cache` owned by another user, which the agent cannot write, is one the Docker
+    /// daemon made as root for a container job that mounted it while the cache was off (#391). It
+    /// is moved aside to be emptied like a full cache ([`Self::leftovers`]), and made again.
     pub fn prepare(&self) -> io::Result<()> {
+        match self.make_folders() {
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied && self.root_is_foreign() =>
+            {
+                let aside = self.aside();
+                fs::rename(self.root(), &aside)?;
+                tracing::warn!(
+                    "Package cache {}: could not be written (made by another user), so it was moved aside to {} to be emptied and made again",
+                    self.root().display(),
+                    aside.display()
+                );
+                self.make_folders()
+            }
+            result => result,
+        }
+    }
+
+    fn make_folders(&self) -> io::Result<()> {
         let root = self.root();
-        for folder in [root.clone(), root.join("npm"), root.join("cargo")] {
+        let composer = root.join(COMPOSER);
+        for folder in [
+            root.clone(),
+            root.join("npm"),
+            root.join("cargo"),
+            composer.clone(),
+            composer.join("files"),
+            composer.join("repo"),
+        ] {
             create_folder(&folder)?;
         }
         Ok(())
     }
 
+    /// Whether `package-cache` is a real folder owned by someone other than the owner of the state
+    /// directory (the agent): the only case [`Self::prepare`] moves the cache aside for. A folder
+    /// inside it that cannot be made is an error, never a reason to drop the whole cache.
+    fn root_is_foreign(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            match (
+                fs::symlink_metadata(self.root()),
+                fs::metadata(&self.state_dir),
+            ) {
+                (Ok(root), Ok(state)) => root.is_dir() && root.uid() != state.uid(),
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// A new `package-cache.emptying-<id>` beside the cache.
+    fn aside(&self) -> PathBuf {
+        self.state_dir.join(format!(
+            "{EMPTYING_PREFIX}{}",
+            uuid::Uuid::new_v4().simple()
+        ))
+    }
+
+    /// The variables a job gets with the cache, in order: npm's, Cargo's and Composer's folders in
+    /// it, `GRIDOPS_HOST_CACHE=on` (a signal for workflows), and npm's network and log settings
+    /// ([`NPM_SETTINGS`]). A runner container gets them with `-e`; a container job that opts in
+    /// gets them from [`crate::container_job`].
+    pub fn job_env(&self) -> Vec<(String, String)> {
+        let mut variables = vec![
+            ("npm_config_cache".to_owned(), format!("{MOUNT_POINT}/npm")),
+            ("CARGO_HOME".to_owned(), format!("{MOUNT_POINT}/cargo")),
+            (
+                "COMPOSER_CACHE_FILES_DIR".to_owned(),
+                format!("{MOUNT_POINT}/{COMPOSER}/files"),
+            ),
+            (
+                "COMPOSER_CACHE_REPO_DIR".to_owned(),
+                format!("{MOUNT_POINT}/{COMPOSER}/repo"),
+            ),
+            ("GRIDOPS_HOST_CACHE".to_owned(), "on".to_owned()),
+        ];
+        variables.extend(
+            NPM_SETTINGS
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
+        );
+        variables
+    }
+
     /// What `docker create` gives a GitHub runner, as adjacent flag/value pairs: the read-write
     /// bind mount of the cache at `/gridops-cache` (with `--mount`, so the daemon never creates a
-    /// missing source as root), the variables that point npm and Cargo into it and tell a
-    /// workflow the machine has it, and npm's network and log settings ([`NPM_SETTINGS`]).
+    /// missing source as root), then [`Self::job_env`] with `-e`.
     pub fn runner_args(&self) -> Vec<String> {
         let mut args = vec![
             "--mount".into(),
@@ -137,14 +229,8 @@ impl PackageCache {
                 "type=bind,source={},target={MOUNT_POINT}",
                 self.root().display()
             ),
-            "-e".into(),
-            format!("npm_config_cache={MOUNT_POINT}/npm"),
-            "-e".into(),
-            format!("CARGO_HOME={MOUNT_POINT}/cargo"),
-            "-e".into(),
-            "GRIDOPS_HOST_CACHE=on".into(),
         ];
-        for (name, value) in NPM_SETTINGS {
+        for (name, value) in self.job_env() {
             args.push("-e".into());
             args.push(format!("{name}={value}"));
         }
@@ -216,12 +302,9 @@ impl PackageCache {
     /// its place, answering where it went. The agent owns the state directory, so the rename works
     /// whoever owns what is inside.
     pub(crate) fn move_aside(&self) -> io::Result<PathBuf> {
-        let aside = self.state_dir.join(format!(
-            "{EMPTYING_PREFIX}{}",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let aside = self.aside();
         fs::rename(self.root(), &aside)?;
-        self.prepare()?;
+        self.make_folders()?;
         Ok(aside)
     }
 
@@ -248,7 +331,7 @@ impl PackageCache {
 
 /// Creates `folder` with mode 0755 (whatever the agent's umask) if it is missing; an existing
 /// folder is kept as it is. Its parent is never created.
-fn create_folder(folder: &Path) -> io::Result<()> {
+pub(crate) fn create_folder(folder: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

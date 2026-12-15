@@ -60,6 +60,7 @@ use anyhow::{Context as _, Result};
 use gridops_host_agent::helper::SocketHelper;
 use gridops_host_agent::{
     client::Client,
+    container_job::{self, ContainerJob},
     dispatch::Trust,
     docker::DockerRuntime,
     git_cache,
@@ -238,6 +239,7 @@ async fn serve(journal: Journal) -> Result<ExitCode> {
                     "GRIDOPS_AGENT_GIT_CACHE_LISTEN is ignored with GRIDOPS_AGENT_HELPER_SOCKET: the Git cache runs only beside an in-process runtime"
                 );
             }
+            publish_to_container_jobs(None, None);
             supervisor
                 .with_runtime(SocketHelper::new(socket.into()), trust)
                 .run(shutdown)
@@ -245,10 +247,12 @@ async fn serve(journal: Journal) -> Result<ExitCode> {
         }
         _ => {
             let mut docker = docker_runtime();
+            let git_cache = start_git_cache().await;
+            publish_to_container_jobs(package_cache.as_ref(), git_cache.as_ref());
             if let Some(cache) = package_cache {
                 docker = docker.with_package_cache(cache);
             }
-            if let Some(cache) = start_git_cache().await {
+            if let Some(cache) = git_cache {
                 docker = docker.with_git_cache(cache);
             }
             if let Some(cache) = runner_cache {
@@ -431,6 +435,50 @@ async fn start_git_cache() -> Option<git_cache::Handle> {
         Err(error) => {
             tracing::error!("running without the Git cache: {error:#}");
             None
+        }
+    }
+}
+
+/// Prepares `<state dir>/container-job` (#391) and publishes in it the caches that are on, for
+/// `container:` jobs that opt in: the package cache's variables and the Git cache's
+/// configuration, address and CA certificate. A cache that is off has no files there, so a job
+/// never sees a cache the machine no longer has. A failure is logged: runner containers do not
+/// depend on the folder.
+fn publish_to_container_jobs(
+    package_cache: Option<&PackageCache>,
+    git_cache: Option<&git_cache::Handle>,
+) {
+    let jobs = match state_dir() {
+        Ok(state) => ContainerJob::new(&state),
+        Err(error) => {
+            tracing::warn!("container jobs get no host caches: {error:#}");
+            return;
+        }
+    };
+    if let Err(error) = jobs.prepare() {
+        tracing::warn!(
+            "container jobs get no host caches: could not prepare {}: {error}",
+            jobs.root().display()
+        );
+        return;
+    }
+    if let Some(cache) = package_cache
+        && let Err(error) = jobs.publish_package_cache(&cache.job_env())
+    {
+        tracing::warn!(
+            "container jobs get no package cache: could not write to {}: {error}",
+            jobs.root().display()
+        );
+    }
+    if let Some(cache) = git_cache {
+        let ca = format!("{}/{}", container_job::MOUNT_POINT, container_job::CA);
+        if let Err(error) =
+            jobs.publish_git_cache(cache.ca_file(), cache.listen_addr(), &cache.job_env(&ca))
+        {
+            tracing::warn!(
+                "container jobs get no Git cache: could not write to {}: {error}",
+                jobs.root().display()
+            );
         }
     }
 }

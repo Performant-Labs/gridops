@@ -63,6 +63,12 @@ Known problems in the current release are in the README's
   is not rewritten). (#352, #363)
 
 ### Added
+- **Host caches for container jobs (#391).** A `container:` job can opt in to the machine's package
+  cache and Git cache. The agent publishes `<state dir>/container-job/env.sh` and the variables it
+  prints; a workflow mounts the package cache and that folder, and runs the script before
+  `actions/checkout`. Composer's archives and repository
+  metadata are now shared too, in runner containers as well (`COMPOSER_CACHE_FILES_DIR`,
+  `COMPOSER_CACHE_REPO_DIR`), and the hourly integrity pass checks them.
 
 - **Prefetch of requested Go versions, per machine.** With
   `GRIDOPS_AGENT_GO_PREFETCH=on` (and the runner cache on), the agent records
