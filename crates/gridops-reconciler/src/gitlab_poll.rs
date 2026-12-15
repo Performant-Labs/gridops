@@ -205,7 +205,8 @@ async fn record_pending(
         return Ok(());
     }
     retry_when_busy(|| async move {
-        let mut transaction = app.database.begin().await?;
+        // record_gitlab_job reads before it writes: take the write lock first (#376).
+        let mut transaction = app.database.begin_with("BEGIN IMMEDIATE").await?;
         let now = now_millis();
         for job in jobs {
             record_gitlab_job(
@@ -328,7 +329,7 @@ async fn check_stale_jobs(
 /// `runner_events` row as the webhook does, in the same transaction.
 async fn record_check(app: &Reconciler, checked: &JobObservation<'_>) -> Result<()> {
     let written = retry_when_busy(|| async move {
-        let mut transaction = app.database.begin().await?;
+        let mut transaction = app.database.begin_with("BEGIN IMMEDIATE").await?;
         let now = now_millis();
         let outcome = record_gitlab_job(&mut transaction, checked, now).await?;
         let freed = match (&outcome.write, outcome.previous_status.as_deref(), outcome.gitlab_runner_id) {

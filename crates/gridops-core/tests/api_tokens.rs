@@ -462,3 +462,39 @@ async fn a_stored_scope_this_build_does_not_know_fails_closed() -> Result<()> {
     ));
     Ok(())
 }
+
+/// #376: `create` reads (the cap, then the name) before it inserts. Begun as
+/// a deferred transaction, it took a read snapshot, so a write another
+/// connection committed before its insert made that insert fail with
+/// `database is locked` (`SQLITE_BUSY` / `SQLITE_BUSY_SNAPSHOT`, which the
+/// busy timeout never retries). It now takes the write lock first, so it
+/// waits for the other writer and then succeeds.
+#[tokio::test]
+async fn create_waits_for_a_concurrent_writer_instead_of_failing_locked() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let mut writer = fixture.pool.acquire().await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *writer).await?;
+    let create = fixture.service.create(
+        &fixture.user_id,
+        "ci-bot",
+        &[ApiTokenScope::FleetRead],
+        fixture.clock.now_millis() + 90 * DAY,
+    );
+    let commit = async {
+        // Long enough for a deferred `create` to do its reads and reach its
+        // insert while the write lock is still held here.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        sqlx::query(
+            "INSERT INTO settings (key,value,updated_by,updated_at) VALUES ('race','1',NULL,0)",
+        )
+        .execute(&mut *writer)
+        .await?;
+        sqlx::query("COMMIT").execute(&mut *writer).await?;
+        anyhow::Ok(())
+    };
+    let (created, committed) = tokio::join!(create, commit);
+    committed?;
+    let receipt = created?;
+    anyhow::ensure!(receipt.name() == "ci-bot", "created {}", receipt.name());
+    Ok(())
+}

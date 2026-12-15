@@ -2195,7 +2195,8 @@ async fn sync_run_jobs(
         let now = now_millis();
         let jobs = &response.jobs;
         retry_when_busy(|| async move {
-            let mut transaction = app.database.begin().await?;
+            // upsert_workflow_job reads before it writes: take the write lock first (#376).
+            let mut transaction = app.database.begin_with("BEGIN IMMEDIATE").await?;
             for job in jobs {
                 upsert_workflow_job(&mut transaction, job, now).await?;
             }
