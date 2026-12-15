@@ -59,6 +59,8 @@ use crate::tree::{
     children, file_name, hex, is_direct_child, is_real_dir, modified, older_than, remove_tree,
     remove_tree_blocking, shared_folder, still_is, touch, tree_bytes, with_suffix,
 };
+pub mod go;
+
 use crate::verified_tree::{
     self, CopyError, Eviction, PassSummary, Reason, place_harvest, stage_harvest, verify_entry,
 };
@@ -211,11 +213,14 @@ pub enum WorkerLog {
     Container,
 }
 
-/// What Cleanup reads from a runner for the cache: its tool cache to harvest, and its worker log.
+/// What Cleanup reads from a runner for the cache: its tool cache to harvest, its worker log, and
+/// its work folder, whose checkouts name the Go versions the job asked for (#378).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleanupSources {
     /// The folder holding `<tool>/<version>/<arch>`, when the runner had one the agent gave it.
     pub tool_cache: Option<PathBuf>,
+    /// The work folder on the host, for a runner sharing the Docker socket.
+    pub work: Option<PathBuf>,
     pub worker_log: WorkerLog,
 }
 
@@ -238,10 +243,13 @@ pub fn cleanup_sources(
             .map(Path::to_path_buf)
     };
     let tools_root = runner_tools_root(runner_cache_root);
+    let work = child_of(work_root);
     CleanupSources {
-        tool_cache: child_of(work_root)
+        tool_cache: work
+            .as_ref()
             .map(|work| work.join("_tool"))
             .or_else(|| child_of(&tools_root)),
+        work,
         worker_log: child_of(runners_root).map_or(WorkerLog::Container, |root| {
             WorkerLog::Host(root.join("_diag"))
         }),
@@ -360,6 +368,8 @@ pub struct RunnerCache {
     /// removes what a root job left in a runner's folder.
     image: Arc<StdMutex<Option<String>>>,
     queue: Arc<StdMutex<Queue>>,
+    /// Held while `go-requests` is read or rewritten (#378).
+    go_requests: Arc<StdMutex<()>>,
 }
 
 impl RunnerCache {
@@ -378,6 +388,7 @@ impl RunnerCache {
             lock: Arc::new(RwLock::new(())),
             image: Arc::new(StdMutex::new(None)),
             queue: Arc::new(StdMutex::new(Queue::default())),
+            go_requests: Arc::new(StdMutex::new(())),
         }
     }
 

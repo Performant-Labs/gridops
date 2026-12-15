@@ -2033,6 +2033,11 @@ async fn a_socket_runner_is_harvested_from_its_work_folder_and_its_log_read_from
         "a socket runner's tool cache is its work folder's _tool: {:?}",
         sources.tool_cache
     );
+    ensure!(
+        sources.work.as_deref() == Some(work.as_path()),
+        "a socket runner's work folder is read for the Go versions its job asked for: {:?}",
+        sources.work
+    );
     let diag = runner_root.join("_diag");
     ensure!(
         matches!(&sources.worker_log, WorkerLog::Host(path) if *path == diag),
@@ -2048,6 +2053,10 @@ async fn a_socket_runner_is_harvested_from_its_work_folder_and_its_log_read_from
         sources.tool_cache.as_deref() == Some(own_tools.as_path()),
         "a runner without the socket is harvested from its own tool folder: {:?}",
         sources.tool_cache
+    );
+    ensure!(
+        sources.work.is_none(),
+        "a runner without the socket has no work folder on the host"
     );
     ensure!(
         matches!(sources.worker_log, WorkerLog::Container),

@@ -922,6 +922,7 @@ impl DockerRuntime {
         Some(RunnerCleanup {
             cache,
             tool_cache: sources.tool_cache,
+            work: sources.work,
             diag,
             copy,
         })
@@ -932,15 +933,25 @@ impl DockerRuntime {
 struct RunnerCleanup {
     cache: RunnerCache,
     tool_cache: Option<PathBuf>,
+    /// The work folder of a runner sharing the socket, whose checkouts name Go versions (#378).
+    work: Option<PathBuf>,
     diag: Option<PathBuf>,
     /// The staging folder holding the copy of a container's `_diag`.
     copy: Option<PathBuf>,
 }
 
 impl RunnerCleanup {
-    /// Records the archives the worker log names and harvests the tool cache. Failures are
-    /// logged: they never fail the Cleanup.
+    /// Records the archives the worker log names and the Go versions the work folder's checkouts
+    /// ask for, and harvests the tool cache. Failures are logged: they never fail the Cleanup.
     async fn finish(self) {
+        if let Some(work) = &self.work {
+            if let Err(error) = self.cache.record_go_requests(work).await {
+                tracing::warn!(
+                    "Runner cache: could not record the Go versions the job in {} asked for: {error:#}",
+                    work.display()
+                );
+            }
+        }
         if let Some(diag) = &self.diag {
             if let Err(error) = self.cache.record_worker_logs(diag).await {
                 tracing::warn!(
