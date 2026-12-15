@@ -5027,6 +5027,76 @@ async fn a_partial_clones_checkout_of_thousands_of_blobs_is_served_from_the_mirr
     Ok(())
 }
 
+/// #385: serving blobs and trees from a mirror whose history is not verified
+/// loosens no access control. A partial clone's on-demand fetch of a private
+/// repository's blobs and trees, asked for by their exact ids from a mirror
+/// that holds them, gets GitHub's refusal and no objects when the job's token
+/// may not read the repository: GitHub is asked before the mirror is read,
+/// whatever the fetch wants.
+#[tokio::test]
+async fn blobs_and_trees_asked_for_by_id_are_refused_to_a_token_that_may_not_read_the_repository()
+-> Result<()> {
+    let Some(run) = rerun(
+        "blobs_and_trees_asked_for_by_id_are_refused_to_a_token_that_may_not_read_the_repository",
+    )?
+    else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    let secret = fixture.client(ADMIN, SECRET).await?;
+    fixture.fetched(&secret, &fixture.secret, false).await?;
+    let mirror = fixture.mirror(SECRET);
+    let listed = run_git(
+        &fixture.run,
+        &mirror,
+        &["ls-tree", "-r", "-t", &fixture.secret],
+    )
+    .await?;
+    // `<mode> <type> <oid>\t<path>`: every blob and tree of the commit.
+    let objects: Vec<String> = listed
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(2).map(str::to_owned))
+        .collect();
+    ensure!(
+        listed.contains(" blob ") && !objects.is_empty(),
+        "the premise is wrong: the private mirror holds no blobs for the commit: {listed}"
+    );
+    let blob_fetch = |objects: &[String]| -> Vec<String> {
+        ["thin-pack", "no-progress", "ofs-delta", "filter blob:none"]
+            .iter()
+            .map(|argument| (*argument).to_owned())
+            .chain(objects.iter().map(|oid| format!("want {oid}")))
+            .chain(["done".to_owned()])
+            .collect()
+    };
+
+    // The control: a token that may read it gets the objects from the mirror.
+    let (status, body) = fixture
+        .request(ADMIN, SECRET, &blob_fetch(&objects), Encoding::Identity)
+        .await?;
+    ensure!(
+        status == 200 && contains(&body, b"packfile"),
+        "the cache did not serve the blobs to a token that may read them: {status} {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    for (token, expected) in [(REVOKED, 401), (READER, 404)] {
+        let (status, body) = fixture
+            .request(token, SECRET, &blob_fetch(&objects), Encoding::Identity)
+            .await?;
+        ensure!(
+            status == expected,
+            "GitHub answers {expected} for {OWNER}/{SECRET} with this token; the cache answered {status}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        ensure!(
+            !contains(&body, b"packfile"),
+            "the cache served blobs of {OWNER}/{SECRET} to a token GitHub refuses"
+        );
+    }
+    Ok(())
+}
+
 /// #385: blobs a shallow mirror lacks, asked for by a partial clone with no
 /// depth, are fetched into it from GitHub, and served from it; the cache's
 /// own fetch, cut short twice on a lossy link, is tried again until GitHub
