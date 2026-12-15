@@ -1032,8 +1032,9 @@ skipped until a runner has used the cache since the agent started.
   `codeload.github.com` archives usually have an empty one, and it uses its repository metadata as it
   is. The pass checks that each `composer/files/<vendor>/<package>/*.zip` ends with a zip's directory
   record and that each `composer/repo/<repository>/*.json` parses, and evicts one that does not
-  (`not-a-zip`, `not-json`), and anything at those levels that is not a plain file or folder
-  (`unexpected`). This catches an archive cut short or damaged, not a planted one (see
+  (`not-a-zip`, `not-json`), and anything else that is not what Composer writes there
+  (`unexpected`): at the vendor, package and repository levels anything but a folder, inside
+  them anything but a plain file, a folder or a link included. This catches an archive cut short or damaged, not a planted one (see
   [Trust](#trust)). It follows no link, and deletes the same way as the Cargo half.
 - **npm.** `npm ci` already checks every package against the lockfile, but nothing removes damaged or
   unreferenced entries. The pass runs `npm cache verify` on the shared npm cache in a container named

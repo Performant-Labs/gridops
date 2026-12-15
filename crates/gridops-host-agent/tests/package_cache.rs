@@ -2276,6 +2276,7 @@ fn composer_entries_that_fail_their_check_are_evicted_and_links_are_never_follow
     fs::write(package.join("empty.zip"), b"")?;
     fs::write(package.join("other.tar"), b"not checked")?;
     fs::write(package.join(".tmp-download.zip"), b"in progress")?;
+    fs::create_dir(package.join("a-folder"))?;
     let outside = scratch.path().join("outside.zip");
     fs::write(&outside, &good)?;
     std::os::unix::fs::symlink(&outside, package.join("link.zip"))?;
@@ -2305,6 +2306,11 @@ fn composer_entries_that_fail_their_check_are_evicted_and_links_are_never_follow
     ensure!(
         evicted
             == [
+                (
+                    "files/drupal/core/a-folder".to_owned(),
+                    composer::Reason::Unexpected,
+                    0
+                ),
                 (
                     "files/drupal/core/empty.zip".to_owned(),
                     composer::Reason::NotAZip,
@@ -2354,6 +2360,7 @@ fn composer_entries_that_fail_their_check_are_evicted_and_links_are_never_follow
     ensure!(
         rechecked
             == [
+                "files/drupal/core/a-folder",
                 "files/drupal/core/empty.zip",
                 "files/drupal/core/link.zip",
                 "files/linked-vendor",
@@ -2385,4 +2392,128 @@ fn zip_bytes(comment: &[u8]) -> Vec<u8> {
     bytes.extend(u16::try_from(comment.len()).unwrap_or(0).to_le_bytes());
     bytes.extend(comment);
     bytes
+}
+
+/// #391: the Composer half of the pass deletes what still fails its check in one throwaway
+/// container that bind-mounts the cache's `composer/` folder read-write, with `rm -rf` as its
+/// entrypoint and the paths after `--`; good files and a file fixed since the walk are kept.
+#[tokio::test]
+async fn the_pass_deletes_composer_evictions_in_one_container_mounting_composer() -> Result<()> {
+    let Some(directory) =
+        stand_in("the_pass_deletes_composer_evictions_in_one_container_mounting_composer")?
+    else {
+        return Ok(());
+    };
+    let state = directory.join("state");
+    fs::create_dir(&state)?;
+    let cache = PackageCache::new(state.clone(), PLENTY);
+    start_with(&cache).await?;
+    let composer_root = cache.root().join("composer");
+    let package = composer_root.join("files/drupal/core");
+    fs::create_dir_all(&package)?;
+    let good = zip_bytes(b"");
+    fs::write(package.join("good.zip"), &good)?;
+    fs::write(package.join("short.zip"), &good[..good.len() - 4])?;
+    fs::write(composer_root.join("files/drupal/stray"), b"not a folder")?;
+    let repository = composer_root.join("repo/packagist");
+    fs::create_dir_all(&repository)?;
+    fs::write(repository.join("packages.json"), b"{}")?;
+    fs::write(repository.join("cut.json"), b"{\"a\": ")?;
+    // Bad when walked, fixed by the time the pass holds its lock and lists the runners.
+    fs::write(repository.join("fixed.json"), b"[")?;
+    let hook = directory.join("ps-hook");
+    fs::write(
+        &hook,
+        format!(
+            "#!/usr/bin/env bash\nprintf '[]' > '{}'\n",
+            repository.join("fixed.json").display()
+        ),
+    )?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    fs::write(directory.join("ps-output"), "")?;
+
+    let verified = docker::verify_package_cache(&cache).await;
+    ensure!(verified.is_ok(), "the pass failed: {verified:?}");
+    let deletions = lines(&directory.join("delete-runs")).len();
+    ensure!(
+        deletions == 1,
+        "one throwaway container must delete the Composer evictions, not {deletions}:\n{}",
+        calls(&directory)
+    );
+    let args = nul_args(&directory.join("delete-run-args"))?;
+    let image_at = single_position(&args, IMAGE)?;
+    let (before, rest) = args.split_at(image_at);
+    let after = &rest[1..];
+    ensure!(
+        flag_value(before, "--entrypoint").is_some_and(|program| program == "rm"),
+        "rm must be the entrypoint: {args:?}"
+    );
+    let mounted = mounts(before);
+    ensure!(mounted.len() == 1, "exactly one mount: {args:?}");
+    let fields = mount_fields(&mounted[0]);
+    ensure!(
+        mount_field(&fields, &["type"]) == Some("bind")
+            && mount_field(&fields, &["source", "src"]) == composer_root.to_str()
+            && !fields
+                .iter()
+                .any(|(key, _)| *key == "readonly" || *key == "ro"),
+        "the mount must be the cache's composer/ folder, read-write: {}",
+        mounted[0]
+    );
+    let dashes = after
+        .iter()
+        .position(|arg| arg == "--")
+        .with_context(|| format!("the paths must come after --: {args:?}"))?;
+    ensure!(after[..dashes] == ["-rf"], "rm -rf before --: {args:?}");
+    let mut deleted: Vec<&str> = after[dashes + 1..].iter().map(String::as_str).collect();
+    deleted.sort_unstable();
+    ensure!(
+        deleted
+            == [
+                "files/drupal/core/short.zip",
+                "files/drupal/stray",
+                "repo/packagist/cut.json"
+            ],
+        "the paths after --, relative to the mount's working directory: {deleted:?}"
+    );
+    for gone in [
+        "files/drupal/core/short.zip",
+        "files/drupal/stray",
+        "repo/packagist/cut.json",
+    ] {
+        ensure!(!composer_root.join(gone).exists(), "{gone} must be deleted");
+    }
+    for kept in [
+        "files/drupal/core/good.zip",
+        "repo/packagist/packages.json",
+        "repo/packagist/fixed.json",
+    ] {
+        ensure!(composer_root.join(kept).is_file(), "{kept} must be kept");
+    }
+    Ok(())
+}
+
+/// #391: the paths of one deletion stay within 256 KiB; the rest are counted as not covered and
+/// wait for the next pass.
+#[test]
+fn composer_deletion_paths_stop_at_the_argument_limit() {
+    let long = "x".repeat(1000);
+    let evictions: Vec<composer::Eviction> = (0..400)
+        .map(|index| composer::Eviction {
+            path: PathBuf::from(format!("files/vendor/package/{index}-{long}.zip")),
+            reason: composer::Reason::NotAZip,
+            bytes: 1,
+        })
+        .collect();
+    let (paths, covered) = composer::deletion_paths(&evictions);
+    let total: usize = paths.iter().map(|path| path.len() + 1).sum();
+    assert_eq!(paths.len(), covered);
+    assert!(
+        covered > 0 && covered < evictions.len(),
+        "covered {covered}"
+    );
+    assert!(total <= 256 * 1024, "total {total}");
+    assert_eq!(paths[0], evictions[0].path.to_string_lossy());
+    let (few, all) = composer::deletion_paths(&evictions[..3]);
+    assert_eq!((few.len(), all), (3, 3));
 }

@@ -11,8 +11,9 @@
 //!
 //! Every job on the machine can write to the cache, so the tree is untrusted: nothing here follows
 //! a link, only the exact levels Composer writes are looked at (`files/<vendor>/<package>/<file>`
-//! and `repo/<repository>/<file>`), anything else at those levels that is not a folder or a plain
-//! file is evicted (never read through), and an unreadable file is evicted, never an error.
+//! and `repo/<repository>/<file>`). Where Composer makes a folder, anything that is not one is
+//! evicted; where it writes a file, anything that is not a plain file (a folder or a link
+//! included) is evicted, never read through. An unreadable file is evicted, never an error.
 //! Composer's temporary files (a name starting with `.`) are left alone. Nothing here deletes
 //! anything: the Docker side does, in one throwaway container.
 
@@ -143,7 +144,7 @@ fn is_folder_level(relative: &Path) -> bool {
 
 /// The paths to pass to `rm -rf --`, relative to the Composer cache folder, and how many of
 /// `evictions` they cover, within [`MAX_DELETION_ARG_BYTES`].
-pub(crate) fn deletion_paths(evictions: &[Eviction]) -> (Vec<String>, usize) {
+pub fn deletion_paths(evictions: &[Eviction]) -> (Vec<String>, usize) {
     let mut paths = Vec::new();
     let mut bytes = 0_usize;
     for eviction in evictions {
