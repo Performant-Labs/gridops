@@ -524,7 +524,7 @@ reads it (see [Security](#security)):
 | `fetch-tags: true` on checkout v6/v7 | the fetch keeps `--no-tags` and adds `+refs/tags/*:refs/tags/*` (tags wanted by name, no `include-tag`) | its depth (`depth-1`, `deepen N` or `full`), with no `, tags` suffix |
 | a `pull_request` event | `+<sha>:refs/remotes/pull/<n>/merge`, a want by commit | by its depth |
 | `filter: blob:none`, `tree:0`, `blob:limit=<n>` | `--filter=<spec>` | `…, filter <spec>` |
-| `sparse-checkout` (checkout sets `filter: blob:none`), and the lazy blob fetches `git checkout` then makes | `--filter=blob:none`; the lazy fetch sends `shallow` lines, `filter blob:none` and blob wants, with no `deepen` | `full, filter blob:none`: this makes a shallow mirror whole once, although the fetch needs no history |
+| `sparse-checkout` (checkout sets `filter: blob:none`), and the lazy blob fetches `git checkout` then makes | `--filter=blob:none`; the lazy fetch sends `shallow` lines, `filter blob:none` and blob wants (thousands at once in a large repository), with no `deepen` | `full, filter blob:none`: served from a shallow or unverified mirror that holds the blobs, since blobs have no history |
 | `git fetch --shallow-since` in a job | `deepen-since` | `deepen-since` |
 
 - **A mirror holds what jobs asked for.** It starts shallow: while only
@@ -535,7 +535,12 @@ reads it (see [Security](#security)):
   fetch downloads the repository's history. It fetches every commit the
   mirror held at depth 1 again with it, so each of them gets its whole history.
   From then on every fetch into the mirror is incremental (no `--depth`), so it
-  downloads only what is new, and the mirror stays whole.
+  downloads only what is new, and the mirror stays whole. A fetch needs
+  history only for the commits and tags it asks for: one the mirror answers
+  with blobs and trees alone, as a partial clone's lazy blob fetch, is served
+  as a `depth-1` fetch is, from a shallow mirror and without a check. Blobs it
+  lacks are fetched into it by id, as commits are; since a want it lacks may
+  be a commit, that fetch makes a shallow mirror whole.
 - **History is served only from a verified mirror.** A mirror can look whole
   on disk and still give a client a pack that lacks history (this happened
   when a reachability bitmap written while the mirror was shallow was trusted
@@ -589,7 +594,12 @@ reads it (see [Security](#security)):
   A fetch into the mirror whose transfer stalls (below 1 KB/s for 60 s) is
   given up, as a failed fetch is: the jobs waiting on it go to GitHub at
   once, and a dead connection doesn't hold the repository's fetch for the
-  hour a slow but moving one may take.
+  hour a slow but moving one may take. A fetch into the mirror that fails,
+  cut short on a lossy link or stalled, is tried twice more, 2 s and then
+  8 s later, each attempt under the stall limit and all of them within the
+  hour; the jobs waiting on it go to GitHub only when the last fails (or at
+  the limit). Its refspecs go to `git fetch --stdin`, so a fetch of
+  thousands of blobs fits.
 - **Busy mirrors are kept warm.** Every
   `GRIDOPS_AGENT_GIT_CACHE_WARM_INTERVAL_SECS` (default 180, plus up to a
   quarter more at random), the cache warms each mirror a job used within
@@ -632,23 +642,45 @@ reads it (see [Security](#security)):
   or the fetch needs history and the mirror is not verified yet, failed its
   check or is being rebuilt. A stale, empty or broken cache gives the same
   result as no cache.
+- **A fetch passed through is asked for again.** The cache holds GitHub's
+  answer to a fetch it passes through, up to 256 MiB, before it relays it.
+  An answer cut short (or one that sends nothing for the stall limit), a 5xx
+  and a 429 are asked for again, twice, 2 s and then 8 s later, so a lossy
+  link costs the job a short wait instead of the job. Any other answer, a
+  4xx refusal included, is relayed as GitHub gave it. An answer over 256 MiB
+  is relayed from there on as it comes, and is no longer asked for again if
+  it is cut short. At most two answers are held at once, so this costs the
+  agent at most 512 MiB; a third fetch passed through meanwhile is relayed as
+  it comes, with a warning that it cannot be asked for again. Ref listings and other traffic are passed through as they
+  come, never held.
 
 The agent logs one info line per fetch it serves, naming its shape and the
 bytes sent (`Git cache: served a full, tags fetch of acme/widgets from its
-mirror: 81234 bytes`), and one per fetch it passes through, with the reason
-(`Git cache: passed a fetch of /acme/widgets/git-upload-pack to GitHub (the
-mirror lacks an object asked for after a refresh): 200 OK`, or `(the mirror's
-history is not verified yet)`, `(the mirror failed its check and is being
-rebuilt)`, `(the mirror's refresh took over the 60s request limit; it carries
-on in the background)`). Ref listings and other requests are logged at
-debug. The fetches into the mirror, the limit, warm-ups, checks and rebuilds
-are logged too:
+mirror: 81234 bytes`), and one warning per fetch it passes through, with the
+reason (`Git cache: passed a fetch of /acme/widgets/git-upload-pack to GitHub
+(the mirror lacks an object asked for after a refresh): 200 OK`, or `(the
+mirror's history is not verified yet)`, `(the mirror failed its check and is
+being rebuilt)`, `(the mirror's refresh took over the 60s request limit; it
+carries on in the background)`, `(the mirror could not be read)`), ending
+`after <n> attempts` when GitHub's answer was asked for again, or `; its
+answer is over the 268435456 byte buffer, …` when it was relayed as it came.
+Each answer asked for again is an info line first (`Git cache: GitHub's
+answer to a fetch of /acme/widgets/git-upload-pack passed through failed
+(attempt 1 of 3); asking again in 2s: <error>`), and one never got is a
+warning (`Git cache: cannot get GitHub's answer to a fetch of … passed
+through (…) after 3 attempts: <error>`), the job's answer a 502. Ref listings
+and other requests are logged at debug. The fetches into the mirror, the
+limit, warm-ups, checks and rebuilds are logged too:
 
 - `Git cache: fetched <n> wanted object(s) of acme/widgets into its mirror at
   depth 1 in 2.1s` (info; `incrementally`, `with its whole history
   (unshallow)`; `for a warm-up` when a warm-up fetched them), and
   `Git cache: refreshing acme/widgets failed after 30.2s: <error>` (warning),
-  logged whether or not a job still waits on it;
+  logged whether or not a job still waits on it; each attempt before the
+  last that fails is `Git cache: fetching <n> object(s) of acme/widgets into
+  its mirror failed (attempt 1 of 3); trying again in 2s: <error>` (info);
+- `Git cache: cannot read which of <n> wanted object(s) the mirror <path>
+  holds: <error>` (warning): the job's fetch goes to GitHub;
 - `Git cache: a fetch of acme/widgets waited the 60s request limit for its
   mirror's refresh; passing it to GitHub while the refresh carries on in the
   background (<n> time(s) since the agent started)` (warning), or `… for its

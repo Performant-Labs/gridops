@@ -16,8 +16,9 @@
 //!
 //! The cache runs `git` from PATH, as the Docker runtime runs `docker`. Each
 //! test reruns itself with a `git` first on PATH that records its arguments
-//! (one call per line, in `git-calls`) and then runs the real one, so a test
-//! sees every git command the cache runs. The tests themselves run the real
+//! (one call per line, in `git-calls`; a `git fetch --stdin` with the
+//! refspecs it read, #385) and then runs the real one, so a test sees every
+//! git command the cache runs. The tests themselves run the real
 //! `git` by its path. While a test holds pack making ([`HOLD`]), the
 //! recording `git` makes every `upload-pack` and `pack-objects` the cache
 //! runs wait (after recording it) until the test lets go.
@@ -30,7 +31,9 @@
 //! reset connection does ([`Treatment`]); cut short every answer to the
 //! cache's own requests ([`GitHub::outage`]);
 //! and serve a repository to a request with no credential, as GitHub serves
-//! a public one ([`GitHub::publish`]).
+//! a public one ([`GitHub::publish`]). For #385 it can also cut short, or
+//! answer with a status of the test's choosing, a job's next fetches that
+//! reach it ([`GitHub::fault_jobs`]).
 //!
 //! For #327 it can also play a GitHub App installed on both repositories
 //! ([`StandInApp`]), whose key each test generates: a token endpoint under
@@ -136,6 +139,13 @@ const ONE_RUN: Duration = Duration::from_millis(150);
 /// The stall limit the stall test sets (`Config::with_stall_limit`): far
 /// below [`SOON`], while the request-path limit stays at its 60 s default.
 const STALL_LIMIT: Duration = Duration::from_secs(2);
+/// #385: the waits before the cache tries a failed fetch from GitHub again,
+/// short for the tests (`Config::with_retry_waits`).
+const QUICK_RETRIES: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(100)];
+/// #385: how many files the repository a partial clone checks out holds:
+/// enough that the checkout's one fetch of their blobs, and the mirror's
+/// answer to which of them it holds, are each far over a pipe's buffer.
+const MANY_FILES: usize = 4000;
 /// #327: the stand-in GitHub App's id, and its one installation's.
 const APP_ID: &str = "3270";
 const INSTALLATION_ID: &str = "32701";
@@ -196,7 +206,7 @@ fn rerun(test: &str) -> Result<Option<Run>> {
     fs::write(
         &recording,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\ncase \" $* \" in {held}) while [ -e '{hold}' ]; do sleep 0.1; done ;; esac\nexec '{git}' \"$@\"\n",
+            "#!/bin/sh\ncase \" $* \" in *\" fetch \"*\" --stdin \"*) input=$(cat) ;; *) input= ;; esac\nprintf '%s\\n' \"$* $(printf '%s' \"$input\" | tr '\\n' ' ')\" >> '{calls}'\ncase \" $* \" in {held}) while [ -e '{hold}' ]; do sleep 0.1; done ;; esac\ncase \" $* \" in *\" fetch \"*\" --stdin \"*) printf '%s\\n' \"$input\" | '{git}' \"$@\"; exit $? ;; esac\nexec '{git}' \"$@\"\n",
             calls = dir.join("git-calls").display(),
             hold = dir.join(HOLD).display(),
             git = git.display()
@@ -367,6 +377,19 @@ struct GitHub {
     outage: AtomicBool,
     /// #327: the GitHub App, when the test gave the cache one.
     app: Option<StandInApp>,
+    /// #385: what GitHub does with each of a job's next fetches, in turn;
+    /// once they are used up, it answers them.
+    job_faults: Mutex<Vec<JobFault>>,
+}
+
+/// #385: what the stand-in GitHub does with a job's fetch instead of
+/// answering it.
+#[derive(Clone, Copy, Debug)]
+enum JobFault {
+    /// Cuts its answer short ([`Cut`]), as a lossy link does.
+    Cut,
+    /// Answers this status, with a short text.
+    Status(u16),
 }
 
 /// #327: the stand-in's GitHub App, installed on every repository it
@@ -468,6 +491,10 @@ enum Treatment {
     /// Holds it until the test's next [`GitHub::release`], then cuts its
     /// answer short ([`Cut`]): the refresh fails as on a reset connection.
     HoldThenReset,
+    /// #385: cuts its answer short at once.
+    Reset,
+    /// #385: answers it at once.
+    Answer,
 }
 
 /// The cache's own fetches of `sha`, treated by `plan` in turn; once it is
@@ -561,6 +588,20 @@ impl GitHub {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         Ok(())
+    }
+
+    /// #385: a job's next fetches that reach GitHub get `faults`, in turn.
+    fn fault_jobs(&self, faults: &[JobFault]) {
+        *lock(&self.job_faults) = faults.to_vec();
+    }
+
+    /// #385: how many of a job's upload-pack calls that fetch objects
+    /// GitHub got.
+    fn job_fetch_calls(&self) -> usize {
+        lock(&self.seen)
+            .iter()
+            .filter(|seen| seen.job && seen.fetch_call())
+            .count()
     }
 
     /// `acme/<repo>` reads with no credential from now on.
@@ -882,13 +923,37 @@ impl GitHub {
         if slow.is_some() {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
+        if job && seen(false).fetch_call() {
+            let fault = {
+                let mut faults = lock(&self.job_faults);
+                (!faults.is_empty()).then(|| faults.remove(0))
+            };
+            match fault {
+                Some(JobFault::Cut) => {
+                    self.mark_reset(index);
+                    return Ok(None);
+                }
+                Some(JobFault::Status(status)) => {
+                    return Ok(Some(Response::builder().status(status).body(
+                        Full::from(format!("The stand-in GitHub answers {status}.")),
+                    )?));
+                }
+                None => {}
+            }
+        }
         let treatment = if job { None } else { self.treatment(wanted) };
-        if let Some(treatment) = treatment {
-            self.held().await;
-            if matches!(treatment, Treatment::HoldThenReset) {
+        match treatment {
+            Some(Treatment::Hold) => self.held().await,
+            Some(Treatment::HoldThenReset) => {
+                self.held().await;
                 self.mark_reset(index);
                 return Ok(None);
             }
+            Some(Treatment::Reset) => {
+                self.mark_reset(index);
+                return Ok(None);
+            }
+            Some(Treatment::Answer) | None => {}
         }
 
         let mut command = Command::new(&self.git);
@@ -1107,13 +1172,15 @@ async fn repository(run: &Run, projects: &Path, name: &str) -> Result<Repository
     fs::create_dir_all(&bare)?;
     fs::create_dir_all(&work)?;
     run_git(run, &bare, &["init", "-q", "--bare", "-b", "main"]).await?;
-    // As GitHub, which serves any commit of the repository by its id.
+    // As GitHub, which serves any commit of the repository by its id, and
+    // takes a partial clone's filter (#385).
     run_git(
         run,
         &bare,
         &["config", "uploadpack.allowAnySHA1InWant", "true"],
     )
     .await?;
+    run_git(run, &bare, &["config", "uploadpack.allowFilter", "true"]).await?;
     run_git(run, &work, &["init", "-q", "-b", "main"]).await?;
     Ok(Repository { bare, work })
 }
@@ -1283,6 +1350,7 @@ async fn build(
         app: key
             .as_ref()
             .map(|(key, _)| StandInApp::new(key.to_public_key())),
+        job_faults: Mutex::new(Vec::new()),
     });
     let (acceptor, github_ca) = tls()?;
     let base = serve(Arc::clone(&github), acceptor).await?;
@@ -1559,6 +1627,32 @@ impl Fixture {
         arguments: &[String],
         encoding: Encoding,
     ) -> Result<(u16, Vec<u8>)> {
+        self.request_as(token, repo, arguments, encoding, "git/2.53.0")
+            .await
+    }
+
+    /// #385: [`Fixture::request`], its body as it is, from a job's `git`
+    /// ([`JOB_AGENT`]): what the stand-in GitHub does with a job's fetch
+    /// applies to it if it is passed through.
+    async fn job_request(
+        &self,
+        token: &str,
+        repo: &str,
+        arguments: &[String],
+    ) -> Result<(u16, Vec<u8>)> {
+        self.request_as(token, repo, arguments, Encoding::Identity, JOB_AGENT)
+            .await
+    }
+
+    /// [`Fixture::request`], from the `git` whose user agent is `agent`.
+    async fn request_as(
+        &self,
+        token: &str,
+        repo: &str,
+        arguments: &[String],
+        encoding: Encoding,
+        agent: &str,
+    ) -> Result<(u16, Vec<u8>)> {
         let body = fetch_body(arguments);
         let (body, content_encoding) = match encoding {
             Encoding::Identity => (body, None),
@@ -1579,10 +1673,11 @@ impl Fixture {
             .tls_certs_only([reqwest::Certificate::from_pem(&ca)?])
             .timeout(STEP)
             .build()?;
-        let mut request = upload_pack_post(
+        let mut request = upload_pack_post_as(
             &client,
             format!("https://github.com/{OWNER}/{repo}/git-upload-pack"),
             token,
+            agent,
         );
         if let Some(content_encoding) = content_encoding {
             request = request.header("content-encoding", content_encoding);
@@ -1956,12 +2051,22 @@ enum Bitmap {
 /// A protocol v2 upload-pack POST to `url`, with `token` as checkout sends
 /// it.
 fn upload_pack_post(client: &reqwest::Client, url: String, token: &str) -> reqwest::RequestBuilder {
+    upload_pack_post_as(client, url, token, "git/2.53.0")
+}
+
+/// [`upload_pack_post`], from the `git` whose user agent is `agent`.
+fn upload_pack_post_as(
+    client: &reqwest::Client,
+    url: String,
+    token: &str,
+    agent: &str,
+) -> reqwest::RequestBuilder {
     client
         .post(url)
         .header("content-type", "application/x-git-upload-pack-request")
         .header("accept", "application/x-git-upload-pack-result")
         .header("git-protocol", "version=2")
-        .header("user-agent", "git/2.53.0")
+        .header("user-agent", agent)
         .header("authorization", format!("basic {}", credential(token)))
 }
 
@@ -3784,8 +3889,16 @@ async fn a_failed_refresh_answers_every_fetch_waiting_on_it_at_once_not_after_th
     else {
         return Ok(());
     };
-    let fixture =
-        Arc::new(fixture_with(run, |config| config.with_request_refresh_limit(LONG_LIMIT)).await?);
+    // #385: no attempt after the first, so the refresh fails when its one
+    // fetch is cut short.
+    let fixture = Arc::new(
+        fixture_with(run, |config| {
+            config
+                .with_request_refresh_limit(LONG_LIMIT)
+                .with_retry_waits(Vec::new())
+        })
+        .await?,
+    );
     let sha = fixture.commits[1].clone();
     fixture
         .github
@@ -4798,5 +4911,447 @@ fn the_app_settings_and_the_keys_source_are_documented() -> Result<()> {
         DOC.contains("LoadCredential="),
         "docs/fleet-agent.md does not say how the App's key reaches the agent (systemd's LoadCredential=)"
     );
+    Ok(())
+}
+
+/// #385: commits [`MANY_FILES`] files under `big/` to `acme/widgets`;
+/// answers the commit.
+async fn many_files(fixture: &Fixture) -> Result<String> {
+    let big = fixture.widgets.work.join("big");
+    fs::create_dir_all(&big)?;
+    for index in 0..MANY_FILES {
+        fs::write(
+            big.join(format!("file-{index}.txt")),
+            format!("file {index}\n"),
+        )?;
+    }
+    commit(&fixture.run, &fixture.widgets, "many files").await
+}
+
+/// #385: what the cache logged at info or warning about fetches it passed
+/// through, for a message.
+fn passed_lines(captured: &Captured) -> Vec<String> {
+    captured.logged(|line| line.contains("passed a fetch") || line.contains("passed through"))
+}
+
+/// #385: a partial clone's checkout (`actions/checkout` with
+/// `filter: blob:none` and a sparse checkout) fetches the blobs of thousands
+/// of files at once, on demand, after its depth-1 fetch. The mirror holds
+/// them all since that fetch, so it answers them, quickly: the job's fetch
+/// of the blobs never reaches GitHub, though it asks for no depth (a full
+/// fetch, which needs history only of commits) from a shallow mirror.
+#[tokio::test]
+async fn a_partial_clones_checkout_of_thousands_of_blobs_is_served_from_the_mirror() -> Result<()> {
+    let Some(run) =
+        rerun("a_partial_clones_checkout_of_thousands_of_blobs_is_served_from_the_mirror")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture(run).await?;
+    let sha = many_files(&fixture).await?;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    let refspec = format!("+{sha}:refs/remotes/origin/main");
+    fixture
+        .checkout_fetch(
+            &job,
+            &[
+                "--no-tags",
+                "--prune",
+                "--no-recurse-submodules",
+                "--filter=blob:none",
+                "--depth=1",
+                "origin",
+                &refspec,
+            ],
+        )
+        .await?;
+    ensure!(
+        fixture.mirror_is_shallow().await?,
+        "the premise is wrong: the depth-1 fetch left the mirror whole"
+    );
+    succeed(fixture.runner_git(&job, &["sparse-checkout", "set", "--cone", "big"])).await?;
+    let reached = fixture.github.job_fetch_calls();
+    let began = Instant::now();
+    succeed(fixture.runner_git(
+        &job,
+        &[
+            "-c",
+            "protocol.version=2",
+            "checkout",
+            "-q",
+            "--force",
+            "-B",
+            "main",
+            "refs/remotes/origin/main",
+        ],
+    ))
+    .await?;
+    let took = began.elapsed();
+    let files = fs::read_dir(job.join("big"))?.count();
+    ensure!(
+        files == MANY_FILES,
+        "the checkout holds {files} of the {MANY_FILES} files"
+    );
+    let missing = run_git(
+        &fixture.run,
+        &job,
+        &[
+            "rev-list",
+            "--objects",
+            "--missing=print",
+            "HEAD",
+            "--",
+            "big",
+        ],
+    )
+    .await?;
+    ensure!(
+        !missing.lines().any(|line| line.starts_with('?')),
+        "blobs of big/ are still missing after the checkout"
+    );
+    ensure!(
+        fixture.github.job_fetch_calls() == reached,
+        "the checkout's fetch of {MANY_FILES} blobs reached GitHub: the mirror did not answer it; the cache said: {:?}",
+        passed_lines(&captured)
+    );
+    let served = captured.logged(|line| line.contains("served a full, filter blob:none fetch"));
+    ensure!(
+        served.len() == 1,
+        "expected one full, filtered fetch served from the mirror, got {served:?}"
+    );
+    ensure!(
+        took < SOON,
+        "the checkout took {took:?}: the mirror answered slowly"
+    );
+    Ok(())
+}
+
+/// #385: serving blobs and trees from a mirror whose history is not verified
+/// loosens no access control. A partial clone's on-demand fetch of a private
+/// repository's blobs and trees, asked for by their exact ids from a mirror
+/// that holds them, gets GitHub's refusal and no objects when the job's token
+/// may not read the repository: GitHub is asked before the mirror is read,
+/// whatever the fetch wants.
+#[tokio::test]
+async fn blobs_and_trees_asked_for_by_id_are_refused_to_a_token_that_may_not_read_the_repository()
+-> Result<()> {
+    let Some(run) = rerun(
+        "blobs_and_trees_asked_for_by_id_are_refused_to_a_token_that_may_not_read_the_repository",
+    )?
+    else {
+        return Ok(());
+    };
+    let fixture = fixture(run).await?;
+    let secret = fixture.client(ADMIN, SECRET).await?;
+    fixture.fetched(&secret, &fixture.secret, false).await?;
+    let mirror = fixture.mirror(SECRET);
+    let listed = run_git(
+        &fixture.run,
+        &mirror,
+        &["ls-tree", "-r", "-t", &fixture.secret],
+    )
+    .await?;
+    // `<mode> <type> <oid>\t<path>`: every blob and tree of the commit.
+    let objects: Vec<String> = listed
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(2).map(str::to_owned))
+        .collect();
+    ensure!(
+        listed.contains(" blob ") && !objects.is_empty(),
+        "the premise is wrong: the private mirror holds no blobs for the commit: {listed}"
+    );
+    let blob_fetch = |objects: &[String]| -> Vec<String> {
+        ["thin-pack", "no-progress", "ofs-delta", "filter blob:none"]
+            .iter()
+            .map(|argument| (*argument).to_owned())
+            .chain(objects.iter().map(|oid| format!("want {oid}")))
+            .chain(["done".to_owned()])
+            .collect()
+    };
+
+    // The control: a token that may read it gets the objects from the mirror.
+    let (status, body) = fixture
+        .request(ADMIN, SECRET, &blob_fetch(&objects), Encoding::Identity)
+        .await?;
+    ensure!(
+        status == 200 && contains(&body, b"packfile"),
+        "the cache did not serve the blobs to a token that may read them: {status} {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    for (token, expected) in [(REVOKED, 401), (READER, 404)] {
+        let (status, body) = fixture
+            .request(token, SECRET, &blob_fetch(&objects), Encoding::Identity)
+            .await?;
+        ensure!(
+            status == expected,
+            "GitHub answers {expected} for {OWNER}/{SECRET} with this token; the cache answered {status}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        ensure!(
+            !contains(&body, b"packfile"),
+            "the cache served blobs of {OWNER}/{SECRET} to a token GitHub refuses"
+        );
+    }
+    Ok(())
+}
+
+/// #385: blobs a shallow mirror lacks, asked for by a partial clone with no
+/// depth, are fetched into it from GitHub, and served from it; the cache's
+/// own fetch, cut short twice on a lossy link, is tried again until GitHub
+/// answers, rather than passing the job's fetch to GitHub.
+#[tokio::test]
+async fn blobs_the_mirror_lacks_are_fetched_into_it_retried_when_cut_short_and_served() -> Result<()>
+{
+    let Some(run) =
+        rerun("blobs_the_mirror_lacks_are_fetched_into_it_retried_when_cut_short_and_served")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture_with(run, |config| {
+        config.with_retry_waits(QUICK_RETRIES.to_vec())
+    })
+    .await?;
+    let (old, new) = (fixture.commits[0].clone(), fixture.commits[1].clone());
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    let refspec = format!("+{new}:refs/remotes/origin/main");
+    fixture
+        .checkout_fetch(
+            &job,
+            &[
+                "--no-tags",
+                "--filter=blob:none",
+                "--depth=1",
+                "origin",
+                &refspec,
+            ],
+        )
+        .await?;
+    let blob = run_git(
+        &fixture.run,
+        &fixture.widgets.bare,
+        &["rev-parse", &format!("{old}:notes.txt")],
+    )
+    .await?;
+    let mut has = git(&fixture.run, &fixture.mirror(WIDGETS));
+    has.args(["cat-file", "-e", &blob]);
+    ensure!(
+        fixture.mirror_is_shallow().await? && !output(has).await?.status.success(),
+        "the premise is wrong: the mirror is whole, or holds the older commit's blob {blob}"
+    );
+    // Its first attempt, and its second, are cut short; the third answered.
+    fixture.github.stall(
+        &blob,
+        &[Treatment::Reset, Treatment::Reset, Treatment::Answer],
+    );
+    let reached = fixture.github.job_fetch_calls();
+    let arguments = fetch_arguments(&blob, &[&format!("shallow {new}"), "filter blob:none"]);
+    let (status, body) = fixture.job_request(ADMIN, WIDGETS, &arguments).await?;
+    ensure!(
+        status == 200 && pack_objects(&body) == Some(1),
+        "the job did not get the blob: {status} {}",
+        String::from_utf8_lossy(&body)
+    );
+    ensure!(
+        fixture.github.job_fetch_calls() == reached,
+        "the job's fetch of the blob was passed to GitHub; the cache said: {:?}\nits git calls: {:?}",
+        passed_lines(&captured),
+        fixture.calls()
+    );
+    ensure!(
+        fixture.github.stalled() >= 3,
+        "GitHub got {} of the cache's fetches of the blob: two cut short, then one answered, were expected",
+        fixture.github.stalled()
+    );
+    for attempt in ["attempt 1 of 3", "attempt 2 of 3"] {
+        ensure!(
+            !captured
+                .logged(|line| line.contains(attempt) && line.contains("trying again"))
+                .is_empty(),
+            "no line says the cache tried the fetch again after its {attempt}; the log:\n{}",
+            captured.lines()
+        );
+    }
+    Ok(())
+}
+
+/// #385: a fetch the cache passes to GitHub whose answer is cut short, or
+/// is a 5xx or 429, is asked for again, and the job gets GitHub's whole
+/// answer, the same as straight from GitHub; a 4xx refusal is relayed at
+/// once, never asked for again.
+#[tokio::test]
+async fn a_fetch_passed_through_is_asked_for_again_when_cut_short_or_failing_and_a_refusal_is_not()
+-> Result<()> {
+    let Some(run) = rerun(
+        "a_fetch_passed_through_is_asked_for_again_when_cut_short_or_failing_and_a_refusal_is_not",
+    )?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture_with(run, |config| {
+        config
+            .with_request_refresh_limit(Duration::ZERO)
+            .with_retry_waits(QUICK_RETRIES.to_vec())
+    })
+    .await?;
+    let sha = fixture.commits[1].clone();
+    let arguments = fetch_arguments(&sha, &["deepen 1"]);
+    let direct = fixture
+        .direct_request(ADMIN, WIDGETS, fetch_body(&arguments))
+        .await?;
+    ensure!(
+        direct.0 == 200 && pack_objects(&direct.1).is_some(),
+        "the premise is wrong: GitHub answered the fetch with no pack: {}",
+        direct.0
+    );
+    // The cache's own fetch of the commit is held for the whole test: the
+    // mirror never has it, so each job's fetch of it goes to GitHub.
+    fixture.github.stall(&sha, &[Treatment::Hold]);
+    for (what, faults) in [
+        ("cut short", vec![JobFault::Cut]),
+        (
+            "a 502, then cut short",
+            vec![JobFault::Status(502), JobFault::Cut],
+        ),
+        ("a 429", vec![JobFault::Status(429)]),
+    ] {
+        fixture.github.fault_jobs(&faults);
+        let reached = fixture.github.job_fetch_calls();
+        let through = fixture.job_request(ADMIN, WIDGETS, &arguments).await?;
+        ensure!(
+            through == direct,
+            "GitHub's answer {what}: through the cache the job got {} ({} bytes); straight from GitHub {} ({} bytes)",
+            through.0,
+            through.1.len(),
+            direct.0,
+            direct.1.len()
+        );
+        let asked = fixture.github.job_fetch_calls() - reached;
+        ensure!(
+            asked == faults.len() + 1,
+            "GitHub's answer {what}: the cache asked GitHub {asked} time(s), not {}",
+            faults.len() + 1
+        );
+    }
+    fixture.github.fault_jobs(&[JobFault::Status(404)]);
+    let reached = fixture.github.job_fetch_calls();
+    let (status, body) = fixture.job_request(ADMIN, WIDGETS, &arguments).await?;
+    ensure!(
+        status == 404 && contains(&body, b"answers 404"),
+        "GitHub's 404 was not relayed: {status} {}",
+        String::from_utf8_lossy(&body)
+    );
+    ensure!(
+        fixture.github.job_fetch_calls() == reached + 1,
+        "the cache asked GitHub again after its 404"
+    );
+    let warned = captured.lines();
+    ensure!(
+        warned.lines().any(|line| line.contains(" WARN ")
+            && line.contains("passed a fetch")
+            && line.contains("after 2 attempts")),
+        "no warning says a fetch was passed to GitHub after 2 attempts; the log:\n{warned}"
+    );
+    Ok(())
+}
+
+/// #385: answers held for a retry are capped in number, so the agent's memory
+/// stays bounded however many jobs pass fetches through at once. With no
+/// answer allowed to be held, a fetch passed through is relayed as it comes,
+/// as before #385: the job still gets GitHub's whole answer, GitHub is asked
+/// once, and the cache warns that it could not ask again.
+#[tokio::test]
+async fn past_the_cap_on_held_answers_a_fetch_passed_through_is_relayed_as_it_comes() -> Result<()>
+{
+    let Some(run) =
+        rerun("past_the_cap_on_held_answers_a_fetch_passed_through_is_relayed_as_it_comes")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture_with(run, |config| {
+        config
+            .with_request_refresh_limit(Duration::ZERO)
+            .with_pass_through_held(0)
+    })
+    .await?;
+    let sha = fixture.commits[1].clone();
+    let arguments = fetch_arguments(&sha, &["deepen 1"]);
+    let direct = fixture
+        .direct_request(ADMIN, WIDGETS, fetch_body(&arguments))
+        .await?;
+    ensure!(
+        direct.0 == 200,
+        "the premise is wrong: GitHub answered {}",
+        direct.0
+    );
+    let reached = fixture.github.job_fetch_calls();
+    let through = fixture.job_request(ADMIN, WIDGETS, &arguments).await?;
+    ensure!(
+        through == direct,
+        "through the cache the job got {} ({} bytes); straight from GitHub {} ({} bytes)",
+        through.0,
+        through.1.len(),
+        direct.0,
+        direct.1.len()
+    );
+    ensure!(
+        fixture.github.job_fetch_calls() == reached + 1,
+        "GitHub was asked {} times for one fetch relayed as it comes",
+        fixture.github.job_fetch_calls() - reached
+    );
+    captured
+        .warning("that the answer could not be held", |line| {
+            line.contains("passed a fetch") && line.contains("answers are held already")
+        })
+        .await?;
+    Ok(())
+}
+
+/// #385: GitHub's answer to a fetch passed through that is larger than the
+/// buffer still reaches the job whole: what was held, then the rest as it
+/// comes; and the cache warns that it could no longer ask for it again.
+#[tokio::test]
+async fn an_answer_over_the_pass_through_buffer_reaches_the_job_whole() -> Result<()> {
+    const BUFFER: usize = 64;
+    let Some(run) = rerun("an_answer_over_the_pass_through_buffer_reaches_the_job_whole")? else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture_with(run, |config| {
+        config
+            .with_request_refresh_limit(Duration::ZERO)
+            .with_pass_through_buffer(BUFFER)
+    })
+    .await?;
+    let sha = fixture.commits[1].clone();
+    let arguments = fetch_arguments(&sha, &["deepen 1"]);
+    let direct = fixture
+        .direct_request(ADMIN, WIDGETS, fetch_body(&arguments))
+        .await?;
+    ensure!(
+        direct.0 == 200 && direct.1.len() > 4 * BUFFER,
+        "the premise is wrong: GitHub's answer is {} bytes, {}",
+        direct.1.len(),
+        direct.0
+    );
+    fixture.github.stall(&sha, &[Treatment::Hold]);
+    let through = fixture.job_request(ADMIN, WIDGETS, &arguments).await?;
+    ensure!(
+        through == direct,
+        "through the cache the job got {} ({} bytes); straight from GitHub {} ({} bytes)",
+        through.0,
+        through.1.len(),
+        direct.0,
+        direct.1.len()
+    );
+    captured
+        .warning("that the answer was over the buffer", |line| {
+            line.contains("passed a fetch") && line.contains(&format!("{BUFFER} byte buffer"))
+        })
+        .await?;
     Ok(())
 }

@@ -152,6 +152,18 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **The Git cache serves a partial clone's checkout.** A sparse checkout's
+  lazy fetch of thousands of blobs made the cache's `git cat-file` and the
+  cache wait on each other's pipes for two minutes, then went to GitHub, where
+  a lossy link cut it short and failed the job. The cache now writes git's
+  input while it reads the answer, and serves blobs from a shallow or
+  unverified mirror, since blobs have no history. A fetch into the mirror
+  that fails is tried twice more, its refspecs on `git fetch --stdin`; a fetch
+  passed through is held, up to 256 MiB and two answers at once, and asked
+  for again when it is cut short or GitHub answers 5xx or 429; and every
+  fetch passed through, and a mirror that cannot be read, is a warning.
+  (#385)
+
 - **Writes that first read no longer fail with `database is locked` under
   concurrent writers.** Creating, revoking and denying API tokens, and the
   reconciler's GitLab job poll and GitHub job sync, read before they wrote

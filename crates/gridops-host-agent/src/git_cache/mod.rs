@@ -124,6 +124,14 @@ pub struct Config {
     /// How long a refresh's transfer from the upstream may make no progress
     /// before `git` gives it up.
     stall_limit: Duration,
+    /// The waits before what the cache fetches from GitHub is tried again
+    /// (#385).
+    retry_waits: Vec<Duration>,
+    /// The most of GitHub's answer to a fetch passed through that is held
+    /// before it is relayed, so it can be fetched again whole (#385).
+    pass_through_buffer: usize,
+    /// How many answers to fetches passed through are held at once (#385).
+    pass_through_held: usize,
     request_refresh_limit: Duration,
     warm_interval: Duration,
     warm_window: Duration,
@@ -148,6 +156,9 @@ impl Config {
             upstream_ca: None,
             bind_backoff: (BIND_FIRST_WAIT, BIND_MAX_WAIT),
             stall_limit: DEFAULT_STALL_LIMIT,
+            retry_waits: store::RETRY_WAITS.to_vec(),
+            pass_through_buffer: proxy::PASS_THROUGH_BUFFER,
+            pass_through_held: proxy::PASS_THROUGH_HELD,
             request_refresh_limit: DEFAULT_REQUEST_REFRESH_LIMIT,
             warm_interval: DEFAULT_WARM_INTERVAL,
             warm_window: DEFAULT_WARM_WINDOW,
@@ -184,6 +195,32 @@ impl Config {
     #[must_use]
     pub fn with_stall_limit(mut self, limit: Duration) -> Self {
         self.stall_limit = limit;
+        self
+    }
+
+    /// Other waits than 2 s, then 8 s, before a refresh's failed `git fetch`
+    /// or a failed fetch passed through to GitHub is tried again (#385):
+    /// one attempt more than there are `waits`. For tests.
+    #[must_use]
+    pub fn with_retry_waits(mut self, waits: Vec<Duration>) -> Self {
+        self.retry_waits = waits;
+        self
+    }
+
+    /// Another bound than 256 MiB on how much of GitHub's answer to a fetch
+    /// passed through is held before it is relayed (#385). For tests.
+    #[must_use]
+    pub fn with_pass_through_buffer(mut self, bytes: usize) -> Self {
+        self.pass_through_buffer = bytes;
+        self
+    }
+
+    /// Another cap than 2 on how many answers to fetches passed through are
+    /// held at once (#385); past it they are relayed as they come. For
+    /// tests.
+    #[must_use]
+    pub fn with_pass_through_held(mut self, answers: usize) -> Self {
+        self.pass_through_held = answers;
         self
     }
 
@@ -338,16 +375,25 @@ pub async fn start(config: Config) -> Result<Handle> {
         config.upstream_ca.clone(),
         config.stall_limit,
     )
-    .with_request_limit(config.request_refresh_limit);
+    .with_request_limit(config.request_refresh_limit)
+    .with_retry_waits(config.retry_waits.clone());
     if warming {
         store = store.with_warm_window(config.warm_window);
     }
     let store = Arc::new(store);
-    let proxy = Arc::new(proxy::Proxy::new(
-        &config.upstream,
-        config.upstream_ca.as_deref(),
-        Arc::clone(&store),
-    )?);
+    let proxy = Arc::new(
+        proxy::Proxy::new(
+            &config.upstream,
+            config.upstream_ca.as_deref(),
+            Arc::clone(&store),
+        )?
+        .with_retries(
+            config.retry_waits,
+            config.pass_through_buffer,
+            config.pass_through_held,
+            config.stall_limit,
+        ),
+    );
     if warming {
         // The App's token is the warm-up's alone: no other part of the
         // cache is given it (#327).

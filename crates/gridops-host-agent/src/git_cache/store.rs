@@ -34,6 +34,13 @@
 //! [`REFRESH_TIMEOUT`], so the next fetch finds the mirror current. A fetch
 //! waiting on a refresh that fails goes to GitHub at once and starts no
 //! refresh of its own.
+//!
+//! A fetch needs history only for the commits and tags among its wants
+//! (#385): a partial clone's on-demand fetch of the blobs it lacks is served
+//! from a shallow or unverified mirror that has them. A refresh's `git fetch`
+//! reads its refspecs from its stdin, so thousands of blobs fit, and one that
+//! fails is tried again twice ([`RETRY_WAITS`]) before the fetch waiting on it
+//! goes to GitHub.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -64,6 +71,10 @@ pub(super) const STALL_BYTES_PER_SECOND: u32 = 1_000;
 /// ([`Store::with_request_limit`]), which is never longer; past it the
 /// refresh carries on in the background.
 pub(super) const REFRESH_TIMEOUT: Duration = Duration::from_mins(60);
+/// How long to wait before each attempt after the first at what the cache
+/// fetches from GitHub, a refresh's `git fetch` and a fetch passed through
+/// (#385): a fetch cut short on a lossy link is tried twice more.
+pub(super) const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(8)];
 /// How long a warm-up waits for a mirror's shared lock, which maintenance
 /// may hold for a while, before it gives up until its next run.
 const WARM_ACCESS_WAIT: Duration = Duration::from_secs(5);
@@ -205,6 +216,23 @@ impl std::fmt::Display for NotReady {
             }
         };
         f.write_str(fixed)
+    }
+}
+
+/// What a mirror holds of a fetch's wants ([`Store::lookup`]).
+struct Found {
+    /// The wants it lacks.
+    missing: Vec<String>,
+    /// Whether a commit or a tag is among the wants it has.
+    commits: bool,
+}
+
+impl Found {
+    /// Whether a fetch that `asked` for history beyond depth 1 needs it of
+    /// the mirror: only when a want is a commit or a tag, or may be one,
+    /// since the mirror lacks it (#385). Blobs and trees have no history.
+    fn history(&self, asked: bool) -> bool {
+        asked && (self.commits || !self.missing.is_empty())
     }
 }
 
@@ -391,6 +419,9 @@ pub(super) struct Store {
     upstream_ca: Option<PathBuf>,
     /// See [`STALL_BYTES_PER_SECOND`].
     stall_limit: Duration,
+    /// The waits before a failed `git fetch` is tried again
+    /// ([`RETRY_WAITS`]).
+    retry_waits: Vec<Duration>,
     /// The longest a job's fetch waits on a mirror (#323).
     request_limit: Duration,
     /// The warm-up's window when it runs: how long a job's use of a mirror
@@ -427,6 +458,7 @@ impl Store {
             upstream,
             upstream_ca,
             stall_limit,
+            retry_waits: RETRY_WAITS.to_vec(),
             request_limit: super::DEFAULT_REQUEST_REFRESH_LIMIT,
             warm_window: None,
             jobs: Mutex::new(HashMap::new()),
@@ -446,6 +478,14 @@ impl Store {
     #[must_use]
     pub(super) fn with_request_limit(mut self, limit: Duration) -> Self {
         self.request_limit = limit.min(REFRESH_TIMEOUT);
+        self
+    }
+
+    /// Other waits before a failed `git fetch` is tried again than
+    /// [`RETRY_WAITS`]: one attempt more than there are waits.
+    #[must_use]
+    pub(super) fn with_retry_waits(mut self, waits: Vec<Duration>) -> Self {
+        self.retry_waits = waits;
         self
     }
 
@@ -510,11 +550,18 @@ impl Store {
     }
 
     /// Holds `mirror` for serving, once it has every one of `wants` and,
-    /// when the fetch needs `history` beyond depth 1, is not shallow and is
+    /// when the fetch needs history beyond depth 1 (`asked`), is not shallow and is
     /// verified: refreshed once with `credential` when it falls short, the
     /// refresh shared with every job that asks meanwhile. Otherwise why not
     /// (a failed refresh, a real miss, a check or a rebuild under way, the
     /// request limit reached): GitHub's to answer then.
+    ///
+    /// A fetch that asks for history needs it only for the commits and tags
+    /// among its wants (#385): one the mirror answers with blobs and trees
+    /// alone, as a partial clone's on-demand fetch of the blobs it lacks,
+    /// is served from a shallow or unverified mirror as a depth-1 fetch is.
+    /// A want the mirror lacks may be a commit, so it is fetched as the
+    /// fetch asks.
     ///
     /// It waits on the mirror at most the request limit from its start, for
     /// the shared lock and for a refresh alike (#323). Past it, it answers
@@ -524,7 +571,7 @@ impl Store {
         self: &Arc<Self>,
         mirror: &Mirror,
         wants: &[String],
-        history: bool,
+        asked: bool,
         credential: Option<&SecretString>,
     ) -> Result<OwnedRwLockReadGuard<()>, NotReady> {
         let began = Instant::now();
@@ -545,8 +592,9 @@ impl Store {
             )
             .await?;
         self.open(&mirror.path).await;
-        let missing = self.missing(&mirror.path, wants).await?;
-        if missing.is_empty() && !(history && shallow(&mirror.path)) {
+        let found = self.lookup(&mirror.path, wants).await?;
+        let history = found.history(asked);
+        if found.missing.is_empty() && !(history && shallow(&mirror.path)) {
             return self.servable(mirror, wants, history, credential, held);
         }
         drop(held);
@@ -571,18 +619,19 @@ impl Store {
                 Wait::Upkeep,
             )
             .await?;
-        let missing = self.missing(&mirror.path, wants).await?;
+        let found = self.lookup(&mirror.path, wants).await?;
+        let history = found.history(asked);
         let deepen = history && shallow(&mirror.path);
-        if missing.is_empty() && !deepen {
+        if found.missing.is_empty() && !deepen {
             drop(refreshing);
             return self.servable(mirror, wants, history, credential, held);
         }
         // Making a shallow mirror whole fetches the history of what it has;
         // the wants, though present, anchor that history under want refs.
-        let fetch = if missing.is_empty() {
+        let fetch = if found.missing.is_empty() {
             wants.to_vec()
         } else {
-            missing
+            found.missing
         };
         // Its own task, so the jobs waiting on it still get it when the one
         // that started it gives up, and so it carries on in the background
@@ -616,9 +665,11 @@ impl Store {
         if !refreshed {
             return Err(NotReady::RefreshFailed);
         }
-        if !self.missing(&mirror.path, wants).await?.is_empty() {
+        let found = self.lookup(&mirror.path, wants).await?;
+        if !found.missing.is_empty() {
             return Err(NotReady::StillMissing);
         }
+        let history = found.history(asked);
         if history && shallow(&mirror.path) {
             return Err(NotReady::StillShallow);
         }
@@ -983,8 +1034,20 @@ impl Store {
 
     /// Which of `wants` the mirror at `path` lacks.
     async fn missing(&self, path: &Path, wants: &[String]) -> Result<Vec<String>, NotReady> {
+        Ok(self.lookup(path, wants).await?.missing)
+    }
+
+    /// Which of `wants` the mirror at `path` lacks, and whether a commit or
+    /// a tag is among those it has. A fetch asks for thousands of blobs at
+    /// once when a partial clone checks out (#385): `git` reads them all
+    /// from its stdin while it writes its answer. A failure to read them is
+    /// a warning, since the fetch then goes to GitHub.
+    async fn lookup(&self, path: &Path, wants: &[String]) -> Result<Found, NotReady> {
         if !path.join("HEAD").is_file() {
-            return Ok(wants.to_vec());
+            return Ok(Found {
+                missing: wants.to_vec(),
+                commits: false,
+            });
         }
         let input = wants.iter().fold(String::new(), |mut lines, want| {
             lines.push_str(want);
@@ -1004,17 +1067,27 @@ impl Store {
         )
         .await
         .map_err(|error| {
-            tracing::debug!(
-                "Git cache: cannot read the objects of {}: {error:#}",
+            tracing::warn!(
+                "Git cache: cannot read which of {} wanted object(s) the mirror {} holds: {error:#}",
+                wants.len(),
                 path.display()
             );
             NotReady::Unreadable
         })?;
-        Ok(output
-            .lines()
-            .filter_map(|line| line.strip_suffix(" missing"))
-            .map(str::to_owned)
-            .collect())
+        let mut found = Found {
+            missing: Vec::new(),
+            commits: false,
+        };
+        // `<oid> missing`, or `<oid> <type> <size>`.
+        for line in output.lines() {
+            let mut words = line.split(' ');
+            match (words.next(), words.next()) {
+                (Some(oid), Some("missing")) => found.missing.push(oid.to_owned()),
+                (Some(_), Some("commit" | "tag")) => found.commits = true,
+                _ => {}
+            }
+        }
+        Ok(found)
     }
 
     /// Fetches `objects` into the mirror, each to its own want ref, creating
@@ -1125,6 +1198,13 @@ impl Store {
     /// its own want ref, with `depth` (`--depth=1`, `--unshallow`, or none
     /// for whole history). The job's header, or the warm-up's App token
     /// (#327), reaches `git` only through its environment.
+    ///
+    /// The refspecs go to `git fetch --stdin`, never its arguments: a
+    /// partial clone's checkout asks for thousands of blobs (#385), which
+    /// are fetched by id as commits are. A `git fetch` that fails is tried
+    /// again after each of the retry waits ([`RETRY_WAITS`]), each attempt
+    /// under the stall limit, all of them within [`REFRESH_TIMEOUT`]: no
+    /// attempt starts with less than the stall limit left.
     async fn fetch(
         &self,
         git_dir: &Path,
@@ -1134,10 +1214,10 @@ impl Store {
         credential: Option<&SecretString>,
     ) -> Result<()> {
         let url = format!("{}/{}/{}.git", self.upstream, mirror.owner, mirror.repo);
-        let refspecs: Vec<String> = objects
-            .iter()
-            .map(|sha| format!("+{sha}:{WANT_REFS}{sha}"))
-            .collect();
+        let refspecs = objects.iter().fold(String::new(), |mut lines, sha| {
+            lines.extend(["+", sha.as_str(), ":", WANT_REFS, sha.as_str(), "\n"]);
+            lines
+        });
         let mut args: Vec<&OsStr> = vec![
             "--git-dir".as_ref(),
             git_dir.as_os_str(),
@@ -1145,8 +1225,11 @@ impl Store {
             "--quiet".as_ref(),
         ];
         args.extend(depth.map(OsStr::new));
-        args.extend([OsStr::new("--no-tags"), OsStr::new(&url)]);
-        args.extend(refspecs.iter().map(OsStr::new));
+        args.extend([
+            OsStr::new("--no-tags"),
+            OsStr::new("--stdin"),
+            OsStr::new(&url),
+        ]);
         let mut config: Vec<(&str, String)> = Vec::new();
         if let Some(credential) = credential {
             config.push((
@@ -1161,8 +1244,32 @@ impl Store {
         // passed through, instead of holding the job until the connection
         // drops.
         config.extend(stall_config(self.stall_limit));
-        git(&args, &config, None, REFRESH_TIMEOUT).await?;
-        Ok(())
+        let began = Instant::now();
+        let attempts = self.retry_waits.len() + 1;
+        let mut attempt = 1;
+        loop {
+            let left = REFRESH_TIMEOUT.saturating_sub(began.elapsed());
+            let input = refspecs.clone().into_bytes();
+            let Err(error) = git(&args, &config, Some(input), left).await else {
+                return Ok(());
+            };
+            let Some(wait) = retry_wait(
+                &self.retry_waits,
+                attempt,
+                began.elapsed(),
+                self.stall_limit,
+                REFRESH_TIMEOUT,
+            ) else {
+                return Err(error);
+            };
+            tracing::info!(
+                "Git cache: fetching {} object(s) of {} into its mirror failed (attempt {attempt} of {attempts}); trying again in {wait:?}: {error:#}",
+                objects.len(),
+                mirror.name()
+            );
+            tokio::time::sleep(wait).await;
+            attempt += 1;
+        }
     }
 
     /// What the mirror at `path` holds: shallow while git keeps a `shallow`
@@ -1244,6 +1351,21 @@ impl Store {
     pub(super) fn take_refreshed(&self, path: &Path) -> bool {
         lock(&self.refreshed).remove(path)
     }
+}
+
+/// The wait before the attempt after the `failed`th to fetch from GitHub,
+/// `elapsed` after the first began, given the retry `waits`: `None` when
+/// the waits are used up, or when the next attempt would start with less
+/// than `least` (the stall limit) of the `budget` left.
+pub(super) fn retry_wait(
+    waits: &[Duration],
+    failed: usize,
+    elapsed: Duration,
+    least: Duration,
+    budget: Duration,
+) -> Option<Duration> {
+    let wait = *waits.get(failed.checked_sub(1)?)?;
+    (elapsed.saturating_add(wait).saturating_add(least) <= budget).then_some(wait)
 }
 
 /// Whether the mirror at `path` is shallow: git keeps the commits whose
@@ -1642,12 +1764,22 @@ pub(crate) async fn git(
         let mut child = command
             .spawn()
             .context("couldn't run `git`; is it installed and on the agent user's PATH?")?;
-        if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
-            stdin.write_all(&input).await?;
-        }
-        Ok::<_, anyhow::Error>(child.wait_with_output().await?)
+        // The input is written while the output is read (#385): `git`
+        // answers as it reads (`cat-file --batch-check`), so once its answer
+        // fills the pipe it stops reading, and a writer that waits for all
+        // of its input to be taken first waits for ever. Closing stdin once
+        // it is written ends the input.
+        let stdin = child.stdin.take();
+        let feeding = async move {
+            match (stdin, input) {
+                (Some(mut stdin), Some(input)) => stdin.write_all(&input).await,
+                _ => Ok(()),
+            }
+        };
+        let (written, output) = tokio::join!(feeding, child.wait_with_output());
+        Ok::<_, anyhow::Error>((written, output?))
     };
-    let output = tokio::time::timeout(timeout, run)
+    let (written, output) = tokio::time::timeout(timeout, run)
         .await
         .context(format!("`git` took over {timeout:?}"))??;
     let what = args
@@ -1655,11 +1787,14 @@ pub(crate) async fn git(
         .map(|arg| arg.to_string_lossy())
         .find(|arg| !arg.starts_with('-') && !arg.starts_with('/'))
         .unwrap_or_default();
+    // A `git` that failed, and so stopped reading its input, says why; that
+    // matters more than the broken pipe its input then met.
     anyhow::ensure!(
         output.status.success(),
         "`git {what}` failed: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
+    written.with_context(|| format!("cannot write the input of `git {what}`"))?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
@@ -1690,5 +1825,260 @@ mod stall_tests {
             stall_config(Duration::from_millis(300))[1],
             ("http.lowSpeedTime", "1".to_owned())
         );
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use std::{
+        ffi::OsStr,
+        fmt::Write as _,
+        path::Path,
+        time::{Duration, Instant},
+    };
+
+    use anyhow::{Context as _, Result, ensure};
+
+    use super::{Found, Store, git, retry_wait};
+
+    /// As many wants as a partial clone's checkout of a large repository
+    /// sends at once (#385): far more than a pipe holds, both ways.
+    const WANTS: usize = 5000;
+    /// Well under `GIT_TIMEOUT`, so a `git` that blocks fails the test.
+    const BOUND: Duration = Duration::from_secs(30);
+
+    /// `git --git-dir <dir> args`, with an identity for commits.
+    async fn in_repository(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Result<String> {
+        let mut all: Vec<&OsStr> = vec!["--git-dir".as_ref(), dir.as_os_str()];
+        all.extend(args.iter().map(OsStr::new));
+        let identity = [
+            ("user.name", "Test".to_owned()),
+            ("user.email", "test@example.com".to_owned()),
+        ];
+        Ok(git(&all, &identity, input.map(<[u8]>::to_vec), BOUND)
+            .await?
+            .trim()
+            .to_owned())
+    }
+
+    /// A new bare repository holding a blob and a commit of an empty tree;
+    /// answers the blob and the commit.
+    async fn repository(dir: &Path) -> Result<(String, String)> {
+        git(
+            &[
+                "init".as_ref(),
+                "--quiet".as_ref(),
+                "--bare".as_ref(),
+                dir.as_os_str(),
+            ],
+            &[],
+            None,
+            BOUND,
+        )
+        .await?;
+        let blob = in_repository(dir, &["hash-object", "-w", "--stdin"], Some(b"a blob\n")).await?;
+        let tree = in_repository(dir, &["mktree"], Some(b"")).await?;
+        let commit = in_repository(dir, &["commit-tree", &tree, "-m", "empty"], None).await?;
+        Ok((blob, commit))
+    }
+
+    /// #385: `git` reads thousands of wants while it writes its answer to
+    /// them, both far over a pipe's buffer, and is done well within its
+    /// timeout. Written in full before the answer was read, they blocked
+    /// `cat-file` and the cache until the timeout.
+    #[tokio::test]
+    async fn thousands_of_wants_are_read_while_the_answer_is_written() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (blob, _) = repository(dir.path()).await?;
+        let mut input = String::new();
+        for index in 0..WANTS {
+            writeln!(input, "{index:040x}")?;
+        }
+        writeln!(input, "{blob}")?;
+        let began = Instant::now();
+        let output = in_repository(
+            dir.path(),
+            &["cat-file", "--batch-check"],
+            Some(input.as_bytes()),
+        )
+        .await?;
+        ensure!(
+            output.lines().count() == WANTS + 1,
+            "`cat-file` answered {} of {} wants",
+            output.lines().count(),
+            WANTS + 1
+        );
+        let missing = output
+            .lines()
+            .filter(|line| line.ends_with(" missing"))
+            .count();
+        ensure!(missing == WANTS, "{missing} wants missing, not {WANTS}");
+        ensure!(
+            output.lines().any(|line| line == format!("{blob} blob 7")),
+            "the blob is not found: {}",
+            output.lines().last().unwrap_or_default()
+        );
+        ensure!(began.elapsed() < BOUND, "it took {:?}", began.elapsed());
+        Ok(())
+    }
+
+    /// A `git` that fails before it reads its input says why, not the broken
+    /// pipe its input met.
+    #[tokio::test]
+    async fn a_git_that_fails_before_reading_its_input_says_why() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let nowhere = dir.path().join("no-repository");
+        let input = vec![b'0'; 1 << 20];
+        let failed = git(
+            &[
+                "--git-dir".as_ref(),
+                nowhere.as_os_str(),
+                "cat-file".as_ref(),
+                "--batch-check".as_ref(),
+            ],
+            &[],
+            Some(input),
+            BOUND,
+        )
+        .await
+        .err()
+        .context("`git cat-file` in no repository succeeded")?;
+        let said = format!("{failed:#}");
+        ensure!(
+            said.contains("not a git repository"),
+            "the failure does not say git's reason: {said}"
+        );
+        Ok(())
+    }
+
+    /// #385: a mirror's lookup of thousands of wants tells the missing ones
+    /// and whether a commit is among the rest; blobs alone need no history.
+    #[tokio::test]
+    async fn a_lookup_tells_missing_wants_and_commits_and_blobs_need_no_history() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mirror = dir.path().join("mirror.git");
+        let (blob, commit) = repository(&mirror).await?;
+        let store = Store::new(
+            dir.path().to_path_buf(),
+            "https://upstream.invalid".to_owned(),
+            None,
+            Duration::from_secs(1),
+        );
+        let mut wants: Vec<String> = (0..WANTS).map(|index| format!("{index:040x}")).collect();
+        wants.push(blob.clone());
+        let found = store
+            .lookup(&mirror, &wants)
+            .await
+            .map_err(|why| anyhow::anyhow!("{why}"))?;
+        ensure!(
+            found.missing.len() == WANTS && !found.missing.contains(&blob),
+            "{} wants found missing, not {WANTS}",
+            found.missing.len()
+        );
+        ensure!(!found.commits, "a commit was found among a blob");
+
+        let found = store
+            .lookup(&mirror, std::slice::from_ref(&blob))
+            .await
+            .map_err(|why| anyhow::anyhow!("{why}"))?;
+        ensure!(
+            found.missing.is_empty() && !found.history(true),
+            "a fetch of a blob the mirror has needs history"
+        );
+        let found = store
+            .lookup(&mirror, &[blob, commit])
+            .await
+            .map_err(|why| anyhow::anyhow!("{why}"))?;
+        ensure!(
+            found.commits && found.history(true) && !found.history(false),
+            "a history fetch of a commit the mirror has needs no history"
+        );
+        Ok(())
+    }
+
+    /// The log lines of a test, at every level.
+    #[derive(Clone, Default)]
+    struct Logged(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            super::lock(&self.0).extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// #385: a mirror whose objects cannot be read is a warning naming it,
+    /// since the fetch then goes to GitHub; it was logged at debug only.
+    #[tokio::test]
+    async fn a_mirror_whose_objects_cannot_be_read_is_a_warning() -> Result<()> {
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _logging = tracing::subscriber::set_default(subscriber);
+        let dir = tempfile::tempdir()?;
+        let mirror = dir.path().join("broken.git");
+        std::fs::create_dir(&mirror)?;
+        std::fs::write(mirror.join("HEAD"), "not a ref\n")?;
+        let store = Store::new(
+            dir.path().to_path_buf(),
+            "https://upstream.invalid".to_owned(),
+            None,
+            Duration::from_secs(1),
+        );
+        let wants = vec!["0".repeat(40)];
+        ensure!(
+            matches!(
+                store.lookup(&mirror, &wants).await,
+                Err(super::NotReady::Unreadable)
+            ),
+            "a mirror that is not a repository was read"
+        );
+        let lines = String::from_utf8_lossy(&super::lock(&logged.0)).into_owned();
+        ensure!(
+            lines.lines().any(|line| line.contains(" WARN ")
+                && line.contains(&mirror.display().to_string())
+                && line.contains("not a git repository")),
+            "no warning names the mirror and git's error; the log:\n{lines}"
+        );
+        Ok(())
+    }
+
+    /// A want the mirror lacks may be a commit: a fetch that asks for
+    /// history needs it then.
+    #[test]
+    fn a_missing_want_needs_the_history_asked_for() -> Result<()> {
+        let found = Found {
+            missing: vec!["0".repeat(40)],
+            commits: false,
+        };
+        ensure!(found.history(true) && !found.history(false));
+        Ok(())
+    }
+
+    /// #385: a failed fetch is tried again after 2 s, then after 8 s, then
+    /// given up; and never when the next attempt would start with less than
+    /// the stall limit of its budget left.
+    #[test]
+    fn a_failed_fetch_is_tried_again_twice_within_its_budget() -> Result<()> {
+        let waits = super::RETRY_WAITS;
+        let stall = Duration::from_secs(60);
+        let budget = super::REFRESH_TIMEOUT;
+        let start = Duration::ZERO;
+        ensure!(retry_wait(&waits, 1, start, stall, budget) == Some(Duration::from_secs(2)));
+        ensure!(retry_wait(&waits, 2, start, stall, budget) == Some(Duration::from_secs(8)));
+        ensure!(retry_wait(&waits, 3, start, stall, budget).is_none());
+        ensure!(retry_wait(&waits, 0, start, stall, budget).is_none());
+        let late = budget.saturating_sub(stall + Duration::from_secs(1));
+        ensure!(retry_wait(&waits, 1, late, stall, budget).is_none());
+        ensure!(retry_wait(&[], 1, start, stall, budget).is_none());
+        Ok(())
     }
 }
