@@ -416,9 +416,15 @@ fn mount_field<'a>(fields: &[(&str, &'a str)], keys: &[&str]) -> Option<&'a str>
 /// Whether the argument pair `flag value` is one the package cache adds.
 fn is_cache_pair(flag: &str, value: &str) -> bool {
     match flag {
-        "-e" | "--env" => ["npm_config_cache=", "CARGO_HOME=", "GRIDOPS_HOST_CACHE="]
-            .iter()
-            .any(|name| value.starts_with(name)),
+        "-e" | "--env" => [
+            "npm_config_cache=",
+            "CARGO_HOME=",
+            "GRIDOPS_HOST_CACHE=",
+            "npm_config_fetch_",
+            "npm_config_logs_max=",
+        ]
+        .iter()
+        .any(|name| value.starts_with(name)),
         "--mount" | "-v" | "--volume" => {
             value.contains(MOUNT_POINT) || value.contains("package-cache")
         }
@@ -521,7 +527,7 @@ async fn a_github_runner_gets_the_package_cache_mount_and_variables_and_nothing_
     for forbidden in [
         MOUNT_POINT,
         "package-cache",
-        "npm_config_cache",
+        "npm_config_",
         "CARGO_HOME",
         "GRIDOPS_HOST_CACHE",
     ] {
@@ -582,8 +588,13 @@ async fn a_github_runner_gets_the_package_cache_mount_and_variables_and_nothing_
                 "CARGO_HOME=/gridops-cache/cargo",
                 "GRIDOPS_HOST_CACHE=on",
                 "npm_config_cache=/gridops-cache/npm",
+                "npm_config_fetch_retries=4",
+                "npm_config_fetch_retry_maxtimeout=20000",
+                "npm_config_fetch_retry_mintimeout=2000",
+                "npm_config_fetch_timeout=60000",
+                "npm_config_logs_max=200",
             ],
-        "the runner must get exactly the three cache variables: {variables:?}"
+        "the runner must get exactly the cache's variables, npm's network and log settings (#384) among them: {variables:?}"
     );
     ensure!(
         mounts.len() == 1,
@@ -633,7 +644,7 @@ async fn a_gitlab_runner_never_gets_the_package_cache() -> Result<()> {
     for forbidden in [
         MOUNT_POINT,
         "package-cache",
-        "npm_config_cache",
+        "npm_config_",
         "CARGO_HOME",
         "GRIDOPS_HOST_CACHE",
     ] {
@@ -1467,7 +1478,7 @@ fn is_npm(program: &str) -> bool {
 }
 
 /// Checks the npm verify container's arguments (`args`, from the image's own arguments up to the
-/// command): `npm cache verify --cache <dir>` after the image, where `<dir>` is `root/npm` through
+/// command): `npm cache verify --cache <dir> --logs-max 200` after the image, where `<dir>` is `root/npm` through
 /// a read-write bind `--mount` before the image (never `-v`), and no runner label. With `whole`,
 /// `args` are a whole recorded `docker run`, so the program itself must be npm: npm as the
 /// entrypoint, or an emptied entrypoint and `npm` first after the image. The pure argument
@@ -1503,6 +1514,10 @@ fn check_npm_verify_args(args: &[String], root: &Path, whole: bool) -> Result<()
     );
     let cache = flag_value(command, "--cache")
         .with_context(|| format!("`npm cache verify` must be given --cache: {args:?}"))?;
+    ensure!(
+        flag_value(command, "--logs-max") == Some("200"),
+        "`npm cache verify` must keep the runners' 200 debug logs (#384), or it rotates them down to npm's default of 10: {args:?}"
+    );
     ensure!(
         !before
             .iter()

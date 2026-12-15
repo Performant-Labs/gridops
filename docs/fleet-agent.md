@@ -902,11 +902,23 @@ With `GRIDOPS_AGENT_PACKAGE_CACHE=on`, every **GitHub** runner container the age
   mounted read-write at `/gridops-cache`. The agent creates it, with `npm/` and `cargo/` in it (mode
   0755), before each runner starts.
 - `npm_config_cache=/gridops-cache/npm`, so `npm ci` and `npm install` use the shared npm cache. A job
-  that passes its own `--cache` still uses its own.
+  that passes its own `--cache` or sets its own `npm_config_cache` still uses its own; a `cache` line in
+  an `.npmrc` does not, because npm ranks environment variables above every `.npmrc`.
 - `CARGO_HOME=/gridops-cache/cargo`, so the crates.io index, the crate files, their extracted sources and
   git dependencies are shared. The image's `cargo`, `rustc` and `rustup` stay on `PATH` from the image
   (`/usr/local/cargo/bin` in pl-runner), and the toolchains stay in `RUSTUP_HOME`.
 - `GRIDOPS_HOST_CACHE=on`, a signal for workflows (see below).
+- npm's network and log settings, for a lossy link: `npm_config_fetch_timeout=60000` (a request that
+  receives nothing for a minute gives up, not after npm's default 5; it is an idle timeout, so a large
+  download that keeps moving is never cut; a request with no answer is asked for again, but npm never
+  asks again for a response that goes silent part-way, so that one fails sooner rather than
+  differently), `npm_config_fetch_retries=4`,
+  `npm_config_fetch_retry_mintimeout=2000` and `npm_config_fetch_retry_maxtimeout=20000` (asked for
+  again up to 4 times, 2 s to 20 s apart), and `npm_config_logs_max=200` (npm keeps its last 200 debug
+  logs, with each request's timing, in `<state dir>/package-cache/npm/_logs`; its default is 10; the
+  agent's own `npm cache verify` keeps the same 200). A job
+  that needs other values sets them as command-line flags or as its own `npm_config_*` variables in the
+  workflow's `env:`; the same settings in a committed `.npmrc` are overridden by these.
 
 GitLab runners and native runners never get it. No build output is shared: no target directory and no
 sccache, because a build folder written by two jobs at once is not safe, and on a slow uplink the
