@@ -915,7 +915,8 @@ With `GRIDOPS_AGENT_PACKAGE_CACHE=on`, every **GitHub** runner container the age
   differently), `npm_config_fetch_retries=4`,
   `npm_config_fetch_retry_mintimeout=2000` and `npm_config_fetch_retry_maxtimeout=20000` (asked for
   again up to 4 times, 2 s to 20 s apart), and `npm_config_logs_max=200` (npm keeps its last 200 debug
-  logs, with each request's timing, in `<state dir>/package-cache/npm/_logs`; its default is 10). A job
+  logs, with each request's timing, in `<state dir>/package-cache/npm/_logs`; its default is 10; the
+  agent's own `npm cache verify` keeps the same 200). A job
   that needs other values sets them as command-line flags or as its own `npm_config_*` variables in the
   workflow's `env:`; the same settings in a committed `.npmrc` are overridden by these.
 

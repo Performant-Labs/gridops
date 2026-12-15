@@ -42,12 +42,16 @@ pub const BYTES_PER_GB: u64 = 1024 * 1024 * 1024;
 /// a minute rather than 5. On that host a response either paused for at most 3.5 s or never
 /// resumed (838 registry requests), so the minute cuts nothing that would have finished. And npm keeps its last 200 debug logs, each request's timing in them, in the cache's
 /// `npm/_logs`, so the next stall can be read back (npm keeps 10 by default).
+/// How many debug logs npm keeps in the cache's `npm/_logs`, for runners and for the agent's own
+/// `npm cache verify`: each npm run rotates that folder down to its own limit, so a verify left
+/// at npm's default of 10 would delete the runners' logs.
+const NPM_LOGS_MAX: &str = "200";
 const NPM_SETTINGS: [(&str, &str); 5] = [
     ("npm_config_fetch_timeout", "60000"),
     ("npm_config_fetch_retries", "4"),
     ("npm_config_fetch_retry_mintimeout", "2000"),
     ("npm_config_fetch_retry_maxtimeout", "20000"),
-    ("npm_config_logs_max", "200"),
+    ("npm_config_logs_max", NPM_LOGS_MAX),
 ];
 
 /// Whether `GRIDOPS_AGENT_PACKAGE_CACHE` turns the cache on: only the exact value `on` does.
@@ -149,7 +153,8 @@ impl PackageCache {
 
     /// What `docker run` gives the `npm cache verify` container, from its mount to its command:
     /// the cache's `npm/` folder bind-mounted read-write (with `--mount`, as for a runner), then
-    /// `image`, then the arguments of `npm cache verify` on that folder. The program (`npm`, as
+    /// `image`, then the arguments of `npm cache verify` on that folder, with the runners'
+    /// `--logs-max` so the verify keeps their debug logs ([`NPM_LOGS_MAX`]). The program (`npm`, as
     /// the entrypoint), the name and the hardening come from the Docker side.
     pub fn npm_verify_args(&self, image: &str) -> Vec<String> {
         vec![
@@ -163,6 +168,8 @@ impl PackageCache {
             "verify".into(),
             "--cache".into(),
             NPM_VERIFY_MOUNT_POINT.into(),
+            "--logs-max".into(),
+            NPM_LOGS_MAX.into(),
         ]
     }
 

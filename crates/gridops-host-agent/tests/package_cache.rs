@@ -1478,7 +1478,7 @@ fn is_npm(program: &str) -> bool {
 }
 
 /// Checks the npm verify container's arguments (`args`, from the image's own arguments up to the
-/// command): `npm cache verify --cache <dir>` after the image, where `<dir>` is `root/npm` through
+/// command): `npm cache verify --cache <dir> --logs-max 200` after the image, where `<dir>` is `root/npm` through
 /// a read-write bind `--mount` before the image (never `-v`), and no runner label. With `whole`,
 /// `args` are a whole recorded `docker run`, so the program itself must be npm: npm as the
 /// entrypoint, or an emptied entrypoint and `npm` first after the image. The pure argument
@@ -1514,6 +1514,10 @@ fn check_npm_verify_args(args: &[String], root: &Path, whole: bool) -> Result<()
     );
     let cache = flag_value(command, "--cache")
         .with_context(|| format!("`npm cache verify` must be given --cache: {args:?}"))?;
+    ensure!(
+        flag_value(command, "--logs-max") == Some("200"),
+        "`npm cache verify` must keep the runners' 200 debug logs (#384), or it rotates them down to npm's default of 10: {args:?}"
+    );
     ensure!(
         !before
             .iter()
