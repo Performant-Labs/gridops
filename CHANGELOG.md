@@ -64,6 +64,13 @@ Known problems in the current release are in the README's
 
 ### Added
 
+- **Prefetch of requested Go versions, per machine.** With
+  `GRIDOPS_AGENT_GO_PREFETCH=on` (and the runner cache on), the agent records
+  the Go versions each job's `go.mod` and workflows ask for, and fetches the
+  ones the tool store lacks from go.dev, checked against go.dev's SHA-256,
+  into the store. The next job's `setup-go` finds them in its cache instead of
+  downloading them over a slow uplink. (#378)
+
 - **A Git cache for ephemeral runners, per machine.** Set
   `GRIDOPS_AGENT_GIT_CACHE_LISTEN` (for example the docker0 gateway,
   `172.17.0.1:7878`) and the agent's GitHub runner containers send git's

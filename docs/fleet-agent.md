@@ -356,6 +356,7 @@ sudo systemctl enable --now gridops-host-agent
 | `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB` | Size of the package cache above which the agent empties it when no runner runs (default `30`). |
 | `GRIDOPS_AGENT_RUNNER_CACHE` | `on` caches action archives and tool versions for the machine's GitHub runner containers, each verified by hash; unset or any other value leaves it off. See [Runner cache](#runner-cache). |
 | `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` | Size of the runner cache's action archives and stored tools above which the hourly pass evicts (default `10`). A value that is not a number of GB logs a warning and uses 10; it does not stop the agent. |
+| `GRIDOPS_AGENT_GO_PREFETCH` | `on` fetches the Go versions jobs ask for (in their `go.mod` and workflows) into the runner cache's tool store before a job downloads them; unset or any other value leaves it off. Needs `GRIDOPS_AGENT_RUNNER_CACHE=on`: without it, the agent logs a warning and does not prefetch. See [Prefetch of requested Go versions](#prefetch-of-requested-go-versions). |
 | `GRIDOPS_AGENT_PLAYWRIGHT_CACHE` | `on` caches the Playwright browsers the machine's GitHub runner containers install, each verified by hash; unset or any other value leaves it off. See [Playwright browser cache](#playwright-browser-cache). |
 | `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB` | Size of the stored browsers above which the hourly pass evicts (default `10`). A value that is not a number of GB logs a warning and uses 10; it does not stop the agent. |
 | `GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH` | `on` installs the browsers of each new Playwright release into the Playwright browser cache before a job downloads them, of the kinds the cache already holds; unset or any other value leaves it off. Needs `GRIDOPS_AGENT_PLAYWRIGHT_CACHE=on`: without it, the agent logs a warning and does not prefetch. See [Prefetch of new Playwright releases](#prefetch-of-new-playwright-releases). |
@@ -1210,6 +1211,51 @@ The machine's worst case for all the caches is in
 Turning the setting off stops new runners from getting the cache, and stops the pass. The folder stays:
 remove `<state dir>/runner-cache` by hand (`sudo rm -rf`, since a root job may have written into a
 runner's tool folder).
+
+### Prefetch of requested Go versions
+
+`actions/setup-go` downloads a Go version the tool store lacks, and on a slow, lossy uplink that
+takes 8 to 19 minutes, sometimes longer than the job may run. A job cancelled during that download
+stores nothing, so the next job pays again. With `GRIDOPS_AGENT_GO_PREFETCH=on` the agent fetches
+the Go versions jobs ask for into the store itself, so the next runners get them mounted and
+`setup-go` logs `Found in cache`. It is off by default; with it off nothing changes.
+
+```sh
+sudo systemctl edit gridops-host-agent
+# [Service]
+# Environment=GRIDOPS_AGENT_RUNNER_CACHE=on
+# Environment=GRIDOPS_AGENT_GO_PREFETCH=on
+sudo systemctl daemon-reload && sudo systemctl restart gridops-host-agent
+```
+
+- **What a job asks for.** At Cleanup of a runner that shares the Docker socket (its work folder is
+  on the host), the agent reads each checkout `<work folder>/<name>/<name>`: the `go` and
+  `toolchain` lines of its `go.mod`, and each literal `go-version:` value in
+  `.github/workflows/*.yml` (a `[ ... ]` list on one line counts each value). An expression such as
+  `${{ matrix.go }}`, `stable` or a range like `>=1.25` names nothing. The job's own checkout is
+  there even when the job was cancelled mid-download. Each version is recorded in
+  `runner-cache/go-requests` with when it was last seen, and dropped after 30 days unseen. The read
+  is bounded (16 checkouts, 64 workflows each, 256 KB a file); links are never followed.
+- **What is fetched.** Every 15 minutes, for each recorded version the store does not satisfy for the
+  machine's arch: an exact version (`1.27.1`) needs that version; a minor line (`1.27`, `1.27.x`)
+  needs any `1.27.*`, as `setup-go` looks in its cache. Each is resolved against go.dev's release
+  list (stable releases only): an exact version to itself, a line to its newest patch, and a line an
+  exact version already fetches is not fetched again. The archive comes from Google's download
+  server; its size and SHA-256 must match go.dev's list, or nothing is stored. Its `go/` tree is
+  stored as the unit `go/<version>/<arch>` through the harvest, like a version a job downloaded,
+  so the hourly pass verifies, expires and evicts it like any other.
+- **Disk.** Prefetched versions count against `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` like harvested
+  ones. A version whose extracted tree (about 4 times its archive) would take the cache past 90% of
+  the limit, the level the hourly pass evicts down to, is not fetched: the agent logs a warning and
+  tries again in an hour, so it never downloads what the next pass would evict.
+- **Failures.** A failed list read, or a failed download of one version, is logged and not tried
+  again for an hour. The list is read at most every 6 hours while something is missing, and not at
+  all while every request is satisfied.
+
+It needs the runner cache: with `GRIDOPS_AGENT_RUNNER_CACHE` off, or the cache off because
+`GRIDOPS_AGENT_HELPER_SOCKET` is set, the agent logs a warning naming the setting and does not
+prefetch. A runner that does not share the socket keeps its checkout inside its container, so its
+requests are not read; the versions it downloads are still harvested.
 
 ### What is not cached, and why
 
