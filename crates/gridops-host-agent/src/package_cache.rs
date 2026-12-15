@@ -32,6 +32,23 @@ const EMPTYING_PREFIX: &str = "package-cache.emptying-";
 pub const DEFAULT_MAX_GB: u64 = 30;
 /// Bytes in one GB of `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB`.
 pub const BYTES_PER_GB: u64 = 1024 * 1024 * 1024;
+/// The npm settings a runner with the cache gets besides its cache folder (#384). On a lossy
+/// link a request that stalls held a job for npm's default 5 minutes before npm asked again
+/// (2–23 minute `npm ci` runs on such a host, where a warm cache needs seconds). npm's
+/// `fetch-timeout` is an idle timeout (npm 11: `EIDLETIMEOUT` once no byte arrives for that long),
+/// so a large download that keeps moving is never cut. A request with no answer for a minute now
+/// gives up and is asked for again up to 4 times, 2 s to 20 s apart. A response that goes silent
+/// part-way is not asked for again by npm whatever the timeout, so it fails either way, now after
+/// a minute rather than 5. On that host a response either paused for at most 3.5 s or never
+/// resumed (838 registry requests), so the minute cuts nothing that would have finished. And npm keeps its last 200 debug logs, each request's timing in them, in the cache's
+/// `npm/_logs`, so the next stall can be read back (npm keeps 10 by default).
+const NPM_SETTINGS: [(&str, &str); 5] = [
+    ("npm_config_fetch_timeout", "60000"),
+    ("npm_config_fetch_retries", "4"),
+    ("npm_config_fetch_retry_mintimeout", "2000"),
+    ("npm_config_fetch_retry_maxtimeout", "20000"),
+    ("npm_config_logs_max", "200"),
+];
 
 /// Whether `GRIDOPS_AGENT_PACKAGE_CACHE` turns the cache on: only the exact value `on` does.
 /// Unset or anything else leaves runner containers exactly as they are without it.
@@ -107,10 +124,10 @@ impl PackageCache {
 
     /// What `docker create` gives a GitHub runner, as adjacent flag/value pairs: the read-write
     /// bind mount of the cache at `/gridops-cache` (with `--mount`, so the daemon never creates a
-    /// missing source as root), and the variables that point npm and Cargo into it and tell a
-    /// workflow the machine has it.
+    /// missing source as root), the variables that point npm and Cargo into it and tell a
+    /// workflow the machine has it, and npm's network and log settings ([`NPM_SETTINGS`]).
     pub fn runner_args(&self) -> Vec<String> {
-        vec![
+        let mut args = vec![
             "--mount".into(),
             format!(
                 "type=bind,source={},target={MOUNT_POINT}",
@@ -122,7 +139,12 @@ impl PackageCache {
             format!("CARGO_HOME={MOUNT_POINT}/cargo"),
             "-e".into(),
             "GRIDOPS_HOST_CACHE=on".into(),
-        ]
+        ];
+        for (name, value) in NPM_SETTINGS {
+            args.push("-e".into());
+            args.push(format!("{name}={value}"));
+        }
+        args
     }
 
     /// What `docker run` gives the `npm cache verify` container, from its mount to its command:

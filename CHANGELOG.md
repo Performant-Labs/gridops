@@ -152,6 +152,11 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **`npm ci` no longer waits 5 minutes on a stalled request in a runner with the package cache.** On
+  a lossy link, a request that stalled held the job for npm's default 5 minutes before npm asked
+  again, and `npm ci` took 2 to 23 minutes where a warm cache needs seconds. Runners with the package
+  cache now get npm settings that give up on a request silent for a minute and ask again up to 4
+  times, and keep npm's last 200 debug logs in the cache so the next stall can be read back. (#384)
 - **The Git cache serves a partial clone's checkout.** A sparse checkout's
   lazy fetch of thousands of blobs made the cache's `git cat-file` and the
   cache wait on each other's pipes for two minutes, then went to GitHub, where
