@@ -152,6 +152,17 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **The Git cache serves a partial clone's checkout.** A sparse checkout's
+  lazy fetch of thousands of blobs made the cache's `git cat-file` and the
+  cache wait on each other's pipes for two minutes, then went to GitHub, where
+  a lossy link cut it short and failed the job. The cache now writes git's
+  input while it reads the answer, and serves blobs from a shallow or
+  unverified mirror, since blobs have no history. A fetch into the mirror
+  that fails is tried twice more, its refspecs on `git fetch --stdin`; a fetch
+  passed through is held, up to 256 MiB, and asked for again when it is cut
+  short or GitHub answers 5xx or 429; and every fetch passed through, and a
+  mirror that cannot be read, is a warning. (#385)
+
 - **A newer agent works against an older API.** #363's I/O readings went out
   under protocol version 1, so the API in production refused every inventory
   and heartbeat from a newer agent with a 400, and the host took no work.

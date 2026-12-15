@@ -6,11 +6,19 @@
 //! Everything else, and anything the mirror cannot answer, is passed to
 //! GitHub unchanged.
 //!
+//! A fetch the mirror does not answer goes to GitHub as the job sent it, and
+//! GitHub's answer is held, up to [`PASS_THROUGH_BUFFER`], before it is
+//! relayed (#385): an answer cut short on a lossy link, or a 5xx or 429, is
+//! asked for again, twice ([`store::RETRY_WAITS`]), and the job gets a whole
+//! answer or none. An answer larger than the buffer is relayed as it comes
+//! from there on, and can no longer be asked for again. Any other traffic is
+//! passed through as it comes.
+//!
 //! Each fetch the mirror answers is logged once, at info, with its shape and
-//! the bytes sent; each fetch passed through is logged once, at info, with
-//! why. An upload-pack that fails on a mirror after it started sending is a
-//! warning naming the repository. Ref listings and other traffic are logged
-//! at debug.
+//! the bytes sent; each fetch passed through is a warning, once, saying why,
+//! since the cache should have answered it. An upload-pack that fails on a
+//! mirror after it started sending is a warning naming the repository. Ref
+//! listings and other traffic are logged at debug.
 //!
 //! The proxy's client also makes the warm-up's listing of a repository's
 //! refs ([`Proxy::list`], #323), with no credential, or with the GitHub
@@ -51,6 +59,9 @@ pub(super) type Body = UnsyncBoxBody<Bytes, BoxError>;
 const AUTHORIZED_FOR: Duration = Duration::from_mins(5);
 /// The largest upload-pack request read to decide whether a mirror answers.
 const MAX_REQUEST: usize = 64 << 20;
+/// The most of GitHub's answer to a fetch passed through that is held before
+/// it is relayed, so a cut-short answer can be asked for again whole (#385).
+pub(super) const PASS_THROUGH_BUFFER: usize = 256 << 20;
 /// The most of a refusal's body relayed.
 const MAX_REFUSAL: usize = 64 << 10;
 /// The longest the authorization check may take.
@@ -128,6 +139,13 @@ pub(super) struct Proxy {
     client: reqwest::Client,
     upstream: String,
     store: Arc<Store>,
+    /// The waits before a fetch passed through is sent again (#385).
+    retry_waits: Vec<Duration>,
+    /// See [`PASS_THROUGH_BUFFER`].
+    buffer: usize,
+    /// How long GitHub's answer to a fetch passed through may send nothing
+    /// before it counts as cut short: the refresh's stall limit.
+    stall_limit: Duration,
     /// When GitHub last said yes, by a digest of the header and the
     /// repository, never the header itself.
     authorized: Mutex<HashMap<[u8; 32], Instant>>,
@@ -149,29 +167,44 @@ impl Proxy {
             client: client.build()?,
             upstream: upstream.to_owned(),
             store,
+            retry_waits: store::RETRY_WAITS.to_vec(),
+            buffer: PASS_THROUGH_BUFFER,
+            stall_limit: super::DEFAULT_STALL_LIMIT,
             authorized: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// How a fetch passed through is sent again (#385): after each of
+    /// `waits`, its answer held up to `buffer` bytes, cut short once it
+    /// sends nothing for `stall_limit`.
+    #[must_use]
+    pub(super) fn with_retries(
+        mut self,
+        waits: Vec<Duration>,
+        buffer: usize,
+        stall_limit: Duration,
+    ) -> Self {
+        self.retry_waits = waits;
+        self.buffer = buffer;
+        self.stall_limit = stall_limit;
+        self
     }
 
     /// Answers one request from a runner.
     pub(super) async fn route(self: Arc<Self>, request: Request<Incoming>) -> Response<Body> {
         let (parts, body) = request.into_parts();
         let Some(mirror) = self.upload_pack(&parts) else {
-            return self
-                .pass_through(parts, reqwest::Body::wrap(body), None)
-                .await;
+            return self.pass_through(parts, reqwest::Body::wrap(body)).await;
         };
         let Ok(body) = Limited::new(body, MAX_REQUEST).collect().await else {
             return text(StatusCode::PAYLOAD_TOO_LARGE, "The request is too large.\n");
         };
         let body = body.to_bytes();
-        let why = match self.from_mirror(&parts, &mirror, &body).await {
-            Ok(response) => return response,
-            Err(Declined::NotAFetch) => None,
-            Err(Declined::Fetch(why)) => Some(why),
-        };
-        self.pass_through(parts, reqwest::Body::from(body), why.as_deref())
-            .await
+        match self.from_mirror(&parts, &mirror, &body).await {
+            Ok(response) => response,
+            Err(Declined::NotAFetch) => self.pass_through(parts, reqwest::Body::from(body)).await,
+            Err(Declined::Fetch(why)) => self.pass_fetch(parts, body, &why).await,
+        }
     }
 
     /// The repository of a protocol v2 upload-pack call, the only kind a
@@ -405,14 +438,9 @@ impl Proxy {
     }
 
     /// Sends the request to GitHub as it came and its answer back as it
-    /// came. `why`, for a fetch the mirror did not answer, is logged at info;
-    /// every other request at debug.
-    async fn pass_through(
-        &self,
-        parts: Parts,
-        body: reqwest::Body,
-        why: Option<&str>,
-    ) -> Response<Body> {
+    /// came, logged at debug. A fetch the mirror did not answer goes through
+    /// [`Proxy::pass_fetch`] instead.
+    async fn pass_through(&self, parts: Parts, body: reqwest::Body) -> Response<Body> {
         let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
         let url = format!("{}{path}", self.upstream);
         // GitHub's answer to git's own `info/refs` call is the authorization
@@ -442,20 +470,12 @@ impl Proxy {
                 if let Some(key) = advertised.filter(|_| response.status().is_success()) {
                     self.remember(key);
                 }
-                if let Some(why) = why {
-                    tracing::info!(
-                        "Git cache: passed a fetch of {} to GitHub ({why}): {}",
-                        parts.uri.path(),
-                        response.status()
-                    );
-                } else {
-                    tracing::debug!(
-                        "Git cache: passed {} {} to GitHub: {}",
-                        parts.method,
-                        parts.uri.path(),
-                        response.status()
-                    );
-                }
+                tracing::debug!(
+                    "Git cache: passed {} {} to GitHub: {}",
+                    parts.method,
+                    parts.uri.path(),
+                    response.status()
+                );
                 let mut response: Response<reqwest::Body> = response.into();
                 strip(response.headers_mut());
                 response.map(|body| body.map_err(BoxError::from).boxed_unsync())
@@ -474,6 +494,162 @@ impl Proxy {
             }
         }
     }
+
+    /// Sends a fetch the mirror did not answer, for `why`, to GitHub as it
+    /// came (`parts` and its whole `body`), and relays GitHub's answer once
+    /// it holds all of it (#385). An answer cut short, or one that sends
+    /// nothing for the stall limit, and a 5xx or 429, are asked for again
+    /// after each of the retry waits; any other answer, a 4xx refusal
+    /// included, is relayed as GitHub gave it. An answer over the buffer is
+    /// relayed from there on as it comes, and is not asked for again. Logged
+    /// once, as a warning, with why.
+    async fn pass_fetch(&self, parts: Parts, body: Bytes, why: &str) -> Response<Body> {
+        let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
+        let url = format!("{}{path}", self.upstream);
+        let mut headers = parts.headers.clone();
+        strip(&mut headers);
+        headers.remove(header::HOST);
+        if let Some(credential) = headers.get_mut(header::AUTHORIZATION) {
+            credential.set_sensitive(true);
+        }
+        let attempts = self.retry_waits.len() + 1;
+        let mut attempt = 1;
+        loop {
+            let request = self
+                .client
+                .request(parts.method.clone(), &url)
+                .headers(headers.clone())
+                .body(body.clone());
+            let outcome = self.held_answer(request).await;
+            let again = match &outcome {
+                Answer::Whole(response) => {
+                    let status = response.status();
+                    (status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS)
+                        .then(|| status.to_string())
+                }
+                Answer::Over(_) => None,
+                Answer::Failed(error) => Some(format!("{error:#}")),
+            };
+            let wait = again
+                .as_ref()
+                .and_then(|_| self.retry_waits.get(attempt - 1).copied());
+            if let (Some(failure), Some(wait)) = (again, wait) {
+                tracing::info!(
+                    "Git cache: GitHub's answer to a fetch of {} passed through failed (attempt {attempt} of {attempts}); asking again in {wait:?}: {failure}",
+                    parts.uri.path()
+                );
+                tokio::time::sleep(wait).await;
+                attempt += 1;
+                continue;
+            }
+            let tried = if attempt > 1 {
+                format!(" after {attempt} attempts")
+            } else {
+                String::new()
+            };
+            return match outcome {
+                Answer::Whole(response) => {
+                    tracing::warn!(
+                        "Git cache: passed a fetch of {} to GitHub ({why}): {}{tried}",
+                        parts.uri.path(),
+                        response.status()
+                    );
+                    response
+                }
+                Answer::Over(response) => {
+                    tracing::warn!(
+                        "Git cache: passed a fetch of {} to GitHub ({why}): {}{tried}; its answer is over the {} byte buffer, so the rest is relayed as it comes and cannot be asked for again",
+                        parts.uri.path(),
+                        response.status(),
+                        self.buffer
+                    );
+                    response
+                }
+                Answer::Failed(error) => {
+                    tracing::warn!(
+                        "Git cache: cannot get GitHub's answer to a fetch of {} passed through ({why}){tried}: {error:#}",
+                        parts.uri.path()
+                    );
+                    text(
+                        StatusCode::BAD_GATEWAY,
+                        "The GridOps Git cache cannot reach GitHub.\n",
+                    )
+                }
+            };
+        }
+    }
+
+    /// GitHub's answer to `request`, held whole when it fits the buffer.
+    async fn held_answer(&self, request: reqwest::RequestBuilder) -> Answer {
+        let mut response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => return Answer::Failed(error.without_url().into()),
+        };
+        let mut held: Vec<u8> = Vec::new();
+        loop {
+            let chunk = match tokio::time::timeout(self.stall_limit, response.chunk()).await {
+                Ok(Ok(chunk)) => chunk,
+                Ok(Err(error)) => {
+                    return Answer::Failed(
+                        anyhow::Error::from(error.without_url())
+                            .context("its answer was cut short"),
+                    );
+                }
+                Err(_) => {
+                    return Answer::Failed(anyhow::anyhow!(
+                        "its answer sent nothing for {:?}",
+                        self.stall_limit
+                    ));
+                }
+            };
+            let Some(chunk) = chunk else {
+                return Answer::Whole(relayed(&response, full(Bytes::from(held))));
+            };
+            held.extend_from_slice(&chunk);
+            if held.len() > self.buffer {
+                // Too big to hold: what is held, then the rest as it comes.
+                let (sender, receiver) = mpsc::channel::<std::io::Result<Bytes>>(16);
+                let head = relayed(&response, Channel(receiver).boxed_unsync());
+                tokio::spawn(async move {
+                    if sender.send(Ok(Bytes::from(held))).await.is_err() {
+                        return;
+                    }
+                    loop {
+                        let next = match response.chunk().await {
+                            Ok(Some(chunk)) => Ok(chunk),
+                            Ok(None) => return,
+                            Err(error) => Err(std::io::Error::other(error.without_url())),
+                        };
+                        let failed = next.is_err();
+                        if sender.send(next).await.is_err() || failed {
+                            return;
+                        }
+                    }
+                });
+                return Answer::Over(head);
+            }
+        }
+    }
+}
+
+/// GitHub's answer to a fetch passed through ([`Proxy::held_answer`]).
+enum Answer {
+    /// All of it, held.
+    Whole(Response<Body>),
+    /// Over the buffer: what was held, then the rest as it comes.
+    Over(Response<Body>),
+    /// No answer, or one cut short or stalled.
+    Failed(anyhow::Error),
+}
+
+/// `body` as the answer to the job, with the status and headers of GitHub's
+/// `response` but those that belong to one connection.
+fn relayed(response: &reqwest::Response, body: Body) -> Response<Body> {
+    let mut relayed = Response::new(body);
+    *relayed.status_mut() = response.status();
+    *relayed.headers_mut() = response.headers().clone();
+    strip(relayed.headers_mut());
+    relayed
 }
 
 /// Whether GitHub's answer to a warm-up's listing request with no
