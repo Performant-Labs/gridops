@@ -319,6 +319,37 @@ impl Handle {
         self.bound.get().copied().unwrap_or(self.listen)
     }
 
+    /// The CA certificate a job must trust for the cache's `github.com`.
+    pub fn ca_file(&self) -> &Path {
+        &self.ca_file
+    }
+
+    /// Git's command-scope configuration that sends a job's `https://github.com/` through the
+    /// listener and trusts the CA certificate at `ca`, where the job sees it: for a runner
+    /// container ([`Self::runner_args`]) and for a container job that opts in
+    /// ([`crate::container_job`], #391).
+    pub fn job_env(&self, ca: &str) -> Vec<(String, String)> {
+        [
+            ("GIT_CONFIG_COUNT", "2".to_owned()),
+            (
+                "GIT_CONFIG_KEY_0",
+                "http.https://github.com/.proxy".to_owned(),
+            ),
+            (
+                "GIT_CONFIG_VALUE_0",
+                format!("http://{}", self.listen_addr()),
+            ),
+            (
+                "GIT_CONFIG_KEY_1",
+                "http.https://github.com/.sslCAInfo".to_owned(),
+            ),
+            ("GIT_CONFIG_VALUE_1", ca.to_owned()),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect()
+    }
+
     /// Whether a runner created now can use the cache: the listener is up
     /// and the certificate it would mount is there.
     pub fn is_up(&self) -> bool {
@@ -331,23 +362,17 @@ impl Handle {
     /// and the CA certificate, read-only. `--mount`, not `-v`: `-v` would
     /// make the daemon create a missing source as a directory.
     pub fn runner_args(&self) -> Vec<String> {
-        [
-            "GIT_CONFIG_COUNT=2".to_owned(),
-            "GIT_CONFIG_KEY_0=http.https://github.com/.proxy".to_owned(),
-            format!("GIT_CONFIG_VALUE_0=http://{}", self.listen_addr()),
-            "GIT_CONFIG_KEY_1=http.https://github.com/.sslCAInfo".to_owned(),
-            format!("GIT_CONFIG_VALUE_1={CONTAINER_CA}"),
-        ]
-        .into_iter()
-        .flat_map(|variable| ["-e".to_owned(), variable])
-        .chain([
-            "--mount".to_owned(),
-            format!(
-                "type=bind,source={},target={CONTAINER_CA},readonly",
-                self.ca_file.display()
-            ),
-        ])
-        .collect()
+        self.job_env(CONTAINER_CA)
+            .into_iter()
+            .flat_map(|(name, value)| ["-e".to_owned(), format!("{name}={value}")])
+            .chain([
+                "--mount".to_owned(),
+                format!(
+                    "type=bind,source={},target={CONTAINER_CA},readonly",
+                    self.ca_file.display()
+                ),
+            ])
+            .collect()
     }
 }
 

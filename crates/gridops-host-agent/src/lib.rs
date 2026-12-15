@@ -11,6 +11,7 @@
 
 mod activity;
 pub mod client;
+pub mod container_job;
 pub mod dispatch;
 pub mod docker;
 pub mod git_cache;

@@ -48,6 +48,7 @@ use gridops_host_agent::{
     package_cache::{
         self, PackageCache,
         cargo::{self, Eviction, Reason},
+        composer,
     },
 };
 use serde_json::json;
@@ -422,6 +423,7 @@ fn is_cache_pair(flag: &str, value: &str) -> bool {
             "GRIDOPS_HOST_CACHE=",
             "npm_config_fetch_",
             "npm_config_logs_max=",
+            "COMPOSER_CACHE_",
         ]
         .iter()
         .any(|name| value.starts_with(name)),
@@ -586,6 +588,8 @@ async fn a_github_runner_gets_the_package_cache_mount_and_variables_and_nothing_
         variables
             == [
                 "CARGO_HOME=/gridops-cache/cargo",
+                "COMPOSER_CACHE_FILES_DIR=/gridops-cache/composer/files",
+                "COMPOSER_CACHE_REPO_DIR=/gridops-cache/composer/repo",
                 "GRIDOPS_HOST_CACHE=on",
                 "npm_config_cache=/gridops-cache/npm",
                 "npm_config_fetch_retries=4",
@@ -617,7 +621,12 @@ async fn a_github_runner_gets_the_package_cache_mount_and_variables_and_nothing_
         at_create.trim() == "ready",
         "npm/ and cargo/ must exist before the runner is created: {at_create:?}"
     );
-    for (name, folder) in [("npm_config_cache", "npm"), ("CARGO_HOME", "cargo")] {
+    for (name, folder) in [
+        ("npm_config_cache", "npm"),
+        ("CARGO_HOME", "cargo"),
+        ("COMPOSER_CACHE_FILES_DIR", "composer/files"),
+        ("COMPOSER_CACHE_REPO_DIR", "composer/repo"),
+    ] {
         ensure!(
             host_path(&cached, name)? == root.join(folder),
             "{name} must be the cache's {folder}/ folder"
@@ -677,7 +686,14 @@ async fn a_cached_start_creates_missing_folders_and_refuses_without_a_usable_sta
     let first = runtime.call(github_start()?).await;
     ensure!(is_succeeded(&first), "first start: {first:?}");
     ensure!(!take_created(&directory).is_empty(), "no container created");
-    for folder in [root.clone(), root.join("npm"), root.join("cargo")] {
+    for folder in [
+        root.clone(),
+        root.join("npm"),
+        root.join("cargo"),
+        root.join("composer"),
+        root.join("composer/files"),
+        root.join("composer/repo"),
+    ] {
         ensure!(
             mode(&folder)? == 0o755,
             "{} must be a folder with mode 0755, is {:o}",
@@ -2177,4 +2193,164 @@ fn a_cargo_home_replaced_by_a_link_is_never_walked() -> Result<()> {
     })();
     make_writable(scratch_dir);
     result
+}
+
+/// #391: a container job gets the package cache from the same list a runner container gets with
+/// `-e`, so the two can never drift apart.
+#[test]
+fn a_container_job_gets_exactly_the_variables_a_runner_gets() -> Result<()> {
+    let scratch = scratch("job-env")?;
+    let cache = PackageCache::new(scratch.path().to_path_buf(), PLENTY);
+    let from_args: Vec<String> = cache
+        .runner_args()
+        .windows(2)
+        .filter(|pair| pair[0] == "-e")
+        .map(|pair| pair[1].clone())
+        .collect();
+    let from_env: Vec<String> = cache
+        .job_env()
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    ensure!(
+        from_args == from_env,
+        "runner: {from_args:?}\njob: {from_env:?}"
+    );
+    ensure!(
+        !from_env
+            .iter()
+            .any(|variable| variable.contains("COMPOSER_CACHE_VCS_DIR")
+                || variable.starts_with("COMPOSER_CACHE_DIR=")),
+        "Composer's vcs/ must stay in each job's own home: {from_env:?}"
+    );
+    Ok(())
+}
+
+/// #391: a `package-cache` of the agent's own that cannot be written is an error, and the cache is
+/// kept: only a folder another user owns (one the Docker daemon made as root) is moved aside.
+#[test]
+fn an_unwritable_cache_folder_of_the_agents_own_is_kept() -> Result<()> {
+    if Command::new("id").arg("-u").output()?.stdout == b"0\n" {
+        // Root writes anything, so the folder cannot be made unwritable here.
+        return Ok(());
+    }
+    let scratch = scratch("unwritable")?;
+    let state = scratch.path().to_path_buf();
+    let root = state.join("package-cache");
+    fs::create_dir(&root)?;
+    fs::write(root.join("kept"), "x")?;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555))?;
+    let prepared = PackageCache::new(state.clone(), PLENTY).prepare();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
+    ensure!(
+        prepared.is_err(),
+        "an unwritable folder of our own is an error"
+    );
+    ensure!(root.join("kept").is_file(), "and the cache is kept");
+    let aside = fs::read_dir(&state)?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("package-cache.emptying-")
+        })
+        .count();
+    ensure!(aside == 0, "nothing is moved aside");
+    Ok(())
+}
+
+/// #391: the Composer half of the integrity pass evicts an archive cut short, metadata that is
+/// not JSON and anything that is not a plain file or folder where Composer writes one, never
+/// follows a link, and keeps good files, other archives and temporary files.
+#[test]
+fn composer_entries_that_fail_their_check_are_evicted_and_links_are_never_followed() -> Result<()> {
+    let scratch = scratch("composer")?;
+    let root = scratch.path().join("composer");
+    let package = root.join("files/drupal/core");
+    fs::create_dir_all(&package)?;
+    let good = zip_bytes(b"");
+    fs::write(package.join("good.zip"), &good)?;
+    fs::write(package.join("commented.zip"), zip_bytes(b"a comment"))?;
+    fs::write(package.join("short.zip"), &good[..good.len() - 10])?;
+    fs::write(package.join("empty.zip"), b"")?;
+    fs::write(package.join("other.tar"), b"not checked")?;
+    fs::write(package.join(".tmp-download.zip"), b"in progress")?;
+    let outside = scratch.path().join("outside.zip");
+    fs::write(&outside, &good)?;
+    std::os::unix::fs::symlink(&outside, package.join("link.zip"))?;
+    fs::write(
+        root.join("files/drupal/stray"),
+        b"a file where a package folder belongs",
+    )?;
+    std::os::unix::fs::symlink(scratch.path(), root.join("files/linked-vendor"))?;
+    let repository = root.join("repo/https---packages.drupal.org-8");
+    fs::create_dir_all(&repository)?;
+    fs::write(repository.join("packages.json"), br#"{"packages":[]}"#)?;
+    fs::write(repository.join("provider-drupal~group.json"), b"{\"cut\": ")?;
+    fs::write(repository.join("notes.txt"), b"kept")?;
+
+    let mut evicted: Vec<(String, composer::Reason, u64)> = composer::evictions(&root)
+        .into_iter()
+        .map(|eviction| {
+            (
+                eviction.path.display().to_string(),
+                eviction.reason,
+                eviction.bytes,
+            )
+        })
+        .collect();
+    evicted.sort_by(|left, right| left.0.cmp(&right.0));
+    let short = (good.len() - 10) as u64;
+    ensure!(
+        evicted
+            == [
+                (
+                    "files/drupal/core/empty.zip".to_owned(),
+                    composer::Reason::NotAZip,
+                    0
+                ),
+                (
+                    "files/drupal/core/link.zip".to_owned(),
+                    composer::Reason::Unexpected,
+                    0
+                ),
+                (
+                    "files/drupal/core/short.zip".to_owned(),
+                    composer::Reason::NotAZip,
+                    short
+                ),
+                (
+                    "files/drupal/stray".to_owned(),
+                    composer::Reason::Unexpected,
+                    37
+                ),
+                (
+                    "files/linked-vendor".to_owned(),
+                    composer::Reason::Unexpected,
+                    0
+                ),
+                (
+                    "repo/https---packages.drupal.org-8/provider-drupal~group.json".to_owned(),
+                    composer::Reason::NotJson,
+                    8
+                ),
+            ],
+        "evictions: {evicted:#?}"
+    );
+    ensure!(outside.is_file(), "a link's target is never touched");
+    ensure!(
+        composer::evictions(&scratch.path().join("missing")).is_empty(),
+        "a missing Composer folder has nothing to evict"
+    );
+    Ok(())
+}
+
+/// The smallest zip: no entries, only the end-of-central-directory record, with `comment`.
+fn zip_bytes(comment: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0x50, 0x4b, 0x05, 0x06];
+    bytes.extend([0; 16]);
+    bytes.extend(u16::try_from(comment.len()).unwrap_or(0).to_le_bytes());
+    bytes.extend(comment);
+    bytes
 }

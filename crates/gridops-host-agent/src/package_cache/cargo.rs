@@ -314,7 +314,7 @@ fn read_regular(cargo_home: &Path, relative: &Path, limit: u64) -> Option<Vec<u8
 
 /// Opens `path` for reading without ever blocking (a FIFO swapped in opens at once), and answers
 /// it only when the open file is a regular file and, given `checked`, the very file it described.
-fn open_regular(path: &Path, checked: Option<&fs::Metadata>) -> Option<File> {
+pub(super) fn open_regular(path: &Path, checked: Option<&fs::Metadata>) -> Option<File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

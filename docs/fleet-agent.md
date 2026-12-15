@@ -500,7 +500,8 @@ release downloads and LFS objects do not go through the cache. The agent
 mounts its CA certificate read-only at `/etc/gridops-git-cache/ca.pem`. It
 mounts nothing else: not the CA key and not the mirrors. A runner gets the
 cache only if the listener is up when the runner is created. GitLab runners
-and native runners never use it.
+and native runners never use it. A `container:` job gets it only when its workflow opts in (see
+[Host caches for container jobs](#host-caches-for-container-jobs)).
 
 The listener accepts only `CONNECT github.com:443`. It answers TLS with a
 `github.com` certificate signed by a CA the agent creates for the machine in
@@ -889,9 +890,9 @@ a crash left, once it is 6 hours old.
 
 ## Package cache
 
-On a machine with a slow uplink, each Docker runner downloads its jobs' npm packages and crates again,
-because every runner is a fresh container with an empty npm cache and an empty Cargo home. The package
-cache shares both between the machine's runners, so a machine downloads each package once. It is off
+On a machine with a slow uplink, each Docker runner downloads its jobs' npm packages, crates and Composer
+archives again, because every runner is a fresh container with empty caches. The package cache shares
+them between the machine's runners, so a machine downloads each package once. It is off
 unless you turn it on for a machine.
 
 ### What is shared
@@ -899,14 +900,22 @@ unless you turn it on for a machine.
 With `GRIDOPS_AGENT_PACKAGE_CACHE=on`, every **GitHub** runner container the agent creates gets:
 
 - The folder `<state dir>/package-cache` (`/var/lib/gridops-agent/package-cache` with the systemd unit),
-  mounted read-write at `/gridops-cache`. The agent creates it, with `npm/` and `cargo/` in it (mode
-  0755), before each runner starts.
+  mounted read-write at `/gridops-cache`. The agent creates it, with `npm/`, `cargo/`, `composer/files/`
+  and `composer/repo/` in it (mode 0755), before each runner starts.
 - `npm_config_cache=/gridops-cache/npm`, so `npm ci` and `npm install` use the shared npm cache. A job
   that passes its own `--cache` or sets its own `npm_config_cache` still uses its own; a `cache` line in
   an `.npmrc` does not, because npm ranks environment variables above every `.npmrc`.
 - `CARGO_HOME=/gridops-cache/cargo`, so the crates.io index, the crate files, their extracted sources and
   git dependencies are shared. The image's `cargo`, `rustc` and `rustup` stay on `PATH` from the image
   (`/usr/local/cargo/bin` in pl-runner), and the toolchains stay in `RUSTUP_HOME`.
+- `COMPOSER_CACHE_FILES_DIR=/gridops-cache/composer/files` and
+  `COMPOSER_CACHE_REPO_DIR=/gridops-cache/composer/repo`, so Composer's downloaded archives and its
+  repository metadata (from Packagist, packages.drupal.org and the like) are shared. Composer's `vcs/`
+  folder, where it keeps a Git mirror of each package installed from source, is not: Composer updates
+  those mirrors in place, and two jobs updating one at once can fail on Git's ref locks. It stays in each
+  job's own home. Composer keeps its archives under 300 MiB itself (its `cache-files-maxsize`, which no
+  variable overrides): about one large project's dependencies. A machine whose jobs need more downloads
+  the least recently used again.
 - `GRIDOPS_HOST_CACHE=on`, a signal for workflows (see below).
 - npm's network and log settings, for a lossy link: `npm_config_fetch_timeout=60000` (a request that
   receives nothing for a minute gives up, not after npm's default 5; it is an idle timeout, so a large
@@ -925,7 +934,9 @@ sccache, because a build folder written by two jobs at once is not safe, and on 
 downloads are the cost, not the compile.
 
 The cache is in the runner container, so it serves the steps that run there. The steps of a
-`container:` job and Docker actions run in other containers and do not see it.
+`container:` job run in another container, which the runner creates: they get the cache only when the
+workflow opts in (see [Host caches for container jobs](#host-caches-for-container-jobs)). Docker actions
+never do.
 
 It needs the agent to run its runtimes in-process. With `GRIDOPS_AGENT_HELPER_SOCKET` set, the agent logs
 a warning and leaves the cache off.
@@ -978,7 +989,7 @@ and Cargo fails on an unwritable `CARGO_HOME`. Don't turn the cache on for machi
 
 Every hour the agent adds up the cache's size. When it is over `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB`
 (default 30) and none of the agent's runner containers is running, the agent empties it: it moves the
-folder aside, creates fresh empty `npm/` and `cargo/` in its place, and deletes the old files with a
+folder aside, creates fresh empty `npm/`, `cargo/` and `composer/` folders in its place, and deletes the old files with a
 throwaway container from the image of the last runner that used the cache (the files a job wrote belong
 to root, so the agent cannot delete them itself). No job loses files mid-use, because a runner's start
 waits while the agent checks. The next jobs fill the cache again on demand.
@@ -1017,6 +1028,13 @@ skipped until a runner has used the cache since the agent started.
   starts held back, the agent checks that no runner is running and hashes the candidates again. One
   throwaway container from the runner image deletes them, each source folder's `.cargo-ok` marker first,
   so a deletion cut short leaves a folder Cargo extracts again.
+- **Composer.** Composer checks an archive against the `shasum` in `composer.lock`, but Drupal.org and
+  `codeload.github.com` archives usually have an empty one, and it uses its repository metadata as it
+  is. The pass checks that each `composer/files/<vendor>/<package>/*.zip` ends with a zip's directory
+  record and that each `composer/repo/<repository>/*.json` parses, and evicts one that does not
+  (`not-a-zip`, `not-json`), and anything at those levels that is not a plain file or folder
+  (`unexpected`). This catches an archive cut short or damaged, not a planted one (see
+  [Trust](#trust)). It follows no link, and deletes the same way as the Cargo half.
 - **npm.** `npm ci` already checks every package against the lockfile, but nothing removes damaged or
   unreferenced entries. The pass runs `npm cache verify` on the shared npm cache in a container named
   `gridops-npm-verify-<id>`, which re-hashes every entry, drops corrupt ones and garbage-collects
@@ -1065,7 +1083,9 @@ steps after the one that writes it):
   Gate it, or set it to `false`.
 - **`if:`** of `actions/cache`, `actions/cache/restore` and `actions/cache/save`: the gate.
 
-A **container job** (`container:` in a workflow) never gets `GRIDOPS_HOST_CACHE`: its detect step writes
+A **container job** (`container:` in a workflow) gets `GRIDOPS_HOST_CACHE` only when it opts in to the
+host caches: its step that runs `env.sh` is its detect step (see
+[Host caches for container jobs](#host-caches-for-container-jobs)). Without it, its detect step writes
 `off`, and its caches run as they do elsewhere.
 
 #### The rules
@@ -1103,6 +1123,81 @@ id and private key, from the runtime secrets or `GITHUB_APP_ID` / `GITHUB_APP_PR
 token for each repository alone that can only read contents. Each installation must have accepted the
 App's **Contents** permission: until it has, its repositories are "could not scan". With no App
 credential the scan is off, and the reconciler logs one line saying so each day.
+
+## Host caches for container jobs
+
+A `container:` job's steps run in a container the runner creates itself, so none of the variables or
+mounts the agent gives a runner container reach them: `actions/checkout` goes straight to GitHub, and
+Composer and npm download everything again. On a high-loss link that costs a container job minutes per
+step. A workflow can opt each container job in to the [package cache](#package-cache) and the
+[Git cache](#git-cache) of the machine it runs on.
+
+### What the agent publishes
+
+At every start the agent prepares `<state dir>/container-job` (mode 0755) and writes in it:
+
+- `env.sh`, always: a script that prints, one `NAME=value` per line for `$GITHUB_ENV`, the variables
+  below. It prints `GRIDOPS_HOST_CACHE=off` when the machine has no package cache.
+- `cache.env`, while the package cache is on: exactly the variables a runner container gets with it
+  (`npm_config_cache`, `CARGO_HOME`, Composer's two folders, `GRIDOPS_HOST_CACHE=on`, npm's network
+  settings).
+- `git-cache.env`, `git-cache.address` and `ca.pem`, while the Git cache is configured: git's
+  configuration for the listener (the same `GIT_CONFIG_*` a runner container gets, with the CA at
+  `/gridops-host/ca.pem`), the listener's address, and its CA certificate. `env.sh` prints the git
+  configuration only when the listener accepts a connection within 3 seconds, so a stopped listener
+  never fails a checkout: the job then fetches from GitHub.
+
+It removes the files of a cache that is off, so a job never sees a cache the machine no longer has. Jobs
+mount the folder read-only, so no job can change what another job's step prints.
+
+### Opting a job in
+
+Add the two volumes and one step **before** `actions/checkout`:
+
+```yaml
+jobs:
+  test:
+    container:
+      image: harbor.example/pl-runner:1.70.4
+      options: --user root
+      volumes:
+        - /var/lib/gridops-agent/package-cache:/gridops-cache
+        - /var/lib/gridops-agent/container-job:/gridops-host:ro
+    steps:
+      - name: Use the GridOps host caches
+        shell: bash
+        run: bash /gridops-host/env.sh >> "$GITHUB_ENV" || echo "GRIDOPS_HOST_CACHE=off" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      # ... later steps see the variables
+```
+
+- The step is the job's detect step for its own caches (see
+  [Skipping a workflow's own dependency cache](#skipping-a-workflows-own-dependency-cache)): gate them
+  on `env.GRIDOPS_HOST_CACHE` after it.
+- The paths are the systemd unit's state directory. On another runner (a GitHub-hosted one, or a
+  machine without the agent) Docker makes the two folders empty, `env.sh` is missing, and the step writes
+  `GRIDOPS_HOST_CACHE=off`: the job runs as it does without the opt-in.
+- The job's image must have `bash` and must run its steps as root (`--user root`), as for the package
+  cache in a runner container. git must be 2.31 or newer.
+- A job on a machine where the package cache is off still mounts `package-cache`, which Docker then
+  makes as root. When the cache is turned on later, the agent finds a folder it cannot write, moves it
+  aside to be emptied, and makes it again.
+
+### What it covers
+
+| Step | With the opt-in |
+|---|---|
+| `actions/checkout` and later `git fetch` from `https://github.com/` | served from the machine's mirror, after GitHub confirms the job's own token reads the repository, as for a runner container |
+| `composer install` | archives (including `codeload.github.com` and Drupal.org zips) and repository metadata from the machine; packages installed from Git source still clone in each job |
+| `npm ci`, `npm install` | the machine's npm cache, with npm's network settings |
+| Cargo | the machine's Cargo home |
+
+It does not cover setup actions that install a tool (`setup-node`, `setup-php` and the like): a container
+job sees an empty tool cache (see [Runner cache](#runner-cache)). Use the tools in the job's image
+instead where it has them.
+
+A container job in its own network (one with `services:`) reaches the listener's address on the
+machine's Docker bridge (`172.17.0.1` by default) through the host, as a runner container does.
 
 ## Runner cache
 
