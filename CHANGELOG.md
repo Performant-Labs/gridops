@@ -145,6 +145,13 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **Writes that first read no longer fail with `database is locked` under
+  concurrent writers.** Creating, revoking and denying API tokens, and the
+  reconciler's GitLab job poll and GitHub job sync, read before they wrote
+  inside a deferred transaction, so a write another process committed in
+  between made theirs fail with `(code: 517) database is locked`. They now
+  take the write lock first and wait for the other writer instead. (#376)
+
 - **A newer agent works against an older API.** #363's I/O readings went out
   under protocol version 1, so the API in production refused every inventory
   and heartbeat from a newer agent with a 400, and the host took no work.
