@@ -355,6 +355,54 @@ fn pack_objects(answer: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(count.try_into().ok()?))
 }
 
+/// Whether an upload-pack `answer` is framed whole: every pkt-line is
+/// there in full and the last is a flush (`0000`). An answer cut short is
+/// not.
+fn framed_whole(answer: &[u8]) -> bool {
+    let mut at = 0;
+    let mut last = None;
+    while at < answer.len() {
+        let Some(length) = answer
+            .get(at..at + 4)
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| usize::from_str_radix(hex, 16).ok())
+        else {
+            return false;
+        };
+        last = Some(length);
+        at += if length < 4 { 4 } else { length };
+    }
+    at == answer.len() && last == Some(0)
+}
+
+/// That the job got GitHub's whole answer, `through` the cache, as
+/// `direct` from GitHub (#385). GitHub makes a pack afresh for each request
+/// and its deltas may differ between two, so an answer with a pack is the
+/// same when it has the same status, a pack of as many objects, and is
+/// framed whole; any other answer is the same byte for byte.
+fn same_answer(what: &str, through: &(u16, Vec<u8>), direct: &(u16, Vec<u8>)) -> Result<()> {
+    let same = match pack_objects(&direct.1) {
+        Some(objects) => {
+            through.0 == direct.0
+                && pack_objects(&through.1) == Some(objects)
+                && framed_whole(&through.1)
+        }
+        None => through == direct,
+    };
+    ensure!(
+        same,
+        "{what}: through the cache the job got {} ({} bytes, {:?} objects, framed whole: {}); straight from GitHub {} ({} bytes, {:?} objects)",
+        through.0,
+        through.1.len(),
+        pack_objects(&through.1),
+        framed_whole(&through.1),
+        direct.0,
+        direct.1.len(),
+        pack_objects(&direct.1)
+    );
+    Ok(())
+}
+
 /// The stand-in GitHub.
 struct GitHub {
     projects: PathBuf,
@@ -1827,6 +1875,31 @@ impl Fixture {
         }
     }
 
+    /// The agent restarted (#385): a new cache over the same state, which
+    /// knows nothing the old one knew; jobs reach the new one from now on.
+    async fn restart(&mut self) -> Result<()> {
+        let config = git_cache::Config::new(self.root.clone(), "127.0.0.1:0".parse()?)
+            .with_upstream(&self.upstream, Some(self.run.dir.join("github-ca.pem")));
+        self.cache = git_cache::start(config).await?;
+        self.environment = runner_environment(&self.cache.runner_args())?;
+        Ok(())
+    }
+
+    /// Waits, at most [`SOON`], for `acme/widgets`'s mirror to record a
+    /// passing check (`gridops-verified`, #385).
+    async fn until_verified_recorded(&self) -> Result<()> {
+        let marker = self.mirror(WIDGETS).join("gridops-verified");
+        let deadline = Instant::now() + SOON;
+        while !marker.is_file() {
+            ensure!(
+                Instant::now() < deadline,
+                "the mirror recorded no passing check within {SOON:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    }
+
     /// Makes the cache's `upload-pack` and `pack-objects` wait ([`HOLD`]).
     fn hold_pack_making(&self) -> Result<()> {
         fs::write(self.run.dir.join(HOLD), "")?;
@@ -2703,7 +2776,11 @@ async fn a_mirror_being_verified_holds_no_token() -> Result<()> {
     let Some(run) = rerun("a_mirror_being_verified_holds_no_token")? else {
         return Ok(());
     };
-    let fixture = fixture(run).await?;
+    // The fetch waits for the held check no longer than this (#385).
+    let fixture = fixture_with(run, |config| {
+        config.with_request_refresh_limit(Duration::from_secs(3))
+    })
+    .await?;
     let history = history(&fixture).await?;
     let job = fixture.client(ADMIN, WIDGETS).await?;
     fixture.fetched(&job, &history.head, false).await?;
@@ -3460,21 +3537,19 @@ async fn several_depth_1_tips_made_whole_by_a_history_fetch_of_one_all_get_their
     fixture.same_result(&served, &direct).await
 }
 
-/// #315 AC4 and AC5: the check runs off the job's path. While it is held
-/// (its `upload-pack` or `pack-objects` waits), the history fetch that made
-/// the mirror whole and the next one are each passed through and get
-/// GitHub's answer at once; the check did run (a pack was being made with
-/// no fetch served); once it is let go, the next full fetch is served from
-/// the mirror and is whole.
+/// #385 (in place of #315 AC4): a history fetch that finds its mirror
+/// unverified waits for the check, within the request limit, instead of
+/// going to GitHub. While the check of the mirror the fetch made whole is
+/// held, the fetch gets no answer; once the check is let go, the fetch is
+/// served from the mirror, whole, and no fetch was passed through.
 #[tokio::test]
-async fn a_history_fetch_while_the_mirror_is_verified_is_passed_through_and_the_next_after_is_served()
--> Result<()> {
-    let Some(run) = rerun(
-        "a_history_fetch_while_the_mirror_is_verified_is_passed_through_and_the_next_after_is_served",
-    )?
+async fn a_history_fetch_waits_for_its_mirrors_check_and_is_served_from_the_mirror() -> Result<()> {
+    let Some(run) =
+        rerun("a_history_fetch_waits_for_its_mirrors_check_and_is_served_from_the_mirror")?
     else {
         return Ok(());
     };
+    let captured = Captured::start()?;
     let fixture = fixture(run).await?;
     let history = history(&fixture).await?;
     let direct = fixture.direct(&FULL).await?;
@@ -3483,45 +3558,323 @@ async fn a_history_fetch_while_the_mirror_is_verified_is_passed_through_and_the_
 
     fixture.hold_pack_making()?;
     let mark = fixture.calls().len();
-    for (index, which) in [
-        "the history fetch that makes the mirror whole",
-        "the next history fetch",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let reached = fixture.github.fetch_calls();
-        let job = fixture.client(ADMIN, WIDGETS).await?;
-        tokio::time::timeout(SOON, fixture.checkout_fetch(&job, &FULL))
-            .await
-            .context(format!(
-                "{which} got no answer within {SOON:?} while the check's pack making was held: the cache waited for the check, or served it from the mirror before it was verified"
-            ))??;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    let fetch = fixture.checkout_fetch(&job, &FULL);
+    tokio::pin!(fetch);
+    let deadline = Instant::now() + SOON;
+    while fixture.pack_making_since(mark).is_empty() {
         ensure!(
-            fixture.github.fetch_calls() > reached,
-            "{which} never reached GitHub while the mirror's check was held"
+            Instant::now() < deadline,
+            "no check of the mirror the history fetch made whole ran within {SOON:?}"
         );
-        fixture.same_result(&job, &direct).await?;
-        if index == 0 {
-            ensure!(
-                !fixture.mirror_is_shallow().await?,
-                "the history fetch did not make the mirror whole"
-            );
-            let deadline = Instant::now() + SOON;
-            while fixture.pack_making_since(mark).is_empty() {
-                ensure!(
-                    Instant::now() < deadline,
-                    "no check of the mirror made whole ran within {SOON:?}: the cache made no pack after it ({:?})",
-                    fixture.calls().get(mark..)
-                );
-                tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::select! {
+            done = &mut fetch => {
+                done?;
+                anyhow::bail!("the history fetch was answered before its mirror's check ran");
             }
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
     }
+    ensure!(
+        tokio::time::timeout(Duration::from_secs(2), &mut fetch)
+            .await
+            .is_err(),
+        "the history fetch was answered while its mirror's check was held: it went to GitHub rather than wait for the check"
+    );
+    fixture.release_pack_making()?;
+    tokio::time::timeout(SOON, &mut fetch)
+        .await
+        .context(format!(
+            "the history fetch got no answer within {SOON:?} of its mirror's check being let go"
+        ))??;
+    fixture.same_result(&job, &direct).await?;
+    let passed = captured.logged(|line| line.contains("passed a fetch"));
+    ensure!(
+        passed.is_empty(),
+        "a fetch was passed to GitHub while it could wait for the check: {passed:?}"
+    );
+    ensure!(
+        !captured
+            .logged(|line| line.contains("served a full"))
+            .is_empty(),
+        "the history fetch was not served from the mirror"
+    );
+    Ok(())
+}
 
+/// #385: a fetch waits for its mirror's check no longer than the request
+/// limit. Past it, the fetch goes to GitHub, with a warning naming the
+/// check, and gets GitHub's whole answer; the check carries on, and once it
+/// passes the next history fetch is served from the mirror.
+#[tokio::test]
+async fn a_history_fetch_waits_for_the_check_no_longer_than_the_request_limit() -> Result<()> {
+    let Some(run) = rerun("a_history_fetch_waits_for_the_check_no_longer_than_the_request_limit")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture_with(run, |config| {
+        config.with_request_refresh_limit(Duration::from_secs(3))
+    })
+    .await?;
+    let history = history(&fixture).await?;
+    let direct = fixture.direct(&FULL).await?;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &history.head, false).await?;
+
+    fixture.hold_pack_making()?;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    tokio::time::timeout(SOON, fixture.checkout_fetch(&job, &FULL))
+        .await
+        .context(format!(
+            "the history fetch got no answer within {SOON:?} while its mirror's check was held: it waited past the 3s request limit"
+        ))??;
+    fixture.same_result(&job, &direct).await?;
+    captured
+        .warning(
+            "the warning of a fetch that waited the limit for the check",
+            |line| line.contains("request limit for the check of its mirror's history"),
+        )
+        .await?;
     fixture.release_pack_making()?;
     let served = fixture.until_served(&FULL).await?;
     fixture.same_result(&served, &direct).await
+}
+
+/// #385: after a restart, a mirror unchanged since its last passing check
+/// is served at once. The new cache's first history fetch of it is answered
+/// from the mirror, with no check run and nothing passed through.
+#[tokio::test]
+async fn after_a_restart_a_mirror_unchanged_since_its_check_is_served_at_once() -> Result<()> {
+    let Some(run) = rerun("after_a_restart_a_mirror_unchanged_since_its_check_is_served_at_once")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let mut fixture = fixture(run).await?;
+    let history = history(&fixture).await?;
+    let direct = fixture.direct(&FULL).await?;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &history.head, false).await?;
+    fixture.until_served(&FULL).await?;
+    fixture.until_verified_recorded().await?;
+
+    fixture.restart().await?;
+    let before = captured.lines().len();
+    let reached = fixture.github.fetch_calls();
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.checkout_fetch(&job, &FULL).await?;
+    fixture.same_result(&job, &direct).await?;
+    ensure!(
+        fixture.github.fetch_calls() == reached,
+        "the first history fetch after the restart reached GitHub"
+    );
+    let since = captured.lines().split_off(before);
+    ensure!(
+        since.contains("is unchanged since its last check"),
+        "the restarted cache did not take the mirror's record of its check:\n{since}"
+    );
+    ensure!(
+        !since.contains("verified the history"),
+        "the restarted cache checked the unchanged mirror again before serving it:\n{since}"
+    );
+    Ok(())
+}
+
+/// #385: a mirror changed since its last check is not trusted after a
+/// restart: with a ref added to it outside the cache, its record no longer
+/// matches, so the new cache checks it before serving its history.
+#[tokio::test]
+async fn after_a_restart_a_mirror_with_a_new_ref_is_checked_again() -> Result<()> {
+    let Some(run) = rerun("after_a_restart_a_mirror_with_a_new_ref_is_checked_again")? else {
+        return Ok(());
+    };
+    changed_then_restarted(run, "a ref added", |fixture, history| {
+        let first = history.main[0].clone();
+        let mirror = fixture.mirror(WIDGETS);
+        Box::pin(async move {
+            run_git(
+                &fixture.run,
+                &mirror,
+                &["update-ref", &format!("refs/gridops/want/{first}"), &first],
+            )
+            .await
+            .map(drop)
+        })
+    })
+    .await
+}
+
+/// #385: as above, the change a loose object written into the mirror,
+/// which touches no ref and no pack.
+#[tokio::test]
+async fn after_a_restart_a_mirror_with_a_new_loose_object_is_checked_again() -> Result<()> {
+    let Some(run) = rerun("after_a_restart_a_mirror_with_a_new_loose_object_is_checked_again")?
+    else {
+        return Ok(());
+    };
+    changed_then_restarted(run, "a loose object written", |fixture, _| {
+        let mirror = fixture.mirror(WIDGETS);
+        let file = fixture.run.dir.join("loose.txt");
+        Box::pin(async move {
+            fs::write(&file, "a loose object no ref names\n")?;
+            let file = file.to_string_lossy().into_owned();
+            run_git(&fixture.run, &mirror, &["hash-object", "-w", &file])
+                .await
+                .map(drop)
+        })
+    })
+    .await
+}
+
+/// #385: a mirror whose packs were replaced since its last check is not
+/// trusted after a restart, though its refs and loose objects are the same.
+/// Its loose objects are packed first and its check recorded again (one
+/// restart); then it is repacked with other deltas, which gives the same
+/// objects a pack of another name (git names a pack by its content), and
+/// the agent restarts again: the new cache checks the mirror before serving
+/// its history.
+#[tokio::test]
+async fn after_a_restart_a_repacked_mirror_is_checked_again() -> Result<()> {
+    let Some(run) = rerun("after_a_restart_a_repacked_mirror_is_checked_again")? else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let mut fixture = fixture(run).await?;
+    let history = history(&fixture).await?;
+    let direct = fixture.direct(&FULL).await?;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &history.head, false).await?;
+    fixture.until_served(&FULL).await?;
+    fixture.until_verified_recorded().await?;
+    let mirror = fixture.mirror(WIDGETS);
+    let marker = mirror.join("gridops-verified");
+
+    // Every object packed, then the check recorded again with no loose
+    // object left.
+    run_git(&fixture.run, &mirror, &["repack", "-a", "-d", "-q"]).await?;
+    let first = fs::read_to_string(&marker)?;
+    fixture.restart().await?;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.checkout_fetch(&job, &FULL).await?;
+    let deadline = Instant::now() + SOON;
+    while fs::read_to_string(&marker).unwrap_or_default() == first {
+        ensure!(
+            Instant::now() < deadline,
+            "the mirror's check was not recorded again within {SOON:?} of the restart after its loose objects were packed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let packs = |mirror: &Path| -> Result<Vec<String>> {
+        let mut names: Vec<String> = fs::read_dir(mirror.join("objects").join("pack"))?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_>>()?;
+        names.sort();
+        Ok(names)
+    };
+    let before = packs(&mirror)?;
+
+    run_git(
+        &fixture.run,
+        &mirror,
+        &["repack", "-a", "-d", "-f", "-q", "--window=0"],
+    )
+    .await?;
+    ensure!(
+        packs(&mirror)? != before,
+        "the premise is wrong: repacking with other deltas kept the pack's name: {before:?}"
+    );
+    fixture.restart().await?;
+    let since_restart = captured.lines().len();
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.checkout_fetch(&job, &FULL).await?;
+    fixture.same_result(&job, &direct).await?;
+    let since = captured.lines().split_off(since_restart);
+    ensure!(
+        !since.contains("is unchanged since its last check"),
+        "after a repack, the restarted cache trusted the mirror's record of its check:\n{since}"
+    );
+    ensure!(
+        since.contains("verified the history"),
+        "after a repack, the restarted cache served the mirror's history without checking it:\n{since}"
+    );
+    Ok(())
+}
+
+/// The mirror of `acme/widgets` made whole and its check recorded; then
+/// `change` made to it outside the cache (`what`) and the agent restarted.
+/// The new cache must not take the record: it checks the mirror before it
+/// serves its history, and the job still gets the whole answer.
+async fn changed_then_restarted(
+    run: Run,
+    what: &str,
+    change: impl for<'a> FnOnce(
+        &'a Fixture,
+        &'a History,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
+) -> Result<()> {
+    let captured = Captured::start()?;
+    let mut fixture = fixture(run).await?;
+    let history = history(&fixture).await?;
+    let direct = fixture.direct(&FULL).await?;
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.fetched(&job, &history.head, false).await?;
+    fixture.until_served(&FULL).await?;
+    fixture.until_verified_recorded().await?;
+
+    change(&fixture, &history).await?;
+    fixture.restart().await?;
+    let before = captured.lines().len();
+    let job = fixture.client(ADMIN, WIDGETS).await?;
+    fixture.checkout_fetch(&job, &FULL).await?;
+    fixture.same_result(&job, &direct).await?;
+    let since = captured.lines().split_off(before);
+    ensure!(
+        !since.contains("is unchanged since its last check"),
+        "after {what}, the restarted cache trusted the mirror's record of its check:\n{since}"
+    );
+    ensure!(
+        since.contains("verified the history"),
+        "after {what}, the restarted cache served the mirror's history without checking it:\n{since}"
+    );
+    Ok(())
+}
+
+/// #385: a warm-up that fetches a new commit into a whole mirror checks it
+/// at once, with no job asking, so the next job's history fetch finds it
+/// verified.
+#[tokio::test]
+async fn a_warm_up_that_fetches_into_a_whole_mirror_checks_it_at_once() -> Result<()> {
+    let Some(run) = rerun("a_warm_up_that_fetches_into_a_whole_mirror_checks_it_at_once")? else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture_with(run, |config| config.with_warm_interval(WARM)).await?;
+    fixture.github.publish(WIDGETS);
+    fixture.until_served(&FULL).await?;
+
+    let new = commit(&fixture.run, &fixture.widgets, "two").await?;
+    fixture
+        .until_mirror_has(
+            &new,
+            SOON,
+            "no warm-up fetched main's new head into the whole mirror a job used",
+        )
+        .await?;
+    let deadline = Instant::now() + SOON;
+    loop {
+        let lines = captured.lines();
+        let warmed = lines.rfind("for a warm-up");
+        if warmed.is_some_and(|at| lines[at..].contains("verified the history")) {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "no check of the whole mirror followed the warm-up that fetched {new} into it within {SOON:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
 }
 
 /// #315 AC6, the trigger: a depth-1 mirror of several tips is gc'd while it
@@ -5221,14 +5574,7 @@ async fn a_fetch_passed_through_is_asked_for_again_when_cut_short_or_failing_and
         fixture.github.fault_jobs(&faults);
         let reached = fixture.github.job_fetch_calls();
         let through = fixture.job_request(ADMIN, WIDGETS, &arguments).await?;
-        ensure!(
-            through == direct,
-            "GitHub's answer {what}: through the cache the job got {} ({} bytes); straight from GitHub {} ({} bytes)",
-            through.0,
-            through.1.len(),
-            direct.0,
-            direct.1.len()
-        );
+        same_answer(&format!("GitHub's answer {what}"), &through, &direct)?;
         let asked = fixture.github.job_fetch_calls() - reached;
         ensure!(
             asked == faults.len() + 1,
@@ -5290,14 +5636,7 @@ async fn past_the_cap_on_held_answers_a_fetch_passed_through_is_relayed_as_it_co
     );
     let reached = fixture.github.job_fetch_calls();
     let through = fixture.job_request(ADMIN, WIDGETS, &arguments).await?;
-    ensure!(
-        through == direct,
-        "through the cache the job got {} ({} bytes); straight from GitHub {} ({} bytes)",
-        through.0,
-        through.1.len(),
-        direct.0,
-        direct.1.len()
-    );
+    same_answer("the answer", &through, &direct)?;
     ensure!(
         fixture.github.job_fetch_calls() == reached + 1,
         "GitHub was asked {} times for one fetch relayed as it comes",
@@ -5340,14 +5679,7 @@ async fn an_answer_over_the_pass_through_buffer_reaches_the_job_whole() -> Resul
     );
     fixture.github.stall(&sha, &[Treatment::Hold]);
     let through = fixture.job_request(ADMIN, WIDGETS, &arguments).await?;
-    ensure!(
-        through == direct,
-        "through the cache the job got {} ({} bytes); straight from GitHub {} ({} bytes)",
-        through.0,
-        through.1.len(),
-        direct.0,
-        direct.1.len()
-    );
+    same_answer("the answer", &through, &direct)?;
     captured
         .warning("that the answer was over the buffer", |line| {
             line.contains("passed a fetch") && line.contains(&format!("{BUFFER} byte buffer"))
