@@ -330,7 +330,8 @@ impl ApiTokenService {
             .take(8)
             .collect::<String>();
 
-        let mut tx = self.pool.begin().await?;
+        // Reads, then writes: take the write lock first (#376).
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         Self::enforce_capacity(&mut tx, user_id).await?;
         Self::enforce_unique_name(&mut tx, user_id, name).await?;
         sqlx::query(
@@ -377,7 +378,7 @@ impl ApiTokenService {
         let now = self.clock.now_millis();
         Self::validate_expiry(now, expires_at)?;
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id=?")
             .bind(actor_user_id)
             .fetch_optional(&mut *tx)
@@ -461,7 +462,7 @@ impl ApiTokenService {
         token_id: &str,
     ) -> Result<ApiTokenRow, ApiTokenError> {
         let now = self.clock.now_millis();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query(
             "SELECT id,user_id,name,display_prefix,scopes_json,created_at,expires_at,
                     last_used_at,revoked_at
@@ -620,7 +621,7 @@ impl ApiTokenService {
         required_scope: &str,
     ) -> Result<(), ApiTokenError> {
         let now = self.clock.now_millis();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let recent: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM audit_events
               WHERE action='api_token.denied' AND target_id=? AND created_at > ?",
