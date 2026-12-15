@@ -159,9 +159,10 @@ Known problems in the current release are in the README's
   input while it reads the answer, and serves blobs from a shallow or
   unverified mirror, since blobs have no history. A fetch into the mirror
   that fails is tried twice more, its refspecs on `git fetch --stdin`; a fetch
-  passed through is held, up to 256 MiB, and asked for again when it is cut
-  short or GitHub answers 5xx or 429; and every fetch passed through, and a
-  mirror that cannot be read, is a warning. (#385)
+  passed through is held, up to 256 MiB and two answers at once, and asked
+  for again when it is cut short or GitHub answers 5xx or 429; and every
+  fetch passed through, and a mirror that cannot be read, is a warning.
+  (#385)
 
 - **A newer agent works against an older API.** #363's I/O readings went out
   under protocol version 1, so the API in production refused every inventory

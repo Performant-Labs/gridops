@@ -130,6 +130,8 @@ pub struct Config {
     /// The most of GitHub's answer to a fetch passed through that is held
     /// before it is relayed, so it can be fetched again whole (#385).
     pass_through_buffer: usize,
+    /// How many answers to fetches passed through are held at once (#385).
+    pass_through_held: usize,
     request_refresh_limit: Duration,
     warm_interval: Duration,
     warm_window: Duration,
@@ -156,6 +158,7 @@ impl Config {
             stall_limit: DEFAULT_STALL_LIMIT,
             retry_waits: store::RETRY_WAITS.to_vec(),
             pass_through_buffer: proxy::PASS_THROUGH_BUFFER,
+            pass_through_held: proxy::PASS_THROUGH_HELD,
             request_refresh_limit: DEFAULT_REQUEST_REFRESH_LIMIT,
             warm_interval: DEFAULT_WARM_INTERVAL,
             warm_window: DEFAULT_WARM_WINDOW,
@@ -209,6 +212,15 @@ impl Config {
     #[must_use]
     pub fn with_pass_through_buffer(mut self, bytes: usize) -> Self {
         self.pass_through_buffer = bytes;
+        self
+    }
+
+    /// Another cap than 2 on how many answers to fetches passed through are
+    /// held at once (#385); past it they are relayed as they come. For
+    /// tests.
+    #[must_use]
+    pub fn with_pass_through_held(mut self, answers: usize) -> Self {
+        self.pass_through_held = answers;
         self
     }
 
@@ -378,6 +390,7 @@ pub async fn start(config: Config) -> Result<Handle> {
         .with_retries(
             config.retry_waits,
             config.pass_through_buffer,
+            config.pass_through_held,
             config.stall_limit,
         ),
     );

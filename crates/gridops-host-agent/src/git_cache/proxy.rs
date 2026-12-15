@@ -44,7 +44,11 @@ use hyper::{
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use sha2::{Digest as _, Sha256};
-use tokio::{io::AsyncReadExt as _, io::AsyncWriteExt as _, sync::mpsc};
+use tokio::{
+    io::AsyncReadExt as _,
+    io::AsyncWriteExt as _,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+};
 
 use super::{
     protocol,
@@ -62,6 +66,11 @@ const MAX_REQUEST: usize = 64 << 20;
 /// The most of GitHub's answer to a fetch passed through that is held before
 /// it is relayed, so a cut-short answer can be asked for again whole (#385).
 pub(super) const PASS_THROUGH_BUFFER: usize = 256 << 20;
+/// How many answers to fetches passed through are held at once (#385): at
+/// most this many times [`PASS_THROUGH_BUFFER`] in memory. Past it, a fetch
+/// passed through is relayed as it comes, as before, and cannot be asked
+/// for again.
+pub(super) const PASS_THROUGH_HELD: usize = 2;
 /// The most of a refusal's body relayed.
 const MAX_REFUSAL: usize = 64 << 10;
 /// The longest the authorization check may take.
@@ -146,6 +155,11 @@ pub(super) struct Proxy {
     /// How long GitHub's answer to a fetch passed through may send nothing
     /// before it counts as cut short: the refresh's stall limit.
     stall_limit: Duration,
+    /// One permit per answer held at once ([`PASS_THROUGH_HELD`]), kept
+    /// until the job's copy of it is gone.
+    held: Arc<Semaphore>,
+    /// The cap [`Proxy::held`] was made with, for the log.
+    held_limit: usize,
     /// When GitHub last said yes, by a digest of the header and the
     /// repository, never the header itself.
     authorized: Mutex<HashMap<[u8; 32], Instant>>,
@@ -170,22 +184,27 @@ impl Proxy {
             retry_waits: store::RETRY_WAITS.to_vec(),
             buffer: PASS_THROUGH_BUFFER,
             stall_limit: super::DEFAULT_STALL_LIMIT,
+            held: Arc::new(Semaphore::new(PASS_THROUGH_HELD)),
+            held_limit: PASS_THROUGH_HELD,
             authorized: Mutex::new(HashMap::new()),
         })
     }
 
     /// How a fetch passed through is sent again (#385): after each of
-    /// `waits`, its answer held up to `buffer` bytes, cut short once it
-    /// sends nothing for `stall_limit`.
+    /// `waits`, its answer held up to `buffer` bytes, at most `held`
+    /// answers at once, cut short once it sends nothing for `stall_limit`.
     #[must_use]
     pub(super) fn with_retries(
         mut self,
         waits: Vec<Duration>,
         buffer: usize,
+        held: usize,
         stall_limit: Duration,
     ) -> Self {
         self.retry_waits = waits;
         self.buffer = buffer;
+        self.held = Arc::new(Semaphore::new(held));
+        self.held_limit = held;
         self.stall_limit = stall_limit;
         self
     }
@@ -512,6 +531,17 @@ impl Proxy {
         if let Some(credential) = headers.get_mut(header::AUTHORIZATION) {
             credential.set_sensitive(true);
         }
+        // Held answers are capped in number, so their memory is bounded; past
+        // the cap the fetch is relayed as it comes, as before #385.
+        let Ok(permit) = Arc::clone(&self.held).try_acquire_owned() else {
+            tracing::warn!(
+                "Git cache: passed a fetch of {} to GitHub ({why}); {} answers are held already, so this one is relayed as it comes and cannot be asked for again",
+                parts.uri.path(),
+                self.held_limit
+            );
+            return self.pass_through(parts, reqwest::Body::from(body)).await;
+        };
+        let permit = Arc::new(permit);
         let attempts = self.retry_waits.len() + 1;
         let mut attempt = 1;
         loop {
@@ -520,7 +550,7 @@ impl Proxy {
                 .request(parts.method.clone(), &url)
                 .headers(headers.clone())
                 .body(body.clone());
-            let outcome = self.held_answer(request).await;
+            let outcome = self.held_answer(request, &permit).await;
             let again = match &outcome {
                 Answer::Whole(response) => {
                     let status = response.status();
@@ -580,12 +610,20 @@ impl Proxy {
     }
 
     /// GitHub's answer to `request`, held whole when it fits the buffer.
-    async fn held_answer(&self, request: reqwest::RequestBuilder) -> Answer {
+    /// The held chunks are kept as GitHub sent them, never copied into one
+    /// growing buffer, and `permit` goes with the body to the job, so it is
+    /// let go only once the job's copy is gone.
+    async fn held_answer(
+        &self,
+        request: reqwest::RequestBuilder,
+        permit: &Arc<OwnedSemaphorePermit>,
+    ) -> Answer {
         let mut response = match request.send().await {
             Ok(response) => response,
             Err(error) => return Answer::Failed(error.without_url().into()),
         };
-        let mut held: Vec<u8> = Vec::new();
+        let mut held: std::collections::VecDeque<Bytes> = std::collections::VecDeque::new();
+        let mut size = 0;
         loop {
             let chunk = match tokio::time::timeout(self.stall_limit, response.chunk()).await {
                 Ok(Ok(chunk)) => chunk,
@@ -603,16 +641,25 @@ impl Proxy {
                 }
             };
             let Some(chunk) = chunk else {
-                return Answer::Whole(relayed(&response, full(Bytes::from(held))));
+                let body = Held {
+                    chunks: held,
+                    _permit: Arc::clone(permit),
+                };
+                return Answer::Whole(relayed(&response, body.boxed_unsync()));
             };
-            held.extend_from_slice(&chunk);
-            if held.len() > self.buffer {
+            size += chunk.len();
+            held.push_back(chunk);
+            if size > self.buffer {
                 // Too big to hold: what is held, then the rest as it comes.
                 let (sender, receiver) = mpsc::channel::<std::io::Result<Bytes>>(16);
                 let head = relayed(&response, Channel(receiver).boxed_unsync());
+                let permit = Arc::clone(permit);
                 tokio::spawn(async move {
-                    if sender.send(Ok(Bytes::from(held))).await.is_err() {
-                        return;
+                    let _permit = permit;
+                    for chunk in held {
+                        if sender.send(Ok(chunk)).await.is_err() {
+                            return;
+                        }
                     }
                     loop {
                         let next = match response.chunk().await {
@@ -903,6 +950,29 @@ fn text(status: StatusCode, message: &'static str) -> Response<Body> {
 }
 
 /// A body fed by a channel, so a pack is sent as upload-pack makes it.
+/// GitHub's whole answer to a fetch passed through, as the chunks it came
+/// in, with the permit that counts it among the answers held (#385).
+struct Held {
+    chunks: std::collections::VecDeque<Bytes>,
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl hyper::body::Body for Held {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        Poll::Ready(self.chunks.pop_front().map(|chunk| Ok(Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.chunks.is_empty()
+    }
+}
+
 struct Channel(mpsc::Receiver<std::io::Result<Bytes>>);
 
 impl hyper::body::Body for Channel {

@@ -5258,6 +5258,59 @@ async fn a_fetch_passed_through_is_asked_for_again_when_cut_short_or_failing_and
     Ok(())
 }
 
+/// #385: answers held for a retry are capped in number, so the agent's memory
+/// stays bounded however many jobs pass fetches through at once. With no
+/// answer allowed to be held, a fetch passed through is relayed as it comes,
+/// as before #385: the job still gets GitHub's whole answer, GitHub is asked
+/// once, and the cache warns that it could not ask again.
+#[tokio::test]
+async fn past_the_cap_on_held_answers_a_fetch_passed_through_is_relayed_as_it_comes() -> Result<()>
+{
+    let Some(run) =
+        rerun("past_the_cap_on_held_answers_a_fetch_passed_through_is_relayed_as_it_comes")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture_with(run, |config| {
+        config
+            .with_request_refresh_limit(Duration::ZERO)
+            .with_pass_through_held(0)
+    })
+    .await?;
+    let sha = fixture.commits[1].clone();
+    let arguments = fetch_arguments(&sha, &["deepen 1"]);
+    let direct = fixture
+        .direct_request(ADMIN, WIDGETS, fetch_body(&arguments))
+        .await?;
+    ensure!(
+        direct.0 == 200,
+        "the premise is wrong: GitHub answered {}",
+        direct.0
+    );
+    let reached = fixture.github.job_fetch_calls();
+    let through = fixture.job_request(ADMIN, WIDGETS, &arguments).await?;
+    ensure!(
+        through == direct,
+        "through the cache the job got {} ({} bytes); straight from GitHub {} ({} bytes)",
+        through.0,
+        through.1.len(),
+        direct.0,
+        direct.1.len()
+    );
+    ensure!(
+        fixture.github.job_fetch_calls() == reached + 1,
+        "GitHub was asked {} times for one fetch relayed as it comes",
+        fixture.github.job_fetch_calls() - reached
+    );
+    captured
+        .warning("that the answer could not be held", |line| {
+            line.contains("passed a fetch") && line.contains("answers are held already")
+        })
+        .await?;
+    Ok(())
+}
+
 /// #385: GitHub's answer to a fetch passed through that is larger than the
 /// buffer still reaches the job whole: what was held, then the rest as it
 /// comes; and the cache warns that it could no longer ask for it again.

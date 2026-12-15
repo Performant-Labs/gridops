@@ -649,7 +649,9 @@ reads it (see [Security](#security)):
   link costs the job a short wait instead of the job. Any other answer, a
   4xx refusal included, is relayed as GitHub gave it. An answer over 256 MiB
   is relayed from there on as it comes, and is no longer asked for again if
-  it is cut short. Ref listings and other traffic are passed through as they
+  it is cut short. At most two answers are held at once, so this costs the
+  agent at most 512 MiB; a third fetch passed through meanwhile is relayed as
+  it comes, with a warning that it cannot be asked for again. Ref listings and other traffic are passed through as they
   come, never held.
 
 The agent logs one info line per fetch it serves, naming its shape and the
