@@ -544,15 +544,27 @@ reads it (see [Security](#security)):
 - **History is served only from a verified mirror.** A mirror can look whole
   on disk and still give a client a pack that lacks history (this happened
   when a reachability bitmap written while the mirror was shallow was trusted
-  after it went whole). So after every fetch into a whole mirror, and for
-  every mirror after the agent restarts, the cache checks the mirror once in
-  the background before it serves history from it. The check makes the pack
-  a client would get of every commit in the mirror, the way `upload-pack`
-  makes it, reads it into a scratch repository and runs
-  `git fsck --connectivity-only` there. A mirror that holds a reachability
-  bitmap fails the check whatever its pack. While the check runs, a fetch that
-  needs history goes to GitHub at once; it never waits for the check.
-  `depth-1` fetches need no check and are served throughout.
+  after it went whole). So after every fetch into a whole mirror the cache
+  checks the mirror before it serves history from it. The check makes the
+  pack a client would get of every commit in the mirror, the way
+  `upload-pack` makes it, reads it into a scratch repository and runs
+  `git fsck --connectivity-only` there; it takes seconds. A mirror that holds
+  a reachability bitmap fails the check whatever its pack. A fetch that needs
+  history waits for the check, at most
+  `GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS` from its start, then is served
+  from the mirror; past the limit it goes to GitHub while the check carries
+  on. A warm-up that fetches into a whole mirror checks it at once, so the
+  next job finds it verified. `depth-1` fetches need no check and are served
+  throughout.
+- **A check outlives a restart.** A check that passes writes
+  `gridops-verified` into the mirror, holding a fingerprint of what serving
+  history relies on: every ref and the object it names, every file in
+  `objects/pack` by name (git names a pack by its content), every loose
+  object by its id, and its `shallow` file. After the agent restarts, a
+  mirror whose fingerprint still matches is served at once, with no check;
+  one with any change to its refs, objects or history since (a fetch, a
+  repack, `git gc`, an eviction) is checked again first. A fetch into the mirror, and an
+  `upload-pack` that fails on it, delete the file.
 - **A mirror that fails its check is rebuilt.** The fetch that found it
   broken, and every history fetch until the rebuild is done, goes to GitHub.
   The next history fetch starts the rebuild: a new mirror is made beside the
@@ -639,8 +651,8 @@ reads it (see [Security](#security)):
   cache does not know, and any fetch the mirror can't answer: GitHub's
   authorization answer was unclear, the fetch into the mirror failed or took
   longer than the limit, the object is still missing after it (a real miss),
-  or the fetch needs history and the mirror is not verified yet, failed its
-  check or is being rebuilt. A stale, empty or broken cache gives the same
+  or the fetch needs history and its mirror's check did not end within the
+  limit, failed, or the mirror is being rebuilt. A stale, empty or broken cache gives the same
   result as no cache.
 - **A fetch passed through is asked for again.** The cache holds GitHub's
   answer to a fetch it passes through, up to 256 MiB, before it relays it.
@@ -661,7 +673,8 @@ reason (`Git cache: passed a fetch of /acme/widgets/git-upload-pack to GitHub
 (the mirror lacks an object asked for after a refresh): 200 OK`, or `(the
 mirror's history is not verified yet)`, `(the mirror failed its check and is
 being rebuilt)`, `(the mirror's refresh took over the 60s request limit; it
-carries on in the background)`, `(the mirror could not be read)`), ending
+carries on in the background)`, `(the check of the mirror's history took over
+the 60s request limit; it carries on in the background)`, `(the mirror could not be read)`), ending
 `after <n> attempts` when GitHub's answer was asked for again, or `; its
 answer is over the 268435456 byte buffer, …` when it was relayed as it came.
 Each answer asked for again is an info line first (`Git cache: GitHub's
@@ -703,6 +716,14 @@ limit, warm-ups, checks and rebuilds are logged too:
 
 - `Git cache: verified the history in the mirror of acme/widgets in 2.4s`
   (info), once a check passes;
+- `Git cache: the mirror <path> is unchanged since its last check, so its
+  history is served` (info), for the first history fetch of a mirror after
+  the agent restarts, when its fingerprint still matches, or `Git cache: the
+  mirror <path> changed since its last check, so it is checked before its
+  history is served` (info) when it does not;
+- `Git cache: a fetch of acme/widgets waited the 60s request limit for the
+  check of its mirror's history; passing it to GitHub while the check carries
+  on in the background (<n> time(s) since the agent started)` (warning);
 - `Git cache: verifying acme/widgets failed (first missing object <oid>);
   passing its history fetches to GitHub and rebuilding its mirror` (warning),
   or with `(it holds a reachability bitmap, <file>)`;

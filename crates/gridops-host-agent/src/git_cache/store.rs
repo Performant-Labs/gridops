@@ -17,8 +17,15 @@
 //! last changed. The check runs in the background and proves the pack a
 //! client would get of every want ref ([`check`]). Until it passes, such
 //! fetches go to GitHub; when it fails, the mirror is rebuilt beside the old
-//! one and swapped in. Whether a mirror is verified is kept in memory only,
-//! so after a restart every mirror is checked again. No mirror writes or
+//! one and swapped in. A fetch that finds its mirror unverified waits for
+//! the check, within the request limit, rather than go to GitHub (#385): a
+//! job's fetch of a new commit changes the mirror, and the check takes
+//! seconds. A check that passes is written into the mirror
+//! ([`VERIFIED_MARKER`]) with a fingerprint of what history serving relies
+//! on (its refs, its pack files, whether it is shallow), so after a restart a
+//! mirror unchanged since its check is verified at once and only a changed
+//! one is checked again. A warm-up that fetches into a whole mirror checks
+//! it at once, so the next job finds it verified. No mirror writes or
 //! reads a reachability bitmap ([`MIRROR_CONFIG`], [`UPLOAD_PACK_CONFIG`]).
 //!
 //! Each mirror has two locks. A refresh holds its `refresh` mutex, so one
@@ -104,6 +111,10 @@ const SAID_LINES: usize = 4;
 /// Touched whenever a mirror serves or is refreshed: its last use, for
 /// eviction, across restarts.
 pub(super) const USED_MARKER: &str = "gridops-used";
+/// The file in a mirror that records its last passing check (#385): the
+/// [`fingerprint`] the mirror had then. A mirror whose fingerprint still
+/// matches is verified after a restart.
+pub(super) const VERIFIED_MARKER: &str = "gridops-verified";
 /// Where a refresh keeps each commit it fetched.
 pub(super) const WANT_REFS: &str = "refs/gridops/want/";
 /// The prefixes of the directories the store keeps beside the mirrors while
@@ -188,6 +199,9 @@ pub(super) enum NotReady {
     OverLimit(Duration),
     /// Its upkeep held it past the request limit (#323).
     Busy(Duration),
+    /// The check of its history did not end within the request limit; it
+    /// carries on in the background (#385).
+    CheckOverLimit(Duration),
 }
 
 impl std::fmt::Display for NotReady {
@@ -203,6 +217,12 @@ impl std::fmt::Display for NotReady {
                 return write!(
                     f,
                     "the mirror's upkeep held it past the {limit:?} request limit"
+                );
+            }
+            Self::CheckOverLimit(limit) => {
+                return write!(
+                    f,
+                    "the check of the mirror's history took over the {limit:?} request limit; it carries on in the background"
                 );
             }
             Self::Unreadable => "the mirror could not be read",
@@ -358,6 +378,9 @@ pub(super) struct Locks {
     /// it lets go of the `refresh` mutex: a fetch that sees it change while
     /// it waits goes to GitHub at once (#323).
     failed: AtomicU64,
+    /// Counts the checks of the mirror that ended, passed or not: a fetch
+    /// waiting on a check wakes when it changes (#385).
+    checks: tokio::sync::watch::Sender<u64>,
 }
 
 /// Who a refresh is for, which decides the clocks it sets (#323).
@@ -378,6 +401,8 @@ enum Wait {
     Upkeep,
     /// A refresh, its own or another's.
     Refresh,
+    /// A check of its history, its own or another's (#385).
+    Check,
 }
 
 /// When a job last asked for a fetch of a mirror, and what it asked for
@@ -509,6 +534,7 @@ impl Store {
                         access: Arc::new(RwLock::new(())),
                         opened: OnceCell::new(),
                         failed: AtomicU64::new(0),
+                        checks: tokio::sync::watch::Sender::new(0),
                     })
                 }),
         )
@@ -595,7 +621,9 @@ impl Store {
         let found = self.lookup(&mirror.path, wants).await?;
         let history = found.history(asked);
         if found.missing.is_empty() && !(history && shallow(&mirror.path)) {
-            return self.servable(mirror, wants, history, credential, held);
+            return self
+                .servable(mirror, wants, history, credential, held, deadline)
+                .await;
         }
         drop(held);
         // One refresh at a time per repository: a job that comes while one
@@ -624,7 +652,9 @@ impl Store {
         let deepen = history && shallow(&mirror.path);
         if found.missing.is_empty() && !deepen {
             drop(refreshing);
-            return self.servable(mirror, wants, history, credential, held);
+            return self
+                .servable(mirror, wants, history, credential, held, deadline)
+                .await;
         }
         // Making a shallow mirror whole fetches the history of what it has;
         // the wants, though present, anchor that history under want refs.
@@ -673,7 +703,8 @@ impl Store {
         if history && shallow(&mirror.path) {
             return Err(NotReady::StillShallow);
         }
-        self.servable(mirror, wants, history, credential, held)
+        self.servable(mirror, wants, history, credential, held, deadline)
+            .await
     }
 
     /// What `waiting` gives, if it gives it by `deadline`, a fetch of
@@ -709,6 +740,13 @@ impl Store {
                     mirror.name()
                 );
                 Err(NotReady::Busy(limit))
+            }
+            Wait::Check => {
+                tracing::warn!(
+                    "Git cache: a fetch of {} waited the {limit:?} request limit for the check of its mirror's history; passing it to GitHub while the check carries on in the background ({times} time(s) since the agent started)",
+                    mirror.name()
+                );
+                Err(NotReady::CheckOverLimit(limit))
             }
         }
     }
@@ -765,7 +803,7 @@ impl Store {
     /// refresh, at most the request limit. A mirror that is gone is not
     /// made again.
     pub(super) async fn warm(
-        &self,
+        self: &Arc<Self>,
         mirror: &Mirror,
         tips: &[String],
         credential: Option<&SecretString>,
@@ -794,6 +832,11 @@ impl Store {
             .await?;
         drop(held);
         drop(refreshing);
+        // A whole mirror is checked now, so the next job's history fetch
+        // finds it verified rather than wait for the check (#385).
+        if !shallow(&mirror.path) {
+            self.check_soon(mirror);
+        }
         Ok(Warmed::Fetched(missing.len()))
     }
 
@@ -813,36 +856,108 @@ impl Store {
 
     /// `held`, for serving a fetch from a mirror that has every object it
     /// asks for, when the fetch needs no `history` or the mirror is verified
-    /// since it last changed. Otherwise the fetch goes to GitHub, never
-    /// waiting, and a check, or for a mirror that failed one a rebuild with
-    /// the job's `credential`, starts in the background unless one runs.
-    fn servable(
+    /// since it last changed. An unverified mirror is checked, and the fetch
+    /// waits for the check until `deadline` (#385): a mirror that passes is
+    /// served, one that fails goes to GitHub and is rebuilt in the
+    /// background with the job's `credential`. After a restart a mirror
+    /// unchanged since its last passing check is verified at once
+    /// ([`VERIFIED_MARKER`]).
+    async fn servable(
         self: &Arc<Self>,
         mirror: &Mirror,
         wants: &[String],
         history: bool,
         credential: Option<&SecretString>,
         held: OwnedRwLockReadGuard<()>,
+        deadline: tokio::time::Instant,
     ) -> Result<OwnedRwLockReadGuard<()>, NotReady> {
         if !history {
             return Ok(held);
         }
-        match self.next(&mirror.path) {
-            Next::Serve => Ok(held),
-            Next::Verify(generation) => {
-                tokio::spawn(Arc::clone(self).verify(mirror.clone(), generation));
-                Err(NotReady::Unverified)
+        self.restore(&mirror.path).await;
+        let locks = self.locks(&mirror.path);
+        loop {
+            // Watched before asking, so a check that ends in between wakes it.
+            let mut ended = locks.checks.subscribe();
+            match self.next(&mirror.path) {
+                Next::Serve => return Ok(held),
+                Next::Verify(generation) => {
+                    tokio::spawn(Arc::clone(self).verify(mirror.clone(), generation));
+                }
+                Next::Decline(NotReady::Unverified) => {}
+                Next::Rebuild => {
+                    tokio::spawn(Arc::clone(self).rebuild(
+                        mirror.clone(),
+                        wants.to_vec(),
+                        credential.cloned(),
+                    ));
+                    return Err(NotReady::Rebuilding);
+                }
+                Next::Decline(why) => return Err(why),
             }
-            Next::Rebuild => {
-                tokio::spawn(Arc::clone(self).rebuild(
-                    mirror.clone(),
-                    wants.to_vec(),
-                    credential.cloned(),
-                ));
-                Err(NotReady::Rebuilding)
-            }
-            Next::Decline(why) => Err(why),
+            // The sender lives in `locks`, held here, so this ends only when
+            // a check ends.
+            let _ = self
+                .within(deadline, ended.changed(), mirror, Wait::Check)
+                .await?;
         }
+    }
+
+    /// Records the mirror at `path` verified, when the agent has no record
+    /// of it yet (the first history fetch since a restart) and its
+    /// fingerprint matches the one its last passing check wrote (#385).
+    async fn restore(&self, path: &Path) {
+        if lock(&self.verifications).contains_key(path) {
+            return;
+        }
+        let Ok(written) = tokio::fs::read_to_string(path.join(VERIFIED_MARKER)).await else {
+            return;
+        };
+        let Ok(now) = fingerprint(path).await else {
+            return;
+        };
+        if written.trim() != now {
+            tracing::info!(
+                "Git cache: the mirror {} changed since its last check, so it is checked before its history is served",
+                path.display()
+            );
+            return;
+        }
+        let mut verifications = lock(&self.verifications);
+        if !verifications.contains_key(path) {
+            verifications.insert(
+                path.to_path_buf(),
+                Verification {
+                    generation: 0,
+                    verified: Some(0),
+                    ..Verification::default()
+                },
+            );
+            tracing::info!(
+                "Git cache: the mirror {} is unchanged since its last check, so its history is served",
+                path.display()
+            );
+        }
+    }
+
+    /// Starts a check of `mirror` in the background unless it is verified,
+    /// a check or a rebuild runs, or it failed its last check (a job's
+    /// history fetch rebuilds it then, with the job's credential).
+    fn check_soon(self: &Arc<Self>, mirror: &Mirror) {
+        let generation = {
+            let mut verifications = lock(&self.verifications);
+            let verification = verifications.entry(mirror.path.clone()).or_default();
+            if verification.broken
+                || verification.rebuilding
+                || verification.checking
+                || verification.verified == Some(verification.generation)
+            {
+                return;
+            }
+            verification.checking = true;
+            verification.generation
+        };
+        tokio::spawn(Arc::clone(self).verify(mirror.clone(), generation));
     }
 
     /// What a history fetch from the mirror at `path` does next; a check or
@@ -880,6 +995,8 @@ impl Store {
         let mut verifications = lock(&self.verifications);
         let verification = verifications.entry(path.to_path_buf()).or_default();
         verification.generation = verification.generation.wrapping_add(1);
+        drop(verifications);
+        unmark(path);
     }
 
     /// Checks `mirror` as it is at `generation`, holding its shared lock,
@@ -890,33 +1007,59 @@ impl Store {
         let held = Arc::clone(&self.locks(&mirror.path).access)
             .read_owned()
             .await;
-        // Evicted meanwhile: there is nothing to check.
-        let result = if mirror.path.join("HEAD").is_file() {
-            Some(check(&mirror.path).await)
+        // Evicted meanwhile: there is nothing to check. The fingerprint is
+        // taken before and after, so one written belongs to what was checked.
+        let (result, before, after) = if mirror.path.join("HEAD").is_file() {
+            let before = fingerprint(&mirror.path).await.ok();
+            let result = check(&mirror.path).await;
+            (Some(result), before, fingerprint(&mirror.path).await.ok())
         } else {
-            None
+            (None, None, None)
         };
         drop(held);
-        let mut verifications = lock(&self.verifications);
-        let verification = verifications.entry(mirror.path.clone()).or_default();
-        verification.checking = false;
-        match result {
-            None => {}
-            Some(Ok(())) => {
-                verification.verified = Some(generation);
-                tracing::info!(
-                    "Git cache: verified the history in the mirror of {} in {:.1}s",
-                    mirror.name(),
-                    began.elapsed().as_secs_f64()
-                );
-            }
-            Some(Err(failure)) => {
-                verification.broken = true;
-                tracing::warn!(
-                    "Git cache: verifying {} failed ({failure}); passing its history fetches to GitHub and rebuilding its mirror",
-                    mirror.name()
-                );
-            }
+        let mark = {
+            let mut verifications = lock(&self.verifications);
+            let verification = verifications.entry(mirror.path.clone()).or_default();
+            verification.checking = false;
+            let mark = matches!(result, Some(Ok(())))
+                && verification.generation == generation
+                && before.is_some()
+                && before == after;
+            record(verification, &mirror, generation, result, began);
+            mark.then_some(before).flatten()
+        };
+        if let Some(fingerprint) = mark {
+            self.mark(&mirror.path, generation, &fingerprint).await;
+        }
+        self.locks(&mirror.path)
+            .checks
+            .send_modify(|ended| *ended = ended.wrapping_add(1));
+    }
+
+    /// Writes [`VERIFIED_MARKER`] into the mirror at `path`, which passed its
+    /// check at `generation` with `fingerprint`, through a temporary file so
+    /// a restart never reads half of one. Removed again when the mirror
+    /// changed meanwhile.
+    async fn mark(&self, path: &Path, generation: u64, fingerprint: &str) {
+        let temporary = path.join(format!("{VERIFIED_MARKER}.{}", uuid::Uuid::new_v4()));
+        let written = async {
+            tokio::fs::write(&temporary, format!("{fingerprint}\n")).await?;
+            tokio::fs::rename(&temporary, path.join(VERIFIED_MARKER)).await
+        }
+        .await;
+        if let Err(error) = written {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            tracing::debug!(
+                "Git cache: cannot record the check of {}: {error}",
+                path.display()
+            );
+            return;
+        }
+        let changed = lock(&self.verifications)
+            .get(path)
+            .is_none_or(|verification| verification.generation != generation);
+        if changed {
+            unmark(path);
         }
     }
 
@@ -1020,6 +1163,9 @@ impl Store {
             .extend(wants.iter().map(|sha| (sha.clone(), now)));
         lock(&self.refreshed).insert(path.to_path_buf());
         touch(path);
+        if let Ok(fingerprint) = fingerprint(path).await {
+            self.mark(path, 1, &fingerprint).await;
+        }
         drop(exclusive);
         if moved {
             if let Err(error) = tokio::fs::remove_dir_all(&replaced).await {
@@ -1373,6 +1519,126 @@ pub(super) fn retry_wait(
 /// are none.
 fn shallow(path: &Path) -> bool {
     path.join("shallow").is_file()
+}
+
+/// Records the `result` of a check of `mirror` that ran at `generation`.
+fn record(
+    verification: &mut Verification,
+    mirror: &Mirror,
+    generation: u64,
+    result: Option<Result<(), Failure>>,
+    began: Instant,
+) {
+    match result {
+        None => {}
+        Some(Ok(())) => {
+            verification.verified = Some(generation);
+            tracing::info!(
+                "Git cache: verified the history in the mirror of {} in {:.1}s",
+                mirror.name(),
+                began.elapsed().as_secs_f64()
+            );
+        }
+        Some(Err(failure)) => {
+            verification.broken = true;
+            tracing::warn!(
+                "Git cache: verifying {} failed ({failure}); passing its history fetches to GitHub and rebuilding its mirror",
+                mirror.name()
+            );
+        }
+    }
+}
+
+/// Removes [`VERIFIED_MARKER`] from the mirror at `path`: what it serves
+/// history from may have changed.
+fn unmark(path: &Path) {
+    match std::fs::remove_file(path.join(VERIFIED_MARKER)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => tracing::debug!(
+            "Git cache: cannot remove the check record of {}: {error}",
+            path.display()
+        ),
+    }
+}
+
+/// What serving history from the mirror at `path` relies on, as a SHA-256
+/// in hex (#385): every ref and the object it names; every file in
+/// `objects/pack` by name (git names a pack and its index by their content,
+/// so a new, replaced or repacked pack changes the list); every loose object
+/// by name (its id); and its `shallow` file. Any write to its refs, its
+/// objects or its history changes it, whoever made it.
+async fn fingerprint(path: &Path) -> Result<String> {
+    use sha2::{Digest as _, Sha256};
+    let refs = git(
+        &[
+            "--git-dir".as_ref(),
+            path.as_os_str(),
+            "for-each-ref".as_ref(),
+            "--format=%(objectname) %(refname)".as_ref(),
+        ],
+        &[],
+        None,
+        GIT_TIMEOUT,
+    )
+    .await?;
+    let objects = path.join("objects");
+    let mut packs = names(&objects.join("pack"))
+        .await
+        .context("cannot list the mirror's packs")?;
+    // A pack being written is not yet one the mirror serves.
+    packs.retain(|name| !name.starts_with("tmp_"));
+    packs.sort();
+    let mut loose = Vec::new();
+    for fanout in names(&objects)
+        .await
+        .context("cannot list the mirror's objects")?
+    {
+        if fanout.len() == 2 && fanout.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            for object in names(&objects.join(&fanout)).await? {
+                if !object.starts_with("tmp_") {
+                    loose.push(format!("{fanout}{object}"));
+                }
+            }
+        }
+    }
+    loose.sort();
+    let shallow = match tokio::fs::read(path.join("shallow")).await {
+        Ok(listed) => Some(listed),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("cannot read the mirror's shallow file"),
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"refs\n");
+    hasher.update(refs.as_bytes());
+    hasher.update(b"\npacks\n");
+    for pack in &packs {
+        hasher.update(pack.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.update(b"loose\n");
+    for object in &loose {
+        hasher.update(object.as_bytes());
+        hasher.update(b"\n");
+    }
+    match &shallow {
+        Some(listed) => {
+            hasher.update(b"shallow\n");
+            hasher.update(listed);
+        }
+        None => hasher.update(b"whole\n"),
+    }
+    Ok(crate::tree::hex(&hasher.finalize()))
+}
+
+/// The names of the entries of the folder at `path`.
+async fn names(path: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    let mut entries = tokio::fs::read_dir(path).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    Ok(names)
 }
 
 /// The commits the `shallow` file of the mirror at `path` lists.

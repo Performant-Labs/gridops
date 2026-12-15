@@ -163,6 +163,15 @@ Known problems in the current release are in the README's
   for again when it is cut short or GitHub answers 5xx or 429; and every
   fetch passed through, and a mirror that cannot be read, is a warning.
   (#385)
+- **The Git cache no longer sends a history fetch to GitHub while it checks
+  its mirror.** A job's fetch of a new commit changed the mirror, and the
+  same fetch then went to GitHub while the cache checked the mirror in the
+  background; so did the first history fetch after every agent restart. On a
+  lossy link that is the failure the cache exists to avoid. The fetch now
+  waits for the check (seconds), within the request limit; a passing check
+  is recorded in the mirror with a fingerprint, so after a restart an
+  unchanged mirror is served at once; and a warm-up that fetches into a
+  whole mirror checks it straight away. (#385)
 
 - **Writes that first read no longer fail with `database is locked` under
   concurrent writers.** Creating, revoking and denying API tokens, and the
