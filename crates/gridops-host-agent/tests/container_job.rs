@@ -203,3 +203,40 @@ fn an_unwritable_folder_is_made_again() -> Result<()> {
     ensure!(folder.join(SCRIPT).is_file(), "with its script");
     Ok(())
 }
+
+/// A folder the agent cannot write that is not empty is moved aside under the package cache's
+/// emptying prefix, which the package cache's hourly check deletes, and made again.
+#[test]
+fn an_unwritable_folder_that_is_not_empty_is_moved_aside_for_the_sweep() -> Result<()> {
+    if Command::new("id").arg("-u").output()?.stdout == b"0\n" {
+        return Ok(());
+    }
+    let scratch = scratch()?;
+    let folder = scratch.path().join(FOLDER);
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("left-by-a-job"), "x")?;
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555))?;
+    let prepared = ContainerJob::new(scratch.path()).prepare();
+    let aside: Vec<_> = fs::read_dir(scratch.path())?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                name.to_string_lossy()
+                    .starts_with("package-cache.emptying-")
+            })
+        })
+        .collect();
+    for path in &aside {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    prepared?;
+    ensure!(aside.len() == 1, "moved aside for the sweep: {aside:?}");
+    ensure!(
+        aside[0].join("left-by-a-job").is_file(),
+        "with what was in it"
+    );
+    ensure!(mode(&folder)? == 0o755, "made again with mode 0755");
+    ensure!(folder.join(SCRIPT).is_file(), "with its script");
+    Ok(())
+}
