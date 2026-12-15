@@ -103,23 +103,42 @@ pub fn evictions(composer: &Path) -> Vec<Eviction> {
     evictions
 }
 
-/// The `candidates` that still fail their check now: under the lock, Composer may have replaced
-/// one since the walk.
-pub(crate) fn recheck(composer: &Path, candidates: &[Eviction]) -> Vec<Eviction> {
+/// The `candidates` that still fail their check now, decided as the walk decides them: under the
+/// lock, Composer may have replaced one since. A candidate whose folders on the way are no longer
+/// all real folders is dropped (the next walk finds the folder that changed).
+pub fn recheck(composer: &Path, candidates: &[Eviction]) -> Vec<Eviction> {
     candidates
         .iter()
         .filter_map(|candidate| {
-            let kind = fs::symlink_metadata(composer.join(&candidate.path)).ok()?;
-            if kind.is_dir() {
-                // A folder where a plain one belongs is never a candidate, so it was replaced.
-                return None;
+            let mut folder = composer.to_path_buf();
+            for component in candidate.path.parent()?.components() {
+                folder.push(component);
+                if !crate::tree::is_real_dir(&folder) {
+                    return None;
+                }
             }
-            if !kind.is_file() {
-                return Some(unexpected(composer, candidate.path.clone()));
+            if is_folder_level(&candidate.path) {
+                // Where Composer makes a folder, anything else is evicted.
+                let kind = fs::symlink_metadata(composer.join(&candidate.path)).ok()?;
+                (!kind.is_dir()).then(|| unexpected(composer, candidate.path.clone()))
+            } else {
+                check(composer, &candidate.path)
             }
-            check(composer, &candidate.path)
         })
         .collect()
+}
+
+/// Whether `relative` is at a level where Composer makes a folder: `files/<vendor>`,
+/// `files/<vendor>/<package>` or `repo/<repository>`. Anything deeper is a file level.
+fn is_folder_level(relative: &Path) -> bool {
+    let mut components = relative.components();
+    let top = components.next().map(|top| top.as_os_str().to_owned());
+    let depth = 1 + components.count();
+    match top.as_deref().and_then(|top| top.to_str()) {
+        Some(FILES) => depth <= 3,
+        Some(REPO) => depth <= 2,
+        _ => false,
+    }
 }
 
 /// The paths to pass to `rm -rf --`, relative to the Composer cache folder, and how many of

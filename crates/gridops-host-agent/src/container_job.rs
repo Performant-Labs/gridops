@@ -85,7 +85,9 @@ impl ContainerJob {
     /// files of both caches: the agent publishes again what is on. A folder the agent cannot
     /// write (one the daemon made as root for a job that mounted it before this agent ran) is
     /// removed when it is empty, as such a folder is, and otherwise moved aside to
-    /// `container-job.old-<id>`, then made again. The state directory itself is never created.
+    /// `package-cache.emptying-<id>`, where the package cache's hourly check deletes it with what
+    /// is in it (by hand with the package cache off), then made again. The state directory itself
+    /// is never created.
     pub fn prepare(&self) -> io::Result<()> {
         if let Err(error) = self.make() {
             if error.kind() != io::ErrorKind::PermissionDenied {
@@ -97,9 +99,11 @@ impl ContainerJob {
                     self.root.display()
                 );
             } else {
-                let aside = self
-                    .root
-                    .with_file_name(format!("{FOLDER}.old-{}", uuid::Uuid::new_v4().simple()));
+                let aside = self.root.with_file_name(format!(
+                    "{}{}",
+                    crate::package_cache::EMPTYING_PREFIX,
+                    uuid::Uuid::new_v4().simple()
+                ));
                 fs::rename(&self.root, &aside)?;
                 tracing::warn!(
                     "{} could not be written (made by another user), so it was moved aside to {} and made again",

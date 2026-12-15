@@ -2339,6 +2339,38 @@ fn composer_entries_that_fail_their_check_are_evicted_and_links_are_never_follow
         "evictions: {evicted:#?}"
     );
     ensure!(outside.is_file(), "a link's target is never touched");
+
+    // Checked again under the lock, every candidate that still fails is kept, the stray file at a
+    // folder level and the links included; one fixed since, or one whose folders changed, is not.
+    let candidates = composer::evictions(&root);
+    fs::write(package.join("short.zip"), &good)?;
+    fs::remove_file(root.join("files/drupal/stray"))?;
+    fs::create_dir(root.join("files/drupal/stray"))?;
+    let mut rechecked: Vec<String> = composer::recheck(&root, &candidates)
+        .into_iter()
+        .map(|eviction| eviction.path.display().to_string())
+        .collect();
+    rechecked.sort();
+    ensure!(
+        rechecked
+            == [
+                "files/drupal/core/empty.zip",
+                "files/drupal/core/link.zip",
+                "files/linked-vendor",
+                "repo/https---packages.drupal.org-8/provider-drupal~group.json",
+            ],
+        "rechecked: {rechecked:#?}"
+    );
+    let moved = scratch.path().join("moved-core");
+    fs::rename(&package, &moved)?;
+    std::os::unix::fs::symlink(&moved, &package)?;
+    let through_link = composer::recheck(&root, &candidates);
+    ensure!(
+        !through_link
+            .iter()
+            .any(|eviction| eviction.path.starts_with("files/drupal/core")),
+        "a candidate under a folder that is now a link is dropped: {through_link:#?}"
+    );
     ensure!(
         composer::evictions(&scratch.path().join("missing")).is_empty(),
         "a missing Composer folder has nothing to evict"

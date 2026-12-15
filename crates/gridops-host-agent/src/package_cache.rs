@@ -34,7 +34,7 @@ const FOLDER: &str = "package-cache";
 /// updating one mirror at once can fail on Git's ref locks, so it stays in each job's own home.
 pub const COMPOSER: &str = "composer";
 /// The prefix of a cache moved aside to be emptied, beside [`FOLDER`].
-const EMPTYING_PREFIX: &str = "package-cache.emptying-";
+pub(crate) const EMPTYING_PREFIX: &str = "package-cache.emptying-";
 /// The limit when `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB` is not set.
 pub const DEFAULT_MAX_GB: u64 = 30;
 /// Bytes in one GB of `GRIDOPS_AGENT_PACKAGE_CACHE_MAX_GB`.
