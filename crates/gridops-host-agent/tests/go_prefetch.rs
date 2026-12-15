@@ -180,7 +180,7 @@ async fn a_requested_go_version_is_fetched_checked_and_stored_once() -> Result<(
     }
     let dir = tempfile::tempdir()?;
     let state = dir.path().join("state");
-    let cache = RunnerCache::new(state.clone(), 10 * GB);
+    let cache = RunnerCache::new(state.clone(), 10 * GB).with_go_prefetch(true);
     let found = cache.record_go_requests(&work_folder(dir.path())?).await?;
     ensure!(
         found == 2,
@@ -257,7 +257,7 @@ async fn a_download_that_does_not_match_the_list_stores_nothing_and_backs_off() 
     }
     let dir = tempfile::tempdir()?;
     let state = dir.path().join("state");
-    let cache = RunnerCache::new(state.clone(), 10 * GB);
+    let cache = RunnerCache::new(state.clone(), 10 * GB).with_go_prefetch(true);
     cache.record_go_requests(&work_folder(dir.path())?).await?;
 
     let pinned = archive(dir.path(), "1.27.1")?;
@@ -301,7 +301,7 @@ async fn a_real_go_release_is_fetched_from_go_dev() -> Result<()> {
     }
     let dir = tempfile::tempdir()?;
     let state = dir.path().join("state");
-    let cache = RunnerCache::new(state.clone(), 10 * GB);
+    let cache = RunnerCache::new(state.clone(), 10 * GB).with_go_prefetch(true);
     let work = dir.path().join("work");
     let checkout = work.join("repo").join("repo");
     fs::create_dir_all(&checkout)?;
@@ -335,7 +335,7 @@ async fn a_version_that_would_overfill_the_cache_is_not_fetched() -> Result<()> 
     let state = dir.path().join("state");
     let pinned = archive(dir.path(), "1.27.1")?;
     // Room for the archive, but not for the tree it extracts to beside 90% of the limit.
-    let cache = RunnerCache::new(state.clone(), pinned.len() as u64 * 2);
+    let cache = RunnerCache::new(state.clone(), pinned.len() as u64 * 2).with_go_prefetch(true);
     cache.record_go_requests(&work_folder(dir.path())?).await?;
     let list = format!("[{}]", entry("1.27.1", &pinned, &sha256(&pinned)));
     let server = serve(list, vec![(file_name("1.27.1"), pinned)]).await?;
@@ -351,6 +351,20 @@ async fn a_version_that_would_overfill_the_cache_is_not_fetched() -> Result<()> 
     ensure!(
         server.downloads.load(Ordering::SeqCst) == 0,
         "the archive is not even downloaded"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_the_prefetch_off_cleanup_records_nothing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = dir.path().join("state");
+    let cache = RunnerCache::new(state.clone(), 10 * GB);
+    let found = cache.record_go_requests(&work_folder(dir.path())?).await?;
+    ensure!(found == 0, "with the prefetch off no checkout is read");
+    ensure!(
+        !state.join("runner-cache/go-requests").exists() && cache.go_requests().is_empty(),
+        "and no go-requests file is written"
     );
     Ok(())
 }

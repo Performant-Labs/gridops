@@ -227,8 +227,7 @@ async fn serve(journal: Journal) -> Result<ExitCode> {
         let _ = tokio::signal::ctrl_c().await;
     };
     let package_cache = package_cache()?;
-    let runner_cache = runner_cache();
-    start_go_prefetch(runner_cache.as_ref());
+    let runner_cache = start_go_prefetch(runner_cache());
     let playwright_cache = playwright_cache();
     start_playwright_prefetch(playwright_cache.as_ref());
     let stop = match env::var("GRIDOPS_AGENT_HELPER_SOCKET") {
@@ -626,19 +625,21 @@ async fn check_playwright_cache_hourly(cache: PlaywrightCache) {
 }
 
 /// The runner cache's Go prefetch (#378), when `GRIDOPS_AGENT_GO_PREFETCH=on`:
+/// the cache is turned to record the Go versions jobs ask for at Cleanup, and
 /// a round every [`runner_cache::go::ROUND_INTERVAL`], the first at once,
-/// fetches the Go versions jobs asked for into the store. It needs the runner
-/// cache: with the cache off it is logged and stays off.
-fn start_go_prefetch(cache: Option<&RunnerCache>) {
+/// fetches them into the store. Answers the cache for the runtime. It needs
+/// the runner cache: with the cache off it is logged and stays off.
+fn start_go_prefetch(cache: Option<RunnerCache>) -> Option<RunnerCache> {
     if !runner_cache::go::prefetch_enabled(env::var("GRIDOPS_AGENT_GO_PREFETCH").ok().as_deref()) {
-        return;
+        return cache;
     }
     let Some(cache) = cache else {
         tracing::warn!(
             "GRIDOPS_AGENT_GO_PREFETCH is on, but the prefetch needs the runner cache (GRIDOPS_AGENT_RUNNER_CACHE=on, without GRIDOPS_AGENT_HELPER_SOCKET), so it stays off"
         );
-        return;
+        return None;
     };
+    let cache = cache.with_go_prefetch(true);
     tracing::info!(
         "Runner cache: Go prefetch on: the Go versions jobs' go.mod files and workflows ask for are fetched into the store"
     );
@@ -653,6 +654,7 @@ fn start_go_prefetch(cache: Option<&RunnerCache>) {
             }
         }
     });
+    Some(cache)
 }
 
 /// The Playwright cache's prefetch (#335), when

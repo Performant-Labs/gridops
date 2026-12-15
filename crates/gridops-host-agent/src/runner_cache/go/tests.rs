@@ -255,3 +255,20 @@ fn a_round_fetches_an_exact_version_and_a_lines_newest_patch_once() -> Result<()
     );
     Ok(())
 }
+
+#[test]
+fn only_the_exact_value_on_turns_the_prefetch_on() {
+    assert!(prefetch_enabled(Some("on")));
+    for off in [
+        None,
+        Some(""),
+        Some("ON"),
+        Some("On"),
+        Some("1"),
+        Some("true"),
+        Some("yes"),
+        Some(" on"),
+    ] {
+        assert!(!prefetch_enabled(off), "{off:?} leaves it off");
+    }
+}

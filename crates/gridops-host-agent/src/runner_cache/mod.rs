@@ -370,6 +370,8 @@ pub struct RunnerCache {
     queue: Arc<StdMutex<Queue>>,
     /// Held while `go-requests` is read or rewritten (#378).
     go_requests: Arc<StdMutex<()>>,
+    /// Whether the Go prefetch is on, so Cleanup records the Go versions jobs ask for (#378).
+    go_prefetch: bool,
 }
 
 impl RunnerCache {
@@ -389,6 +391,7 @@ impl RunnerCache {
             image: Arc::new(StdMutex::new(None)),
             queue: Arc::new(StdMutex::new(Queue::default())),
             go_requests: Arc::new(StdMutex::new(())),
+            go_prefetch: false,
         }
     }
 

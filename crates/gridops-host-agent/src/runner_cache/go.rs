@@ -437,9 +437,22 @@ impl RunnerCache {
         self.root.join(REQUESTS)
     }
 
+    /// This cache with the Go prefetch on or off. Off, the default, Cleanup reads no checkout and
+    /// writes no `go-requests`. `main.rs` sets it from `GRIDOPS_AGENT_GO_PREFETCH` before the
+    /// runtime gets the cache.
+    #[must_use]
+    pub fn with_go_prefetch(mut self, on: bool) -> Self {
+        self.go_prefetch = on;
+        self
+    }
+
     /// Records the Go versions the checkouts in a cleaned-up runner's work folder ask for
-    /// ([`requested_specs`]). Answers how many specs it found.
+    /// ([`requested_specs`]), when the Go prefetch is on. Answers how many specs it found: none,
+    /// reading nothing, with the prefetch off.
     pub async fn record_go_requests(&self, work: &Path) -> Result<usize> {
+        if !self.go_prefetch {
+            return Ok(0);
+        }
         let (work, file, lock) = (
             work.to_path_buf(),
             self.go_requests_file(),
