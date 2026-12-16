@@ -19,6 +19,18 @@ static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 /// A statement that runs longer than this is logged at WARN (#179).
 const SLOW_STATEMENT: Duration = Duration::from_millis(100);
 
+/// Whether `error` is `SQLite`'s `SQLITE_BUSY`, in any of its extended forms
+/// (`SQLITE_BUSY_SNAPSHOT`, `SQLITE_BUSY_TIMEOUT`, ...): the database was
+/// locked, so the same work may succeed when tried again.
+#[must_use]
+pub fn sqlite_busy(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .and_then(|code| code.parse::<i32>().ok())
+        .is_some_and(|code| code & 0xff == 5)
+}
+
 pub async fn connect_database(config: &Config) -> Result<SqlitePool> {
     connect_database_path(config.database_path()).await
 }

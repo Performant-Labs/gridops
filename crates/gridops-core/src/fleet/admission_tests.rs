@@ -4118,3 +4118,6 @@ async fn the_capacity_count_counts_what_it_counted_before() -> Result<()> {
     database.close().await?;
     Ok(())
 }
+
+#[path = "admission_lock_tests.rs"]
+mod lock_tests;
