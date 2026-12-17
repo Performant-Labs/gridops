@@ -134,5 +134,6 @@
       "ghcr.io"
     ]
   },
-  "mergeMode": "manual"
+  "mergeMode": "manual",
+  "trackerTokenVar": "AFTERSIGHT_TRACKER_TOKEN"
 }
