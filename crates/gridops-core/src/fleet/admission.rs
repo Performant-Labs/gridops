@@ -181,6 +181,18 @@ pub(crate) async fn run_slice(
     };
     for row in rows {
         let operation_id: String = row.get("id");
+        // Most intents in a slice wait for a machine that is not there, and
+        // stay queued for the same reason pass after pass. Finding that out
+        // takes no write: only an intent with something to write takes the
+        // write lock (#395).
+        match probe(pool, controller, &operation_id).await? {
+            Some(AdmissionOutcome::Queued) => {
+                report.queued += 1;
+                continue;
+            }
+            Some(AdmissionOutcome::Noop) => continue,
+            Some(AdmissionOutcome::Admitted) | None => {}
+        }
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         match admit_operation(&mut tx, controller, &operation_id).await? {
             AdmissionOutcome::Admitted => {
@@ -204,11 +216,58 @@ pub(crate) enum AdmissionOutcome {
     Noop,
 }
 
+/// How [`evaluate`] treats what it would write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// Inside a read transaction: write nothing. An intent that stays queued
+    /// for the reason it already has is settled; anything else answers
+    /// `None`, for a [`Pass::Write`] under `BEGIN IMMEDIATE`.
+    Probe,
+    /// Inside `BEGIN IMMEDIATE`: write what the intent's outcome needs.
+    Write,
+}
+
+/// What a write pass would do to `operation_id`, read in a deferred
+/// transaction that takes no write lock and is rolled back (#395): `Some`
+/// when nothing would be written, `None` when the intent needs a write pass.
+/// Before #395 every queued intent took the write lock on every slice to
+/// record the reason it already had, so a backlog no machine could take
+/// (one machine offline for hours) held the lock for most of each pass and
+/// starved every other writer into `busy_timeout`. A database that was busy
+/// even for this read leaves the intent to the write pass, which waits for
+/// the lock as before.
+async fn probe(
+    pool: &SqlitePool,
+    controller: &Principal,
+    operation_id: &str,
+) -> Result<Option<AdmissionOutcome>, FleetError> {
+    let mut tx = pool.begin().await?;
+    let outcome = evaluate(&mut tx, controller, operation_id, Pass::Probe).await;
+    tx.rollback().await?;
+    match outcome {
+        Ok(Some(AdmissionOutcome::Admitted)) => Ok(None),
+        Ok(outcome) => Ok(outcome),
+        Err(FleetError::Database(error)) if crate::db::sqlite_busy(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) async fn admit_operation(
     tx: &mut Transaction<'_, Sqlite>,
     controller: &Principal,
     operation_id: &str,
 ) -> Result<AdmissionOutcome, FleetError> {
+    evaluate(tx, controller, operation_id, Pass::Write)
+        .await?
+        .ok_or(FleetError::Invariant("a write pass settles every intent"))
+}
+
+async fn evaluate(
+    tx: &mut Transaction<'_, Sqlite>,
+    controller: &Principal,
+    operation_id: &str,
+    pass: Pass,
+) -> Result<Option<AdmissionOutcome>, FleetError> {
     if !matches!(
         controller,
         Principal::Reconciler | Principal::Autoscaler | Principal::FixAgent
@@ -218,7 +277,8 @@ pub(crate) async fn admit_operation(
     let Some(row) = sqlx::query(
         "SELECT i.id,i.workload_id,i.generation,i.kind,i.pool_id,i.profile_id,i.target_id,
                 i.agent_run_id,i.expected_profile_revision,i.status AS intent_status,
-                o.status AS operation_status
+                o.status AS operation_status,i.reason_code AS intent_reason,
+                o.reason_code AS operation_reason
            FROM workload_intents i JOIN fleet_operations o ON o.id=i.id
           WHERE i.id=?",
     )
@@ -231,8 +291,12 @@ pub(crate) async fn admit_operation(
     let intent_status: String = row.get("intent_status");
     let operation_status: String = row.get("operation_status");
     if intent_status != "queued" || operation_status != "queued" {
-        return Ok(AdmissionOutcome::Noop);
+        return Ok(Some(AdmissionOutcome::Noop));
     }
+    let recorded = Recorded {
+        intent: row.get("intent_reason"),
+        operation: row.get("operation_reason"),
+    };
     let intent = store::IntentRow {
         id: row.get("id"),
         workload_id: row.get("workload_id"),
@@ -247,22 +311,19 @@ pub(crate) async fn admit_operation(
     let now = crate::db::now_millis();
     if let Err(error) = service::recheck_intent_authorization(tx, controller, &intent).await {
         if is_durable_candidate_error(&error) {
-            persist_rejection(tx, &intent.id, reason_code(&error), now).await?;
-            return Ok(AdmissionOutcome::Queued);
+            return reject(tx, pass, &recorded, &intent.id, reason_code(&error), now).await;
         }
         return Err(error);
     }
     match ensure_control_plane_ready(tx).await {
         Ok(()) => {}
         Err(FleetError::Queued(reason)) => {
-            persist_rejection(tx, &intent.id, reason, now).await?;
-            return Ok(AdmissionOutcome::Queued);
+            return reject(tx, pass, &recorded, &intent.id, reason, now).await;
         }
         Err(error) => return Err(error),
     }
     if let Some(reason) = pool_refusal(tx, &intent.pool_id).await? {
-        persist_rejection(tx, &intent.id, reason, now).await?;
-        return Ok(AdmissionOutcome::Queued);
+        return reject(tx, pass, &recorded, &intent.id, reason, now).await;
     }
     let (candidates, set_aside) = candidates(tx, &intent, now).await?;
     // When the only machines that could take it are failing their starts,
@@ -289,15 +350,48 @@ pub(crate) async fn admit_operation(
             last_reason = Some("machines_busy_preparing");
             continue;
         }
+        if pass == Pass::Probe {
+            return Ok(None);
+        }
         insert_admission(tx, &intent, &candidate, now).await?;
-        return Ok(AdmissionOutcome::Admitted);
+        return Ok(Some(AdmissionOutcome::Admitted));
     }
     let reason = match last_reason {
         Some(reason) => reason,
         None => diagnose(tx, &intent, now).await?,
     };
-    persist_rejection(tx, &intent.id, reason, now).await?;
-    Ok(AdmissionOutcome::Queued)
+    reject(tx, pass, &recorded, &intent.id, reason, now).await
+}
+
+/// The reason an intent and its operation already carry.
+struct Recorded {
+    intent: Option<String>,
+    operation: Option<String>,
+}
+
+/// Leaves the intent queued for `reason`. A probe settles it only when both
+/// rows already say `reason`; a new reason waits for the write pass.
+async fn reject(
+    tx: &mut Transaction<'_, Sqlite>,
+    pass: Pass,
+    recorded: &Recorded,
+    intent_id: &str,
+    reason: &str,
+    now: i64,
+) -> Result<Option<AdmissionOutcome>, FleetError> {
+    match pass {
+        Pass::Probe
+            if recorded.intent.as_deref() == Some(reason)
+                && recorded.operation.as_deref() == Some(reason) =>
+        {
+            Ok(Some(AdmissionOutcome::Queued))
+        }
+        Pass::Probe => Ok(None),
+        Pass::Write => {
+            persist_rejection(tx, intent_id, reason, now).await?;
+            Ok(Some(AdmissionOutcome::Queued))
+        }
+    }
 }
 
 /// Why the intent's pool takes no new runners, if it doesn't: an operator
