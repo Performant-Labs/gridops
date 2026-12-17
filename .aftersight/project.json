@@ -133,5 +133,7 @@
     "gatedTargets": [
       "ghcr.io"
     ]
-  }
+  },
+  "mergeMode": "manual",
+  "trackerTokenVar": "AFTERSIGHT_TRACKER_TOKEN"
 }
