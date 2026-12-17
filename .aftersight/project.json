@@ -133,5 +133,6 @@
     "gatedTargets": [
       "ghcr.io"
     ]
-  }
+  },
+  "mergeMode": "manual"
 }
