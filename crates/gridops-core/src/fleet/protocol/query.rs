@@ -197,9 +197,10 @@ pub struct DuplicateHardwareHostV1 {
 }
 
 /// Why a machine is not taking new runners: it failed `failures` starts in
-/// the last `window_minutes`, with no successful start since. It is
-/// reconsidered at `until`, or sooner if a start there succeeds. Nothing else
-/// about the machine changes.
+/// the last `window_minutes`, with no successful start or operator lift since.
+/// It is reconsidered at `until`, or sooner if a start there succeeds or an
+/// operator lifts the gate (`POST /api/v1/fleet/hosts/{host_id}/start-gate/lift`).
+/// Nothing else about the machine changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartGateReadV1 {
