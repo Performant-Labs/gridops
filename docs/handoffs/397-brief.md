@@ -60,4 +60,3 @@ Left out of the committed brief: the thread holds only run logistics (launches, 
 - docs/handoffs/397/handoff-A.md (not found)
 - docs/handoffs/397/wireframe.html (not found)
 - docs/handoffs/397/decisions.md (not found)
-- .claude/worktrees/0362-io-pressure (not found)
