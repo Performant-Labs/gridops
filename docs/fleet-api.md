@@ -43,6 +43,7 @@ bot-driven automation.
 | POST | `/api/v1/fleet/hosts/{host_id}/approve` | browser, `fleet:approve` | Approve a pending host |
 | POST | `/api/v1/fleet/hosts/{host_id}/retire` | browser, `fleet:retire` (guard rails) | Retire a host (see [Retiring a machine](#retiring-a-machine)) |
 | POST | `/api/v1/fleet/hosts/{host_id}/lifecycle` | browser, `fleet:operate` | Set host intent (active, paused, draining, maintenance) |
+| POST | `/api/v1/fleet/hosts/{host_id}/start-gate/lift` | browser, `fleet:operate` | Lift the machine's start gate now, so it takes new runners again (see the start gate under [Domain relationships](#domain-relationships)) |
 | PUT | `/api/v1/fleet/hosts/{host_id}/budget` | browser, `fleet:operate` | Set the machine's physical budget (CPU, memory, disk), up to what it reports |
 | POST | `/api/v1/fleet/hosts/{host_id}/backends/{backend_id}/enabled` | browser, `fleet:operate` | Turn a runtime on or off |
 | POST | `/api/v1/fleet/hosts/{host_id}/grants/{target_id}` | browser, `fleet:operate` | Set a target grant |
@@ -217,6 +218,7 @@ cookie-only on purpose. Paths not listed here answer `404`.
 | GET | `/api/v1/fleet/hosts/{host_id}/logs` | required | — | — | 403 `token_not_accepted` |
 | PUT | `/api/v1/fleet/hosts/{host_id}/budget` | required | `fleet:operate` | exact | accepted |
 | POST | `/api/v1/fleet/hosts/{host_id}/lifecycle` | required | `fleet:operate` | exact | accepted |
+| POST | `/api/v1/fleet/hosts/{host_id}/start-gate/lift` | required | `fleet:operate` | exact | accepted |
 | POST | `/api/v1/fleet/hosts/{host_id}/approve` | required | `fleet:approve` | exact | accepted |
 | POST | `/api/v1/fleet/hosts/{host_id}/retire` | required | `fleet:retire` | exact | accepted |
 | POST | `/api/v1/fleet/hosts/{host_id}/recover` | required | `fleet:recover` | exact | accepted |
@@ -595,6 +597,7 @@ Mutating browser routes protect replays in one of two ways:
 | `POST /fleet/hosts/{id}/credentials/rotate` | `Idempotency-Key` (required) | The original result |
 | `POST /fleet/hosts/{id}/approve` | `expectedRevision` | `revision_conflict` with `details.currentRevision`; if the host reads back `enrollment: "approved"`, the call already succeeded |
 | `POST /fleet/hosts/{id}/lifecycle` | `expectedRevision` | as above, with `lifecycle` as the readback |
+| `POST /fleet/hosts/{id}/start-gate/lift` | idempotent by state | `200` with `status: "not_gated"`: the gate is already lifted, and nothing is recorded again |
 | `DELETE /fleet/hosts/{id}` | idempotent by state | `404 not_found`: the machine is already gone |
 | `POST /fleet/hosts/{id}/backends/{backend_id}/enabled` | last-write-wins | the new state |
 | `PUT /fleet/hosts/{id}/budget` | last-write-wins | the budget in force, returned in the response |
@@ -777,7 +780,19 @@ its retention cleanup on each pass.
   `windowMinutes`, `since` (the oldest failure counted), `until` (when it is
   reconsidered if nothing else changes) and `message`, for example "Not
   accepting new runners: 3 start failures in the last 15 minutes." A start
-  that succeeds on the machine lifts it at once. It only leaves the machine
+  that succeeds on the machine lifts it at once. So does an operator, once
+  they have fixed the cause, with `POST /api/v1/fleet/hosts/{host_id}/start-gate/lift`
+  (`fleet:operate`, no body). It answers `200` with `status` `lifted` and the
+  machine's new read in `item`, or `status` `not_gated` (and nothing changed
+  or recorded) when the machine had no gate. A lift records a
+  `fleet.host.start_gate_lifted` audit entry and event naming who lifted it
+  and when (`start_gate_lifted` in the machine's events), and leaves the
+  lifecycle and policy revision alone. The gate treats the latest lift like a
+  successful start: only failures after it count, so three new failures set
+  the machine aside again. The host read, the overview alert, admission and
+  release pre-flight see the lift at once; fleet health's `start-gate:<host>`
+  warning goes when health is next computed (its answer is cached for up to
+  30 s). It only leaves the machine
   out of new placements: its lifecycle, its running jobs and everything else
   stay as they are. A runner that waits because every machine that could
   take it is set aside this way shows the queue reason

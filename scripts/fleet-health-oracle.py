@@ -25,6 +25,10 @@ Simplifications, each one the seeded test data stays inside:
   name); platform labels, pool capacity and pausing are not modelled for it.
   Waiting GitLab jobs follow #253's rule (see `gitlab_owner`), except which of
   several autoscaling pools with room a job goes to.
+- The start gate (`start_gate`) counts every machine-fault start failure in
+  the last 15 minutes: neither a successful start nor an operator's lift of
+  the gate (`fleet.host.start_gate_lifted`, #397), which both reset the
+  server's count, is modelled. The seeded data holds no lift.
 """
 
 import argparse

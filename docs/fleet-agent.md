@@ -1717,6 +1717,12 @@ machine page lists the last day's failures) and acts on it in two ways:
   15 minutes old, or sooner if a start on it succeeds. Nothing else changes:
   it stays active, keeps its running jobs, and isn't drained or retired. Fix
   the cause (often the machine's network) using the reasons on its page.
+  Once it is fixed, an operator can lift the gate at once with **Start
+  accepting runners now**, on the machine's page or in the Fleet list
+  (`POST /api/v1/fleet/hosts/{host_id}/start-gate/lift`, `fleet:operate`).
+  Only failures after the lift count, so if the cause isn't fixed, three new
+  failures set the machine aside again. The lift is in the audit log and
+  shows on the machine's page as **Start gate lifted**.
 
 Before a start, the agent fetches the runner's registration material from
 GridOps. When GridOps can't answer (a 5xx, a timeout or a connection error,

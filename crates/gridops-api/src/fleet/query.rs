@@ -119,7 +119,9 @@ fn registry(state: &AppState) -> RegistryService {
     RegistryService::new(state.database.clone(), state.vault.clone())
 }
 
-fn query_error(context: RequestContext, error: &QueryError) -> FleetApiError {
+/// The one mapping of a query's error to the fleet error envelope; a write
+/// that answers with a read (the start-gate lift, #397) uses it too.
+pub(super) fn query_error(context: RequestContext, error: &QueryError) -> FleetApiError {
     context.error(match error {
         QueryError::Forbidden => ErrorCode::Forbidden,
         QueryError::NotFound => ErrorCode::NotFound,

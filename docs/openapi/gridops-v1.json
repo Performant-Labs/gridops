@@ -211,7 +211,7 @@
       },
       "StartGate": {
         "type": "object",
-        "description": "Why a machine takes no new runners: it failed `failures` runner starts in the last `windowMinutes` minutes with no successful start since. It is reconsidered at `until`, or sooner if a start on it succeeds. Only new placements skip it; its lifecycle and running jobs are unchanged.",
+        "description": "Why a machine takes no new runners: it failed `failures` runner starts in the last `windowMinutes` minutes with no successful start since. It is reconsidered at `until`, or sooner if a start on it succeeds or an operator lifts the gate (`POST /api/v1/fleet/hosts/{host_id}/start-gate/lift`); only failures after the latest success or lift count. Only new placements skip it; its lifecycle and running jobs are unchanged.",
         "properties": {
           "failures": { "type": "integer", "minimum": 1 },
           "windowMinutes": { "type": "integer", "minimum": 1 },
@@ -771,7 +771,7 @@
         "security": [{ "bearerAuth": ["fleet:read"] }, { "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/HostId" }],
         "responses": {
-          "200": { "description": "Event page. A placement that failed has an event of kind `placement_failed`; its cause is on the host detail's `recentPlacementFailures`. A failed start that was retried as a new runner, other machines first, has an event of kind `placement_retried` on the machine where it failed.", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "200": { "description": "Event page. A placement that failed has an event of kind `placement_failed`; its cause is on the host detail's `recentPlacementFailures`. A failed start that was retried as a new runner, other machines first, has an event of kind `placement_retried` on the machine where it failed. An operator's lift of the machine's start gate has an event of kind `start_gate_lifted`.", "content": { "application/json": { "schema": { "type": "object" } } } },
           "default": { "$ref": "#/components/responses/ErrorResponse" }
         }
       }
@@ -2917,6 +2917,19 @@
         },
         "responses": {
           "200": { "description": "Intent set", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "$ref": "#/components/responses/ErrorResponse" }
+        }
+      }
+    },
+    "/api/v1/fleet/hosts/{host_id}/start-gate/lift": {
+      "post": {
+        "tags": ["fleet-operate"],
+        "summary": "Lift a machine's start gate now",
+        "description": "For a machine set aside after failing runner starts (its read's `startGate`), once the cause is fixed: it takes new runners again at once. Only failures after the lift count, so three new failures set it aside again. Takes no body. Records a `fleet.host.start_gate_lifted` audit entry and event (kind `start_gate_lifted`) naming who lifted it and when; the lifecycle and policy revision are unchanged. A machine with no gate is left as it is and nothing is recorded. Fleet health's `start-gate:<host>` concern goes when health is next computed (its answer is cached for up to 30 s).",
+        "security": [{ "bearerAuth": ["fleet:operate"] }, { "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/HostId" }],
+        "responses": {
+          "200": { "description": "`{status: \"lifted\" | \"not_gated\", item}`, where `item` is the machine's read after the call (`HostReadV1`).", "content": { "application/json": { "schema": { "type": "object" } } } },
           "default": { "$ref": "#/components/responses/ErrorResponse" }
         }
       }

@@ -12,6 +12,7 @@ import {
 } from "~/features/fleet/fleet-ui";
 import { failuresLastHourLabel } from "~/features/fleet/placement-failures";
 import { listHosts } from "~/features/fleet/query-api";
+import { StartGateLift } from "~/features/fleet/start-gate-lift";
 import type { HostReadV1 } from "~/features/fleet/query-contracts";
 import { useRefreshInterval } from "~/lib/use-refresh-interval";
 import { cn, formatRelativeTime } from "~/lib/utils";
@@ -117,6 +118,8 @@ function MachineRow({ host }: { host: HostReadV1 }) {
             {full.startGate ? (
               <p className="w-full text-xs text-muted-foreground sm:hidden">{full.startGate.message}</p>
             ) : null}
+            {/* Outside the row's link, so it never navigates; shown only while the gate is set. */}
+            <StartGateLift host={full} size="xs" variant="outline" />
             {failuresLastHourLabel(full.failedPlacementsLastHour) ? (
               <Badge title="Placements on this machine failed. Open it to see why." variant="destructive">
                 {failuresLastHourLabel(full.failedPlacementsLastHour)}

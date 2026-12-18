@@ -6,8 +6,9 @@
 //! looks healthy. Each failure is recorded as a `placement_failed` event (see
 //! [`super::failure`]). When a machine fails [`START_GATE_FAILURES`] starts
 //! within [`START_GATE_WINDOW_MILLIS`], with no successful start after them,
-//! admission stops choosing it for new placements until either the failures
-//! age out of the window (the cool-down) or one of its starts succeeds.
+//! admission stops choosing it for new placements until the failures age out
+//! of the window (the cool-down), one of its starts succeeds, or an operator
+//! lifts the gate ([`START_GATE_LIFTED_EVENT`], #397).
 //!
 //! The gate only skips the machine when choosing where a new runner goes. It
 //! never changes the machine's lifecycle, never drains or retires it, and
@@ -43,6 +44,12 @@ const NOT_THE_MACHINES_FAULT: [&str; 3] = ["cancelled", "configuration", "unsupp
 /// here; unlike the codes above, a retry can succeed, so the start is retried
 /// ([`is_retryable_start_failure`]).
 const CONTROL_PLANE: &str = "control_plane";
+
+/// The kind of the event (and the action of the audit entry) an operator's
+/// lift of a machine's start gate is recorded as (#397). The gate treats the
+/// latest lift like a successful start: only failures after it count, so the
+/// gate lifts at once, and three new failures set the machine aside again.
+pub const START_GATE_LIFTED_EVENT: &str = "fleet.host.start_gate_lifted";
 
 /// Whether a recorded failure says a start failed on the machine, as opposed
 /// to an administrator or the pool withdrawing it, `GridOps`'s own API failing
@@ -84,7 +91,7 @@ pub fn is_retryable_start_failure(
 /// A machine set aside from new placements, and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StartGate {
-    /// Start failures in the window since the last successful start.
+    /// Start failures in the window since the last successful start or lift.
     pub failures: usize,
     /// The oldest of them.
     pub since: i64,
@@ -112,8 +119,9 @@ impl StartGate {
 }
 
 /// The gate for a machine whose start failures happened at `failures`
-/// (milliseconds, any order) and whose latest successful start, if any, was
-/// at `last_success`. `None` means the machine takes new runners.
+/// (milliseconds, any order) and whose latest reset, if any, was at
+/// `last_success`: a successful start, or an operator's lift of the gate,
+/// whichever came later. `None` means the machine takes new runners.
 #[must_use]
 pub fn evaluate(failures: &[i64], last_success: Option<i64>, now: i64) -> Option<StartGate> {
     let floor = (now - START_GATE_WINDOW_MILLIS).max(last_success.map_or(i64::MIN, |at| at + 1));
@@ -134,7 +142,8 @@ pub fn evaluate(failures: &[i64], last_success: Option<i64>, now: i64) -> Option
     })
 }
 
-/// The machine's gate now, from its recorded failures and its starts.
+/// The machine's gate now, from its recorded failures, its starts and any
+/// operator's lift. Every reader of the gate calls this, so they all agree.
 pub async fn start_gate(
     tx: &mut Transaction<'_, Sqlite>,
     host_id: &str,
@@ -180,7 +189,18 @@ pub async fn start_gate(
     .bind(since - 10 * 60_000)
     .fetch_one(&mut **tx)
     .await?;
-    Ok(evaluate(&failures, last_success, now))
+    // An operator's lift resets the count like a successful start (#397). A
+    // lift before the window opened can't matter: no counted failure is older.
+    let last_lift: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(created_at) FROM fleet_events
+          WHERE host_id=? AND kind=? AND created_at>=?",
+    )
+    .bind(host_id)
+    .bind(START_GATE_LIFTED_EVENT)
+    .bind(since)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(evaluate(&failures, last_success.max(last_lift), now))
 }
 
 #[cfg(test)]

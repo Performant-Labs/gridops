@@ -12,10 +12,11 @@ use gridops_core::fleet::{
     protocol::{
         browser::{BoundedItems, ErrorCode},
         primitives::{BrowserCounter, IdempotencyKey, Sha256Digest, WireTimestamp},
+        query::HostReadV1,
     },
     registry::{
         ApproveHost, EnrollmentIssue, EnrollmentMetadata, EnrollmentScope, HostRegistration,
-        IssueEnrollment, OneTimeSecret, RecoverHost, RecoveryIssue, RegistryService,
+        IssueEnrollment, OneTimeSecret, RecoverHost, RecoveryIssue, RegistryService, StartGateLift,
         unconfirmed::UnconfirmedPlacement,
     },
 };
@@ -29,6 +30,7 @@ use super::{
         Read, Recover, Retire, context,
     },
     error::{FleetApiError, RequestContext},
+    query::query_error,
 };
 use crate::state::AppState;
 
@@ -364,6 +366,42 @@ pub(super) async fn lifecycle(
         .await
         .map_err(|error| context.registry_error(&error))?;
     Ok(StatusCode::OK.into_response())
+}
+
+/// What a start-gate lift did, with the machine's read after it (#397).
+#[derive(Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub(super) enum StartGateLiftResponse {
+    Lifted { item: HostReadV1 },
+    NotGated { item: HostReadV1 },
+}
+
+/// Lifts the machine's start gate now (#397). No body, no expected revision
+/// and no idempotency key: a repeat finds no gate and answers `not_gated`.
+pub(super) async fn lift_start_gate(
+    State(state): State<AppState>,
+    context: RequestContext,
+    user: FleetWriteUser<Operate>,
+    FleetPath(host_id): FleetPath<HostId>,
+) -> Result<Json<StartGateLiftResponse>, FleetApiError> {
+    let registry = RegistryService::new(state.database, state.vault);
+    let outcome = registry
+        .lift_start_gate(user.principal(), host_id)
+        .await
+        .map_err(|error| context.registry_error(&error))?;
+    let item = registry
+        .get_host(user.principal(), host_id)
+        .await
+        .map_err(|error| query_error(context, &error))?
+        .item;
+    Ok(Json(match outcome {
+        StartGateLift::Lifted => StartGateLiftResponse::Lifted { item },
+        StartGateLift::NotGated => StartGateLiftResponse::NotGated { item },
+    }))
 }
 
 #[derive(Serialize)]

@@ -558,6 +558,8 @@ pub enum HostEventKindV1 {
     PlacementFailed,
     /// A failed start was retried as a new runner, other machines first.
     PlacementRetried,
+    /// An operator lifted the machine's start gate early (#397).
+    StartGateLifted,
     PlacementChanged,
     CommandChanged,
     Other,
