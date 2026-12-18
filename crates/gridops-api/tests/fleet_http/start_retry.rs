@@ -374,7 +374,7 @@ async fn a_machine_set_aside_is_reconsidered_after_a_success_or_the_cool_down() 
 }
 
 /// The Overview's alerts, as the signed-in fixture user sees them.
-async fn overview_alerts(f: &Fixture) -> Result<Vec<Value>> {
+pub(super) async fn overview_alerts(f: &Fixture) -> Result<Vec<Value>> {
     let overview: Value = f
         .client
         .get(format!("{}/api/v1/overview", f.origin))
@@ -391,7 +391,7 @@ async fn overview_alerts(f: &Fixture) -> Result<Vec<Value>> {
 }
 
 /// The Overview's alerts about machines set aside for failing starts.
-fn start_gate_alerts(alerts: &[Value]) -> Vec<&Value> {
+pub(super) fn start_gate_alerts(alerts: &[Value]) -> Vec<&Value> {
     alerts
         .iter()
         .filter(|alert| {

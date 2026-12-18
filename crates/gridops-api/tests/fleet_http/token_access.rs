@@ -983,6 +983,62 @@ async fn recover_route_negative_matrix() -> Result<()> {
     Ok(())
 }
 
+/// #397: lifting a machine's start gate takes `fleet:operate` (or an
+/// administrator's session) and nothing else: every other credential shape is
+/// refused and lifts nothing.
+#[tokio::test]
+async fn lift_route_negative_matrix() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_second_owner(&f).await?;
+    sqlx::query("UPDATE users SET role='member' WHERE id='pool-owner'")
+        .execute(&f.database)
+        .await?;
+    let scope = ApiTokenScope::FleetOperate;
+    let credentials = Credentials::new(&f, scope, "lift").await?;
+    for caller in CALLERS {
+        let host = machine(&f, &format!("lift-{caller:?}"), "active", 0).await?;
+        // Three start failures just now: the machine is set aside.
+        for minutes in 1..=3 {
+            sqlx::query(
+                "INSERT INTO fleet_events (id,host_id,kind,detail_json,created_at)
+                 VALUES (?,?,'placement_failed',?,?)",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(&host)
+            .bind(json!({"reason": "start_deadline_expired", "message": "Timed out."}).to_string())
+            .bind(gridops_core::now_millis() - minutes * 60_000)
+            .execute(&f.database)
+            .await?;
+        }
+        let response = with_caller(
+            &f,
+            f.client
+                .post(f.url(&format!("/hosts/{host}/start-gate/lift"))),
+            caller,
+            &credentials,
+        )
+        .send()
+        .await?;
+        let lifts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM fleet_events WHERE host_id=? AND kind='fleet.host.start_gate_lifted'",
+        )
+        .bind(&host)
+        .fetch_one(&f.database)
+        .await?;
+        match caller {
+            Caller::RightScope | Caller::Cookie => {
+                assert_eq!(response.status(), StatusCode::OK, "{caller:?}");
+                assert_eq!(lifts, 1, "{caller:?}");
+            }
+            _ => {
+                assert_refusal(response, caller, scope, Anonymous::FleetUnauthenticated).await?;
+                assert_eq!(lifts, 0, "{caller:?} lifted the gate");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_retire_token_retires_only_a_machine_that_cannot_hurt_the_fleet() -> Result<()> {
     let f = Fixture::new().await?;

@@ -216,6 +216,61 @@ async fn the_release_preflight_names_a_machine_that_keeps_failing_starts() -> Re
     Ok(())
 }
 
+/// #397: pre-flight's `start-gate` check reads the machine's gate from the
+/// host read, so an operator's lift clears it on the next run. The release
+/// token (`fleet:operate`) may lift it, and the audit names the token.
+#[tokio::test]
+async fn the_release_preflight_passes_the_start_gate_once_the_release_token_lifts_it() -> Result<()>
+{
+    let f = Fixture::new().await?;
+    seed_pool(&f).await?;
+    let machine = active_machine(&f, &f.origin, Arc::new(FakeDocker::default())).await?;
+    let host = machine.host.to_string();
+    make_mac(&f, &host).await?;
+    for minutes in 1..=3 {
+        sqlx::query(
+            "INSERT INTO fleet_events (id,host_id,placement_id,target_id,kind,detail_json,created_at)
+             VALUES (?,?,NULL,NULL,'placement_failed',?,?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&host)
+        .bind(json!({"reason": "start_deadline_expired", "message": "Timed out."}).to_string())
+        .bind(gridops_core::now_millis() - minutes * 60_000)
+        .execute(&f.database)
+        .await?;
+    }
+    let token = mint(
+        &f,
+        "release",
+        &[ApiTokenScope::FleetRead, ApiTokenScope::FleetOperate],
+    )
+    .await?;
+    let run = preflight(&f, &token)?;
+    assert!(run.line("FAIL  start-gate"), "{}", run.output);
+
+    let lifted = f
+        .client
+        .post(f.url(&format!("/hosts/{host}/start-gate/lift")))
+        .header(header::ORIGIN, &f.origin)
+        .bearer_auth(&token)
+        .send()
+        .await?;
+    assert_eq!(lifted.status(), StatusCode::OK);
+    let lifted: Value = lifted.json().await?;
+    assert_eq!(lifted["status"], "lifted", "{lifted}");
+    let label: String = sqlx::query_scalar(
+        "SELECT actor_label FROM audit_events WHERE action='fleet.host.start_gate_lifted' AND target_id=?",
+    )
+    .bind(&host)
+    .fetch_one(&f.database)
+    .await?;
+    assert!(label.contains("token: release"), "{label}");
+
+    let run = preflight(&f, &token)?;
+    assert!(run.line("PASS  start-gate"), "{}", run.output);
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_release_preflight_fails_early_without_a_macos_arm64_machine() -> Result<()> {
     let f = Fixture::new().await?;

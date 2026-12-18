@@ -389,6 +389,15 @@
           "kind": "placement_retried",
           "occurredAt": "2026-10-09T11:59:46.000Z",
           "cursor": "q1.Zm91cnRoLWV2ZW50"
+        },
+        {
+          "id": "0000000a-0000-4000-8000-000000000003",
+          "hostId": "00000001-0000-4000-8000-000000000001",
+          "targetId": null,
+          "placementId": null,
+          "kind": "start_gate_lifted",
+          "occurredAt": "2026-10-09T11:59:50.000Z",
+          "cursor": "q1.ZmlmdGgtZXZlbnQ"
         }
       ],
       "nextCursor": null

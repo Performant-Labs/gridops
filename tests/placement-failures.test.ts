@@ -79,7 +79,7 @@ describe("placement failures on a machine", () => {
       message: "Not accepting new runners: 3 start failures in the last 15 minutes.",
     });
     expect(startGateLabel(host.startGate, (iso) => `<${iso}>`)).toBe(
-      "Not accepting new runners: 3 start failures in the last 15 minutes. Reconsidered at <2026-10-09T12:05:00.000Z>, or sooner if a start on it succeeds.",
+      "Not accepting new runners: 3 start failures in the last 15 minutes. Reconsidered at <2026-10-09T12:05:00.000Z>, or sooner if a start on it succeeds or an operator starts it accepting runners.",
     );
     expect(startGateLabel(null, (iso) => iso)).toBeNull();
   });
