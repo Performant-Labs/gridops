@@ -33,3 +33,7 @@
 - **Assumed:** The two `invalidateQueries` assertions (hook test and component test) are kept: each guards a different caller. The lift button's placement on the two routes is not testable headless.
 - **Hedged:** I did not run the Playwright a11y suite (needs a live seeded server, and it does not cover the lift). U must walk the button on the machine page and the list, the confirmation, the toasts and the "Start gate lifted" event label. Design approval line in handoff-D is still blank.
 - **Evidence:** Commands and outputs are in handoff-T-green.md. Read `start_health.rs`, `registry/start_gate.rs`, the enrollment handler diff, `use-fleet-action.ts`, `start-gate-lift.tsx`, `evidence.md`.
+
+## Phase 7 - Anti-duplication gate (A) — 2026-12-18
+- **Decided:** PASS. F extended `start_gate`, `HostEventKindV1`/`event_kind`, `query_error` and a moved `useFleetAction`. The new objects (registry method, handler, `StartGateLift`) were all justified in the Reuse map. Nothing on the "must not exist" list was found.
+- **Evidence:** Read the diff e45d76a..6c4d747 for the Rust, API, frontend and docs files and `registry/start_gate.rs` in full; grepped for a second `useFleetAction` and other lift-event readers.
