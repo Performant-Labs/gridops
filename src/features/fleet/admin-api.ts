@@ -9,7 +9,7 @@ import { fleetIdempotencyKeySchema } from "./registry-contracts";
 import {
   backendEnabledRequestSchema, budgetRequestSchema, deletedHostSchema, budgetResultSchema, type BudgetRequest, fleetPoolIdSchema, grantPolicySchema, hostGrantListSchema, fleetTargetListSchema, lifecycleRequestSchema,
   profileInputSchema, profileResultSchema, savedProfileResultSchema,
-  type GrantPolicy, type HostLifecycle, type ProfileInput, type WorkloadWindow, fleetWorkloadSchema, poolQueueSchema, agentLogListSchema, repairResultSchema, unconfirmedListSchema,
+  type GrantPolicy, type HostLifecycle, type ProfileInput, type WorkloadWindow, fleetWorkloadSchema, poolQueueSchema, agentLogListSchema, repairResultSchema, startGateLiftResultSchema, unconfirmedListSchema,
   apiTokenListSchema, apiTokenResultSchema, createApiTokenRequestSchema, createApiTokenResultSchema, type CreateApiTokenRequest } from "./admin-contracts";
 
 type Options = { signal?: AbortSignal; body?: unknown; key?: string; method?: "GET" | "POST" | "PUT" | "DELETE" };
@@ -41,6 +41,12 @@ export const setHostLifecycle = (hostId: string, expectedRevision: number, lifec
   request(`${hostPath(hostId)}/lifecycle`, emptyResponse, {
     method: "POST", body: lifecycleRequestSchema.parse({ expectedRevision, lifecycle }), signal,
   });
+/**
+ * Lifts the machine's start gate now, so it takes new runners again (#397). No body, no expected
+ * revision and no idempotency key: a repeat finds no gate and answers `not_gated`.
+ */
+export const liftStartGate = (hostId: string, signal?: AbortSignal) =>
+  request(`${hostPath(hostId)}/start-gate/lift`, startGateLiftResultSchema, { method: "POST", signal });
 /** Sets how much of the machine GridOps may fill; a figure left out is kept. Returns the budget now in force. */
 export const setHostBudget = (hostId: string, budget: BudgetRequest, signal?: AbortSignal) =>
   request(`${hostPath(hostId)}/budget`, budgetResultSchema, {

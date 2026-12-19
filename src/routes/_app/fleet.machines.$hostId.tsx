@@ -29,6 +29,8 @@ import { canOfferDelete, deleteConfirmation, refusalMessage } from "~/features/f
 import { MachineBudgetSection } from "~/features/fleet/machine-budget-section";
 import { failureReasonLabel, failuresLastHourLabel, startGateLabel } from "~/features/fleet/placement-failures";
 import { getHost, listBackends, listHostEvents } from "~/features/fleet/query-api";
+import { StartGateLift } from "~/features/fleet/start-gate-lift";
+import { useFleetAction } from "~/features/fleet/use-fleet-action";
 import type { BackendReadV1, HostEventReadV1, HostReadV1 } from "~/features/fleet/query-contracts";
 import { FleetRequestError, approveHost, recoverHost, rotateHostCredential } from "~/features/fleet/registry-api";
 import { useRefreshInterval } from "~/lib/use-refresh-interval";
@@ -115,25 +117,6 @@ function MachinePage() {
       </PageBody>
     </>
   );
-}
-
-/** Runs one fleet mutation at a time, reports it, and refreshes every fleet view. */
-function useFleetAction() {
-  const queryClient = useQueryClient();
-  const [pending, setPending] = useState<string | null>(null);
-  async function run(id: string, action: () => Promise<unknown>, success: string) {
-    setPending(id);
-    try {
-      await action();
-      toast.success(success);
-    } catch (error) {
-      toast.error(fleetErrorMessage(error, "Action failed."));
-    } finally {
-      setPending(null);
-      await queryClient.invalidateQueries({ queryKey: ["fleet"] });
-    }
-  }
-  return { pending, run };
 }
 
 function MachineDetail({ host }: { host: HostItem }) {
@@ -236,6 +219,10 @@ function HostAlerts({ host }: { host: HostItem }) {
     alerts.push(
       <Callout key="start-gate" title="Not accepting new runners" tone="danger">
         {gate} Runners already on it keep running, and nothing else about the machine changes. The failures are listed below.
+        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          <StartGateLift host={host} />
+          <span>Use this after you have fixed the cause (full disk, Docker stopped, network).</span>
+        </div>
       </Callout>,
     );
   }
@@ -842,6 +829,7 @@ const eventLabel: Record<HostEventReadV1["kind"], string> = {
   placement_admitted: "Job started",
   placement_failed: "Job failed",
   placement_retried: "Failed start retried",
+  start_gate_lifted: "Start gate lifted",
   placement_changed: "Job changed",
   command_changed: "Command changed",
   other: "Machine updated",

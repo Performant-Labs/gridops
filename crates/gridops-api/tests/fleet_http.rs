@@ -67,6 +67,8 @@ mod recovery;
 mod release_preflight;
 #[path = "fleet_http/snapshot_retention_setting.rs"]
 mod snapshot_retention_setting;
+#[path = "fleet_http/start_gate_lift.rs"]
+mod start_gate_lift;
 #[path = "fleet_http/start_retry.rs"]
 mod start_retry;
 #[path = "fleet_http/start_starvation.rs"]

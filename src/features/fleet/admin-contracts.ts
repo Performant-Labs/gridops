@@ -4,6 +4,7 @@
  */
 import { z } from "zod";
 import { fleetCounterSchema, fleetIdSchema, fleetTimestampSchema } from "./contracts";
+import { hostReadV1Schema } from "./query-contracts";
 
 const safeInteger = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 
@@ -152,6 +153,12 @@ export const unconfirmedPlacementSchema = z.strictObject({
 export const unconfirmedListSchema = z.strictObject({ items: z.array(unconfirmedPlacementSchema).max(1_000) });
 /** What a delete returns: the machine that is gone. */
 export const deletedHostSchema = z.strictObject({ hostId: fleetIdSchema });
+/** A start-gate lift (#397): whether it lifted a gate or found none, and the machine's read after it. */
+export const startGateLiftResultSchema = z.strictObject({
+  status: z.enum(["lifted", "not_gated"]),
+  item: hostReadV1Schema,
+});
+export type StartGateLiftResult = z.infer<typeof startGateLiftResultSchema>;
 export const repairResultSchema = z.strictObject({ repaired: z.array(fleetIdSchema).max(64) });
 export type UnconfirmedPlacement = z.infer<typeof unconfirmedPlacementSchema>;
 

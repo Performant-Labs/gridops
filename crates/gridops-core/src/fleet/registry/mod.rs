@@ -21,6 +21,7 @@ mod queries;
 mod query_tests;
 mod retire;
 pub mod snapshot_retention;
+mod start_gate;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
@@ -28,6 +29,7 @@ pub mod unconfirmed;
 
 pub use commands::{COMMAND_UNDELIVERED_EVENT, ResultDisposition};
 pub use retire::RetirePolicy;
+pub use start_gate::StartGateLift;
 
 use std::{fmt, sync::Arc};
 

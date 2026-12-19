@@ -1869,6 +1869,7 @@ fn event_kind(value: &str) -> HostEventKindV1 {
         "fleet.inventory.conflict" => HostEventKindV1::InventoryConflict,
         crate::fleet::failure::PLACEMENT_FAILED_EVENT => HostEventKindV1::PlacementFailed,
         crate::fleet::retry::PLACEMENT_RETRIED_EVENT => HostEventKindV1::PlacementRetried,
+        crate::fleet::start_health::START_GATE_LIFTED_EVENT => HostEventKindV1::StartGateLifted,
         value if value.starts_with("fleet.backend.") => HostEventKindV1::BackendChanged,
         value if value.starts_with("fleet.placement.queued") => HostEventKindV1::PlacementQueued,
         value if value.starts_with("fleet.placement.admitted") => {

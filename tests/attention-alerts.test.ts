@@ -76,7 +76,7 @@ const links = () => [...container.querySelectorAll("a")];
 describe("needs attention", () => {
   it("says when a machine set aside is reconsidered, in the reader's time", () => {
     expect(alertDetail(gated, (iso) => `<${iso}>`)).toBe(
-      "Not accepting new runners: 3 start failures in the last 15 minutes. Reconsidered at <2026-11-02T18:45:00.000Z>, or sooner if a start on it succeeds.",
+      "Not accepting new runners: 3 start failures in the last 15 minutes. Reconsidered at <2026-11-02T18:45:00.000Z>, or sooner if a start on it succeeds or an operator starts it accepting runners.",
     );
     // Alerts without a time read as the server wrote them.
     expect(alertDetail(waiting, () => "never")).toBe(waiting.detail);

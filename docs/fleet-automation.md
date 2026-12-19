@@ -319,7 +319,7 @@ reason a runner is waiting; each maps to one missing layer:
 |---|---|
 | `backend_disabled` | Layer 1 — the backend is disabled, or the host is paused/draining |
 | `no_eligible_host` | Layer 2 — no host's grant satisfies the platform (usually `allowDockerSocket`) |
-| `machines_failing_starts` | Not a host layer: every machine that could take it failed three runner starts in the last 15 minutes and is set aside until a start succeeds there or the failures age out (the machine page says why) |
+| `machines_failing_starts` | Not a host layer: every machine that could take it failed three runner starts in the last 15 minutes and is set aside until a start succeeds there, an operator lifts the gate (`POST /api/v1/fleet/hosts/{id}/start-gate/lift`, `fleet:operate`) or the failures age out (the machine page says why) |
 | `machines_busy_preparing` | Not a host layer: every machine that could take it already holds as many runners prepared but not yet started as it may (1 unless raised with `maxPendingPrepares` in `PUT /api/v1/fleet/hosts/{id}/budget`); it is placed as soon as one of them is started |
 | `uncertain_placements` | Not a host layer: every online machine has a placement GridOps can't confirm and takes no new work until each is settled: by the agent's cleanup proving it gone (for a placement whose start was never confirmed, a cleanup addressed by the placement, on an agent built with #331 or later), or, on an older agent, by a repair on the machine page. Fleet health's `uncertain:<host>` concern names the placements (see [Uncertain placements](fleet-agent.md#uncertain-placements)) |
 | `capability_unverified` | Layer 3 — the agent does not advertise the socket capability (`GRIDOPS_AGENT_DOCKER_SOCKET` unset) |

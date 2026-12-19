@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>#397 Lift a machine's start gate early - low-fi wireframe</title>
+<style>
+  :root { --panel:#fff; --sub:#f3f3f6; --fg:#1b1c1f; --mut:#6b6f76; --faint:#9b9ea4; --bd:#e7e7ea; --bd2:#d9d9dd; --ok:#2f8f5f; --danger:#b42318; --dangerbg:#fdecea; --dangerbd:#f4b8b2; --note:#fff7d6; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:24px 32px 80px; background:#e9eaee; color:var(--fg); font:13px/1.45 -apple-system,"Segoe UI",Helvetica,Arial,sans-serif; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .lede { color:var(--mut); max-width:980px; margin:0 0 18px; }
+  .frame { margin:0 0 44px; }
+  .frame > h2 { font-size:15px; margin:0 0 8px; padding-bottom:4px; border-bottom:2px solid #c9cad1; }
+  .frame > h2 small { color:var(--mut); font-weight:400; margin-left:8px; }
+  .cols { display:grid; grid-template-columns:minmax(0,860px) minmax(260px,1fr); gap:22px; align-items:start; }
+  .stack { display:flex; flex-direction:column; gap:14px; }
+  .sub-h { font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); margin:0 0 4px; font-weight:600; }
+  .notes { margin:0; padding:0; list-style:none; font-size:12px; color:#333; }
+  .notes li { position:relative; padding:0 0 9px 28px; }
+  .notes li > .n { position:absolute; left:0; top:0; }
+  .n { display:inline-flex; align-items:center; justify-content:center; width:17px; height:17px; border-radius:50%; background:#c2410c; color:#fff; font-size:10px; font-weight:700; flex:none; vertical-align:middle; }
+  .copy { background:var(--note); box-shadow:0 0 0 1px #ecd98a; border-radius:2px; }
+  /* page chrome */
+  .page { background:var(--panel); border:1px solid var(--bd2); border-radius:8px; overflow:hidden; }
+  .phead { display:flex; align-items:center; gap:10px; padding:10px 16px; border-bottom:1px solid var(--bd); }
+  .crumb { color:var(--mut); font-size:12px; }
+  .ptitle { font-size:15px; font-weight:600; }
+  .sp { flex:1; }
+  .btn { display:inline-flex; align-items:center; gap:5px; height:28px; padding:0 10px; border:1px solid var(--bd2); border-radius:6px; background:#fff; font-size:12px; color:var(--fg); white-space:nowrap; }
+  .btn.sm { height:24px; padding:0 8px; font-size:11.5px; }
+  .btn.primary { background:#2b2d33; color:#fff; border-color:#2b2d33; }
+  .btn.ghost { border-color:transparent; background:transparent; color:var(--mut); }
+  .btn.off { opacity:.5; }
+  .body { display:flex; }
+  .main { flex:1; min-width:0; padding:14px 16px; display:flex; flex-direction:column; gap:12px; }
+  .side { width:200px; flex:none; border-left:1px solid var(--bd); padding:12px; font-size:12px; color:var(--mut); }
+  .side b { display:block; color:var(--fg); font-size:11px; text-transform:uppercase; letter-spacing:.05em; margin:0 0 4px; }
+  .side div + b { margin-top:10px; }
+  .callout { border:1px solid var(--dangerbd); background:var(--dangerbg); border-radius:8px; padding:10px 12px; font-size:12.5px; }
+  .callout .t { font-weight:600; color:var(--danger); margin-bottom:2px; }
+  .callout .act { margin-top:8px; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .callout .hint { font-size:11.5px; color:var(--mut); }
+  .sec-h { font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); font-weight:600; margin:2px 0 4px; }
+  .blk { border:1px dashed var(--bd2); border-radius:6px; padding:6px 10px; color:var(--faint); font-size:12px; }
+  .evlist { border:1px solid var(--bd); border-radius:8px; background:#fff; }
+  .ev { display:flex; justify-content:space-between; gap:12px; padding:7px 12px; border-top:1px solid var(--bd); font-size:12.5px; }
+  .ev:first-child { border-top:0; }
+  .ev time { color:var(--mut); font-size:11.5px; }
+  .ev.new { background:#f1faf5; }
+  /* dialog */
+  .scrim { background:rgba(20,20,25,.35); border-radius:8px; padding:30px 0 40px; display:flex; justify-content:center; }
+  .dlg { width:420px; background:#fff; border-radius:10px; padding:20px; box-shadow:0 8px 28px rgba(0,0,0,.25); }
+  .dlg .ti { font-size:15px; font-weight:600; }
+  .dlg .de { margin-top:6px; font-size:13px; color:var(--mut); line-height:1.5; }
+  .dlg .bt { margin-top:20px; display:flex; justify-content:flex-end; gap:8px; }
+  /* toast */
+  .toast { display:flex; gap:8px; align-items:flex-start; width:360px; background:#fff; border:1px solid var(--bd2); border-radius:8px; padding:10px 12px; box-shadow:0 4px 14px rgba(0,0,0,.12); font-size:12.5px; }
+  .toast .ic { flex:none; font-weight:700; }
+  .toast.ok .ic { color:var(--ok); } .toast.err .ic { color:var(--danger); } .toast.info .ic { color:#3b6fb8; }
+  /* list table */
+  table { border-collapse:collapse; width:100%; background:#fff; font-size:12.5px; }
+  th { text-align:left; font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--mut); padding:6px 12px; border-bottom:1px solid var(--bd); background:#fafafb; }
+  td { padding:8px 12px; border-bottom:1px solid var(--bd); vertical-align:top; }
+  .badges { display:flex; flex-wrap:wrap; gap:4px; align-items:center; }
+  .badge { display:inline-flex; align-items:center; border:1px solid var(--bd2); border-radius:10px; padding:0 7px; font-size:11px; background:#fff; height:18px; }
+  .badge.bad { border-color:var(--dangerbd); background:var(--dangerbg); color:var(--danger); }
+  .badge.ok { border-color:#bfe3cf; background:#eef9f3; color:var(--ok); }
+  .mini { font-size:11.5px; color:var(--mut); width:100%; }
+  .phone { width:330px; }
+  .phone .page { border-radius:14px; }
+  .tag { display:inline-block; font-size:10px; color:#fff; background:#555; border-radius:3px; padding:0 5px; margin-bottom:4px; }
+  code { background:#eeeef2; padding:0 3px; border-radius:3px; font-size:11.5px; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:14px; align-items:start; }
+</style>
+</head>
+<body>
+<h1>#397 Start accepting runners now: lift a machine's start gate early</h1>
+<p class="lede">
+  Low-fi wireframe. Structure, labels and per-state copy only; it reuses the existing machine page, machine list, confirm dialog and toasts, and adds
+  no new visual language. Yellow-highlighted text is the exact copy to build. Circled numbers match the notes beside each screen.
+  Glyphs are plain Unicode (no hand-drawn icons).
+</p>
+
+<!-- ===================== 1 MACHINE PAGE, GATED ===================== -->
+<section class="frame">
+  <h2>1. Machine page, gate set, operator <small>/fleet/machines/$hostId, <code>projection === "host"</code> and <code>startGate</code> set</small></h2>
+  <div class="cols">
+    <div class="page">
+      <div class="phead">
+        <span class="crumb">Machines /</span><span class="ptitle">build-07</span><span class="sp"></span>
+        <span class="btn ghost">↻</span><span class="btn">Health</span><span class="btn">Agent log</span><span class="btn">Rotate credential</span>
+      </div>
+      <div class="body">
+        <div class="main">
+          <div class="callout">
+            <div class="t">Not accepting new runners</div>
+            <div><span class="copy">Not accepting new runners: 3 start failures in the last 15 minutes. Reconsidered at Dec 18, 14:32, or sooner if a start on it succeeds or an operator starts it accepting runners.</span> Runners already on it keep running, and nothing else about the machine changes. The failures are listed below.</div>
+            <div class="act">
+              <span class="btn primary"><span class="copy" style="background:none;box-shadow:none;color:#fff">Start accepting runners now</span></span>
+              <span class="n">1</span>
+              <span class="hint">Use this after you have fixed the cause (full disk, Docker stopped, network).</span>
+            </div>
+          </div>
+          <div class="blk">Lifecycle · Recover · Budget · Grants sections (unchanged)</div>
+          <div class="sec-h">Placement failures</div>
+          <div class="blk">3 start failures listed (unchanged)</div>
+          <div class="sec-h">Recent events</div>
+          <div class="evlist"><div class="ev"><span>Job failed</span><time>3m ago</time></div><div class="ev"><span>Job failed</span><time>6m ago</time></div><div class="ev"><span>Job failed</span><time>11m ago</time></div></div>
+        </div>
+        <div class="side"><b>Machine</b><div>Platform, Enrollment, Lifecycle…</div><b>Health</b><div>Heartbeat, Pressure…</div></div>
+      </div>
+    </div>
+    <ul class="notes">
+      <li><span class="n">1</span><b>Start accepting runners now</b>: primary button inside the existing "Not accepting new runners" callout, so it sits next to the message. Opens the confirmation (screen 2). Disabled, with label <span class="copy">Starting…</span>, while the request runs. One shared component, also used by the machine list.</li>
+      <li><b>Shown when</b>: <code>projection === "host"</code> and <code>startGate</code> is set: the existing rule every machine action uses. No per-feature capability flag. Hidden otherwise (screens 5 and 6).</li>
+      <li><b>Message copy</b> (<code>startGateLabel</code>) changes only in its tail: "or sooner if a start on it succeeds" gains "or an operator starts it accepting runners", because the lift is now a second way out.</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ===================== 2 CONFIRMATION ===================== -->
+<section class="frame">
+  <h2>2. Confirmation <small>existing <code>confirmAction</code> dialog; same on the machine page and in the list</small></h2>
+  <div class="cols">
+    <div class="scrim">
+      <div class="dlg">
+        <div class="ti copy">Start accepting runners now?</div>
+        <div class="de copy">build-07 has 3 start failures in the last 15 minutes, so GridOps stopped giving it new runners. It would otherwise be reconsidered at Dec 18, 14:32. Start accepting runners now only if you have fixed the cause. If starts keep failing, 3 new failures set it aside again. Runners already on it are not affected.</div>
+        <div class="bt"><span class="btn ghost">Cancel</span><span class="btn primary">Start accepting</span></div>
+      </div>
+    </div>
+    <ul class="notes">
+      <li><b>Question and details</b>: <code>confirmAction</code> splits the message at the first "?": the question is the title, the rest the description. The title must therefore be the only "?" in the message.</li>
+      <li><b>Failure count and end time</b> come from the machine's <code>startGate</code> as last read: <code>failures</code> and <code>until</code> (<code>formatDateTime</code>, the reader's time). Singular is not needed: a gate always has at least 3 failures.</li>
+      <li><b>Buttons</b>: <span class="copy">Cancel</span> (dismisses, nothing sent) and <span class="copy">Start accepting</span> (default variant, not destructive; the confirm button takes Enter focus). The lift is reversible by the rule itself (3 new failures re-set the gate), so it is not styled as destructive.</li>
+      <li>No reason field, no checkbox: the call has no body.</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ===================== 3 OUTCOMES ===================== -->
+<section class="frame">
+  <h2>3. Outcomes <small>sonner toasts via the shared <code>useFleetAction</code>; every fleet view is refetched afterwards</small></h2>
+  <div class="cols">
+    <div class="stack">
+      <div><div class="sub-h">status "lifted"</div><div class="toast ok"><span class="ic">✓</span><span class="copy">build-07 is accepting new runners again.</span></div></div>
+      <div><div class="sub-h">status "not_gated" (the gate cleared on its own, or another operator lifted it, since the page loaded)</div><div class="toast info"><span class="ic">ℹ</span><span class="copy">build-07 was already accepting new runners. Nothing changed.</span></div></div>
+      <div><div class="sub-h">error: 403 (read access only), 404, network</div><div class="toast err"><span class="ic">✕</span><span class="copy">(the server's own message via <code>fleetErrorMessage</code>)</span> <span style="color:var(--mut)">Fallback copy: "Action failed."</span></div></div>
+      <div><div class="sub-h">while the request runs</div><span class="btn primary off">Starting…</span></div>
+    </div>
+    <ul class="notes">
+      <li><b>lifted</b>: success toast; the callout, the list badge and the button disappear after the refetch, and the events list gains a row (screen 4).</li>
+      <li><b>not_gated</b>: a neutral (info) toast, not an error and not a success: nothing was recorded. The views still refetch, so the stale callout goes away.</li>
+      <li><b>error</b>: the existing error toast path; the gate stays, so the callout and button stay and the operator can retry.</li>
+      <li>Only one fleet action runs at a time per component (existing <code>useFleetAction</code> behavior): the button is disabled while pending.</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ===================== 4 AFTER LIFT + EVENTS STATES ===================== -->
+<section class="frame">
+  <h2>4. After the lift, and the events list states <small>"Recent events" section, newest first, 10 shown</small></h2>
+  <div class="cols">
+    <div class="stack">
+      <div>
+        <div class="sub-h">Machine page after lift: callout and button gone, lift in events (one / many)</div>
+        <div class="page"><div class="main">
+          <div class="blk">No "Not accepting new runners" callout. Other alerts, if any, are unchanged.</div>
+          <div class="sec-h">Recent events</div>
+          <div class="evlist">
+            <div class="ev new"><span class="copy">Start gate lifted</span><time>just now</time></div>
+            <div class="ev"><span>Job failed</span><time>4m ago</time></div>
+            <div class="ev"><span>Job failed</span><time>7m ago</time></div>
+            <div class="ev"><span>Job failed</span><time>12m ago</time></div>
+          </div>
+        </div></div>
+      </div>
+      <div class="grid2">
+        <div><div class="sub-h">empty (existing)</div><div class="page"><div class="main"><div class="sec-h">Recent events</div><div style="color:var(--mut)">No events yet.</div></div></div></div>
+        <div><div class="sub-h">error (existing)</div><div class="page"><div class="main"><div class="sec-h">Recent events</div><div class="callout"><div class="t">Couldn’t load events</div>(server message)</div></div></div></div>
+      </div>
+    </div>
+    <ul class="notes">
+      <li><b>Event row</b>: the wire kind <code>start_gate_lifted</code> gets the label <span class="copy">Start gate lifted</span> in <code>eventLabel</code> (not red; only <code>inventory_conflict</code> is red). It shows the time like every other event. Who lifted it is in the audit log and event detail, not in this row (the list shows no actor for any event).</li>
+      <li>A lift is recorded only when a gate existed. "not_gated" adds no row.</li>
+      <li>Empty and error copy are the existing ones and do not change; the lift needs no new state there.</li>
+      <li>Unknown kinds still fall to "Machine updated" (<code>other</code>); the lift must not.</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ===================== 5 NOT GATED / LIMITED ===================== -->
+<section class="frame">
+  <h2>5. Where the button does not appear <small>machine page</small></h2>
+  <div class="cols">
+    <div class="grid2">
+      <div>
+        <div class="tag">host projection, no gate</div>
+        <div class="page"><div class="main"><div class="blk">No start-gate callout, no button. Machine shows its usual alerts only.</div></div></div>
+      </div>
+      <div>
+        <div class="tag">limited projection (not an operator)</div>
+        <div class="page"><div class="main"><div class="callout" style="background:#f3f6fb;border-color:#c9d6ea"><div class="t" style="color:#2b4f86">Linux · arm64</div>Runs jobs for repositories you can see. A system administrator manages this machine.</div></div></div>
+      </div>
+    </div>
+    <ul class="notes">
+      <li><b>No gate</b>: nothing at all; the button is not shown disabled. "Only while the gate is set."</li>
+      <li><b>Not an operator</b>: the limited projection carries no <code>startGate</code>, so it shows neither the message nor the button (existing behavior, unchanged).</li>
+      <li>A user with only a read grant on the machine also gets the full <code>host</code> projection today, so they would see the button, and the server answers 403 (screen 3 error toast). Accepted: it matches how every other machine action behaves.</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ===================== 6 LIST ===================== -->
+<section class="frame">
+  <h2>6. Machine list <small>/fleet; a button in the status cell, next to the "Not accepting new runners" badge</small></h2>
+  <div class="cols">
+    <div class="stack">
+      <div>
+        <div class="sub-h">desktop</div>
+        <div class="page">
+          <table>
+            <thead><tr><th>Machine</th><th>Platform</th><th>Status</th><th>Lifecycle</th></tr></thead>
+            <tbody>
+              <tr><td><b>build-07</b></td><td>Linux · amd64</td>
+                <td><div class="badges"><span class="badge ok">Online</span><span class="badge bad">Not accepting new runners</span><span class="btn sm"><span class="copy">Start accepting runners now</span></span><span class="n">1</span><span class="badge bad">3 failed in the last hour</span></div></td>
+                <td>Active</td></tr>
+              <tr><td><b>build-08</b></td><td>Linux · amd64</td><td><div class="badges"><span class="badge ok">Online</span></div></td><td>Active</td></tr>
+              <tr><td><b>mac-02</b></td><td>macOS · arm64</td><td><span style="color:var(--faint)">—</span></td><td><span style="color:var(--faint)">—</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="phone">
+        <div class="sub-h">phone width</div>
+        <div class="page"><table><tbody>
+          <tr><td><b>build-07</b><div class="mini">Linux · amd64</div></td>
+            <td><div class="badges"><span class="badge ok">Online</span><span class="badge bad">Not accepting new runners</span>
+              <div class="mini copy">Not accepting new runners: 3 start failures in the last 15 minutes.</div>
+              <span class="btn sm"><span class="copy">Start accepting runners now</span></span></div></td></tr>
+        </tbody></table></div>
+      </div>
+    </div>
+    <ul class="notes">
+      <li><span class="n">1</span><b>Same shared component</b> as screen 1, rendered as a small outline button (<code>size="sm"</code> or <code>xs</code>, not primary) so the row stays quiet. Same confirmation (screen 2) and same toasts (screen 3).</li>
+      <li>The button is outside the row's machine <code>Link</code>: clicking it never navigates. It stays in the status cell's wrapping badge group, after the badge, so on a phone it wraps under the message line.</li>
+      <li><b>Shown</b> on the same rule: full <code>host</code> projection and a start gate set. Rows without a gate (build-08) and limited rows (mac-02, dashes) show nothing new.</li>
+      <li>List states (loading, empty, error, "Showing the first 100 machines") are unchanged. After a lift the list refetches and the badge, button and failure-count message leave that row.</li>
+      <li>The badge's hover title keeps <code>startGate.message</code> as today.</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ===================== COPY TABLE ===================== -->
+<section class="frame">
+  <h2>7. Copy and behavior summary</h2>
+  <table>
+    <thead><tr><th>Where</th><th>Copy</th><th>Enabled / disabled</th></tr></thead>
+    <tbody>
+      <tr><td>Button (page and list)</td><td>Start accepting runners now</td><td>Enabled while no fleet action is pending; "Starting…" and disabled while pending; absent unless host projection and a gate is set</td></tr>
+      <tr><td>Confirm title</td><td>Start accepting runners now?</td><td>-</td></tr>
+      <tr><td>Confirm description</td><td>{name} has {failures} start failures in the last {windowMinutes} minutes, so GridOps stopped giving it new runners. It would otherwise be reconsidered at {until}. Start accepting runners now only if you have fixed the cause. If starts keep failing, 3 new failures set it aside again. Runners already on it are not affected.</td><td>-</td></tr>
+      <tr><td>Confirm buttons</td><td>Cancel / Start accepting</td><td>Cancel sends nothing</td></tr>
+      <tr><td>Toast "lifted"</td><td>{name} is accepting new runners again.</td><td>-</td></tr>
+      <tr><td>Toast "not_gated"</td><td>{name} was already accepting new runners. Nothing changed.</td><td>-</td></tr>
+      <tr><td>Toast error</td><td>Server's message, else "Action failed."</td><td>Gate and button stay</td></tr>
+      <tr><td>Events row</td><td>Start gate lifted</td><td>-</td></tr>
+      <tr><td>Gate message tail (<code>startGateLabel</code>)</td><td>Reconsidered at {time}, or sooner if a start on it succeeds or an operator starts it accepting runners.</td><td>-</td></tr>
+    </tbody>
+  </table>
+</section>
+</body>
+</html>

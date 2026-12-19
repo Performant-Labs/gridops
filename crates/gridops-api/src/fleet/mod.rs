@@ -42,6 +42,9 @@ mod health_test_support;
 mod health_wiring_tests;
 #[cfg(test)]
 mod job_categories_contract_tests;
+// #397: fleet health's start-gate warning after a lift (the 30 s cache).
+#[cfg(test)]
+mod start_gate_lift_health_tests;
 
 use axum::{
     Router,
@@ -136,6 +139,11 @@ pub(crate) const TOKEN_SCOPED_ROUTES: &[(&str, &str, &str)] = &[
     (
         "POST",
         "/api/v1/fleet/hosts/{host_id}/lifecycle",
+        "fleet:operate",
+    ),
+    (
+        "POST",
+        "/api/v1/fleet/hosts/{host_id}/start-gate/lift",
         "fleet:operate",
     ),
     (
@@ -292,6 +300,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/v1/fleet/hosts/{host_id}/lifecycle",
             post(enrollment::lifecycle),
+        )
+        .route(
+            "/api/v1/fleet/hosts/{host_id}/start-gate/lift",
+            post(enrollment::lift_start_gate),
         )
         .route(
             "/api/v1/fleet/hosts/{host_id}/approve",

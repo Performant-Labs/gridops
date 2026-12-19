@@ -331,6 +331,7 @@ export const hostEventReadV1Schema = z.strictObject({
     "placement_admitted",
     "placement_failed",
     "placement_retried",
+    "start_gate_lifted",
     "placement_changed",
     "command_changed",
     "other",

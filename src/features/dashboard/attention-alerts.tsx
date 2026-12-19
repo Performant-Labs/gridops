@@ -17,7 +17,7 @@ const machinePage = /^\/fleet\/machines\/([^/]+)$/;
  * moment in the reader's time.
  */
 export function alertDetail(alert: OverviewAlert, formatTime: (iso: string) => string): string {
-  if (alert.until) return `${alert.detail} Reconsidered at ${formatTime(alert.until)}, or sooner if a start on it succeeds.`;
+  if (alert.until) return `${alert.detail} Reconsidered at ${formatTime(alert.until)}, or sooner if a start on it succeeds or an operator starts it accepting runners.`;
   if (alert.job) return `${alert.detail} ${jobConfirmation(alert.job, formatTime)}`;
   return alert.detail;
 }
