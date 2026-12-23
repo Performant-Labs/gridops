@@ -8,9 +8,11 @@
 
 // Starts that cannot be made, and the limits a pool and a machine keep.
 mod blocked_starts;
+mod idle_cost;
 mod place_kept;
 mod queued_jobs;
 mod silent_machines;
+mod who_stays;
 
 use std::collections::{BTreeMap, HashMap};
 

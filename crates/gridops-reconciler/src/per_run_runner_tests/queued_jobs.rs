@@ -20,16 +20,16 @@ use super::*;
 
 /// What is full, so that a run waits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Full {
+pub(super) enum Full {
     Pool,
     Machine,
 }
 
-const BOTH: [Full; 2] = [Full::Pool, Full::Machine];
+pub(super) const BOTH: [Full; 2] = [Full::Pool, Full::Machine];
 
 /// `pool-gh` with `count` warm runners, oldest first, which fill the pool or its
 /// machine.
-async fn full(what: Full, count: usize) -> Result<(Fleet, Vec<String>)> {
+pub(super) async fn full(what: Full, count: usize) -> Result<(Fleet, Vec<String>)> {
     let wanted = i64::try_from(count)?;
     let max = if what == Full::Pool { wanted } else { 15 };
     let (fleet, runners) = warm_fleet(wanted, max, count).await?;
@@ -51,7 +51,12 @@ async fn full(what: Full, count: usize) -> Result<(Fleet, Vec<String>)> {
 
 /// A plain job of repository 10 that has been queued for `minutes`, in its own
 /// run (ten times smaller than the job's id).
-async fn plain_job(database: &SqlitePool, id: i64, minutes: i64, label: &str) -> Result<()> {
+pub(super) async fn plain_job(
+    database: &SqlitePool,
+    id: i64,
+    minutes: i64,
+    label: &str,
+) -> Result<()> {
     sql(
         database,
         &format!(
@@ -64,7 +69,7 @@ async fn plain_job(database: &SqlitePool, id: i64, minutes: i64, label: &str) ->
 }
 
 /// Which of `runners` are still there, by index.
-async fn left(database: &SqlitePool, runners: &[String]) -> Result<Vec<usize>> {
+pub(super) async fn left(database: &SqlitePool, runners: &[String]) -> Result<Vec<usize>> {
     let mut left = Vec::new();
     for (index, runner) in runners.iter().enumerate() {
         if !removed(database, runner).await? {
