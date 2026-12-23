@@ -1186,20 +1186,11 @@ async fn reconcile_pool(
     let single_probe = pool.provision_circuit_open
         && gridops_core::fleet::targets::is_gitlab_pool(&app.database, &pool.id).await?;
     let mut any_started = false;
-    let mut made_places = 0;
     // A start that can't be made now, or is refused, stops only what needs the
-    // same provider or machine: the jobs behind it go on.
+    // same provider, machine or kind of place: the jobs behind it go on.
     for (at, purpose) in starts.iter().enumerate() {
-        if starting.done.contains(purpose) {
-            continue;
-        }
-        // Counted again for each: a start may place others too, and one that
-        // only waits for a machine takes up no place. Below zero in a pool
-        // above its maximum (an operator lowered it), which has to come down
-        // first.
-        let mut places = gridops_core::pool_places(&app.database, &pool.id, runs_wait).await?;
-        if places == 0
-            && per_run::make_place(
+        if starting.done.contains(purpose)
+            || !per_run::has_place(
                 app,
                 view,
                 pool,
@@ -1209,13 +1200,6 @@ async fn reconcile_pool(
             )
             .await?
         {
-            places = 1;
-            made_places += 1;
-        }
-        if places <= 0 {
-            break;
-        }
-        if starting.done.contains(purpose) {
             continue;
         }
         let mut attempt = provision(app, view, pool, builtin_enabled, purpose, &starting).await?;
@@ -1279,8 +1263,8 @@ async fn reconcile_pool(
             break;
         }
     }
-    if made_places > 0 {
-        rebalanced += made_places;
+    if starting.made_places > 0 {
+        rebalanced += starting.made_places;
         refreshed = runners(app, &pool.id).await?;
     }
     if let Some(Refusal {
@@ -1320,7 +1304,12 @@ async fn reconcile_pool(
             }
         }
     }
-    if !provisioning_blocked && evict_idle_fleet_runner(app, view, pool).await? {
+    // One place costs one warm runner: a pass that gave one up for a run gives
+    // up no other (#409).
+    if !provisioning_blocked
+        && starting.made_places == 0
+        && evict_idle_fleet_runner(app, view, pool).await?
+    {
         removed += 1;
     }
     let final_runners = runners(app, &pool.id).await?;
@@ -1574,64 +1563,71 @@ const FLEET_IDLE_EVICTION_GRACE_MS: i64 = 2 * 60 * 1_000;
 /// while fleet work in the pool waits for host capacity. Rebalancing leaves
 /// fleet runners alone, and the fleet scheduler queues rather than reporting a
 /// full host, so without this idle runners hold a machine indefinitely.
-///
-/// Only a job that this runner can't take itself is worth it, one that a
-/// request waiting for this machine would then serve (#409). A request with no
-/// job behind it is the pool's own replacement for a runner that finished:
-/// giving up a warm runner for it only gets a cold one of the same kind.
 async fn evict_idle_fleet_runner(
     app: &Reconciler,
     view: &ManagerView,
     pool: &Pool,
 ) -> Result<bool> {
-    for idle in idle_fleet_runners(&app.database, &pool.id, now_millis()).await? {
-        if !gridops_core::fleet::targets::place_serves_another_job(&app.database, &idle).await? {
-            continue;
-        }
-        let current = runners(app, &pool.id).await?;
-        let Some(runner) = current.iter().find(|runner| runner.id == idle) else {
-            return Ok(false);
-        };
-        tracing::info!(pool = %pool.id, runner = %runner.name, "evicting an idle fleet runner for queued work");
-        return delete_runner(app, view, pool, runner).await;
-    }
-    Ok(false)
+    let Some(idle) = idle_fleet_runner_to_evict(&app.database, &pool.id, now_millis()).await?
+    else {
+        return Ok(false);
+    };
+    let current = runners(app, &pool.id).await?;
+    let Some(runner) = current.iter().find(|runner| runner.id == idle) else {
+        return Ok(false);
+    };
+    tracing::info!(pool = %pool.id, runner = %runner.name, "evicting an idle fleet runner for queued work");
+    delete_runner(app, view, pool, runner).await
 }
 
-/// The idle fleet runners of `pool_id` that [`evict_idle_fleet_runner`] chooses
-/// from, the longest idle first: those parked at least the grace period on a
-/// repository with no queued job for their OS, while fleet work in the pool
-/// waits. A runner for one run is left to its own clean-up, and a job that only
-/// such a runner can take keeps no plain runner (#409).
-async fn idle_fleet_runners(database: &SqlitePool, pool_id: &str, now: i64) -> Result<Vec<String>> {
-    Ok(sqlx::query_scalar(IDLE_FLEET_RUNNER_TO_EVICT)
-        .bind(pool_id)
-        .bind(now - FLEET_IDLE_EVICTION_GRACE_MS)
-        .fetch_all(database)
-        .await?)
-}
-
-/// The first of [`idle_fleet_runners`], for the tests of that choice.
-#[cfg(test)]
+/// The idle fleet runner of `pool_id` that [`evict_idle_fleet_runner`] would
+/// release: one parked at least the grace period on a repository with no
+/// queued job for its OS, while fleet work in the pool waits. A runner for one
+/// run is left to its own clean-up, and a job that only such a runner can take
+/// keeps no plain runner (#409).
 async fn idle_fleet_runner_to_evict(
     database: &SqlitePool,
     pool_id: &str,
     now: i64,
 ) -> Result<Option<String>> {
-    Ok(idle_fleet_runners(database, pool_id, now)
-        .await?
-        .into_iter()
-        .next())
+    Ok(sqlx::query_scalar(IDLE_FLEET_RUNNER_TO_EVICT)
+        .bind(pool_id)
+        .bind(now - FLEET_IDLE_EVICTION_GRACE_MS)
+        .bind(now - 45_000)
+        .bind(now)
+        .fetch_optional(database)
+        .await?)
 }
 
-/// [`idle_fleet_runners`]. Binds the pool and the end of the grace period.
+/// [`idle_fleet_runner_to_evict`]. Binds the pool, the end of the grace period,
+/// and the heartbeat cutoff and now of
+/// [`fleet_authorized_backends!`](gridops_core::fleet_authorized_backends).
+///
+/// A request for a run's runner costs only a runner whose machine could take it,
+/// and none while another runner of the pool is leaving that machine: its room
+/// is on its way back (#409).
 const IDLE_FLEET_RUNNER_TO_EVICT: &str = concat!(
     r#"SELECT r.id FROM runners r
           WHERE r.pool_id=? AND r.status IN ('online','idle') AND r.busy=0 AND r.updated_at<?
             AND r.target_run_id IS NULL
             AND EXISTS (SELECT 1 FROM workload_intents own WHERE own.workload_id=r.id)
             AND EXISTS (SELECT 1 FROM workload_intents waiting
-                         WHERE waiting.pool_id=r.pool_id AND waiting.status='queued')
+                         WHERE waiting.pool_id=r.pool_id AND waiting.status='queued'
+                           AND (NOT EXISTS (SELECT 1 FROM runners asking
+                                             WHERE asking.id=waiting.workload_id AND asking.target_run_id IS NOT NULL)
+                                OR EXISTS ("#,
+    gridops_core::fleet_authorized_backends!("waiting.profile_id"),
+    " AND ",
+    gridops_core::fleet_profile_selects_host!("p", "b"),
+    " AND b.host_id IN (SELECT placed.host_id FROM workload_placements placed WHERE placed.workload_id=r.id) AND ",
+    gridops_core::unsettled_without_row!(
+        "r.pool_id",
+        concat!(
+            "left_over.host_id=b.host_id AND NOT ",
+            gridops_core::stuck!()
+        )
+    ),
+    r#"=0)))
             AND NOT EXISTS (SELECT 1 FROM workflow_jobs job JOIN workflow_runs run ON run.id=job.run_id
                              WHERE run.repository_id=r.target_repository_id AND job.status IN ('queued','waiting')
                                AND run.status!='completed'
@@ -1641,7 +1637,7 @@ const IDLE_FLEET_RUNNER_TO_EVICT: &str = concat!(
                                AND NOT EXISTS (SELECT 1 FROM json_each(job.labels) asked WHERE "#,
     gridops_core::own_run_label!("job", "CAST(asked.value AS TEXT)"),
     r#"))
-          ORDER BY r.updated_at"#
+          ORDER BY r.updated_at LIMIT 1"#
 );
 
 /// Deletes one idle runner that has no work, when a repository or provider is

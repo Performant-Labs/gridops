@@ -16,6 +16,7 @@ use gridops_core::{
     fleet::{FleetService, targets},
     now_millis,
     per_run::{QUEUED_RUN_STARTS, SETTLED_RUN_RUNNERS, SETTLED_RUNNERS, UNWANTED_RUN_STARTS},
+    pool_places, pool_room_for_runs,
 };
 use serde_json::json;
 
@@ -65,6 +66,12 @@ pub(super) struct Starting<'a> {
     pub(super) refused: HashSet<String>,
     /// What the pass starts no more of.
     pub(super) done: Vec<RunnerPurpose>,
+    /// How many warm runners it has given up for a run.
+    pub(super) made_places: i64,
+    /// Set once a run found no free place: how many are on their way back.
+    coming_back: Option<i64>,
+    /// How many of those are kept for the runs that wait for them.
+    kept: i64,
 }
 
 impl<'a> Starting<'a> {
@@ -73,6 +80,9 @@ impl<'a> Starting<'a> {
             demand,
             refused: HashSet::new(),
             done: Vec::new(),
+            made_places: 0,
+            coming_back: None,
+            kept: 0,
         }
     }
 }
@@ -139,13 +149,16 @@ pub(super) async fn repository(app: &Reconciler, run: &RunTarget) -> Result<Repo
 /// [`delete_runner`].
 ///
 /// - A start request that still waits for a machine is withdrawn once its run
-///   has no waiting job, and at once when no machine can take it: the pool is
-///   paused, or no machine of its platform takes work. Its run is then free to
-///   be served elsewhere, and the request can't be placed later.
+///   has no waiting job, and at once when it can't be served: the pool is
+///   paused or has no room left for a run, or no machine of its platform takes
+///   work. Its run is then free to be served elsewhere, and the request can't be
+///   placed later.
 /// - An idle runner goes once its run has had no waiting job for
 ///   [`GRACE_MILLIS`]. With the pool's setting off there is no clean-up, but
 ///   no runner may hold a place for ever either, so it goes after the pool's
-///   idle timeout, whatever the pool's other runners do.
+///   idle timeout, whatever the pool's other runners do. One on a silent
+///   machine stays until the machine is back, and one of an earlier epoch of its
+///   machine goes whatever its run waits for ([`SETTLED_RUN_RUNNERS`]).
 /// - A paused pool, and the built-in host once it is off, keep no idle runner,
 ///   whatever its run waits for.
 /// - A runner whose start was lost in a restart is ended, or its run would
@@ -182,13 +195,14 @@ pub(super) async fn clean_up(
             .await?;
     }
 
-    let mut takes_work = HashMap::<String, bool>::new();
-    for (request, platform) in sqlx::query_as::<_, (String, String)>(QUEUED_RUN_STARTS)
+    let requests: Vec<(String, String)> = sqlx::query_as(QUEUED_RUN_STARTS)
         .bind(&pool.id)
         .fetch_all(&app.database)
-        .await?
-    {
-        let takes_it = if pool.paused {
+        .await?;
+    let full = !requests.is_empty() && pool_room_for_runs(&app.database, &pool.id).await? <= 0;
+    let mut takes_work = HashMap::<String, bool>::new();
+    for (request, platform) in requests {
+        let takes_it = if pool.paused || full {
             false
         } else if let Some(known) = takes_work.get(&platform) {
             *known
@@ -198,13 +212,18 @@ pub(super) async fn clean_up(
             eligible
         };
         if !takes_it {
-            service
-                .withdraw_queued(
-                    &request,
+            let (code, reason) = if full && !pool.paused {
+                (
+                    "no_room_for_run",
+                    "This pool has no room left for a workflow run's runner.",
+                )
+            } else {
+                (
                     "no_machine_for_run",
                     "No machine of this pool can take the runner now.",
                 )
-                .await?;
+            };
+            service.withdraw_queued(&request, code, reason).await?;
         }
     }
 
@@ -327,12 +346,77 @@ pub(super) enum Room<'a> {
     Machines(&'a [String]),
 }
 
+/// Whether the first of `starts` has a place in the pool, counted again for each
+/// start: one may place others too, and one that only waits for a machine takes
+/// up none.
+///
+/// In a full pool a warm runner may be given up for a run ([`make_place`]). Its
+/// place is free at once on the built-in host, but on a machine only when the
+/// machine has proved the runner gone. Until then, as after every job, the place
+/// is on its way back: nothing more is given up, and no run starts, since
+/// admission would refuse it. The place is kept for the run that waits for it,
+/// so a plain start behind it has to find another. Below zero no run starts and
+/// no warm runner is given up: the pool holds more than its maximum, since an
+/// operator lowered it or a runner nobody could prove gone was replaced.
+pub(super) async fn has_place(
+    app: &Reconciler,
+    view: &ManagerView,
+    pool: &Pool,
+    builtin_enabled: bool,
+    starts: &[RunnerPurpose],
+    starting: &mut Starting<'_>,
+) -> Result<bool> {
+    let Some(purpose) = starts.first() else {
+        return Ok(false);
+    };
+    let run = match purpose {
+        RunnerPurpose::Plain => None,
+        RunnerPurpose::Run(run) => Some(run),
+    };
+    // Once a run found no place, the runs after it find none either.
+    if run.is_none() || starting.coming_back.is_none() {
+        let mut places = pool_places(&app.database, &pool.id).await?;
+        let full = places.for_a_run == 0 && (run.is_some() || places.plain == 0);
+        if full
+            && places.coming_back == 0
+            && make_place(app, view, pool, builtin_enabled, starts, starting).await?
+        {
+            starting.made_places += 1;
+            places = pool_places(&app.database, &pool.id).await?;
+        }
+        if starting.done.contains(purpose) {
+            return Ok(false);
+        }
+        if run.is_none() {
+            let free = places.plain > starting.kept;
+            if !free {
+                starting.done.push(RunnerPurpose::Plain);
+            }
+            return Ok(free);
+        }
+        if places.for_a_run > 0 {
+            return Ok(true);
+        }
+        starting.coming_back = Some(places.coming_back);
+    }
+    if let Some(run) = run
+        && starting.kept < starting.coming_back.unwrap_or_default()
+    {
+        // One that can't start now holds no place.
+        match run_start(app, view, pool, builtin_enabled, run, starting).await? {
+            RunStart::Impossible => starting.done.push(purpose.clone()),
+            RunStart::Possible | RunStart::PossibleOn(_) => starting.kept += 1,
+        }
+    }
+    Ok(false)
+}
+
 /// Makes one place in a full pool for the next of `starts`, and answers whether
 /// it did. A warm plain runner is given up only while a run among them can get
 /// its runner now ([`make_room`]): one that can't would leave the place empty,
 /// and the warm runner would come back only to be given up again. The runs that
 /// can't are what this pass starts no more of.
-pub(super) async fn make_place(
+async fn make_place(
     app: &Reconciler,
     view: &ManagerView,
     pool: &Pool,
@@ -372,7 +456,8 @@ pub(super) async fn make_place(
 /// Removes one idle plain runner that no waiting job needs, so that a run's
 /// runner can have its place, and answers whether it did. Only a run's own
 /// runner can take its jobs, so without this a pool full of idle plain runners
-/// would leave them waiting.
+/// would leave them waiting. A runner on a machine out of reach is not one of
+/// them ([`SETTLED_RUNNERS`]).
 pub(super) async fn make_room(
     app: &Reconciler,
     view: &ManagerView,
