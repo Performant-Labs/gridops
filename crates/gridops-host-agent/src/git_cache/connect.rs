@@ -16,9 +16,13 @@
 //!   makes the connection itself, so its trust roots and the host's proxy
 //!   variables apply as they are, and TLS stays between git and GitHub. The
 //!   trace has headers (git redacts `Authorization`) and no data; it is read
-//!   in memory, line by line, and never kept or logged.
+//!   in memory, line by line, and never kept or logged. A git whose trace
+//!   cannot be read is not bounded, which is a warning, once (#404).
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncRead, BufReader},
@@ -62,12 +66,17 @@ where
     }
 }
 
+/// Whether the agent has warned that it cannot read its git's trace: it is
+/// the same git at every fetch, so once is enough.
+static WARNED: AtomicBool = AtomicBool::new(false);
+
 /// A connection of git's was not set up within the bound.
 pub(super) struct Hung;
 
 /// How far a `git` started with [`TRACE`] is with its connection.
 enum Stage {
-    /// It has traced nothing yet. A git that never does is never cut.
+    /// It has traced nothing the cache can read yet. A git that never does is
+    /// never cut.
     Silent,
     /// It has been setting one up since then.
     SettingUp(Instant),
@@ -111,8 +120,20 @@ impl SetUp {
             let text = String::from_utf8_lossy(&line);
             match traced(&text) {
                 Some(event) => self.traced(event),
+                None if timed(&text) => self.unreadable(),
                 None => said.push_str(&text),
             }
+        }
+    }
+
+    /// Warns, once for the agent, that git's trace cannot be read. The
+    /// warning quotes nothing of it: it has headers.
+    fn unreadable(&self) {
+        if matches!(self.stage, Stage::Silent) && !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "Git cache: cannot read the HTTP trace of this machine's `git`, so a connection of its fetches into the mirrors that hangs while it is set up is not given up after {:?}; another build of git may fix it",
+                self.bound
+            );
         }
     }
 
@@ -147,6 +168,20 @@ fn traced(line: &str) -> Option<&str> {
             .trim_start_matches(|digit: char| digit.is_ascii_digit())
             .trim(),
     )
+}
+
+/// Whether `line` starts with a time as every line of git's trace does
+/// (`15:12:01.123456 `), whatever follows it.
+fn timed(line: &str) -> bool {
+    const FORM: &str = "00:00:00.";
+    line.len() > FORM.len()
+        && FORM.bytes().zip(line.bytes()).all(|(form, byte)| {
+            if form == b'0' {
+                byte.is_ascii_digit()
+            } else {
+                byte == form
+            }
+        })
 }
 
 /// Whether `event` is the request line of a request sent to GitHub, which
