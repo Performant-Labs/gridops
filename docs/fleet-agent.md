@@ -2096,7 +2096,8 @@ in every pool; an unconfirmed GitLab runner is cleaned up as before.
 
 A runner that somebody deletes is stopped at once even if it has a job, as
 before: that is an order to stop it. Pausing, scaling or reconciling a pool is
-not: a job that turns up on a runner removed that way finishes first.
+not: a job that turns up on a runner removed that way finishes first. Such a
+runner is no longer in the list; to stop it sooner, cancel its workflow run.
 
 While the placement waits it is still uncertain, so its machine takes no new
 work for as long as the job runs; before, the cleanup killed the job and freed
