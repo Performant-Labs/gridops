@@ -791,7 +791,8 @@
     "/api/v1/fleet/hosts/{host_id}/unconfirmed": {
       "get": {
         "tags": ["fleet-read"],
-        "summary": "Unconfirmed host observations",
+        "summary": "Placements an administrator can repair",
+        "description": "The machine's `uncertain` placements, and its `running` placements lost with it: the machine sent no heartbeat for 10 minutes, or the placement is of an earlier epoch (#422). Each item's `repair` is `reinspect`, `release` or `release_lost`. Repairing is cookie-only, an administrator's word that the machine is gone.",
         "security": [{ "bearerAuth": ["fleet:read"] }, { "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/HostId" }],
         "responses": {

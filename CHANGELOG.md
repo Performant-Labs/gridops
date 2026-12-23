@@ -195,6 +195,19 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- A runner that took a job is no longer cleaned up while the job runs. When a
+  runner's start was never confirmed (the machine went silent just then), its
+  placement went uncertain and its row failed; if the runner had really started
+  and taken a job, the cleanup killed the job once the machine was back.
+  GridOps now issues no cleanup, with the runtime object or by placement, while
+  an open job names the placement's runner. The placement keeps its place and
+  its machine's budget until the job has ended. A cleanup held back this way
+  is neither logged as a warning nor counted as refused. Its machine takes no
+  new work meanwhile, since the placement is still uncertain. It applies to
+  every pool, except a runner whose last inspect reported it gone: that one has
+  exited, so it is cleaned up at once as before. No migration, no agent
+  change. (#421)
+
 - **Deleting a runner pool with a long history no longer locks the database.**
   The whole history went in one transaction whose foreign-key checks read every
   event and command of the pool's machines once per placement, so every other

@@ -17,6 +17,7 @@ pub mod job_log;
 pub mod models;
 pub mod provisioning;
 pub mod retention;
+pub mod runner_jobs;
 pub mod tart_host;
 
 pub use autoscaling::{

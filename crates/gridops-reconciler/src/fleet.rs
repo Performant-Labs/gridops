@@ -26,7 +26,7 @@ use gridops_core::{
             primitives::WireTimestamp,
         },
         retry::{self, RetryOutcome},
-        targets::{self, Profile},
+        targets::{self, Profile, QUEUE_TIMEOUT_MILLIS},
     },
     next_runner_repository, now_millis,
 };
@@ -38,8 +38,6 @@ use super::{
     runner_registration_url,
 };
 
-/// A queued intent that no host could take within this long is given up.
-const QUEUE_TIMEOUT_MILLIS: i64 = 10 * 60_000;
 /// A prepared placement whose runner could not be registered and started
 /// within this long is given up and its capacity released (#130). Measured
 /// from the placement's `updated_at`, which is set when it enters
@@ -955,7 +953,17 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
     // leaves service: by the update above, or by its retry in this call,
     // which retires it and happens once per placement. Revisiting the
     // placement counts nothing more (#139).
-    if (left || retried) && placement.state == "failed" {
+    // Not for a runner an administrator released with its lost machine
+    // (#422): it did not fail to start, and the pool needs its replacements.
+    if (left || retried)
+        && placement.state == "failed"
+        && !retry::released_with_lost_machine(
+            &app.database,
+            &placement.host_id.to_string(),
+            placement.id,
+        )
+        .await?
+    {
         gitlab_lifecycle::fleet_start_failed(app, placement).await?;
     }
     Ok(retried)

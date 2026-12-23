@@ -141,7 +141,10 @@ export const fleetWorkloadSchema = z.strictObject({
 export type FleetWorkload = z.infer<typeof fleetWorkloadSchema>;
 export type WorkloadWindow = "24h" | "7d" | "30d";
 
-/** A placement whose last command nobody answered, which keeps its machine from taking work. */
+/**
+ * A placement an administrator can repair: one whose last command nobody answered, which keeps its
+ * machine from taking work, or a running one lost with its machine (`release_lost`, #422).
+ */
 export const unconfirmedPlacementSchema = z.strictObject({
   placementId: fleetIdSchema,
   runnerId: z.string().max(128).nullable(),
@@ -150,7 +153,7 @@ export const unconfirmedPlacementSchema = z.strictObject({
   poolName: z.string().max(256).nullable(),
   since: safeInteger,
   command: z.strictObject({ kind: z.string().min(1).max(64), issuedAt: safeInteger, interrupted: z.boolean() }).nullable(),
-  repair: z.enum(["reinspect", "release"]),
+  repair: z.enum(["reinspect", "release", "release_lost"]),
 });
 export const unconfirmedListSchema = z.strictObject({ items: z.array(unconfirmedPlacementSchema).max(1_000) });
 /** What a delete returns: the machine that is gone. */

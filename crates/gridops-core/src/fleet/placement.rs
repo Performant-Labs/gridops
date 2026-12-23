@@ -363,6 +363,15 @@ pub async fn reported_gone(
     placement: PlacementId,
     kind: &str,
 ) -> Result<bool, FleetError> {
+    let mut connection = pool.acquire().await?;
+    reported_gone_on(&mut connection, placement, kind).await
+}
+
+async fn reported_gone_on(
+    connection: &mut sqlx::SqliteConnection,
+    placement: PlacementId,
+    kind: &str,
+) -> Result<bool, FleetError> {
     let Some(json) = sqlx::query_scalar::<_, String>(
         "SELECT r.result_json FROM host_command_results r JOIN host_commands c ON c.id=r.command_id
           WHERE c.placement_id=? AND c.kind=? AND r.disposition='applied'
@@ -370,7 +379,7 @@ pub async fn reported_gone(
     )
     .bind(placement.to_string())
     .bind(kind)
-    .fetch_optional(pool)
+    .fetch_optional(connection)
     .await?
     else {
         return Ok(false);
@@ -496,6 +505,12 @@ pub enum IssuedCommand {
     /// Nothing was issued, for this reason. The refusal was logged and
     /// counted on the host (`fleet_hosts.refused_command_count`).
     Refused(IssueRefusal),
+    /// A cleanup (of either form) was not issued because an open job names
+    /// the placement's runner: cleaning it up would kill the job (#421). It
+    /// is asked again by every pass until the job has ended, and holds its
+    /// place and its machine's budget meanwhile. This is neither a refusal
+    /// nor a fault, so it is not logged as a warning or counted.
+    Withheld,
 }
 
 impl IssuedCommand {
@@ -503,7 +518,7 @@ impl IssuedCommand {
     pub const fn issued(self) -> Option<CommandId> {
         match self {
             Self::Issued(command_id) => Some(command_id),
-            Self::Duplicate | Self::Refused(_) => None,
+            Self::Duplicate | Self::Refused(_) | Self::Withheld => None,
         }
     }
 }
@@ -518,7 +533,11 @@ impl IssuedCommand {
 /// ([`crate::fleet_host_takes_new_work!`]), checked in this transaction so a
 /// placement going uncertain can't race it. A refusal is logged and counted
 /// on the host in the same transaction; a duplicate idempotency key is
-/// neither.
+/// neither. A cleanup (of either form) is withheld, as neither, while an open
+/// job names the placement's runner ([`IssuedCommand::Withheld`], #421): this
+/// is the one place the reconciler's pass and any faster worker meet it. It is
+/// not withheld once the placement's last inspect reported the runner gone:
+/// nothing is left to kill.
 pub async fn issue_command(
     pool: &SqlitePool,
     placement: PlacementId,
@@ -546,6 +565,28 @@ pub async fn issue_command(
     .bind(placement.to_string())
     .fetch_optional(&mut *tx)
     .await?;
+    // A job that holds the runner keeps it from any cleanup, whatever the
+    // machine's authority: nothing is asked of the machine, so nothing is
+    // refused or counted either (#421).
+    if row.is_some()
+        && matches!(
+            operation,
+            AgentOperation::Cleanup { .. } | AgentOperation::CleanupPlacement
+        )
+        && open_job_names_runner_of(&mut tx, placement).await?
+        // A runner whose last inspect reported it gone has exited, so no job
+        // of it can be killed any more, whatever its record says (the
+        // `completed` event may be late or lost). It is cleaned up at once,
+        // as before, so a plain pool's place and budget are not held for it.
+        && !reported_gone_on(&mut tx, placement, "inspect").await?
+    {
+        tx.rollback().await?;
+        tracing::debug!(
+            placement = %placement,
+            "cleanup withheld: an open job names the placement's runner"
+        );
+        return Ok(IssuedCommand::Withheld);
+    }
     let checked = match row {
         None => Err(IssueRefusal::UnknownPlacement),
         Some(row) if !row.get::<bool, _>("authorized") => Err(IssueRefusal::NoAuthority),
@@ -647,6 +688,28 @@ pub async fn issue_command(
     } else {
         IssuedCommand::Duplicate
     })
+}
+
+/// SQL: whether an open job names the runner of placement `?1`
+/// ([`crate::open_job_names_runner!`]). The runner's row is the placement's
+/// workload; the jobs are read through the partial index of open jobs, which
+/// the statement names so that a different plan can't scan the finished ones
+/// (`workflow_jobs` is about 10 GB in production).
+pub const OPEN_JOB_NAMES_PLACEMENT_RUNNER: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM workload_placements p JOIN runners runner ON runner.id=p.workload_id
+      WHERE p.id=?1 AND ",
+    crate::open_job_names_runner!(" INDEXED BY workflow_jobs_open_created_idx", "", "runner"),
+    ")"
+);
+
+async fn open_job_names_runner_of(
+    tx: &mut sqlx::SqliteConnection,
+    placement: PlacementId,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(OPEN_JOB_NAMES_PLACEMENT_RUNNER)
+        .bind(placement.to_string())
+        .fetch_one(tx)
+        .await
 }
 
 /// Records a refused [`issue_command`]: counted on the placement's host in

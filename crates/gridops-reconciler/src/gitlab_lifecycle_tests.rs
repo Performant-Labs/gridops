@@ -2879,6 +2879,59 @@ async fn an_old_completed_fleet_placement_does_not_reset_a_count_raised_after_it
     fleet.finish().await
 }
 
+/// #422: an administrator's repair of a runner lost with its machine fails its
+/// placement and takes its row out of service. The runner did not fail to
+/// start, so the pool's failure count and circuit stay as they were, and the
+/// pool can place its replacements.
+#[tokio::test]
+async fn a_runner_released_with_its_lost_machine_counts_no_provisioning_failure() -> Result<()> {
+    let fleet = Fleet::new(true).await?;
+    let setup = &fleet.setup;
+    let (runner, placement) = fleet.running().await?;
+    sqlx::query(
+        "INSERT INTO users (id,github_id,login,role,access_token,last_login_at,created_at,updated_at)
+         VALUES ('lost-admin',4221,'lost-admin','admin','',1,1,1)",
+    )
+    .execute(&setup.app.database)
+    .await?;
+    // The machine has been silent for an hour.
+    sqlx::query("UPDATE fleet_hosts SET last_heartbeat_at=? WHERE id=?")
+        .bind(now_millis() - 3_600_000)
+        .bind(HOST)
+        .execute(&setup.app.database)
+        .await?;
+    let repaired = fleet
+        .registry
+        .repair_unconfirmed(
+            &gridops_core::fleet::Principal::AuthenticatedUser {
+                user_id: "lost-admin".to_owned(),
+            },
+            HOST.parse()?,
+            &[placement],
+        )
+        .await?;
+    assert_eq!(repaired, [placement]);
+
+    for _ in 0..3 {
+        fleet.pass().await?;
+    }
+
+    assert!(
+        rows(setup, "pool-gl")
+            .await?
+            .iter()
+            .any(|row| row.id == runner && matches!(row.status.as_str(), "failed" | "deleted")),
+        "the released runner left service"
+    );
+    let (failures, open, _, state) = circuit(setup, "pool-gl").await?;
+    assert_eq!(
+        (failures, open),
+        (0, false),
+        "nothing counted against the pool; its state is {state}"
+    );
+    fleet.finish().await
+}
+
 /// Round-4 W2 (fleet path): the half-open probe of an open circuit is one
 /// start, whatever the pool wants, and it is a GitLab start: the next pass
 /// registers its GitLab runner.
