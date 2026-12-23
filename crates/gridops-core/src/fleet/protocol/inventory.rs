@@ -32,8 +32,11 @@ pub const PROTOCOL_V1: u16 = 1;
 /// An agent sends them only on a session that negotiated version 2, so a
 /// server that predates them, and refuses them, never sees them.
 pub const PROTOCOL_IO_SAMPLES: u16 = 2;
+/// Version 3 (#394): a backend may declare `in_memory_tmp`. As with version 2,
+/// an agent sends it only on a session that negotiated version 3.
+pub const PROTOCOL_IN_MEMORY_TMP: u16 = 3;
 /// The newest version this build speaks, as agent and as server.
-pub const PROTOCOL_CURRENT: u16 = PROTOCOL_IO_SAMPLES;
+pub const PROTOCOL_CURRENT: u16 = PROTOCOL_IN_MEMORY_TMP;
 
 /// The range advertised by an agent before negotiation with the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +240,20 @@ pub struct ObservedBackend {
     pub readiness: BackendReadiness,
     pub reason: Option<UpstreamText>,
     pub runtime_identity: Option<UpstreamText>,
+}
+
+impl ObservedBackend {
+    /// This backend as a session on protocol `version` may carry it: below
+    /// [`PROTOCOL_IN_MEMORY_TMP`], without the capability a server of that
+    /// version refuses (#394). A capability added later must be dropped here
+    /// for every version before its own.
+    #[must_use]
+    pub fn for_protocol(mut self, version: u16) -> Self {
+        if version < PROTOCOL_IN_MEMORY_TMP {
+            self.capabilities = self.capabilities.without_in_memory_tmp();
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -386,6 +386,41 @@ sudo systemctl daemon-reload && sudo systemctl restart gridops-host-agent
 Once the agent reconnects, the queued placements should clear on the next
 admission pass.
 
+## In-memory `/tmp`
+
+A pool can keep its Docker runners' `/tmp` in memory, so what its jobs write
+there stays off the machine's disk. It is a setting of the pool, not of the
+agent, and off by default: `inMemoryTmp` on the pool's profile (see
+[the API](fleet-api.md#in-memory-tmp)). The agent adds one `--tmpfs` for
+`/tmp`, 1 GiB at most, to the runner containers of a pool that has it on, and
+creates every other runner as before.
+
+- **It uses the runner's own memory.** Files in `/tmp` count toward the
+  container's `--memory`, not on top of it. Turn it on only for a pool whose
+  jobs leave 1 GiB of their limit free.
+- **Full means "No space left on device".** A job that needs more than 1 GiB
+  in `/tmp` fails there. `/tmp` has its usual mode (1777), and programs run
+  from it; `nosuid` and `nodev` apply.
+- **What GridOps writes there counts too**: the runner's diagnostics log and
+  job state, and the working folder of a GitLab runner's start script. They
+  are small.
+- **Files the runner image ships in `/tmp` are hidden**, and `/tmp` is empty
+  again when the container restarts.
+- **Only the runner container's `/tmp`.** The work folder, and the containers
+  a job starts itself (`container:`, `services:`, GitLab job containers), stay
+  as they were.
+- **Swap.** On a machine with swap, the kernel can still move some of it to
+  disk.
+
+**Turning it off:** save the profile with `"inMemoryTmp": false`. Runners placed
+after that have `/tmp` on disk; running ones keep theirs until they end.
+
+**Before a rollback** of GridOps or of an agent to a build without this
+feature, turn it off on every pool and let the runners placed with it finish.
+An older GridOps cannot read such a pool's profile (its work waits with the
+reason `invalid_profile`, and it cannot turn the setting off), and an older
+agent cannot read the journal of a runner that has it.
+
 ## GitLab runners
 
 GitLab runners run the official `gitlab-runner` image with its Docker
@@ -613,6 +648,30 @@ reads it (see [Security](#security)):
   hour; the jobs waiting on it go to GitHub only when the last fails (or at
   the limit). Its refspecs go to `git fetch --stdin`, so a fetch of
   thousands of blobs fits.
+- **A connection that hangs is given up after 10 s.** On a lossy link some
+  connections to GitHub hang while they are set up, most in the TLS
+  handshake, and a new one usually works at once. The cache gives every
+  connection it makes to GitHub 10 s to be set up: the TCP connect, the
+  tunnel through the host's proxy if it has one, and the whole TLS
+  handshake.
+  - A fetch into the mirror, a job's or a warm-up's, starts again at once on
+    a new connection, for as long as they keep hanging, up to 5 minutes;
+    then that attempt has failed, and the 2 s and 8 s retries above apply.
+    When every connection hangs, a waiting job goes to GitHub at the limit.
+    Once a connection is set up this no longer applies: a transfer that
+    keeps moving is never cut, and one that stalls is the 60 s rule's.
+  - The cache's other requests (the authorization check, `info/refs` and
+    anything else passed through, a warm-up's listing, the GitHub App's
+    token) are asked again on a new connection, three connections in all.
+    Only a request that got no connection is: one GitHub may have received
+    is not sent again for this.
+
+  git has no setting for this, so the cache follows its own `git fetch`
+  through git's HTTP trace (`GIT_TRACE_CURL`, without data and with
+  credentials redacted), which it reads in memory and never logs or writes
+  to a file. git still makes the connection itself, so TLS stays between git
+  and GitHub, and `HTTPS_PROXY` and `NO_PROXY` in the agent's environment
+  apply as before.
 - **Busy mirrors are kept warm.** Every
   `GRIDOPS_AGENT_GIT_CACHE_WARM_INTERVAL_SECS` (default 180, plus up to a
   quarter more at random), the cache warms each mirror a job used within
@@ -687,10 +746,14 @@ and other requests are logged at debug. The fetches into the mirror, the
 limit, warm-ups, checks and rebuilds are logged too:
 
 - `Git cache: fetched <n> wanted object(s) of acme/widgets into its mirror at
-  depth 1 in 2.1s` (info; `incrementally`, `with its whole history
-  (unshallow)`; `for a warm-up` when a warm-up fetched them), and
-  `Git cache: refreshing acme/widgets failed after 30.2s: <error>` (warning),
-  logged whether or not a job still waits on it; each attempt before the
+  depth 1 in 2.1s (1 connection attempt)` (info; `incrementally`, `with its
+  whole history (unshallow)`; `for a warm-up` when a warm-up fetched them; `(2
+  connection attempts)` when the first hung or its fetch failed), and
+  `Git cache: refreshing acme/widgets failed after 30.2s: 3 connection
+  attempts: <error>` (warning), logged whether or not a job still waits on
+  it. Each connection given up is `Git cache: a connection to GitHub for a
+  fetch of acme/widgets was not set up within 10s; trying a new one` (info),
+  and each attempt before the
   last that fails is `Git cache: fetching <n> object(s) of acme/widgets into
   its mirror failed (attempt 1 of 3); trying again in 2s: <error>` (info);
 - `Git cache: cannot read which of <n> wanted object(s) the mirror <path>

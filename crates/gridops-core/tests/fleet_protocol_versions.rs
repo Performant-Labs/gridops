@@ -6,8 +6,11 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context as _, Result};
-use gridops_core::fleet::protocol::inventory::{
-    ObservedSample, PROTOCOL_CURRENT, PROTOCOL_IO_SAMPLES, PROTOCOL_V1, ProtocolRange,
+use gridops_core::fleet::{
+    capabilities::BackendCapabilities,
+    protocol::inventory::{
+        ObservedSample, PROTOCOL_CURRENT, PROTOCOL_IO_SAMPLES, PROTOCOL_V1, ProtocolRange,
+    },
 };
 use serde_json::{Value, json};
 use sqlx::{
@@ -96,7 +99,30 @@ fn the_highest_version_both_ranges_include_is_negotiated() -> Result<()> {
     assert_eq!(range(3, 4)?.highest_common(range(1, 2)?), None);
     assert_eq!(range(1, 2)?.highest_common(range(3, 4)?), None);
     assert_eq!(range(2, 5)?.highest_common(range(1, 3)?), Some(3));
-    assert_eq!(PROTOCOL_CURRENT, PROTOCOL_IO_SAMPLES);
+    // Version 3 (#394): a backend may declare `in_memory_tmp`.
+    assert_eq!((PROTOCOL_IO_SAMPLES, PROTOCOL_CURRENT), (2, 3));
+    Ok(())
+}
+
+/// #394: a backend says that it can keep a runner's `/tmp` in memory. An agent from before #394
+/// leaves that out, which reads as "it can't", and its report is written back as it came: a new
+/// server never adds the field to it.
+#[test]
+fn a_backend_report_says_it_keeps_tmp_in_memory_only_when_it_does() -> Result<()> {
+    let older = json!({
+        "schema_version": 1, "runtime_kind": "docker", "execution_os": "linux", "architecture": "x64",
+        "supported_runners": [], "environments": [], "any_image": true,
+        "resources": {"cpu": "hard_limit", "memory": "hard_limit", "disk": "estimate"},
+        "interactive": "unsupported", "docker_socket": "unsupported",
+    });
+    let read = |report: &Value| -> Result<Value> {
+        let report = serde_json::from_value::<BackendCapabilities>(report.clone())?;
+        Ok(serde_json::to_value(report)?)
+    };
+    assert_eq!(read(&older)?, older);
+    let mut newer = older.clone();
+    newer["in_memory_tmp"] = json!(true);
+    assert_eq!(read(&newer)?, newer);
     Ok(())
 }
 

@@ -20,7 +20,7 @@ use std::{
 use anyhow::{Result, bail};
 use gridops_core::{
     connect_database_path,
-    fleet::targets::{delete_pool, pool_has_live_workloads},
+    fleet::targets::{PoolDeletion, delete_pool, mark_pool_deleting},
     now_millis,
 };
 use sqlx::{
@@ -573,7 +573,10 @@ async fn a_workload_that_appears_during_a_deletion_stops_it() -> Result<()> {
     admitted?;
     assert!(!deleted?, "a pool with a live workload was deleted");
 
-    assert!(pool_has_live_workloads(&db.pool, POOL).await?);
+    assert_eq!(
+        mark_pool_deleting(&db.pool, POOL).await?,
+        PoolDeletion::StillRunning
+    );
     let live: (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM workload_placements WHERE id=?1),
                 (SELECT COUNT(*) FROM workload_intents i JOIN workload_placements p ON p.intent_id=i.id WHERE p.id=?1),
@@ -601,6 +604,60 @@ async fn a_workload_that_appears_during_a_deletion_stops_it() -> Result<()> {
     admission.close().await;
     assert!(delete_pool(&db.pool, POOL).await?);
     db.assert_only_the_pool_is_gone(&other).await?;
+    db.close().await
+}
+
+/// A deletion's live check narrows its search by state before it asks the one
+/// list of finished states every liveness check shares, so the narrowing must
+/// not skip a live one: with its capacity released, a placement counts as live
+/// in every state the schema allows except those three.
+#[tokio::test]
+async fn a_released_placement_is_live_in_every_state_but_the_finished_ones() -> Result<()> {
+    let db = Db::new(SMALL).await?;
+    seed_live_workload(&db.pool, POOL).await?;
+    // The schema asks for this proof before capacity may be released.
+    sqlx::query(
+        "UPDATE workload_placements SET local_absence_proven_at=4,delayed_starts_excluded_at=4 WHERE id=?",
+    )
+    .bind(live_placement(POOL))
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "UPDATE capacity_allocations SET state='released',released_at=4 WHERE placement_id=?",
+    )
+    .bind(live_placement(POOL))
+    .execute(&db.pool)
+    .await?;
+    let schema: String =
+        sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE name='workload_placements'")
+            .fetch_one(&db.pool)
+            .await?;
+    let Some((states, _)) = schema
+        .split_once("CHECK (state IN (")
+        .and_then(|(_, rest)| rest.split_once(')'))
+    else {
+        bail!("no list of placement states in {schema}");
+    };
+    let states: Vec<&str> = states
+        .split(',')
+        .map(|state| state.trim().trim_matches('\''))
+        .collect();
+    let finished = ["stopped", "cleaned", "failed"];
+    assert!(finished.iter().all(|state| states.contains(state)));
+    for state in states {
+        sqlx::query("UPDATE workload_placements SET state=? WHERE id=?")
+            .bind(state)
+            .bind(live_placement(POOL))
+            .execute(&db.pool)
+            .await?;
+        // What a delete request asks first; a pool it may delete is marked
+        // `deleting`, which the next state's answer does not depend on.
+        assert_eq!(
+            mark_pool_deleting(&db.pool, POOL).await? == PoolDeletion::StillRunning,
+            !finished.contains(&state),
+            "a released placement in state {state}"
+        );
+    }
     db.close().await
 }
 

@@ -154,9 +154,10 @@ jobs:
     # self-hosted-linux-fast: the full Rust build takes about 28 minutes on the
     # slow light pool and hits the 30 minute timeout (#134). Even on the fast
     # pool, several PRs at once pushed it past 30 minutes (PR #188, 2026-11-22),
-    # so the limit is 45.
+    # and a busy runner host pushed it past 45 with every test passing (PR #403,
+    # 2026-12-22), so the limit is 75.
     runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.TRUSTED_CI_AUTHORS || '[]'), github.event.pull_request.user.login))) && 'self-hosted-linux-fast' || 'ubuntu-latest' }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     # A fresh checkout builds everything once, so incremental compilation only
     # adds writes it never reuses, and full debug info is most of what lands in
     # target/. Line tables keep test backtraces' file and line. Together they

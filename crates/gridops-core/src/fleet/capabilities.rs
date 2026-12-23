@@ -122,6 +122,13 @@ pub struct CapabilityReport {
     pub resources: ResourceEnforcement,
     pub interactive: InteractiveCapability,
     pub docker_socket: DockerSocketCapability,
+    /// The backend can keep a runner's `/tmp` in memory (#394), so a command
+    /// may carry `in_memory_tmp_mib`. Agents from before #394 leave it out. An
+    /// older server refuses a report that carries it, so the agent sends it
+    /// only on a session that negotiated
+    /// [`PROTOCOL_IN_MEMORY_TMP`](super::protocol::inventory::PROTOCOL_IN_MEMORY_TMP).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub in_memory_tmp: bool,
 }
 
 #[expect(
@@ -271,6 +278,12 @@ impl BackendCapabilities {
     }
     pub const fn report(&self) -> &CapabilityReport {
         &self.0
+    }
+
+    /// These capabilities as an agent from before #394 reports them.
+    pub(crate) const fn without_in_memory_tmp(mut self) -> Self {
+        self.0.in_memory_tmp = false;
+        self
     }
 
     pub fn evaluate(

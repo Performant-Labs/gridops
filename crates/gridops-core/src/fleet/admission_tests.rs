@@ -1492,8 +1492,9 @@ async fn paused_control_plane_leaves_intent_queued() -> Result<()> {
     database.close().await
 }
 
-/// A pool being deleted gets no new placement, whatever its `paused` flag
-/// says: one would stop the deletion, or lose its rows to it (#402).
+/// A pool being deleted gets no new placement: one would stop the deletion,
+/// or lose its rows to it. Its queued work says the pool is being deleted,
+/// not paused, though marking sets both (#402).
 #[tokio::test]
 async fn a_pool_being_deleted_gets_no_new_placement() -> Result<()> {
     let database = Database::ready().await?;
@@ -1505,7 +1506,8 @@ async fn a_pool_being_deleted_gets_no_new_placement() -> Result<()> {
             request("deleting-pool", "52000000-0000-4000-8000-000000000402")?,
         )
         .await?;
-    sqlx::query("UPDATE runner_pools SET state='deleting' WHERE id='legacy-pool'")
+    // What marking the pool writes (`targets::mark_pool_deleting`).
+    sqlx::query("UPDATE runner_pools SET paused=1,state='deleting' WHERE id='legacy-pool'")
         .execute(&database.pool)
         .await?;
     let report = service
@@ -1517,6 +1519,15 @@ async fn a_pool_being_deleted_gets_no_new_placement() -> Result<()> {
             .fetch_one(&database.pool)
             .await?;
     assert_eq!((report.admitted, placements), (0, 0));
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT reason_code FROM workload_intents WHERE workload_id=?",
+        )
+        .bind("52000000-0000-4000-8000-000000000402")
+        .fetch_one(&database.pool)
+        .await?,
+        "pool_deleting"
+    );
     database.close().await
 }
 
@@ -4001,6 +4012,129 @@ async fn a_cleanup_by_placement_is_issued_only_to_an_agent_that_declared_it() ->
     );
     assert_eq!(cleanups().await?.len(), 2);
     assert_eq!(refused().await?, 1);
+    database.close().await
+}
+
+/// #394: a pool's in-memory `/tmp` goes only to an agent whose backend declared that it can keep
+/// one. An older agent refuses a command with a field it doesn't know, so its runner is admitted
+/// all the same and its command has no trace of the setting. With the pool's option off, no agent
+/// gets it. What the placement records is what was sent.
+#[tokio::test]
+async fn an_in_memory_tmp_is_sent_only_to_an_agent_that_declared_it() -> Result<()> {
+    let database = Database::ready().await?;
+    configure_default(&database).await?;
+    sqlx::query("UPDATE runner_pools SET max_count=10 WHERE id='legacy-pool'")
+        .execute(&database.pool)
+        .await?;
+    sqlx::query("UPDATE host_resource_domains SET cpu_millis=100000,memory_mib=100000")
+        .execute(&database.pool)
+        .await?;
+    let service = FleetService::new(database.pool.clone());
+    for (n, on, declared, sent) in [
+        (1, true, false, None),
+        (2, true, true, Some(1024)),
+        (3, false, true, None),
+    ] {
+        let case = format!("option on: {on}, agent declared it: {declared}");
+        let settings = serde_json::from_value(serde_json::json!({
+            "enabled": true, "mode": "ephemeral", "cpuMillis": 1000, "memoryMib": 4096, "diskBytes": 0,
+            "inMemoryTmp": on,
+            "platforms": [{
+                "id": PROFILE, "runtimeKind": "docker", "executionOs": "linux",
+                "architecture": "arm64", "image": "runner:fixture",
+            }],
+        }))?;
+        crate::fleet::targets::save_pool_fleet(&database.pool, "legacy-pool", &settings).await?;
+        // The save links the pool's own repositories, which the fixture's target is not one of.
+        sqlx::query("UPDATE profile_ci_targets SET enabled=1 WHERE profile_id=? AND target_id=?")
+            .bind(PROFILE)
+            .bind(TARGET)
+            .execute(&database.pool)
+            .await?;
+        let revision: i64 =
+            sqlx::query_scalar("SELECT revision FROM pool_execution_profiles WHERE id=?")
+                .bind(PROFILE)
+                .fetch_one(&database.pool)
+                .await?;
+        sqlx::query(if declared {
+            "UPDATE host_backends SET capabilities_json=json_set(capabilities_json,'$.in_memory_tmp',json('true')) WHERE id=?"
+        } else {
+            "UPDATE host_backends SET capabilities_json=json_remove(capabilities_json,'$.in_memory_tmp') WHERE id=?"
+        })
+        .bind(BACKEND)
+        .execute(&database.pool)
+        .await?;
+
+        let mut wanted = request(
+            &format!("in-memory-tmp-{n}"),
+            &format!("52000000-0000-4000-8000-00000000039{n}"),
+        )?;
+        wanted.expected_profile_revision = Some(u64::try_from(revision)?);
+        let submitted = service.submit_intent(&principal(), wanted).await?;
+        let report = service
+            .run_scheduling_slice(&Principal::Reconciler, ScanLimit::new(10)?)
+            .await?;
+        assert_eq!(report.admitted, 1, "{case}: {report:?}");
+        let (payload, snapshot): (String, String) = sqlx::query_as(
+            "SELECT c.payload_json,p.config_snapshot_json FROM host_commands c
+               JOIN workload_placements p ON p.id=c.placement_id WHERE c.operation_id=?",
+        )
+        .bind(submitted.operation_id.to_string())
+        .fetch_one(&database.pool)
+        .await?;
+        let payload: serde_json::Value = serde_json::from_str(&payload)?;
+        let snapshot: serde_json::Value = serde_json::from_str(&snapshot)?;
+        let configuration = &payload["operation"]["configuration"];
+        assert_eq!(
+            configuration.get("in_memory_tmp_mib"),
+            sent.map(serde_json::Value::from).as_ref(),
+            "{case}: {configuration}"
+        );
+        assert_eq!(&snapshot["config"], configuration, "{case}");
+    }
+    database.close().await
+}
+
+/// #394: a save refuses an in-memory `/tmp` the pool's memory has no room for, but a profile
+/// changed behind it (by hand in the database) can still hold one. Its command would fail its own
+/// shape check when sealed, which would fail the whole scheduling slice, every pool's work with it.
+/// The pool's work waits with `invalid_profile` instead.
+#[tokio::test]
+async fn an_in_memory_tmp_with_no_room_left_waits_instead_of_failing_the_slice() -> Result<()> {
+    let database = Database::ready().await?;
+    configure_default(&database).await?;
+    sqlx::query(
+        "UPDATE pool_execution_profiles
+            SET config_json='{\"in_memory_tmp\":true}',memory_mib=1024
+          WHERE id=?",
+    )
+    .bind(PROFILE)
+    .execute(&database.pool)
+    .await?;
+    sqlx::query(
+        "UPDATE host_backends SET capabilities_json=json_set(capabilities_json,'$.in_memory_tmp',json('true')) WHERE id=?",
+    )
+    .bind(BACKEND)
+    .execute(&database.pool)
+    .await?;
+    let service = FleetService::new(database.pool.clone());
+    let submitted = service
+        .submit_intent(
+            &principal(),
+            request("tmp-no-room", "52000000-0000-4000-8000-000000000394")?,
+        )
+        .await?;
+    let report = service
+        .run_scheduling_slice(&Principal::Reconciler, ScanLimit::new(10)?)
+        .await?;
+    assert_eq!(report.admitted, 0, "{report:?}");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT reason_code FROM workload_intents WHERE id=?")
+            .bind(submitted.operation_id.to_string())
+            .fetch_one(&database.pool)
+            .await?,
+        "invalid_profile"
+    );
     database.close().await
 }
 
