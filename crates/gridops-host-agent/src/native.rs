@@ -421,15 +421,25 @@ async fn signal(identity: &LocalResourceIdentity, kill: bool) {
 #[cfg(not(windows))]
 async fn signal(identity: &LocalResourceIdentity, kill: bool) {
     if let LocalResourceIdentity::NativeProcess { process_id, .. } = identity {
-        let _ = Command::new("kill")
-            .args([
-                if kill { "-KILL" } else { "-TERM" },
-                "--",
-                &format!("-{}", process_id.get()),
-            ])
-            .status()
-            .await;
+        signal_group(process_id.get(), kill).await;
     }
+}
+
+/// Signals every process of the process group `id`: to end, or killed at once
+/// with `kill`. The Git cache's `git fetch` is given up with it too.
+#[cfg(not(windows))]
+pub(crate) async fn signal_group(id: u64, kill: bool) {
+    let _ = Command::new("kill")
+        .args([
+            if kill { "-KILL" } else { "-TERM" },
+            "--",
+            &format!("-{id}"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
 }
 
 async fn latest_release() -> Result<(String, String, Option<String>)> {
