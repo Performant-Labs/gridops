@@ -9,14 +9,22 @@
 //! through it (`docs/releasing.md`).
 //!
 //! Against the API from before #381, the agent's I/O readings (#363) must be
-//! left out: that API refuses a sample carrying them with a 400.
+//! left out: that API refuses a sample carrying them with a 400. Against the
+//! API from before #394, so must the backend's `in_memory_tmp`, which is why
+//! the agent here reports a Docker backend that has it (a stand-in runtime).
 
-use super::{inventory::*, *};
+use std::sync::{Arc, atomic::Ordering};
+
+use super::{
+    inventory::*,
+    placement::{FakeDocker, supervisor},
+    *,
+};
 
 #[tokio::test]
 #[ignore = "needs GRIDOPS_COMPAT_API_BIN, the deployed API binary"]
 async fn the_agent_holds_its_session_against_the_deployed_api() -> Result<()> {
-    use gridops_host_agent::{client::Client, journal::Journal, supervisor::Supervisor};
+    use gridops_host_agent::journal::Journal;
     use tokio::sync::oneshot;
 
     let api = std::env::var_os("GRIDOPS_COMPAT_API_BIN")
@@ -29,12 +37,9 @@ async fn the_agent_holds_its_session_against_the_deployed_api() -> Result<()> {
             .join(format!("agent-{}.sqlite", Uuid::new_v4())),
     )
     .await?;
-    let supervisor = Supervisor::new(
-        Client::new(&f.origin)?,
-        journal.clone(),
-        "compat-host".into(),
-    )
-    .with_heartbeat(Duration::from_millis(200));
+    let runtime = Arc::new(FakeDocker::default());
+    runtime.in_memory_tmp.store(true, Ordering::SeqCst);
+    let supervisor = supervisor(&f.origin, journal.clone(), runtime)?;
     let code = f.issue("compat-agent").await?;
     supervisor
         .enroll(code["code"].as_str().context("code")?, Some("compat-hw"))
@@ -74,6 +79,11 @@ async fn the_agent_holds_its_session_against_the_deployed_api() -> Result<()> {
         refused.join("\n")
     );
     stored?;
+    let backends: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM host_backends WHERE host_id=?")
+        .bind(&host)
+        .fetch_one(&f.database)
+        .await?;
+    assert_eq!(backends, 1, "the agent's backend was reported");
     assert!(!running.is_finished(), "the agent kept its session");
     let sessions: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM fleet_observation_sessions WHERE host_id=? AND ended_at IS NULL",

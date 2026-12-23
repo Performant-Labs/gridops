@@ -33,3 +33,17 @@
 - **Evidence:**
   - All tests of the three changed crates pass, and so does the real-container test (handoff-F.md).
   - Source facts outside the diff are in evidence.md.
+
+## T (Phase 7, GREEN) - 2026-12-22
+- **Decided:**
+  - PASS: no production change is needed.
+  - Added tests for the two behaviors F reported as untested (a stored cap with no room waits with `invalid_profile`; the HTTP refusal names `inMemoryTmp`).
+  - The compat test now reports a stand-in Docker backend with `in_memory_tmp`, so the agent rollout gate covers backend capabilities.
+- **Assumed:**
+  - Commit 872975e (the base of this branch) stands for the older control plane. The deployed commit is not known here.
+- **Hedged:**
+  - The full run had 14 `gridops-manager` failures, `path must be shorter than SUN_LEN`, from this session's long temporary directory. That crate is unchanged and passes 117 of 117 with a short one.
+  - An API rollback while agents have reported the capability was read from code, not run.
+- **Evidence:**
+  - Workspace tests, clippy, format, the real-container test, the web job and the compat gate (handoff-T-green.md).
+  - Five temporary breaks of the production code each failed their own test; the old API binary refused the agent with stripping removed. All breaks were reverted.

@@ -4056,6 +4056,49 @@ async fn an_in_memory_tmp_is_sent_only_to_an_agent_that_declared_it() -> Result<
     database.close().await
 }
 
+/// #394: a save refuses an in-memory `/tmp` the pool's memory has no room for, but a profile
+/// changed behind it (by hand in the database) can still hold one. Its command would fail its own
+/// shape check when sealed, which would fail the whole scheduling slice, every pool's work with it.
+/// The pool's work waits with `invalid_profile` instead.
+#[tokio::test]
+async fn an_in_memory_tmp_with_no_room_left_waits_instead_of_failing_the_slice() -> Result<()> {
+    let database = Database::ready().await?;
+    configure_default(&database).await?;
+    sqlx::query(
+        "UPDATE pool_execution_profiles
+            SET config_json='{\"in_memory_tmp\":true}',memory_mib=1024
+          WHERE id=?",
+    )
+    .bind(PROFILE)
+    .execute(&database.pool)
+    .await?;
+    sqlx::query(
+        "UPDATE host_backends SET capabilities_json=json_set(capabilities_json,'$.in_memory_tmp',json('true')) WHERE id=?",
+    )
+    .bind(BACKEND)
+    .execute(&database.pool)
+    .await?;
+    let service = FleetService::new(database.pool.clone());
+    let submitted = service
+        .submit_intent(
+            &principal(),
+            request("tmp-no-room", "52000000-0000-4000-8000-000000000394")?,
+        )
+        .await?;
+    let report = service
+        .run_scheduling_slice(&Principal::Reconciler, ScanLimit::new(10)?)
+        .await?;
+    assert_eq!(report.admitted, 0, "{report:?}");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT reason_code FROM workload_intents WHERE id=?")
+            .bind(submitted.operation_id.to_string())
+            .fetch_one(&database.pool)
+            .await?,
+        "invalid_profile"
+    );
+    database.close().await
+}
+
 /// The capacity count admission runs inside its write transaction walks only the partial indexes
 /// of unsettled placements and held allocations (migration 0059) and looks each intent up by its
 /// key, never walking a pool's intents: walking them held the write lock long enough to time out

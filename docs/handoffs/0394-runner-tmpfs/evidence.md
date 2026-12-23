@@ -39,3 +39,29 @@
   **Source:** `crates/gridops-core/src/provisioning.rs:318`
   **Verbatim excerpt:**
   > runner_diagnostics=/tmp/gridops-runner-diagnostics.log
+
+- **Fact:** The server negotiates no higher than the stored maximum or its own build's, so a test on this build stands in for an older server by storing a maximum of 2.
+  **Source:** `crates/gridops-core/src/fleet/registry/handshake.rs:371-373`
+  **Verbatim excerpt:**
+  > fn server_range(protocol_min: u16, protocol_max: u16) -> Option<ProtocolRange> {
+  >     ProtocolRange::new(protocol_min, protocol_max.min(PROTOCOL_CURRENT)).ok()
+  > }
+
+- **Fact:** The web form's save body is built field by field and carries no `inMemoryTmp`, so a save from it relies on the stored setting.
+  **Source:** `src/features/fleet/fleet-profile-section.tsx:215-217`
+  **Verbatim excerpt:**
+  >       const saved = await savePoolProfile(poolId, {
+  >         enabled: hostEnabled ? enabled : true, placement: hostEnabled ? placement : "machines", mode: native ? "ephemeral" : mode,
+  >         cpuMillis: Math.round(cores * 1000), memoryMib, diskBytes: Math.round(diskGib * GIB),
+
+- **Fact:** `Supervisor::new` has no container runtime, so the compat test as it was reported no backend and could not exercise a backend capability.
+  **Source:** `crates/gridops-host-agent/src/supervisor.rs:103`
+  **Verbatim excerpt:**
+  >         let runtime = Arc::new(NoRuntime);
+
+- **Fact:** The API's error mapping keeps only the code of an invalid request, so the field name has to be added for the setting to be named.
+  **Source:** `crates/gridops-api/src/fleet/profiles.rs:383-385`
+  **Verbatim excerpt:**
+  >         FleetError::InvalidRequest(_) | FleetError::InvalidIdentifier(_) => {
+  >             ErrorCode::InvalidRequest
+  >         }

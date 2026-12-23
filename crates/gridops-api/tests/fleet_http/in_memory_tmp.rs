@@ -3,6 +3,8 @@
 //! The agent declares the ability in its Docker backend's capabilities. An API from before #394
 //! refuses a report with a field it doesn't know, so the agent sends it only on a session that
 //! negotiated protocol version 3, in the first inventory and in every refresh.
+//!
+//! Also here: what the API answers when it refuses the pool's setting.
 
 use std::sync::{Arc, atomic::Ordering};
 
@@ -11,7 +13,7 @@ use gridops_host_agent::{helper::RuntimeHelper as _, journal::Journal};
 
 use super::{
     inventory::control_plane,
-    placement::{FakeDocker, run, supervisor},
+    placement::{FakeDocker, run, seed_pool, supervisor},
     *,
 };
 
@@ -95,5 +97,36 @@ async fn the_agent_declares_an_in_memory_tmp_only_to_a_server_on_protocol_3() ->
         let _ = stop.send(());
         running.await??;
     }
+    Ok(())
+}
+
+/// A refusal for lack of memory names the setting. The web form lowers a pool's memory without
+/// sending `inMemoryTmp`, so a bare "invalid request" would not say what is in the way.
+#[tokio::test]
+async fn a_save_with_no_room_for_an_in_memory_tmp_is_refused_naming_it() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_pool(&f).await?;
+    let save = |memory_mib: u32, tmp: Option<bool>| {
+        let mut body = json!({
+            "enabled": true, "mode": "ephemeral", "cpuMillis": 1000, "memoryMib": memory_mib,
+            "diskBytes": 0,
+            "platforms": [{"runtimeKind": "docker", "executionOs": "linux", "architecture": "arm64"}],
+        });
+        if let Some(tmp) = tmp {
+            body["inMemoryTmp"] = json!(tmp);
+        }
+        f.client
+            .put(f.url("/pools/fleet-pool/profile"))
+            .header(header::COOKIE, &f.cookie)
+            .header(header::ORIGIN, &f.origin)
+            .json(&body)
+            .send()
+    };
+    assert_eq!(save(4096, Some(true)).await?.status(), StatusCode::OK);
+
+    let response = save(1024, None).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value = response.json().await?;
+    assert_eq!(body["details"]["field"], "inMemoryTmp", "{body}");
     Ok(())
 }
