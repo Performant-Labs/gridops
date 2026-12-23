@@ -62,7 +62,8 @@ browser, on purpose:
 
 - **Token management** (create, list, revoke): cookie-only, so a leaked token
   cannot mint, extend or find other tokens.
-- **Rotating a machine's credential, repairing unconfirmed starts, reading
+- **Rotating a machine's credential, repairing unconfirmed starts (and running
+  placements lost with their machine), reading
   agent logs**: cookie-only. Recovering a machine takes the dedicated
   `fleet:recover` scope (see [Recover a machine](#recover-a-machine)).
 - **Retiring a machine that is still alive or still running work**: only a

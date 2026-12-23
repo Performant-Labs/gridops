@@ -2064,6 +2064,24 @@ takes no new work.
   the placement and releases it on the administrator's word. Upgrade GridOps
   before its agents: an older GridOps refuses the handshake of a newer agent.
 
+- **A running placement lost with its machine.** A placement in `running`
+  can't be settled by an agent that never comes back, or comes back without
+  its data directory (it refuses the cleanup of a placement it has no journal
+  of): the repair used to list only `uncertain` placements, and retiring the
+  machine is refused while it has placements, so the placement held one place
+  of its pool and its share of the machine's budget for good (#422). The
+  repair now also takes a `running` placement whose machine has sent no
+  heartbeat for 10 minutes, or which belongs to an earlier epoch of the
+  machine (it was recovered or re-enrolled). Such a placement is offered on the
+  machine page under **Unconfirmed jobs**, even when the machine is not
+  otherwise blocked, and repairing it, with the same confirmation, frees its
+  place and its budget and fails it. Only an administrator's repair does
+  this. GridOps never releases such a placement by itself, never on a machine
+  that is heard from in its current epoch, and never by a cleanup addressed by
+  the placement. The runner may still exist on the machine and must be stopped
+  there. The machine takes no less work while such a placement waits for its
+  repair, since it is not `uncertain`.
+
 Each command GridOps could not send to a machine (because the machine was
 offline, the placement belonged to an earlier epoch, the command was new work
 for a machine that takes none, or it was a cleanup by placement for an agent

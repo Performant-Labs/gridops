@@ -8,6 +8,7 @@
 //! never offered.
 
 use serde_json::{Value, json};
+use sqlx::Row as _;
 
 use super::*;
 use crate::fleet::{admission::MANAGED_RUNNER_COUNT, ids::PlacementId};
@@ -236,10 +237,11 @@ async fn a_machine_silent_for_nine_minutes_is_not_lost_and_its_placement_is_refu
 
     assert_eq!(state(&fixture).await?, "running");
     assert_eq!(held(&fixture).await?, (1, 1));
-    let audited: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action='fleet.placement.repaired'")
-            .fetch_one(&fixture.pool)
-            .await?;
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_events WHERE action='fleet.placement.repaired'",
+    )
+    .fetch_one(&fixture.pool)
+    .await?;
     assert_eq!(audited, 0, "a refused repair leaves no trace");
     fixture.close().await
 }
@@ -265,7 +267,11 @@ async fn a_machine_never_heard_from_counts_as_silent() -> Result<()> {
 async fn a_placement_of_an_earlier_epoch_is_released_though_the_machine_sends_heartbeats()
 -> Result<()> {
     let (fixture, host) = machine_with_running_placement(MINUTE / 2).await?;
-    assert_eq!(offered(&fixture, host).await?, None, "healthy until it is recovered");
+    assert_eq!(
+        offered(&fixture, host).await?,
+        None,
+        "healthy until it is recovered"
+    );
     recover(&fixture, host).await?;
 
     assert_eq!(
@@ -370,8 +376,8 @@ async fn a_lost_placement_is_not_an_uncertain_one_for_fleet_health() -> Result<(
     let (fixture, host) = machine_with_running_placement(11 * MINUTE).await?;
     assert_eq!(listed(&fixture, host).await?.len(), 1);
     let mut connection = fixture.pool.acquire().await?;
-    let blocking = super::super::unconfirmed::host_unconfirmed(&mut connection, &host.to_string())
-        .await?;
+    let blocking =
+        super::super::unconfirmed::host_unconfirmed(&mut connection, &host.to_string()).await?;
     assert!(
         blocking.is_empty(),
         "fleet health's uncertain list is unchanged: {blocking:?}"
@@ -396,5 +402,105 @@ async fn only_a_system_administrator_can_repair_a_lost_placement() -> Result<()>
     ));
     assert_eq!(state(&fixture).await?, "running");
     assert_eq!(held(&fixture).await?, (1, 1));
+    fixture.close().await
+}
+
+// ---------------------------------------------------------------------------
+// The statements the list and the repair run, on a machine with a long
+// history: reached through `workload_placements_host_idx (host_id,state)`,
+// never by walking the table. They run under the write lock (the repair) or on
+// the machine page's refresh (the list), and a busy machine settles tens of
+// thousands of placements.
+// ---------------------------------------------------------------------------
+
+/// Settled placements of the machine, ahead of the one that is running.
+const HISTORY: i64 = 200_000;
+
+async fn plan(fixture: &Fixture, statement: &str) -> Result<Vec<String>> {
+    Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN QUERY PLAN {statement}"
+    )))
+    .fetch_all(&fixture.pool)
+    .await?
+    .iter()
+    .map(|row| row.get("detail"))
+    .collect())
+}
+
+#[tokio::test]
+async fn the_list_and_the_repair_read_only_the_machines_open_placements() -> Result<()> {
+    use super::super::unconfirmed::{list_sql, repair_probe_sql};
+    let (fixture, host) = machine_with_running_placement(11 * MINUTE).await?;
+    for statement in [
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+         INSERT INTO fleet_operations
+           (id,kind,host_id,requested_by_user_id,principal_kind,principal_scope,idempotency_key,
+            request_hash,status,created_at,updated_at)
+         SELECT 'history-'||i,'submit_workload',?2,'registry-admin','user','user:registry-admin',
+                'history-'||i,'history','succeeded',1,1
+           FROM n",
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+         INSERT INTO workload_intents
+           (id,workload_id,generation,kind,pool_id,profile_id,target_id,expected_profile_revision,
+            status,created_at,updated_at)
+         SELECT 'history-'||i,'history-workload-'||i,1,'ci_runner','registry-pool',
+                'registry-profile',?3,1,'admitted',1,1
+           FROM n",
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+         INSERT INTO workload_placements
+           (id,intent_id,workload_id,generation,host_id,backend_id,host_epoch,profile_revision,
+            target_id,config_snapshot_json,cpu_millis,memory_mib,disk_bytes,state,
+            local_absence_proven_at,delayed_starts_excluded_at,created_at,updated_at)
+         SELECT 'history-'||i,'history-'||i,'history-workload-'||i,1,?2,'registry-backend',1,1,?3,
+                '{}',100,128,0,CASE i%2 WHEN 0 THEN 'cleaned' ELSE 'failed' END,1,1,1,1
+           FROM n",
+    ] {
+        sqlx::query(statement)
+            .bind(HISTORY)
+            .bind(host.to_string())
+            .bind(TARGET)
+            .execute(&fixture.pool)
+            .await?;
+    }
+
+    let statements = [
+        ("the list of uncertain placements", list_sql(false)),
+        ("the list with lost ones", list_sql(true)),
+        ("the repair's probe", repair_probe_sql()),
+    ];
+    // Production keeps no planner statistics; the plan must also hold with
+    // them, as it would after an ANALYZE.
+    for analyzed in [false, true] {
+        if analyzed {
+            sqlx::query("ANALYZE").execute(&fixture.pool).await?;
+        }
+        let mut unbounded = Vec::new();
+        for (name, statement) in &statements {
+            let plan = plan(&fixture, statement).await?;
+            // Every step on the placements is a search by this machine or by
+            // the one placement asked for; none walks the table or reads
+            // every machine's placements of a state.
+            let on_placements: Vec<_> = plan
+                .iter()
+                .filter(|step| step.contains(" p USING") || step.starts_with("SCAN p"))
+                .collect();
+            if on_placements.is_empty()
+                || on_placements.iter().any(|step| {
+                    !step.starts_with("SEARCH p USING")
+                        || !(step.contains("(host_id=?") || step.contains("(id=? AND host_id=?)"))
+                })
+            {
+                unbounded.push(format!("{name} (analyzed: {analyzed}): {plan:?}"));
+            }
+        }
+        assert!(
+            unbounded.is_empty(),
+            "these must not walk workload_placements:\n{}",
+            unbounded.join("\n")
+        );
+    }
+
+    // And the list still finds the one lost placement among them.
+    assert_eq!(listed(&fixture, host).await?.len(), 1);
     fixture.close().await
 }

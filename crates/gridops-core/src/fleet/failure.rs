@@ -145,6 +145,19 @@ impl PlacementFailure {
         .with("cancelled_commands", json!(cancelled))
     }
 
+    /// An administrator released a `running` placement whose machine was lost
+    /// (silent, or recovered since): nothing can ask the machine about it. The
+    /// reason is [`PlacementFailureReason::OperatorReleased`], which no start
+    /// retry or start gate counts as a start failure.
+    #[must_use]
+    pub fn released_with_lost_machine(cancelled: &[String]) -> Self {
+        Self::new(
+            PlacementFailureReason::OperatorReleased,
+            "An administrator released this placement because its machine was lost: it went silent or was recovered.",
+        )
+        .with("cancelled_commands", json!(cancelled))
+    }
+
     /// The reconciler gave up a placement that spent `allowed_ms` in
     /// `registering` without its runner being registered and started.
     /// `last_error` is what the last attempt failed with; `None` when it made

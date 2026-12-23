@@ -26,6 +26,7 @@ import {
   isForbidden, lifecycleLabel, newIdempotencyKey, osLabel, platformLabel, runtimeLabel,
 } from "~/features/fleet/fleet-ui";
 import { canOfferDelete, deleteConfirmation, refusalMessage } from "~/features/fleet/machine-delete";
+import { asksForRepairs, repairEffect, repairIsDestructive, repairQuestion, sinceLabel } from "~/features/fleet/unconfirmed-repair";
 import { MachineBudgetSection } from "~/features/fleet/machine-budget-section";
 import { failureReasonLabel, failuresLastHourLabel, startGateLabel } from "~/features/fleet/placement-failures";
 import { getHost, listBackends, listHostEvents } from "~/features/fleet/query-api";
@@ -141,7 +142,7 @@ function MachineDetail({ host }: { host: HostItem }) {
         {host.enrollment === "pending" ? <ApprovalSection host={host} /> : null}
         {approved && host.lifecycle !== "retired" ? <LifecycleSection host={host} /> : null}
         {approved && host.lifecycle !== "retired" && (host.integrity === "quarantined" || host.heartbeatFreshness === "offline") ? <RecoverSection host={host} /> : null}
-        {host.counts.uncertainPlacementCount > 0 ? <UnconfirmedSection hostId={host.id} /> : null}
+        {asksForRepairs(host.counts) ? <UnconfirmedSection hostId={host.id} blocked={host.counts.uncertainPlacementCount > 0} /> : null}
         {canOfferDelete(host) ? <DeleteSection host={host} /> : null}
         {approved && host.lifecycle !== "retired" ? (
           <MachineBudgetSection budget={host.physicalBudget} hostId={host.id} maxPendingPrepares={host.maxPendingPrepares} onSaved={() => queryClient.invalidateQueries({ queryKey: ["fleet"] })} />
@@ -503,15 +504,14 @@ const commandLabel: Record<string, string> = {
   cleanup: "Removing the runner",
 };
 
-const repairEffect: Record<UnconfirmedPlacement["repair"], string> = {
-  reinspect: "The agent confirmed this runner started. Repair marks it running again, so GridOps checks it and removes it when it’s done.",
-  release: "The agent never confirmed this runner started. Repair frees its capacity and marks it failed; if it’s still running on the machine, stop it there.",
-};
-
 const since = (millis: number) => formatRelativeTime(new Date(millis).toISOString());
 
-/** Placements whose last command went unanswered, each with the repair that settles it. */
-function UnconfirmedSection({ hostId }: { hostId: string }) {
+/**
+ * Placements to repair, each with the repair that settles it: those whose last command went unanswered
+ * (`blocked`: the machine takes no new jobs until they settle), and running ones lost with their machine
+ * (#422). On a machine that isn't blocked the section shows only when something is listed.
+ */
+function UnconfirmedSection({ hostId, blocked }: { hostId: string; blocked: boolean }) {
   const refetchInterval = useMachineRefetchInterval();
   const placements = useQuery({
     queryKey: ["fleet", "unconfirmed", hostId],
@@ -521,19 +521,16 @@ function UnconfirmedSection({ hostId }: { hostId: string }) {
   const { pending, run } = useFleetAction();
   if (placements.isError && isForbidden(placements.error)) return null;
   const items = placements.data?.items ?? [];
+  // A machine that isn't blocked shows this only when something can be repaired.
+  if (!blocked && items.length === 0) return null;
 
   async function repair(selected: UnconfirmedPlacement[]) {
-    const releases = selected.filter((item) => item.repair === "release").length;
-    const message = selected.length === 1
-      ? `Repair this job? ${repairEffect[selected[0]!.repair]}`
-      : `Repair ${selected.length} jobs? ${releases > 0 ? `${releases} never confirmed starting: their capacity is freed and they’re marked failed, so stop any of their runners still on the machine. ` : ""}`
-        + `${selected.length - releases > 0 ? `${selected.length - releases} confirmed running: GridOps checks them and removes them when done.` : ""}`;
-    if (!(await confirmAction(message, { confirmLabel: "Repair", destructive: releases > 0 }))) return;
+    if (!(await confirmAction(repairQuestion(selected), { confirmLabel: "Repair", destructive: repairIsDestructive(selected) }))) return;
     await run(selected.length === 1 ? selected[0]!.placementId : "all", async () => {
       for (let start = 0; start < selected.length; start += 64) {
         await repairUnconfirmed(hostId, selected.slice(start, start + 64).map((item) => item.placementId));
       }
-    }, "Repaired. The machine takes new jobs again once its next heartbeat lands.");
+    }, blocked ? "Repaired. The machine takes new jobs again once its next heartbeat lands." : "Repaired.");
   }
 
   return (
@@ -553,7 +550,7 @@ function UnconfirmedSection({ hostId }: { hostId: string }) {
               <div className="min-w-0 space-y-1 text-sm">
                 <p className="font-medium [overflow-wrap:anywhere] sm:truncate">{item.runnerName ?? item.runnerId ?? "Runner"}{item.poolName ? <span className="font-normal text-muted-foreground"> · {item.poolName}</span> : null}</p>
                 <p className="text-muted-foreground">
-                  Became unconfirmed <time dateTime={new Date(item.since).toISOString()} title={formatDateTime(new Date(item.since).toISOString())}>{since(item.since)}</time>.
+                  {sinceLabel(item.repair)} <time dateTime={new Date(item.since).toISOString()} title={formatDateTime(new Date(item.since).toISOString())}>{since(item.since)}</time>.
                   {item.command ? ` ${commandLabel[item.command.kind] ?? item.command.kind.replaceAll("_", " ")} ${item.command.interrupted ? "was cut off on the machine" : "got no answer"}.` : ""}
                 </p>
                 <p className="text-xs text-muted-foreground">{repairEffect[item.repair]}</p>

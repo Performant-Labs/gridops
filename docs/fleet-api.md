@@ -250,6 +250,32 @@ cookie-only on purpose. Paths not listed here answer `404`.
 | POST | `/api/v1/fleet/agent/hosts/{host_id}/credentials/rotate` | — | — | — | 401 `unauthenticated` |
 | POST | `/api/v1/fleet/agent/hosts/{host_id}/credentials/ack` | — | — | — | 401 `unauthenticated` |
 
+### Repairing unconfirmed placements
+
+`GET /api/v1/fleet/hosts/{host_id}/unconfirmed` lists what an administrator can
+repair on a machine, oldest first, and
+`POST /api/v1/fleet/hosts/{host_id}/unconfirmed/repair` (cookie-only, an
+administrator, body `{"placementIds": [...]}`, at most 64) repairs the ones
+named. Each item says which repair settles it in `repair`:
+
+| `repair` | For | What it does |
+|---|---|---|
+| `reinspect` | an `uncertain` placement whose start the agent confirmed | marks it `running` again, so GridOps inspects it and cleans it up with the agent's proof |
+| `release` | an `uncertain` placement whose start was never confirmed | cancels what is open for it, frees its capacity and fails it |
+| `release_lost` | a `running` placement whose machine is lost (#422): it has sent no heartbeat for 10 minutes, or the placement belongs to an earlier epoch of the machine (it was recovered or re-enrolled) | the same as `release`, with a failure message that says the machine was lost |
+
+A `running` placement on a machine that is heard from, in its current epoch, is
+never listed and never repaired: the request names it and nothing changes.
+Placements in any other state are not offered either. The repair is only ever
+an administrator's word that the machine is gone. Nothing releases such a
+placement by itself, and nothing sends the agent a cleanup for it: an agent
+that lost its journal would answer that nothing exists while the container may
+still run. The runner may still exist on the machine and has to be stopped
+there. `fleet.placement.repaired` is audited for each repair (`repair` is
+`release` for both releases), and the placement's failure reason is
+`operator_released`, which no retry and no start gate counts as a start
+failure.
+
 ## API tokens
 
 Administrators manage tokens in the web app under **Settings → API tokens**,

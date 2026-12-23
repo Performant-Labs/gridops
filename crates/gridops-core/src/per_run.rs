@@ -152,6 +152,32 @@ macro_rules! on_a_silent_machine {
     };
 }
 
+/// SQL: the placement `$placement` (an alias of `workload_placements`) of the
+/// machine `$host` (an alias of `fleet_hosts`) can no longer be asked about its
+/// runner: the machine has not been heard from for the queue timeout, or the
+/// placement belongs to an earlier epoch of it (it was recovered or
+/// re-enrolled, so no command reaches the placement any more). The same two
+/// tests as [`on_a_silent_machine!`](crate::on_a_silent_machine), written over
+/// a placement, so that the administrator's repair of a lost `running`
+/// placement (#422) never says "lost" about a machine that is heard from.
+/// Binds nothing.
+#[macro_export]
+macro_rules! placement_out_of_sight {
+    ($placement:literal, $host:literal) => {
+        concat!(
+            "(",
+            $placement,
+            ".host_epoch<>",
+            $host,
+            ".epoch OR COALESCE(",
+            $host,
+            ".last_heartbeat_at,0)<unixepoch()*1000-",
+            $crate::queue_timeout_millis!(),
+            ")"
+        )
+    };
+}
+
 /// SQL: `runners` row `$runner`, registered for one run, is on the way for a job
 /// of it: recorded, not deleted, without a job yet, and not on a machine that
 /// went silent. Everything that asks whether a job still needs a runner uses

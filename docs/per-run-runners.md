@@ -202,6 +202,18 @@ The Overview also warns when a job that a pool with autoscaling serves has
 waited for more than five minutes. A job only a manual pool matches gets no
 warning: the Queued jobs tile counts it as "on a manual pool".
 
+## A runner whose machine never returns
+
+A runner that is `running` on a machine that stops answering, or that comes back
+with a new data directory, can't be cleaned: GridOps has no proof that it is
+gone. It keeps its place in the pool and its share of the machine's budget, and
+no timer frees them. An administrator frees them from the machine page
+(**Unconfirmed jobs**, **Repair**) once the machine is gone for good: the
+repair is offered for a placement whose machine has sent no heartbeat for 10
+minutes, or which is from before the machine was recovered, and is never
+offered for one on a machine that is heard from (#422). If the runner is still
+running on the machine, stop it there.
+
 ## The migration
 
 Migration `0068` adds three columns and an index: `runner_pools.per_run_runners`,
