@@ -14,7 +14,7 @@
 
 use anyhow::{Context as _, Result};
 use gridops_core::{
-    JitRequest, RunTarget, RunnerTarget,
+    JitRequest, PoolDemand, RunTarget, RunnerTarget,
     fleet::{
         CiTarget, ExternalId, FleetService, Principal, SubmitIntent, WorkloadKind,
         failure::PlacementFailure,
@@ -26,7 +26,7 @@ use gridops_core::{
             primitives::WireTimestamp,
         },
         retry::{self, RetryOutcome},
-        targets::{self, Profile},
+        targets::{self, Profile, QUEUE_TIMEOUT_MILLIS},
     },
     next_runner_repository, now_millis,
 };
@@ -38,8 +38,6 @@ use super::{
     runner_registration_url,
 };
 
-/// A queued intent that no host could take within this long is given up.
-const QUEUE_TIMEOUT_MILLIS: i64 = 10 * 60_000;
 /// A prepared placement whose runner could not be registered and started
 /// within this long is given up and its capacity released (#130). Measured
 /// from the placement's `updated_at`, which is set when it enters
@@ -269,39 +267,58 @@ pub(super) fn host_serves(pool: &Pool, profile: &Profile) -> bool {
     }
 }
 
-/// Whether a fleet machine can take this pool's next runner now.
+/// Whether a fleet machine can take this pool's next runner now, for any job or
+/// for one run.
 pub(super) async fn machine_ready(
     app: &Reconciler,
     pool: &Pool,
     profile: &Profile,
+    run: Option<&RunTarget>,
 ) -> Result<bool> {
-    Ok(targets::machine_ready(&app.database, &pool.id, &profile.id).await?)
+    Ok(
+        targets::machine_ready(&app.database, &pool.id, &profile.id).await?
+            // What [`provision`] asks for a run's runner.
+            && (run.is_none() || targets::platform_eligible(&app.database, &profile.id).await?),
+    )
 }
 
-/// Records a fleet runner: only if the pool may still get one (#402) and, for
-/// a run's runner, only if the run still needs it (#409), as on the built-in
-/// host. Binds the runner's columns, its run and label, and the pool.
+/// Records a fleet runner: only if the pool may still get one (#402, and its
+/// maximum) and, for a run's runner, only if the run still needs it (#409), as
+/// on the built-in host. The machine's own budget is kept by admission, which
+/// places the runner under the write lock. Binds the runner's columns, its run and label, and the pool.
 const INSERT_FLEET_RUNNER: &str = concat!(
     "INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,gitlab_connection_id,
        os,architecture,status,ephemeral,configuration_version,runtime,created_at,updated_at,
        target_run_id,target_run_label)
      SELECT ?,?,?,?,?,?,?,?,?,'starting',?,?,?,?,?,wanted.run_id,wanted.label
        FROM (SELECT ? AS run_id,? AS label) wanted
-      WHERE EXISTS (SELECT 1 FROM runner_pools WHERE id=? AND state!='deleting')
-        AND (wanted.run_id IS NULL OR ",
+      WHERE ",
+    gridops_core::pool_takes_a_runner!("?", "wanted.run_id IS NOT NULL"),
+    " AND (wanted.run_id IS NULL OR ",
     gridops_core::run_needs_runner!("wanted.run_id", "wanted.label"),
     ")"
 );
 
 /// Creates one fleet runner for the pool on `profile`, one of its
-/// `profiles`, for any job or for one run, and tries to place it.
+/// `profiles`, for any job or for one run, and tries to place it. A run asks
+/// only when its request is the next one a machine of the platform would take
+/// (`per_run::requests_behind`): a request no machine can take now would hold
+/// back the runs behind it, and the run itself in every other pool.
 pub(super) async fn provision(
     app: &Reconciler,
     pool: &Pool,
     profiles: &[Profile],
     profile: &Profile,
     run: Option<&RunTarget>,
+    demand: &PoolDemand,
 ) -> Result<ProvisionAttempt> {
+    if let Some(run) = run {
+        let Some(behind) = per_run::requests_behind(app, pool, &profile.id, demand, run).await?
+        else {
+            return Ok(ProvisionAttempt::NoDemand);
+        };
+        per_run::give_way(app, &behind).await?;
+    }
     // A GitLab pool's runner is placed for its selected connection's own
     // target, never the pool's first target (#139). A run is always GitHub's.
     let gitlab_connection = if run.is_some() {
@@ -388,7 +405,7 @@ pub(super) async fn provision(
         .execute(&app.database)
         .await?;
     if recorded.rows_affected() == 0 {
-        return per_run::not_recorded(app, &pool.id, run).await;
+        return per_run::not_recorded(app, &pool.id).await;
     }
     let service = FleetService::new(app.database.clone());
     let submitted = service

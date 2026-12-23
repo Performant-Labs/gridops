@@ -2,17 +2,20 @@
 //! pool with its plain runners, and when they are removed.
 //!
 //! A per-run runner is started for a waiting job and is of no use to any other
-//! run. So it is never one of a pool's minimum, never kept warm, and leaves by
-//! its own clean-up ([`clean_up`]) instead of the rules that shrink a pool.
+//! run. So it is never one of a pool's minimum or desired count, never kept
+//! warm, and leaves by its own clean-up ([`clean_up`]) instead of the rules that
+//! shrink a pool. It shares the pool's maximum with the plain runners.
 //! What a run still needs, and the test that makes a removal safe, are in
 //! `gridops_core::per_run`.
+
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context as _, Result};
 use gridops_core::{
     PoolDemand, RepositoryCapacity, RunTarget, RunnerPurpose,
-    fleet::FleetService,
+    fleet::{FleetService, targets},
     now_millis,
-    per_run::{SETTLED_RUN_RUNNERS, SETTLED_RUNNERS, UNWANTED_RUN_STARTS},
+    per_run::{QUEUED_RUN_STARTS, SETTLED_RUN_RUNNERS, SETTLED_RUNNERS, UNWANTED_RUN_STARTS},
 };
 use serde_json::json;
 
@@ -47,67 +50,31 @@ pub(super) fn plain(runners: &[Runner]) -> Vec<Runner> {
 
 /// How many of `runners` are in service for one run each.
 pub(super) fn active_for_runs(runners: &[Runner]) -> i64 {
-    count(
-        runners
-            .iter()
-            .filter(|runner| is_for_a_run(runner) && active_status(&runner.status)),
-    )
+    let active = runners
+        .iter()
+        .filter(|runner| is_for_a_run(runner) && active_status(&runner.status))
+        .count();
+    i64::try_from(active).unwrap_or(i64::MAX)
 }
 
-fn count<T>(items: impl Iterator<Item = T>) -> i64 {
-    i64::try_from(items.count()).unwrap_or(i64::MAX)
+/// What a pass knows while it starts a pool's runners.
+pub(super) struct Starting<'a> {
+    pub(super) demand: &'a PoolDemand,
+    /// The built-in host's providers that refused, deferred or held back a
+    /// start: the pass asks them for no other, and goes on with the rest.
+    pub(super) refused: HashSet<String>,
+    /// What the pass starts no more of.
+    pub(super) done: Vec<RunnerPurpose>,
 }
 
-/// The pool with its desired count reduced to its plain runners.
-///
-/// A pool's stored count covers all its runners: the last pass left it with
-/// the per-run runners it had (`before`), and a job event since may have
-/// raised it for the per-run jobs that now want a runner. Neither share may
-/// become plain runners once the runs are done. Existing plain runners and the
-/// pool's minimum stay counted. A pool no run uses is left exactly as it is.
-pub(super) async fn plain_share(
-    app: &Reconciler,
-    pool: &Pool,
-    before: i64,
-    demand: &PoolDemand,
-    plain: &[Runner],
-) -> Result<Pool> {
-    let mut pool = pool.clone();
-    if before == 0 && demand.run_runners == 0 {
-        return Ok(pool);
+impl<'a> Starting<'a> {
+    pub(super) fn new(demand: &'a PoolDemand) -> Self {
+        Self {
+            demand,
+            refused: HashSet::new(),
+            done: Vec::new(),
+        }
     }
-    let left = (pool.desired_count - before).max(0);
-    let active = count(plain.iter().filter(|runner| active_status(&runner.status)));
-    let desired = (left - demand.wanted_for_runs())
-        .max(active.min(left))
-        .max(pool.min_count)
-        .min(pool.max_count);
-    store_desired_count(app, &pool.id, pool.desired_count, desired).await?;
-    pool.desired_count = desired;
-    Ok(pool)
-}
-
-/// Changes a pool's desired count `from` one value to another, unless someone
-/// else changed it meanwhile: the next pass then starts from theirs.
-pub(super) async fn store_desired_count(
-    app: &Reconciler,
-    pool_id: &str,
-    from: i64,
-    desired: i64,
-) -> Result<()> {
-    if desired == from {
-        return Ok(());
-    }
-    sqlx::query(
-        "UPDATE runner_pools SET desired_count=?,updated_at=? WHERE id=? AND desired_count=? AND state!='deleting'",
-    )
-    .bind(desired)
-    .bind(now_millis())
-    .bind(pool_id)
-    .bind(from)
-    .execute(&app.database)
-    .await?;
-    Ok(())
 }
 
 /// What the pool's next runners are for, in order: the jobs that wait, as the
@@ -129,20 +96,16 @@ pub(super) fn starts(demand: &PoolDemand, plain_missing: usize) -> Vec<RunnerPur
     starts
 }
 
-/// Why no runner was recorded: its run needs none after all (another pass or
-/// pool started it first), or the pool is being deleted (#402).
-pub(super) async fn not_recorded(
-    app: &Reconciler,
-    pool_id: &str,
-    run: Option<&RunTarget>,
-) -> Result<ProvisionAttempt> {
+/// Why no runner was recorded: the pool is being deleted (#402), or another pass
+/// or process was first: its run needs none after all, or the pool is full.
+pub(super) async fn not_recorded(app: &Reconciler, pool_id: &str) -> Result<ProvisionAttempt> {
     let pool_stays: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM runner_pools WHERE id=? AND state!='deleting')",
     )
     .bind(pool_id)
     .fetch_one(&app.database)
     .await?;
-    Ok(if run.is_some() && pool_stays {
+    Ok(if pool_stays {
         ProvisionAttempt::NoDemand
     } else {
         ProvisionAttempt::PoolDeleting
@@ -176,7 +139,9 @@ pub(super) async fn repository(app: &Reconciler, run: &RunTarget) -> Result<Repo
 /// [`delete_runner`].
 ///
 /// - A start request that still waits for a machine is withdrawn once its run
-///   has no waiting job.
+///   has no waiting job, and at once when no machine can take it: the pool is
+///   paused, or no machine of its platform takes work. Its run is then free to
+///   be served elsewhere, and the request can't be placed later.
 /// - An idle runner goes once its run has had no waiting job for
 ///   [`GRACE_MILLIS`]. With the pool's setting off there is no clean-up, but
 ///   no runner may hold a place for ever either, so it goes after the pool's
@@ -215,6 +180,32 @@ pub(super) async fn clean_up(
                 "The workflow run this runner was for has no job waiting.",
             )
             .await?;
+    }
+
+    let mut takes_work = HashMap::<String, bool>::new();
+    for (request, platform) in sqlx::query_as::<_, (String, String)>(QUEUED_RUN_STARTS)
+        .bind(&pool.id)
+        .fetch_all(&app.database)
+        .await?
+    {
+        let takes_it = if pool.paused {
+            false
+        } else if let Some(known) = takes_work.get(&platform) {
+            *known
+        } else {
+            let eligible = targets::platform_eligible(&app.database, &platform).await?;
+            takes_work.insert(platform, eligible);
+            eligible
+        };
+        if !takes_it {
+            service
+                .withdraw_queued(
+                    &request,
+                    "no_machine_for_run",
+                    "No machine of this pool can take the runner now.",
+                )
+                .await?;
+        }
     }
 
     let mut removed = 0;
@@ -264,75 +255,164 @@ pub(super) async fn clean_up(
     Ok(removed)
 }
 
+/// The start requests to withdraw so that `run`'s is the next one a machine of
+/// `platform` takes: those whose turn comes after the run's, and those of
+/// runners already gone. `None` when the run has to wait: no machine of the
+/// platform takes work, or a request with an earlier turn waits for one. So a
+/// pool has one request waiting per platform, for the run served next, and a
+/// later turn never displaces an earlier one.
+pub(super) async fn requests_behind(
+    app: &Reconciler,
+    pool: &Pool,
+    platform: &str,
+    demand: &PoolDemand,
+    run: &RunTarget,
+) -> Result<Option<Vec<String>>> {
+    if !targets::platform_eligible(&app.database, platform).await? {
+        return Ok(None);
+    }
+    let turn = demand
+        .wanted
+        .iter()
+        .position(|purpose| matches!(purpose, RunnerPurpose::Run(wanted) if wanted == run));
+    let waiting: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT request.id,request.workload_id,
+                COALESCE(runner.status='starting' AND runner.deleted_at IS NULL,0)
+           FROM workload_intents request LEFT JOIN runners runner ON runner.id=request.workload_id
+          WHERE request.status='queued' AND request.pool_id=? AND request.profile_id=?
+            AND request.kind='ci_runner'",
+    )
+    .bind(&pool.id)
+    .bind(platform)
+    .fetch_all(&app.database)
+    .await?;
+    let mut behind = Vec::with_capacity(waiting.len());
+    for (request, runner, wanted) in waiting {
+        let comes_later = demand
+            .queued_starts
+            .iter()
+            .any(|start| start.runner == runner && turn.is_some_and(|turn| start.after > turn));
+        if wanted && !comes_later {
+            return Ok(None);
+        }
+        behind.push(request);
+    }
+    Ok(Some(behind))
+}
+
+/// Withdraws the requests [`requests_behind`] found. Their jobs wait again, and
+/// ask for a machine once the run before them has its runner.
+pub(super) async fn give_way(app: &Reconciler, behind: &[String]) -> Result<()> {
+    let service = FleetService::new(app.database.clone());
+    for request in behind {
+        service
+            .withdraw_queued(
+                request,
+                "earlier_run_first",
+                "A workflow run with an earlier turn needed the machine first.",
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// Which idle plain runners can make room for a run's runner.
+#[derive(Clone, Copy)]
+pub(super) enum Room<'a> {
+    /// Any: the pool is at its maximum and there is room for the runner itself.
+    Anywhere,
+    /// Those of one provider on the built-in host, which is full of them.
+    Provider(&'a str),
+    /// Those on one of these machines, which have no room for another.
+    Machines(&'a [String]),
+}
+
 /// Makes one place in a full pool for the next of `starts`, and answers whether
 /// it did. A warm plain runner is given up only while a run among them can get
 /// its runner now ([`make_room`]): one that can't would leave the place empty,
 /// and the warm runner would come back only to be given up again. The runs that
-/// can't are added to `done`, what this pass starts no more of.
+/// can't are what this pass starts no more of.
 pub(super) async fn make_place(
     app: &Reconciler,
     view: &ManagerView,
     pool: &Pool,
     builtin_enabled: bool,
-    demand: &PoolDemand,
     starts: &[RunnerPurpose],
-    done: &mut Vec<RunnerPurpose>,
+    starting: &mut Starting<'_>,
 ) -> Result<bool> {
-    if demand.spare_plain.is_empty() {
+    if starting.demand.spare_plain.is_empty() {
         return Ok(false);
     }
     for purpose in starts {
         let RunnerPurpose::Run(run) = purpose else {
             continue;
         };
-        if done.contains(purpose) {
+        if starting.done.contains(purpose) {
             continue;
         }
-        match run_start(app, view, pool, builtin_enabled, run).await? {
+        let start = run_start(app, view, pool, builtin_enabled, run, starting).await?;
+        let made = match &start {
+            // No runner can go at all, so no other run has a place either.
             RunStart::Possible => {
-                return Ok(make_room(app, view, pool, demand, None, 1).await? > 0);
+                return make_room(app, view, pool, starting.demand, Room::Anywhere).await;
             }
-            // The pass starts nothing after it, so a place would stay empty.
-            RunStart::HeldBack => return Ok(false),
-            RunStart::Impossible => done.push(purpose.clone()),
+            RunStart::PossibleOn(machines) => {
+                make_room(app, view, pool, starting.demand, Room::Machines(machines)).await?
+            }
+            RunStart::Impossible => false,
+        };
+        if made {
+            return Ok(true);
         }
+        starting.done.push(purpose.clone());
     }
     Ok(false)
 }
 
-/// Removes up to `wanted` idle plain runners that no waiting job needs, so that
-/// a run's runner can have the place, and answers how many. Only a run's own
+/// Removes one idle plain runner that no waiting job needs, so that a run's
+/// runner can have its place, and answers whether it did. Only a run's own
 /// runner can take its jobs, so without this a pool full of idle plain runners
-/// would leave them waiting. With `provider`, only that provider's runners on
-/// the built-in host are considered.
+/// would leave them waiting.
 pub(super) async fn make_room(
     app: &Reconciler,
     view: &ManagerView,
     pool: &Pool,
     demand: &PoolDemand,
-    provider: Option<&str>,
-    wanted: usize,
-) -> Result<usize> {
-    if wanted == 0 || demand.spare_plain.is_empty() {
-        return Ok(0);
+    room: Room<'_>,
+) -> Result<bool> {
+    if demand.spare_plain.is_empty() {
+        return Ok(false);
     }
     let settled: Vec<String> = sqlx::query_scalar(SETTLED_RUNNERS)
         .bind(serde_json::to_string(&demand.spare_plain)?)
         .bind(now_millis() - GRACE_MILLIS)
         .fetch_all(&app.database)
         .await?;
-    let mut removed = 0;
+    let on_machines: Vec<String> = if let Room::Machines(machines) = room {
+        sqlx::query_scalar(
+            "SELECT workload_id FROM workload_placements
+              WHERE workload_id IN (SELECT value FROM json_each(?))
+                AND host_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::to_string(&settled)?)
+        .bind(serde_json::to_string(machines)?)
+        .fetch_all(&app.database)
+        .await?
+    } else {
+        Vec::new()
+    };
     for runner in runners(app, &pool.id).await?.iter().filter(|runner| {
         settled.contains(&runner.id)
             && runner.ci_platform == "github"
-            && provider.is_none_or(|provider| !runner.fleet && runner.provider == provider)
+            && match room {
+                Room::Anywhere => true,
+                Room::Provider(provider) => !runner.fleet && runner.provider == provider,
+                Room::Machines(_) => on_machines.contains(&runner.id),
+            }
     }) {
-        if removed == wanted {
-            break;
-        }
         if delete_runner(app, view, pool, runner).await? {
-            removed += 1;
+            return Ok(true);
         }
     }
-    Ok(removed)
+    Ok(false)
 }

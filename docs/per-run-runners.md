@@ -63,13 +63,25 @@ machines. A pool's minimum stays plain runners, and no runner is kept warm for
 a run. When a pool is at its maximum, an idle plain runner that no job needs
 makes room for a waiting run, even one of the minimum; the minimum comes back
 when there is room. It stays when the pool can't start the run's runner now,
-for example because the Mac its jobs need is out of reach. Such a run keeps its
-turn but holds no place, so the jobs behind it are served meanwhile. A pool with more runners than its maximum, because that was
-lowered, starts none until enough of them are gone.
+for example because the Mac its jobs need is out of reach or full. A pool with
+more runners than its maximum, because that was lowered, starts none until
+enough of them are gone.
 
-The pool's desired count covers all its runners, those for one run too. So does
-the number you give when you scale a pool: with two per-run runners in service,
-a pool scaled to five keeps three plain ones.
+**A run that can't be served now keeps its turn but holds no place,** so the
+jobs behind it go on. A start that is refused or put off, because the Mac's
+slots are taken for example, stops only the jobs that need the same provider.
+On machines a pool has at most one start request waiting per platform for its
+runs, for the run it serves next. When a run with an earlier turn arrives, a
+request of a later run that still waits is withdrawn, and asked for again
+afterwards. A request that no machine can take, because the pool was paused or
+its machines went offline, is withdrawn at once.
+
+**The pool's desired count means its plain runners.** Those for one run come on
+top, and all of them together stay within the pool's maximum. The same goes for
+the number you give when you scale a pool: a pool scaled to five keeps five plain
+runners, within its maximum, however many runs it serves. So a pool can show
+more runners online than its desired count, and a job that asks for its run's
+label never raises the count.
 
 A runner that is still connecting, or that a job names, is never removed by the
 clean-up or to make room, even while it is not shown as busy yet.
@@ -77,6 +89,22 @@ clean-up or to make room, even while it is not shown as busy yet.
 **Only a pool with autoscaling on starts runners for these jobs**, whether the
 setting is on or off. With autoscaling off (manual mode) a pool keeps its fixed
 number of runners. Those have the plain label, so they can't take a per-run job.
+
+## Changes for every pool
+
+Two things change for a pool that serves no per-run label too:
+
+- **A warm runner on a machine is no longer swapped for a cold one.** GridOps
+  removes a runner that has been idle for two minutes when work waits for its
+  machine. It now does so only for a waiting job that this runner can't take
+  itself, and that a start request for this machine, of any pool, would serve.
+  Before, a pool's own replacement for a runner that had just finished was
+  enough, though no job waited. The idle timeout still brings a pool down to its
+  minimum. Which request gets the freed machine is unchanged: the pool's own
+  earlier one may come before another pool's.
+- **The maximum holds with two passes at once.** The statement that records a
+  runner checks it, so two reconcilers, or a pass and an action in the web app,
+  can't both take the last place. An action that comes too late answers `409`.
 
 ## Switch it on
 
@@ -157,10 +185,12 @@ wait. An older version starts nothing for them, and GitHub fails them after
 | Why it waits | What GridOps shows | What ends it |
 |---|---|---|
 | The setting is off | As any waiting job | Nothing to do: it is served in the order jobs were queued |
-| Every pool with the label is paused, or its provisioning circuit is open | "… no available pool" on the Overview | Resuming the pool. A pool with an open circuit tries again every 15 minutes; meanwhile the job goes to another pool that has the label and room |
+| Every pool with the label is paused, or its provisioning circuit is open | "… no available pool" on the Overview | Resuming the pool. A pool with an open circuit tries once more every 15 minutes, also when the label's other pools are full; until then the job goes to another pool that has the label and room |
 | Only pools with autoscaling off (manual mode) have the label | `manual_pool` in Queued jobs, "Manual pool, no runner started". The run's page says why. The hint in Queued jobs says the job waits for one of the pool's runners to be free; **that is not true for a per-run job:** those runners have the plain label | Turning autoscaling on for one of them. A higher desired count does not help. Otherwise GitHub fails the job after 24 hours |
 | The pool is full, or its maximum is 0 | `pool_at_capacity` in Queued jobs | A finished job, or a higher maximum |
 | The Mac its jobs need is out of reach | As any waiting job. The pool's other jobs go on | The first pass that reaches the Mac |
+| Its runner is on a machine that stopped answering | As any waiting job; the machine is shown offline | After **10 minutes** without word from the machine the runner no longer counts for the run, and another pool, or another platform of the same pool, starts one. The silent runner keeps its place in its own pool. If the machine comes back and the runner has no job, it is removed after about 2 minutes |
+| Its start request waits in a pool that was then paused, or whose machines went offline | As any waiting job | The next pass withdraws the request, and another pool with the label can start the runner |
 | No room on the machine or the built-in host | The pool is `waiting`, with the reason | Room on it. A start no machine took is given up after 10 minutes and asked for again |
 | The label's pool part is wrong, or the number is another run's | "… no pool has it", with the label | A corrected workflow. GridOps never starts a runner for it |
 | A webhook got lost | Nothing until the next sync | The periodic GitHub sync finds the job, and the end of its run. A runner may be started for a job that is over but not yet known to be; it goes after about 2 minutes |

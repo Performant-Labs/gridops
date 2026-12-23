@@ -36,7 +36,7 @@ bot-driven automation.
 | GET | `/api/v1/fleet/health` | browser, `fleet:read` | Fleet health over a window (`1h`, `24h`, `7d`), administrators only |
 | GET | `/api/v1/fleet/pools/{pool_id}/profile` | browser, `fleet:read` | Pool fleet execution profile |
 | GET | `/api/v1/fleet/pools/{pool_id}/queue` | browser, `fleet:read` | Queued runners and blocked hosts |
-| GET | `/api/v1/fleet/pools/{pool_id}/capacity` | browser, `fleet:read` | The pool's minimum, desired and maximum runner counts |
+| GET | `/api/v1/fleet/pools/{pool_id}/capacity` | browser, `fleet:read` | The pool's minimum, desired and maximum runner counts; the desired count is of plain runners only ([per-run runners](#per-run-runners) come on top, within the maximum) |
 | POST | `/api/v1/fleet/enrollments` | browser, `fleet:enroll` | Issue a single-use enrollment code |
 | GET | `/api/v1/fleet/enrollments/{enrollment_id}` | browser, `fleet:enroll` | Enrollment status |
 | POST | `/api/v1/fleet/enrollments/{enrollment_id}/revoke` | browser, `fleet:enroll` | Revoke an unused code |
@@ -944,6 +944,11 @@ past `priorityWaitMinutes` first, then the longest-waiting, and removes a run's
 idle runners once the run has no job waiting. With it off such jobs still get
 their runners, in the order they were queued. Either way the pool needs
 `autoscalingEnabled`: a pool in manual mode starts no runner for them.
+
+`desiredCount`, here and in the pool action `scale`, means the pool's plain
+runners. Runners for one run are never counted in it; all of a pool's runners
+together stay within `maxCount`. A `reconcile` or `scale` that finds the last
+place taken by a pass of the reconciler in the same moment answers `409`.
 
 `POST /api/v1/runner-pools` takes it (default `false`), and so does `PUT
 /api/v1/runner-pools/{pool_id}`, where a body that leaves it out keeps the

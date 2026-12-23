@@ -1511,6 +1511,20 @@ macro_rules! fleet_profile_selects_host {
     };
 }
 
+/// The queue timeout in milliseconds, ten minutes, as a literal for SQL; see
+/// [`QUEUE_TIMEOUT_MILLIS`].
+#[macro_export]
+macro_rules! queue_timeout_millis {
+    () => {
+        600_000
+    };
+}
+
+/// How long a start that no machine takes is waited for. A start request older
+/// than this is given up, and a runner on a machine that has said nothing for
+/// this long no longer counts as on the way for its run (#409).
+pub const QUEUE_TIMEOUT_MILLIS: i64 = crate::queue_timeout_millis!();
+
 /// SQL: each backend, with its host and resource domain, that an active,
 /// online machine offers for the platform whose id is `$profile`, with the
 /// right grants, no pressure, live work authority and nothing uncertain on it
@@ -1749,6 +1763,156 @@ pub async fn machine_available(pool: &SqlitePool, profile_id: &str) -> Result<bo
     )
 }
 
+/// Whether a machine the platform selects could take its next runner, whether or
+/// not one has room right now: what queue ownership asks of a platform
+/// ([`fleet_platform_eligible!`]).
+pub async fn platform_eligible(pool: &SqlitePool, profile_id: &str) -> Result<bool, FleetError> {
+    let now = crate::now_millis();
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM pool_execution_profiles profile
+            WHERE profile.id=? AND profile.enabled=1 AND profile.archived_at IS NULL AND ",
+        crate::fleet_platform_eligible!("profile.id"),
+        ")"
+    ))
+    .bind(profile_id)
+    .bind(now - 45_000)
+    .bind(now)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// The machines the platform selects that could take its next runner once they
+/// have room, and whether one of them has it now.
+pub async fn platform_machines(
+    pool: &SqlitePool,
+    profile: &Profile,
+) -> Result<(Vec<String>, bool), FleetError> {
+    let now = crate::now_millis();
+    let machines: Vec<String> = sqlx::query_scalar(concat!(
+        "SELECT DISTINCT host_id FROM (",
+        crate::fleet_authorized_backends!("?"),
+        " AND ",
+        crate::fleet_profile_selects_host!("p", "b"),
+        ")"
+    ))
+    .bind(&profile.id)
+    .bind(now - 45_000)
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+    let mut room = Room::load(pool, std::slice::from_ref(profile)).await?;
+    for backends in &mut room.backends {
+        backends.retain(|(machine, _)| machines.contains(machine));
+    }
+    let has_room = room.slots(0) > 0;
+    Ok((machines, has_room))
+}
+
+/// Whether removing the idle plain fleet runner `runner_id` would let a waiting
+/// job start that this runner can't take itself (#409): a start request that
+/// waits for a machine, of any pool, has such a job behind it and could be
+/// placed on this runner's machine. A request with no job behind it is only a
+/// pool's own replacement, and one that waits for the machine to finish
+/// preparing another runner has its room already.
+pub async fn place_serves_another_job(
+    pool: &SqlitePool,
+    runner_id: &str,
+) -> Result<bool, FleetError> {
+    let Some(runner) = sqlx::query(
+        "SELECT r.ci_platform,r.target_repository_id,own.execution_os,own.architecture,
+                rp.labels,rp.installation_id,placed.host_id,
+                EXISTS (SELECT 1 FROM runner_pool_exclusive_labels x WHERE x.pool_id=rp.id) AS exclusive
+           FROM runners r JOIN runner_pools rp ON rp.id=r.pool_id
+           JOIN workload_placements placed ON placed.workload_id=r.id
+           JOIN workload_intents i ON i.id=placed.intent_id
+           JOIN pool_execution_profiles own ON own.id=i.profile_id
+          WHERE r.id=? ORDER BY placed.generation DESC LIMIT 1",
+    )
+    .bind(runner_id)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(false);
+    };
+    let now = crate::now_millis();
+    let requests: Vec<(String, String, i64)> = sqlx::query_as(concat!(
+        "SELECT i.workload_id,i.pool_id,rp.queue_scale_factor
+           FROM workload_intents i JOIN runner_pools rp ON rp.id=i.pool_id
+          WHERE i.status='queued' AND i.kind='ci_runner'
+            AND COALESCE(i.reason_code,'')!='machines_busy_preparing' AND EXISTS (",
+        crate::fleet_authorized_backends!("i.profile_id"),
+        " AND ",
+        crate::fleet_profile_selects_host!("p", "b"),
+        " AND b.host_id=?) ORDER BY i.pool_id"
+    ))
+    .bind(now - 45_000)
+    .bind(now)
+    .bind(runner.get::<String, _>("host_id"))
+    .fetch_all(pool)
+    .await?;
+    let mut configured: Vec<String> =
+        serde_json::from_str(&runner.get::<String, _>("labels")).unwrap_or_default();
+    let (execution_os, architecture) = (
+        super::admission::parse_execution_os(&runner.get::<String, _>("execution_os"))?,
+        super::admission::parse_architecture(&runner.get::<String, _>("architecture"))?,
+    );
+    if execution_os == super::ExecutionOs::Macos {
+        // As every macOS runner of a pool that isn't exclusive has it.
+        configured.push(crate::MACOS_RUNNER_LABEL.to_owned());
+    }
+    let github = runner.get::<String, _>("ci_platform") == "github";
+    for of_pool in requests.chunk_by(|left, right| left.1 == right.1) {
+        let demand = crate::pool_demand(pool, &of_pool[0].1, of_pool[0].2).await?;
+        for start in demand.queued_starts {
+            if !of_pool.iter().any(|(runner, ..)| *runner == start.runner) {
+                continue;
+            }
+            let takes_it = match start.job {
+                None => continue,
+                Some(crate::RequestedJob::Gitlab) => !github,
+                Some(crate::RequestedJob::Github {
+                    repository_id,
+                    labels,
+                }) => {
+                    github
+                        && labels.run_label.is_none()
+                        && platform_supports_labels(
+                            execution_os,
+                            architecture,
+                            &labels.pool_labels,
+                            &configured,
+                            runner.get("exclusive"),
+                        )
+                        && registered_for(pool, &runner, repository_id).await?
+                }
+            };
+            if !takes_it {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a runner registered for `runner`'s repository, or for its pool's
+/// whole organization, is given jobs of repository `repository_id`.
+async fn registered_for(
+    pool: &SqlitePool,
+    runner: &sqlx::sqlite::SqliteRow,
+    repository_id: i64,
+) -> Result<bool, FleetError> {
+    if let Some(repository) = runner.get::<Option<i64>, _>("target_repository_id") {
+        return Ok(repository == repository_id);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM repositories WHERE id=? AND installation_id=?)",
+    )
+    .bind(repository_id)
+    .bind(runner.get::<i64, _>("installation_id"))
+    .fetch_one(pool)
+    .await?)
+}
+
 /// The pool's queued GitHub jobs that count for `profile_id`, one of
 /// `profiles`. A runner for that platform should go to one of their
 /// repositories: a job another platform counts would wait for this platform's
@@ -1815,17 +1979,21 @@ pub async fn run_platform<'a>(
 
 /// The pool's fleet runners that are up or on their way: each one's platform,
 /// the repository it is registered to, its label if it is registered for one
-/// run (#409), and whether it is on a job.
+/// run (#409), and whether it is on a job. One for a run on a machine that went
+/// silent is left out: it takes no job, and must not tie the job to its platform.
 async fn pool_runners(
     pool: &SqlitePool,
     pool_id: &str,
 ) -> Result<Vec<sqlx::sqlite::SqliteRow>, FleetError> {
-    Ok(sqlx::query(
+    Ok(sqlx::query(concat!(
         "SELECT i.profile_id,r.target_repository_id,r.target_run_label,r.busy
            FROM runners r JOIN workload_intents i ON i.workload_id=r.id
           WHERE r.pool_id=? AND r.deleted_at IS NULL
-            AND r.status IN ('starting','online','idle','busy','paused','stopped')",
-    )
+            AND r.status IN ('starting','online','idle','busy','paused','stopped')
+            AND (r.target_run_id IS NULL OR NOT ",
+        crate::on_a_silent_machine!("r"),
+        ")"
+    ))
     .bind(pool_id)
     .fetch_all(pool)
     .await?)

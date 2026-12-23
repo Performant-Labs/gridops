@@ -4472,11 +4472,15 @@ async fn provision(
     .await?;
     let now = now_millis();
     // The pool may have been marked `deleting` since it was read above, so the
-    // insert asks again (#402).
+    // insert asks again (#402), and whether it is below its maximum: a pass of
+    // the reconciler may have started runners meanwhile (#409).
     // It names no run: this is always one of the pool's plain runners, and no
     // run counts it as on the way, though the pool's per-run setting is on and
     // runs wait (#409). The reconciler starts theirs.
-    let recorded = sqlx::query("INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,bitbucket_connection_id,status,ephemeral,configuration_version,runtime,created_at,updated_at) SELECT ?,?,?,?,?,?,?,'starting',?,?,?,?,? WHERE EXISTS (SELECT 1 FROM runner_pools WHERE id=? AND state!='deleting')")
+    let recorded = sqlx::query(concat!(
+        "INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,bitbucket_connection_id,status,ephemeral,configuration_version,runtime,created_at,updated_at) SELECT ?,?,?,?,?,?,?,'starting',?,?,?,?,? WHERE ",
+        gridops_core::pool_takes_a_runner!("?", "0"),
+    ))
         .bind(&runner_id).bind(pool_id)
         .bind((platform == "github").then(|| target_repository.as_ref().map(|repository| repository.repository_id)).flatten())
         .bind(&runner_name).bind(&provider).bind(platform).bind(bitbucket_connection.as_ref().map(|connection| &connection.id)).bind(runner_ephemeral)
@@ -4488,7 +4492,17 @@ async fn provision(
         release_runner_capacity(state, &capacity_lease).await;
     }
     if !recorded? {
-        return Err(pool_being_deleted());
+        let stays: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM runner_pools WHERE id=? AND state!='deleting')",
+        )
+        .bind(pool_id)
+        .fetch_one(&state.database)
+        .await?;
+        return Err(if stays {
+            ApiError::Conflict("The pool already has its maximum number of runners.".into())
+        } else {
+            pool_being_deleted()
+        });
     }
     let result = async {
         let mut request = json!({
@@ -4817,16 +4831,9 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
         }));
     }
     let refreshed = runners_for_pool(state, pool_id).await?;
-    // The desired count covers the runners registered for one run too, but
-    // only the reconciler starts those (#409). As in its pass, the ones the
-    // pool had are taken out, so that none is replaced by a plain runner, and
-    // the minimum stays plain.
-    let for_runs =
-        i64::try_from(known.iter().filter(|runner| runner.for_a_run).count()).unwrap_or(i64::MAX);
-    let plain_desired = pool
-        .desired_count
-        .saturating_sub(for_runs)
-        .max(pool.min_count.min(pool.desired_count)) as usize;
+    // The desired count is of the plain runners. Those registered for one run
+    // are the reconciler's to start and remove, and share the maximum (#409).
+    let plain_desired = pool.desired_count as usize;
     let in_service = refreshed
         .iter()
         .filter(|runner| active_status(&runner.runner_status))
@@ -4876,6 +4883,10 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
         .iter()
         .filter(|runner| active_status(&runner.runner_status))
         .count();
+    let final_plain = final_runners
+        .iter()
+        .filter(|runner| !runner.for_a_run && active_status(&runner.runner_status))
+        .count();
     let outdated = final_runners
         .iter()
         .filter(|runner| runner.configuration_version < pool.configuration_version)
@@ -4883,7 +4894,7 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
     sqlx::query("UPDATE runner_pools SET state=?,updated_at=? WHERE id=? AND state!='deleting'")
         .bind(if outdated > 0 {
             "updating"
-        } else if final_active > pool.desired_count as usize {
+        } else if final_plain > plain_desired {
             "draining"
         } else {
             "active"

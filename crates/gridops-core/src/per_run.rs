@@ -134,9 +134,49 @@ macro_rules! own_run_label {
     };
 }
 
+/// SQL: `runners` row `$runner` is placed on a machine that has not been heard
+/// from for the queue timeout ([`queue_timeout_millis!`](crate::queue_timeout_millis)),
+/// so nobody can say whether it will ever take a job. Binds nothing.
+#[macro_export]
+macro_rules! on_a_silent_machine {
+    ($runner:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM workload_placements silent_placement
+               JOIN fleet_hosts silent_host ON silent_host.id=silent_placement.host_id
+              WHERE silent_placement.workload_id=",
+            $runner,
+            ".id AND COALESCE(silent_host.last_heartbeat_at,0)<unixepoch()*1000-",
+            $crate::queue_timeout_millis!(),
+            ")"
+        )
+    };
+}
+
+/// SQL: `runners` row `$runner`, registered for one run, is on the way for a job
+/// of it: recorded, not deleted, without a job yet, and not on a machine that
+/// went silent. Everything that asks whether a job still needs a runner uses
+/// this, so a runner that stops counting stops counting everywhere. It keeps
+/// its place in its own pool all the same. Binds nothing.
+#[macro_export]
+macro_rules! run_runner_on_the_way {
+    ($runner:literal) => {
+        concat!(
+            "(",
+            $runner,
+            ".status IN ('starting','online','idle') AND ",
+            $runner,
+            ".busy=0 AND ",
+            $runner,
+            ".deleted_at IS NULL AND NOT ",
+            $crate::on_a_silent_machine!($runner),
+            ")"
+        )
+    };
+}
+
 /// SQL: run `$run` has more jobs waiting for `$label` than runners with that
-/// label on the way (recorded, not deleted, and without a job yet), over every
-/// pool and machine. Both sides count by label: a run may ask for two pools'
+/// label on the way ([`run_runner_on_the_way!`](crate::run_runner_on_the_way)),
+/// over every pool and machine. Both sides count by label: a run may ask for two pools'
 /// labels, and a runner carries one. Spliced into the statements that record
 /// a runner, so that two passes, pools or processes never start one too many
 /// between them: `SQLite` runs one write at a time. Binds nothing.
@@ -152,8 +192,9 @@ macro_rules! run_needs_runner {
             $crate::asks_only_for!("waiting_job", $label),
             ") > (SELECT COUNT(*) FROM runners coming WHERE coming.target_run_id=",
             $run,
-            " AND coming.status IN ('starting','online','idle') AND coming.busy=0
-                AND coming.deleted_at IS NULL AND lower(coming.target_run_label)=lower(",
+            " AND ",
+            $crate::run_runner_on_the_way!("coming"),
+            " AND lower(coming.target_run_label)=lower(",
             $label,
             ")))"
         )
@@ -260,11 +301,13 @@ pub const RUN_NEEDS_RUNNER: &str = concat!(
 
 /// The runners on the way for the runs in the JSON array `?1`, by run, label
 /// (lower case) and pool.
-pub const RUNNERS_ON_THE_WAY: &str = "SELECT target_run_id,lower(target_run_label),pool_id,COUNT(*)
-   FROM runners
-  WHERE target_run_id IN (SELECT value FROM json_each(?1)) AND status IN ('starting','online','idle')
-    AND busy=0 AND deleted_at IS NULL
-  GROUP BY 1,2,3";
+pub const RUNNERS_ON_THE_WAY: &str = concat!(
+    "SELECT target_run_id,lower(target_run_label),pool_id,COUNT(*)
+       FROM runners
+      WHERE target_run_id IN (SELECT value FROM json_each(?1)) AND ",
+    crate::run_runner_on_the_way!("runners"),
+    " GROUP BY 1,2,3"
+);
 
 /// The per-run runners of pool `?1` that are idle for certain and connected by
 /// `?2`, each with whether to keep it: it connected after `?3`, or its run had
@@ -287,6 +330,13 @@ pub const UNWANTED_RUN_STARTS: &str = concat!(
         AND runner.target_run_id IS NOT NULL AND NOT ",
     run_wants_runner!("?2")
 );
+
+/// The start requests of pool `?1` that wait for a machine for a runner of one
+/// run, each with its platform.
+pub const QUEUED_RUN_STARTS: &str =
+    "SELECT intent.id,intent.profile_id FROM workload_intents intent
+   JOIN runners runner ON runner.id=intent.workload_id
+  WHERE intent.status='queued' AND intent.pool_id=?1 AND runner.target_run_id IS NOT NULL";
 
 /// Those of the plain runners in the JSON array `?1` that are idle for certain
 /// and connected by `?2`.
