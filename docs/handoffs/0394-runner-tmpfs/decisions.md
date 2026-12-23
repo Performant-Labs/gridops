@@ -17,3 +17,19 @@
   - 13 failing tests, each for the missing feature (handoff-T-red.md). All passed against a scratch prototype, and three deliberate breaks were caught.
   - A real throwaway container with a 1 GiB tmpfs and a 2 GiB limit: "No space left on device", `oom_kill 0`, and memory use of about 1.08 GB, so the pages are charged to the container.
   - The first re-run in the worktree reused the prototype's build output from the shared target dir and passed falsely. The workspace packages were cleaned from it, and the RED above comes from the rebuild.
+
+## F (Phase 6, implementation) - 2026-12-22
+- **Decided:**
+  - The setting is a boolean in each profile's `config_json`, removed when off. The 1024 MiB cap is a constant.
+  - A stored setting that no longer fits makes the pool's work wait with `invalid_profile` rather than fail the scheduling slice.
+  - Over HTTP, a refusal for lack of memory names the field `inMemoryTmp`.
+  - No scope split: more than six files, but one setting passed through its layers.
+- **Assumed:**
+  - T's rule (at most half the memory limit) stands. It is one function, `in_memory_tmp_fits`, if the operator chooses another.
+  - The API and the reconciler are upgraded together, since both read the profile.
+- **Hedged:**
+  - No runner image was checked for files in `/tmp`.
+  - The agent was not run against an older API's real binary.
+- **Evidence:**
+  - All tests of the three changed crates pass, and so does the real-container test (handoff-F.md).
+  - Source facts outside the diff are in evidence.md.

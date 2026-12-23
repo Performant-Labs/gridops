@@ -12,8 +12,8 @@ Known problems in the current release are in the README's
 
 ### Upgrading
 
-- The API's start raises the fleet control plane's protocol maximum to 2
-  (#381); it never lowers it, so an API rolled back to an older build still
+- The API's start raises the fleet control plane's protocol maximum to 3
+  (#381, #394); it never lowers it, so an API rolled back to an older build still
   negotiates version 1. No migration.
 - Migration `0050` adds the fleet health tables (job category rules, the
   hourly job and machine rollups, the recompute list and the score
@@ -61,8 +61,20 @@ Known problems in the current release are in the README's
   older GridOps refuses a sample from a newer agent. Migration `0062` adds
   seven nullable columns to `host_samples` (a schema change only; the table
   is not rewritten). (#352, #363)
+- **Before rolling back** GridOps or an agent to a build from before #394,
+  turn `inMemoryTmp` off on every pool that has it on and let the runners
+  placed with it finish: the older build cannot read the setting. No
+  migration. (#394)
 
 ### Added
+- **A pool can keep its runners' `/tmp` in memory.** With `inMemoryTmp` on the
+  pool's fleet profile (API only, off by default), its Docker runners on fleet
+  machines get a `/tmp` of at most 1 GiB in memory, so throwaway test files
+  stay off the machine's disk. It counts toward the runner's own memory limit,
+  so the pool needs at least 2048 MiB per runner, and a job that fills it gets
+  "No space left on device". An agent without the feature starts the pool's
+  runners as before. See [In-memory `/tmp`](docs/fleet-agent.md#in-memory-tmp).
+  (#394)
 - **Host caches for container jobs (#391).** A `container:` job can opt in to the machine's package
   cache and Git cache. The agent publishes `<state dir>/container-job/env.sh` and the variables it
   prints; a workflow mounts the package cache and that folder, and runs the script before

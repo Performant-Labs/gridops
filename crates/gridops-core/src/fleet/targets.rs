@@ -6,7 +6,7 @@
 //! profile covers the pool's repositories (or its organization).
 
 use serde::{Deserialize, Serialize};
-use sqlx::{Row as _, SqliteConnection, SqlitePool};
+use sqlx::{Row as _, SqliteConnection, SqliteExecutor, SqlitePool};
 use uuid::Uuid;
 
 use crate::autoscaling::FleetQueuedJob;
@@ -14,6 +14,7 @@ use crate::autoscaling::FleetQueuedJob;
 use super::{
     FleetError,
     domain::{CiTarget, ExternalId},
+    protocol::agent::{IN_MEMORY_TMP_MIB, in_memory_tmp_fits},
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -343,6 +344,12 @@ pub struct FleetSettingsInput {
     /// (off for a new pool). Applies to runners started after the save.
     #[serde(default)]
     pub exclusive_labels: Option<bool>,
+    /// Whether the pool's Docker runners keep `/tmp` in memory, up to
+    /// [`IN_MEMORY_TMP_MIB`] of their own memory limit (#394). Left out, the
+    /// pool keeps its setting (off for a new pool). Refused when the pool's
+    /// memory has no room for it. Applies to runners placed after the save.
+    #[serde(default)]
+    pub in_memory_tmp: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -374,6 +381,8 @@ pub struct FleetSettings {
     /// Whether the pool's runners skip the catch-all `self-hosted-linux` /
     /// `self-hosted-macos` label.
     pub exclusive_labels: bool,
+    /// Whether the pool's Docker runners keep `/tmp` in memory.
+    pub in_memory_tmp: bool,
 }
 
 /// The pool's current (not archived) profiles, oldest first.
@@ -464,7 +473,24 @@ pub async fn pool_fleet(
         target_ids,
         host_ids,
         exclusive_labels,
+        in_memory_tmp: pool_in_memory_tmp(pool, pool_id).await?,
     }))
+}
+
+/// Whether the pool's current profiles keep a runner's `/tmp` in memory
+/// (#394). Every save writes the same setting to all of them.
+async fn pool_in_memory_tmp(
+    executor: impl SqliteExecutor<'_>,
+    pool_id: &str,
+) -> Result<bool, FleetError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pool_execution_profiles
+                         WHERE pool_id=? AND archived_at IS NULL
+                           AND json_extract(config_json,'$.in_memory_tmp')=1)",
+    )
+    .bind(pool_id)
+    .fetch_one(executor)
+    .await?)
 }
 
 /// The machines a profile is pinned to, sorted; empty when it has no host
@@ -560,6 +586,11 @@ async fn pool_docker_image(pool: &SqlitePool, pool_id: &str) -> Result<String, F
     ))
 }
 
+/// Why [`save_pool_fleet`] refuses a pool whose runners would keep `/tmp` in
+/// memory without the memory for it (#394).
+pub const NO_ROOM_FOR_IN_MEMORY_TMP: &str =
+    "an in-memory /tmp takes 1024 MiB, at most half of the runner's memory";
+
 /// Saves the pool's fleet settings: updates the platforms that are kept,
 /// adds new ones and archives the ones left out. A platform's revision only
 /// moves when it actually changes, so runners already waiting for it stay
@@ -636,6 +667,13 @@ pub async fn save_pool_fleet(
     .bind(pool_id)
     .fetch_all(&mut *tx)
     .await?;
+    let in_memory_tmp = match input.in_memory_tmp {
+        Some(in_memory_tmp) => in_memory_tmp,
+        None => pool_in_memory_tmp(&mut *tx, pool_id).await?,
+    };
+    if in_memory_tmp && !in_memory_tmp_fits(IN_MEMORY_TMP_MIB, u64::from(input.memory_mib)) {
+        return Err(FleetError::InvalidRequest(NO_ROOM_FOR_IN_MEMORY_TMP));
+    }
     let mode = serde_value(&input.mode)?;
     let disk = i64::try_from(input.disk_bytes).map_err(|_| FleetError::InvalidRequest("disk"))?;
     let mut kept = Vec::new();
@@ -649,10 +687,13 @@ pub async fn save_pool_fleet(
                 "UPDATE pool_execution_profiles SET
                    revision=revision+1,enabled=?,runtime_kind=?,execution_os=?,architecture=?,mode=?,
                    requires_docker_socket=?,all_authorized_hosts=1,image=?,labels_json='[]',
-                   cpu_millis=?,memory_mib=?,disk_bytes=?,placement=?,updated_at=?
+                   cpu_millis=?,memory_mib=?,disk_bytes=?,placement=?,updated_at=?,
+                   config_json=CASE WHEN ? THEN json_set(config_json,'$.in_memory_tmp',json('true'))
+                                    ELSE json_remove(config_json,'$.in_memory_tmp') END
                  WHERE id=? AND NOT (enabled IS ? AND runtime_kind IS ? AND execution_os IS ?
                    AND architecture IS ? AND mode IS ? AND requires_docker_socket IS ? AND image IS ?
-                   AND cpu_millis IS ? AND memory_mib IS ? AND disk_bytes IS ? AND placement IS ?)",
+                   AND cpu_millis IS ? AND memory_mib IS ? AND disk_bytes IS ? AND placement IS ?
+                   AND COALESCE(json_extract(config_json,'$.in_memory_tmp'),0) IS ?)",
             )
             .bind(input.enabled)
             .bind(name(platform.runtime_kind))
@@ -666,6 +707,7 @@ pub async fn save_pool_fleet(
             .bind(disk)
             .bind(input.placement.name())
             .bind(now)
+            .bind(in_memory_tmp)
             .bind(id)
             .bind(input.enabled)
             .bind(name(platform.runtime_kind))
@@ -678,6 +720,7 @@ pub async fn save_pool_fleet(
             .bind(i64::from(input.memory_mib))
             .bind(disk)
             .bind(input.placement.name())
+            .bind(in_memory_tmp)
             .execute(&mut *tx)
             .await?;
             id.clone()
@@ -687,8 +730,9 @@ pub async fn save_pool_fleet(
                 "INSERT INTO pool_execution_profiles
                  (id,pool_id,name,revision,enabled,runtime_kind,execution_os,architecture,mode,
                   requires_docker_socket,all_authorized_hosts,image,labels_json,cpu_millis,memory_mib,
-                  disk_bytes,placement,created_at,updated_at)
-                 VALUES (?,?,?,1,?,?,?,?,?,?,1,?,'[]',?,?,?,?,?,?)",
+                  disk_bytes,placement,created_at,updated_at,config_json)
+                 VALUES (?,?,?,1,?,?,?,?,?,?,1,?,'[]',?,?,?,?,?,?,
+                         CASE WHEN ? THEN json_object('in_memory_tmp',json('true')) ELSE '{}' END)",
             )
             .bind(&id)
             .bind(pool_id)
@@ -706,6 +750,7 @@ pub async fn save_pool_fleet(
             .bind(input.placement.name())
             .bind(now)
             .bind(now)
+            .bind(in_memory_tmp)
             .execute(&mut *tx)
             .await?;
             id

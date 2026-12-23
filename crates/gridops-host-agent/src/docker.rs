@@ -377,6 +377,14 @@ impl DockerRuntime {
         {
             args.extend(["--network".into(), network]);
         }
+        // The size came with the command, which checked that it fits the memory
+        // limit above. `exec`, because jobs run programs from `/tmp` (#394).
+        if let Some(mib) = prepared.configuration.in_memory_tmp_mib {
+            args.extend([
+                "--tmpfs".into(),
+                format!("/tmp:rw,nosuid,nodev,exec,mode=1777,size={mib}m"),
+            ]);
+        }
         args
     }
 
@@ -1861,6 +1869,8 @@ async fn docker_backend(runtime: &DockerRuntime) -> anyhow::Result<ObservedBacke
             "resources": {"cpu": "hard_limit", "memory": "hard_limit", "disk": "estimate"},
             "interactive": "unsupported",
             "docker_socket": if runtime.socket.is_some() { "requires_explicit_grant" } else { "unsupported" },
+            // `create_args` takes `in_memory_tmp_mib` (#394).
+            "in_memory_tmp": true,
         }
     }))?)
 }
