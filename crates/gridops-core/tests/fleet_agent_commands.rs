@@ -381,6 +381,46 @@ fn execution_configuration_has_exactly_its_four_fields() -> Result<()> {
     Ok(())
 }
 
+/// #394: a runner's `/tmp` can be kept in memory, at the size the command names. The pages count
+/// toward the runner's own memory limit, so both sides refuse a size over half of it: a job that
+/// fills `/tmp` must run out of space there, not be killed for memory. A command without the
+/// setting keeps its bytes (`a_github_prepare_environment_keeps_its_master_bytes`).
+#[test]
+fn an_in_memory_tmp_travels_in_the_configuration_and_must_fit_the_memory_limit() -> Result<()> {
+    let with = |tmp_mib: u64, memory_mib: u64| {
+        let mut value = fixture();
+        value["operation"]["configuration"] = json!({"in_memory_tmp_mib":tmp_mib});
+        value["operation"]["resource_request"]["memory_mib"] = memory_mib.into();
+        serde_json::from_value::<AgentCommandEnvelope>(value)
+    };
+    for memory_mib in [2048, 4096] {
+        let sealed = with(1024, memory_mib)?.seal_hash()?;
+        assert!(
+            sealed
+                .validate_against(&session(&sealed)?, sealed.issued_at)
+                .is_ok(),
+            "{memory_mib}"
+        );
+        assert_eq!(
+            serde_json::to_value(&sealed)?["operation"]["configuration"]["in_memory_tmp_mib"],
+            1024
+        );
+    }
+    for (tmp_mib, memory_mib) in [(1024, 2047), (1024, 1024), (4096, 4096)] {
+        assert_eq!(
+            with(tmp_mib, memory_mib)?.seal_hash().err(),
+            Some(CommandError::Configuration),
+            "{tmp_mib} MiB of /tmp in a runner of {memory_mib} MiB"
+        );
+    }
+    // Docker reads `size=0` as no limit at all.
+    assert!(
+        with(0, 4096).map_or(true, |command| command.seal_hash().is_err()),
+        "a /tmp without a size was accepted"
+    );
+    Ok(())
+}
+
 /// #331 (handoff-A ruling 1): a cleanup addressed by placement names no
 /// runtime object, because the server never learned one: the start was never
 /// confirmed. Its wire form is exactly `{"kind":"cleanup_placement"}`, it

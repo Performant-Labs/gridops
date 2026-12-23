@@ -3976,6 +3976,86 @@ async fn a_cleanup_by_placement_is_issued_only_to_an_agent_that_declared_it() ->
     database.close().await
 }
 
+/// #394: a pool's in-memory `/tmp` goes only to an agent whose backend declared that it can keep
+/// one. An older agent refuses a command with a field it doesn't know, so its runner is admitted
+/// all the same and its command has no trace of the setting. With the pool's option off, no agent
+/// gets it. What the placement records is what was sent.
+#[tokio::test]
+async fn an_in_memory_tmp_is_sent_only_to_an_agent_that_declared_it() -> Result<()> {
+    let database = Database::ready().await?;
+    configure_default(&database).await?;
+    sqlx::query("UPDATE runner_pools SET max_count=10 WHERE id='legacy-pool'")
+        .execute(&database.pool)
+        .await?;
+    sqlx::query("UPDATE host_resource_domains SET cpu_millis=100000,memory_mib=100000")
+        .execute(&database.pool)
+        .await?;
+    let service = FleetService::new(database.pool.clone());
+    for (n, on, declared, sent) in [
+        (1, true, false, None),
+        (2, true, true, Some(1024)),
+        (3, false, true, None),
+    ] {
+        let case = format!("option on: {on}, agent declared it: {declared}");
+        let settings = serde_json::from_value(serde_json::json!({
+            "enabled": true, "mode": "ephemeral", "cpuMillis": 1000, "memoryMib": 4096, "diskBytes": 0,
+            "inMemoryTmp": on,
+            "platforms": [{
+                "id": PROFILE, "runtimeKind": "docker", "executionOs": "linux",
+                "architecture": "arm64", "image": "runner:fixture",
+            }],
+        }))?;
+        crate::fleet::targets::save_pool_fleet(&database.pool, "legacy-pool", &settings).await?;
+        // The save links the pool's own repositories, which the fixture's target is not one of.
+        sqlx::query("UPDATE profile_ci_targets SET enabled=1 WHERE profile_id=? AND target_id=?")
+            .bind(PROFILE)
+            .bind(TARGET)
+            .execute(&database.pool)
+            .await?;
+        let revision: i64 =
+            sqlx::query_scalar("SELECT revision FROM pool_execution_profiles WHERE id=?")
+                .bind(PROFILE)
+                .fetch_one(&database.pool)
+                .await?;
+        sqlx::query(if declared {
+            "UPDATE host_backends SET capabilities_json=json_set(capabilities_json,'$.in_memory_tmp',json('true')) WHERE id=?"
+        } else {
+            "UPDATE host_backends SET capabilities_json=json_remove(capabilities_json,'$.in_memory_tmp') WHERE id=?"
+        })
+        .bind(BACKEND)
+        .execute(&database.pool)
+        .await?;
+
+        let mut wanted = request(
+            &format!("in-memory-tmp-{n}"),
+            &format!("52000000-0000-4000-8000-00000000039{n}"),
+        )?;
+        wanted.expected_profile_revision = Some(u64::try_from(revision)?);
+        let submitted = service.submit_intent(&principal(), wanted).await?;
+        let report = service
+            .run_scheduling_slice(&Principal::Reconciler, ScanLimit::new(10)?)
+            .await?;
+        assert_eq!(report.admitted, 1, "{case}: {report:?}");
+        let (payload, snapshot): (String, String) = sqlx::query_as(
+            "SELECT c.payload_json,p.config_snapshot_json FROM host_commands c
+               JOIN workload_placements p ON p.id=c.placement_id WHERE c.operation_id=?",
+        )
+        .bind(submitted.operation_id.to_string())
+        .fetch_one(&database.pool)
+        .await?;
+        let payload: serde_json::Value = serde_json::from_str(&payload)?;
+        let snapshot: serde_json::Value = serde_json::from_str(&snapshot)?;
+        let configuration = &payload["operation"]["configuration"];
+        assert_eq!(
+            configuration.get("in_memory_tmp_mib"),
+            sent.map(serde_json::Value::from).as_ref(),
+            "{case}: {configuration}"
+        );
+        assert_eq!(&snapshot["config"], configuration, "{case}");
+    }
+    database.close().await
+}
+
 /// The capacity count admission runs inside its write transaction walks only the partial indexes
 /// of unsettled placements and held allocations (migration 0059) and looks each intent up by its
 /// key, never walking a pool's intents: walking them held the write lock long enough to time out

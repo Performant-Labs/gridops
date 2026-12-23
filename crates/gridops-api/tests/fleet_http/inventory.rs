@@ -857,8 +857,8 @@ async fn settled(f: &Fixture, range: Value) -> Result<(Value, Value)> {
 }
 
 /// #381: the server settles on the highest version both sides speak, so a
-/// new agent learns whether it may send the fields version 2 adds, and a
-/// replayed handshake gets the same answer.
+/// new agent learns whether it may send the fields versions 2 and 3 (#394)
+/// add, and a replayed handshake gets the same answer.
 #[tokio::test]
 async fn handshake_settles_on_the_highest_version_both_sides_speak() -> Result<()> {
     let f = Fixture::new().await?;
@@ -866,11 +866,14 @@ async fn handshake_settles_on_the_highest_version_both_sides_speak() -> Result<(
     let max: i64 = sqlx::query_scalar("SELECT protocol_max FROM fleet_control_plane")
         .fetch_one(&f.database)
         .await?;
-    assert_eq!(max, 2, "the API's start raised the range to what it speaks");
+    assert_eq!(max, 3, "the API's start raised the range to what it speaks");
     let supported = |version: u16| json!({"state": "supported", "version": version});
 
+    let (first, replay) = settled(&f, json!({"min": 1, "max": 3})).await?;
+    assert_eq!(first, supported(3), "a new agent with this server");
+    assert_eq!(replay, first);
     let (first, replay) = settled(&f, json!({"min": 1, "max": 2})).await?;
-    assert_eq!(first, supported(2), "a new agent with this server");
+    assert_eq!(first, supported(2), "an agent from before #394");
     assert_eq!(replay, first);
     let (first, replay) = settled(&f, json!({"min": 1, "max": 1})).await?;
     assert_eq!(first, supported(1), "an agent from before #381");
@@ -881,7 +884,7 @@ async fn handshake_settles_on_the_highest_version_both_sides_speak() -> Result<(
     sqlx::query("UPDATE fleet_control_plane SET protocol_max=1")
         .execute(&f.database)
         .await?;
-    let (first, replay) = settled(&f, json!({"min": 1, "max": 2})).await?;
+    let (first, replay) = settled(&f, json!({"min": 1, "max": 3})).await?;
     assert_eq!(
         first,
         supported(1),
