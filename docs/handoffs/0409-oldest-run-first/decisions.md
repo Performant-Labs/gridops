@@ -47,3 +47,9 @@
 - **Assumed:** One machine beside the built-in host is enough for "several hosts", since the count has no host dimension.
 - **Hedged:** The web job and the OpenAPI lint were not run (no `node_modules`). The 14 manager tests that fail under the leak check, on a socket path too long, were rerun without it.
 - **Evidence:** Core, reconciler and API: 1332 passed, 0 failed. Workspace: 1770 passed under the leak check, the other 14 in the manager's 117 without it. fmt and clippy clean; `local-run.py` 23 runners, 0 problems; every new test failed with its behaviour removed. See `handoff-T-green.md`.
+
+## R (Phase 8, combined review, round 2) — 2026-12-23T05:12:00-07:00
+- **Decided:** REWORK (production). Both earlier blocking findings are fixed. One new blocking finding: the start list is cut to the free places before the starts are tried, so a run the pool can't serve for now keeps younger jobs, plain ones too, from starting. Two warnings, both already answered on `issue-409-prep`.
+- **Assumed:** A Tart agent out of reach on a pool with both providers is a case the pool has to serve through, as the pass code says.
+- **Hedged:** The same fault for a pool with a machines platform comes from reading the code. The whole suite was not rerun.
+- **Evidence:** Probes on a scratch copy: no Linux runner behind an older macOS per-run job (one with a plain macOS job); a warm pool left at 0 for four passes; the prepared four-pool autoscale tests pass; the prepared plan test fails with `SCAN taken` under contrived statistics. A prototype fix passed the 230 reconciler tests. See `handoff-R.md`.
