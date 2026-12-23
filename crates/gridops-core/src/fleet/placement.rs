@@ -363,6 +363,15 @@ pub async fn reported_gone(
     placement: PlacementId,
     kind: &str,
 ) -> Result<bool, FleetError> {
+    let mut connection = pool.acquire().await?;
+    reported_gone_on(&mut connection, placement, kind).await
+}
+
+async fn reported_gone_on(
+    connection: &mut sqlx::SqliteConnection,
+    placement: PlacementId,
+    kind: &str,
+) -> Result<bool, FleetError> {
     let Some(json) = sqlx::query_scalar::<_, String>(
         "SELECT r.result_json FROM host_command_results r JOIN host_commands c ON c.id=r.command_id
           WHERE c.placement_id=? AND c.kind=? AND r.disposition='applied'
@@ -370,7 +379,7 @@ pub async fn reported_gone(
     )
     .bind(placement.to_string())
     .bind(kind)
-    .fetch_optional(pool)
+    .fetch_optional(connection)
     .await?
     else {
         return Ok(false);
@@ -526,7 +535,9 @@ impl IssuedCommand {
 /// on the host in the same transaction; a duplicate idempotency key is
 /// neither. A cleanup (of either form) is withheld, as neither, while an open
 /// job names the placement's runner ([`IssuedCommand::Withheld`], #421): this
-/// is the one place the reconciler's pass and any faster worker meet it.
+/// is the one place the reconciler's pass and any faster worker meet it. It is
+/// not withheld once the placement's last inspect reported the runner gone:
+/// nothing is left to kill.
 pub async fn issue_command(
     pool: &SqlitePool,
     placement: PlacementId,
@@ -563,6 +574,11 @@ pub async fn issue_command(
             AgentOperation::Cleanup { .. } | AgentOperation::CleanupPlacement
         )
         && open_job_names_runner_of(&mut tx, placement).await?
+        // A runner whose last inspect reported it gone has exited, so no job
+        // of it can be killed any more, whatever its record says (the
+        // `completed` event may be late or lost). It is cleaned up at once,
+        // as before, so a plain pool's place and budget are not held for it.
+        && !reported_gone_on(&mut tx, placement, "inspect").await?
     {
         tx.rollback().await?;
         tracing::debug!(

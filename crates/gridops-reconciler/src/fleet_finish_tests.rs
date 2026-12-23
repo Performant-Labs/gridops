@@ -188,7 +188,10 @@ mod uncertain {
     use crate::gitlab_lifecycle_tests::{Fleet, HOST, Logs};
     use gridops_core::fleet::{
         ids::PlacementId,
-        protocol::{outcomes::CommandOutcome, primitives::WireTimestamp},
+        protocol::{
+            outcomes::{CommandOutcome, FailureCode},
+            primitives::WireTimestamp,
+        },
     };
     use serde_json::{Value, json};
 
@@ -735,6 +738,23 @@ mod uncertain {
             fleet.finish().await?;
         }
         Ok(())
+    }
+
+    /// A runner that has exited (its inspect reported it gone) is cleaned up
+    /// at once whatever its job record says, as before #421: a late or lost
+    /// `completed` event must not hold a plain pool's place, and a cleanup of
+    /// a runner that is gone kills nothing.
+    #[tokio::test]
+    async fn an_exited_runner_is_cleaned_up_though_its_job_still_shows_open() -> Result<()> {
+        let fleet = Fleet::github().await?;
+        let (runner, placement) = fleet.running().await?;
+        job_of(&fleet, &runner, "in_progress", Names::Name).await?;
+        fleet
+            .failed(placement, "inspect", FailureCode::ResourceUnavailable, None)
+            .await?;
+        fleet::tick(&fleet.setup.app).await?;
+        assert_eq!(fleet.commands(placement, "cleanup").await?, 1);
+        fleet.finish().await
     }
 
     /// The command itself, called as a worker other than the pass would
