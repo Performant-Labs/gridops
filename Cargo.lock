@@ -1223,6 +1223,7 @@ dependencies = [
  "rcgen",
  "reqwest 0.13.4",
  "rsa",
+ "rustix",
  "secrecy",
  "serde",
  "serde_json",

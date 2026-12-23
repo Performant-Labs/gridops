@@ -115,19 +115,23 @@ fn cpu_total_millis() -> Option<u64> {
         .and_then(|count| count.checked_mul(1000))
 }
 
+/// The value of `/proc/meminfo`'s line `name` (such as `MemAvailable:`), in
+/// KiB, given the file's text.
+#[cfg(target_os = "linux")]
+pub(crate) fn meminfo_kib(meminfo: &str, name: &str) -> Option<u64> {
+    meminfo
+        .lines()
+        .find(|line| line.starts_with(name))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse().ok())
+}
+
 /// Reads memory and load without privileges.
 pub fn measure() -> Measurement {
     #[cfg(target_os = "linux")]
     {
         let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        let field = |name: &str| {
-            meminfo
-                .lines()
-                .find(|line| line.starts_with(name))
-                .and_then(|line| line.split_whitespace().nth(1))
-                .and_then(|value| value.parse::<u64>().ok())
-                .map(|kib| kib / 1024)
-        };
+        let field = |name: &str| meminfo_kib(&meminfo, name).map(|kib| kib / 1024);
         let total = field("MemTotal:");
         let available = field("MemAvailable:");
         let load = std::fs::read_to_string("/proc/loadavg")
@@ -226,6 +230,20 @@ pub fn measure() -> Measurement {
         cpu_total_millis: cpu_total_millis(),
         ..Measurement::default()
     }
+}
+
+/// The memory the kernel says new work can have without swapping, in MiB
+/// (#414). Unknown elsewhere than on Linux, where Docker runs in a virtual
+/// machine with a memory of its own.
+pub(crate) fn memory_available_mib() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return meminfo_kib(
+        &std::fs::read_to_string("/proc/meminfo").ok()?,
+        "MemAvailable:",
+    )
+    .map(|kib| kib / 1024);
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 /// Runs one PowerShell expression and returns its trimmed output.

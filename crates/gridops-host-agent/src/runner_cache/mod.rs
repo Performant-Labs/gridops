@@ -30,7 +30,8 @@
 //!   and each `<tool>/<version>/` mount point itself, mode 0777, before `docker create`. On the
 //!   host, where the mounts do not exist and where a container job started through the socket
 //!   looks, they are empty, writable folders with no marker: a clean cache miss. A job may add a
-//!   version there; Cleanup harvests it into the store.
+//!   version there; Cleanup harvests it into the store. In a work folder in memory (#414), which
+//!   the agent cannot reach, [`crate::docker`] makes them, and copies out what Cleanup reads.
 //! - `evicted/<tool>/<version>/<arch>.unit-<id>/`: a unit the pass evicted while a runner may still
 //!   mount it. Eviction renames it here (a bind mount keeps referring to the renamed folder); a
 //!   later pass deletes it once no container of the agent, in any state, mounts its store path. It
@@ -253,6 +254,35 @@ pub fn cleanup_sources(
         worker_log: child_of(runners_root).map_or(WorkerLog::Container, |root| {
             WorkerLog::Host(root.join("_diag"))
         }),
+    }
+}
+
+/// A finished tool in a runner's tool cache: `<tool>/<version>/<arch>`.
+pub(crate) struct FinishedTool {
+    pub(crate) tool: String,
+    pub(crate) version: String,
+    pub(crate) arch: String,
+}
+
+impl FinishedTool {
+    /// The tool whose marker is at `<tool>/<version>/<arch>.complete`, when the store takes its
+    /// names and its `<arch>` is not read as a unit.
+    fn at_marker(marker: &str) -> Option<Self> {
+        let mut parts = marker.strip_suffix(MARKER)?.split('/');
+        let (tool, version, arch) = (parts.next()?, parts.next()?, parts.next()?);
+        (parts.next().is_none()
+            && [tool, version, arch].into_iter().all(plain_name)
+            && !arch.ends_with(UNIT))
+        .then(|| Self {
+            tool: tool.to_owned(),
+            version: version.to_owned(),
+            arch: arch.to_owned(),
+        })
+    }
+
+    /// The name of its marker, beside `<arch>`.
+    pub(crate) fn marker(&self) -> String {
+        format!("{}{MARKER}", self.arch)
     }
 }
 
@@ -884,17 +914,13 @@ impl RunnerCache {
             return Ok(stored);
         }
         for (tool, version, arch, entry) in complete_entries(tool_cache) {
+            if self.stores(&tool, &version, &arch) {
+                continue;
+            }
             let name = format!("{tool}/{version}/{arch}");
             let folder = self.store().join(&tool).join(&version);
             let target = folder.join(format!("{arch}{UNIT}"));
             let manifest = with_suffix(&target, ".sha256");
-            // The unit, or an entry of the layout before #365 the conversion has not reached.
-            let stored_already = [&target, &manifest, &folder.join(&arch)]
-                .iter()
-                .any(|path| fs::symlink_metadata(path).is_ok());
-            if stored_already {
-                continue;
-            }
             let staging = self.new_staging("harvest").with_context(|| {
                 format!("creating a staging folder in {}", self.staging().display())
             })?;
@@ -937,6 +963,29 @@ impl RunnerCache {
             let _ = remove_tree(&staging).await;
         }
         Ok(stored)
+    }
+
+    /// Whether the store has the tool: its unit, or an entry of the layout before #365 the
+    /// conversion has not reached.
+    fn stores(&self, tool: &str, version: &str, arch: &str) -> bool {
+        let folder = self.store().join(tool).join(version);
+        let unit = folder.join(format!("{arch}{UNIT}"));
+        [&unit, &with_suffix(&unit, ".sha256"), &folder.join(arch)]
+            .iter()
+            .any(|path| fs::symlink_metadata(path).is_ok())
+    }
+
+    /// Of the finished tools whose `markers` (`<tool>/<version>/<arch>.complete`) a runner's tool
+    /// cache holds, those [`Self::harvest`] would take: for a tool cache the agent cannot read
+    /// itself (#414), so only those are copied out for the harvest.
+    pub(crate) fn tools_to_harvest<'a>(
+        &self,
+        markers: impl Iterator<Item = &'a str>,
+    ) -> Vec<FinishedTool> {
+        markers
+            .filter_map(FinishedTool::at_marker)
+            .filter(|tool| !self.stores(&tool.tool, &tool.version, &tool.arch))
+            .collect()
     }
 
     /// Converts the store's entries of the layout before #365 (`<tool>/<version>/<arch>/` beside
@@ -997,12 +1046,42 @@ impl RunnerCache {
         work: Option<&Path>,
     ) -> Vec<String> {
         self.args(environment, work, |mount, root, units| {
-            self.set_up(mount, root, units)
+            self.set_up(mount, root, units, make_mount_points)
         })
     }
 
-    /// Creates what `mount` needs on the host for Start, answering whether it is there.
-    fn set_up(&self, mount: Mount, root: &ToolRoot, units: &[StoreEntry]) -> bool {
+    /// [`Self::start_args`] for a work folder the agent cannot write itself (#414): the caller has
+    /// made [`Self::mount_points`] there, under the same shared lock.
+    pub(crate) fn start_args_with_mount_points_made(
+        &self,
+        environment: PreparedEnvironmentId,
+        work: &Path,
+    ) -> Vec<String> {
+        self.args(environment, Some(work), |mount, root, units| {
+            self.set_up(mount, root, units, |_, _| Ok(()))
+        })
+    }
+
+    /// The folders [`Self::start_args`] makes in the tool cache of a runner whose work folder is
+    /// `work`, each after its parent and mode 0777.
+    pub(crate) fn mount_points(
+        &self,
+        environment: PreparedEnvironmentId,
+        work: &Path,
+    ) -> Vec<PathBuf> {
+        let root = self.tool_root(environment, Some(work)).host;
+        mount_points(&root, &self.mountable_units())
+    }
+
+    /// Creates what `mount` needs on the host for Start, the units' mount points with
+    /// `make_mount_points`, answering whether it is there.
+    fn set_up(
+        &self,
+        mount: Mount,
+        root: &ToolRoot,
+        units: &[StoreEntry],
+        make_mount_points: impl FnOnce(&Path, &[StoreEntry]) -> io::Result<()>,
+    ) -> bool {
         match mount {
             Mount::Archives => match fs::create_dir_all(self.actions()) {
                 Ok(()) => true,
@@ -1360,15 +1439,23 @@ impl RunnerCache {
 /// may download into them, or add a version), so Docker never makes one as root. On the host they
 /// stay empty folders: a container job that sees them through the socket finds no marker.
 fn make_mount_points(root: &Path, units: &[StoreEntry]) -> io::Result<()> {
-    if let Some(parent) = root.parent() {
-        shared_folder(parent, root)?;
-    }
-    for unit in units {
-        let tool = root.join(&unit.tool);
-        shared_folder(root, &tool)?;
-        shared_folder(&tool, &tool.join(&unit.version))?;
+    for folder in mount_points(root, units) {
+        if let Some(parent) = folder.parent() {
+            shared_folder(parent, &folder)?;
+        }
     }
     Ok(())
+}
+
+/// The folders [`make_mount_points`] makes, each after its parent.
+fn mount_points(root: &Path, units: &[StoreEntry]) -> Vec<PathBuf> {
+    let mut folders = vec![root.to_path_buf()];
+    for unit in units {
+        let tool = root.join(&unit.tool);
+        let version = tool.join(&unit.version);
+        folders.extend([tool, version]);
+    }
+    folders
 }
 
 /// The `--mount` of `unit` at `<root>/<tool>/<version>` (#377): an anonymous volume of the local

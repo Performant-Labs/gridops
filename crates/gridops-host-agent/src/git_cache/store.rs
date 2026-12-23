@@ -27,6 +27,8 @@
 //! one is checked again. A warm-up that fetches into a whole mirror checks
 //! it at once, so the next job finds it verified. No mirror writes or
 //! reads a reachability bitmap ([`MIRROR_CONFIG`], [`UPLOAD_PACK_CONFIG`]).
+//! The copy a check makes of its mirror goes beside it, or in memory up to an
+//! amount set for that ([`super::memory`], #406).
 //!
 //! Each mirror has two locks. A refresh holds its `refresh` mutex, so one
 //! runs at a time and concurrent jobs wait for it rather than start their
@@ -70,7 +72,10 @@ use tokio::{
     sync::{OnceCell, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock},
 };
 
-use super::connect::{self, Hung};
+use super::{
+    connect::{self, Hung},
+    memory::{self, CheckMemory},
+};
 
 /// A refresh's transfer from the upstream that stays below this rate for the
 /// stall limit is given up (`git`'s `http.lowSpeedLimit`): a slow first fetch
@@ -309,6 +314,9 @@ enum Failure {
     },
     /// The check could not finish.
     Unchecked(anyhow::Error),
+    /// The copy outgrew the memory held for it. Only of a check in memory,
+    /// which then runs on disk ([`check`]).
+    NoRoom,
 }
 
 impl From<anyhow::Error> for Failure {
@@ -335,6 +343,7 @@ impl std::fmt::Display for Failure {
                 said,
             } => write!(f, "the pack it makes is incomplete: {said}"),
             Self::Unchecked(error) => write!(f, "the check could not finish: {error:#}"),
+            Self::NoRoom => f.write_str("the copy outgrew the memory held for it"),
         }
     }
 }
@@ -472,6 +481,9 @@ pub(super) struct Store {
     refreshed: Mutex<HashSet<PathBuf>>,
     /// Whether each mirror's history may be served.
     verifications: Mutex<HashMap<PathBuf, Verification>>,
+    /// The memory the checks' copies may go in; `None`: they go on disk
+    /// (#406).
+    check_memory: Option<Arc<CheckMemory>>,
     /// Want refs the agent has no record of count as served now.
     pub(super) started: Instant,
 }
@@ -502,6 +514,7 @@ impl Store {
             served: Mutex::new(HashMap::new()),
             refreshed: Mutex::new(HashSet::new()),
             verifications: Mutex::new(HashMap::new()),
+            check_memory: None,
             started: Instant::now(),
         }
     }
@@ -537,6 +550,14 @@ impl Store {
     #[must_use]
     pub(super) fn with_warm_window(mut self, window: Duration) -> Self {
         self.warm_window = Some(window);
+        self
+    }
+
+    /// Puts the checks' copies of their mirrors in `memory` while there is
+    /// room, instead of beside the mirrors (#406).
+    #[must_use]
+    pub(super) fn with_check_memory(mut self, memory: Arc<CheckMemory>) -> Self {
+        self.check_memory = Some(memory);
         self
     }
 
@@ -1029,7 +1050,7 @@ impl Store {
         // taken before and after, so one written belongs to what was checked.
         let (result, before, after) = if mirror.path.join("HEAD").is_file() {
             let before = fingerprint(&mirror.path).await.ok();
-            let result = check(&mirror.path).await;
+            let result = check(&mirror.path, self.check_memory.as_ref()).await;
             (Some(result), before, fingerprint(&mirror.path).await.ok())
         } else {
             (None, None, None)
@@ -1132,9 +1153,11 @@ impl Store {
         let result = async {
             self.fetch(&staging, mirror, wants, None, credential, &mut 0)
                 .await?;
-            check(&staging).await.map_err(|failure| {
-                anyhow::anyhow!("the new mirror failed its check too ({failure})")
-            })?;
+            check(&staging, self.check_memory.as_ref())
+                .await
+                .map_err(|failure| {
+                    anyhow::anyhow!("the new mirror failed its check too ({failure})")
+                })?;
             self.swap(&mirror.path, &staging, wants).await
         }
         .await;
@@ -1838,11 +1861,16 @@ async fn bitmaps(path: &Path) -> Result<Vec<PathBuf>> {
 /// Proves what a client would get of the mirror at `path` (#315): the pack
 /// of every want ref's whole history, made as upload-pack makes it (its
 /// `pack-objects`, with [`UPLOAD_PACK_CONFIG`]), read into a scratch
-/// repository beside the mirror and found connected there by `git fsck`. A
-/// mirror that holds a reachability bitmap fails whatever its pack: no
-/// mirror may hold one, so one there was written outside the cache's
-/// control.
-async fn check(path: &Path) -> Result<(), Failure> {
+/// repository and found connected there by `git fsck`. A mirror that holds a
+/// reachability bitmap fails whatever its pack: no mirror may hold one, so
+/// one there was written outside the cache's control.
+///
+/// The scratch repository is in `memory` when that is given and has room
+/// (#406), otherwise beside the mirror. In memory the check counts when it
+/// passes, or when git names an object the pack lacks. Any other failure may
+/// come of the memory running out, so the check runs again on disk, once the
+/// memory is freed, and that result counts.
+async fn check(path: &Path, memory: Option<&Arc<CheckMemory>>) -> Result<(), Failure> {
     if let Some(bitmap) = bitmaps(path).await?.first() {
         let file = bitmap
             .file_name()
@@ -1867,28 +1895,52 @@ async fn check(path: &Path) -> Result<(), Failure> {
     if wants.is_empty() {
         return Ok(());
     }
+    if let Some(memory) = memory {
+        match memory.copy(path).await {
+            Ok(copy) => {
+                let result = check_pack(path, copy.path(), &wants, Some(copy.room())).await;
+                // Off the runtime's threads: it may be a GB of files.
+                let _ = tokio::task::spawn_blocking(move || drop(copy)).await;
+                match result {
+                    Ok(())
+                    | Err(Failure::Incomplete {
+                        missing: Some(_), ..
+                    }) => return result,
+                    Err(failure) => tracing::info!(
+                        "Git cache: checking the mirror {} in memory did not finish, so it is checked on disk: {failure}",
+                        path.display()
+                    ),
+                }
+            }
+            Err(why) => tracing::info!(
+                "Git cache: checking the mirror {} on disk, not in memory: {why:#}",
+                path.display()
+            ),
+        }
+    }
     let parent = path.parent().context("a mirror has a parent")?;
     let scratch = parent.join(format!("{VERIFYING}{}", uuid::Uuid::new_v4()));
-    let result = check_pack(path, &scratch, &wants).await;
+    let result = check_pack(path, &scratch, &wants, None).await;
     let _ = tokio::fs::remove_dir_all(&scratch).await;
     result
 }
 
 /// [`check`]'s pack of `wants` from the mirror at `path`, read into a new
-/// repository at `scratch` and checked there.
-async fn check_pack(path: &Path, scratch: &Path, wants: &[&str]) -> Result<(), Failure> {
-    git(
-        &[
-            "init".as_ref(),
-            "--quiet".as_ref(),
-            "--bare".as_ref(),
-            scratch.as_os_str(),
-        ],
-        &[],
-        None,
-        GIT_TIMEOUT,
-    )
-    .await?;
+/// repository at `scratch` and checked there. In memory, `room` is what the
+/// pack and its indexes may take ([`memory::pass`]).
+async fn check_pack(
+    path: &Path,
+    scratch: &Path,
+    wants: &[&str],
+    room: Option<u64>,
+) -> Result<(), Failure> {
+    let mut init: Vec<&OsStr> = vec!["init".as_ref(), "--quiet".as_ref(), "--bare".as_ref()];
+    if room.is_some() {
+        // No sample hooks, which would take memory nobody counted.
+        init.push("--template=".as_ref());
+    }
+    init.push(scratch.as_os_str());
+    git(&init, &[], None, GIT_TIMEOUT).await?;
     let config = UPLOAD_PACK_CONFIG.map(|(key, value)| (key, value.to_owned()));
     let mut packing = command(&config);
     packing
@@ -1948,7 +2000,12 @@ async fn check_pack(path: &Path, scratch: &Path, wants: &[&str]) -> Result<(), F
             let _ = revisions.write_all(input.as_bytes()).await;
         };
         let piping = async move {
-            let copied = tokio::io::copy(&mut pack, &mut index_input).await;
+            let copied = match room {
+                None => tokio::io::copy(&mut pack, &mut index_input)
+                    .await
+                    .map(|_| true),
+                Some(room) => memory::pass(&mut pack, &mut index_input, room).await,
+            };
             drop(index_input);
             copied
         };
@@ -1961,6 +2018,9 @@ async fn check_pack(path: &Path, scratch: &Path, wants: &[&str]) -> Result<(), F
     let (copied, packed, indexed, pack_said, index_said) = tokio::time::timeout(CHECK_TIMEOUT, run)
         .await
         .map_err(|_| anyhow::anyhow!("making the pack took over {CHECK_TIMEOUT:?}"))??;
+    if matches!(copied, Ok(false)) {
+        return Err(Failure::NoRoom);
+    }
     let missing = first_missing(&pack_said);
     if !packed.success() && missing.is_some() {
         return Err(Failure::Incomplete {
