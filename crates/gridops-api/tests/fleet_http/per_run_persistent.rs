@@ -9,7 +9,6 @@ use super::{
     tart_outage::send,
     *,
 };
-use gridops_core::api_tokens::{ApiTokenScope, ApiTokenService};
 
 /// What every refusal says. The web app shows a fleet message only when it has
 /// at most 128 characters.
@@ -284,54 +283,51 @@ async fn a_pool_that_already_has_both_keeps_working_and_can_leave_it() -> Result
     Ok(())
 }
 
-/// An edit reads the pool, then waits for the database while another save makes
-/// the platforms persistent. It judges what that save stored, not what it read.
-///
-/// The edit comes with an API token used a moment before: a browser request, or
-/// a token's first one, writes on its way in, and so would wait before it has
-/// read anything.
+/// Many pools at once, each edited to have the setting while a fleet save makes
+/// its platforms persistent. Whichever comes first, no pool gets both. The
+/// saves wait for one another, so a check made before a save has the database
+/// to itself goes wrong here within a few rounds.
 #[tokio::test]
-async fn an_edit_judges_the_platforms_stored_while_it_waited() -> Result<()> {
+async fn an_edit_and_a_fleet_save_at_once_never_add_up_to_both() -> Result<()> {
     let f = Fixture::new().await?;
     seed_pool(&f).await?;
-    let id = create(&f, "edited", &docker(&json!({}))?).await?;
-    platforms_are_saved(&f, &id, &platforms("ephemeral", true, None)).await?;
-    let token = ApiTokenService::new(f.database.clone())
-        .create(
-            "fleet-user",
-            "editor",
-            &[ApiTokenScope::PoolsManage],
-            gridops_core::now_millis() + 86_400_000,
+    let mut pools = Vec::new();
+    for number in 0..12 {
+        let id = create(&f, &format!("raced-{number}"), &docker(&json!({}))?).await?;
+        let platform = platforms_are_saved(&f, &id, &platforms("ephemeral", true, None)).await?;
+        let on = edit_of(&read(&f, &id).await?, &json!({"perRunRunners": true}))?;
+        pools.push((id, on, platforms("persistent", true, Some(&platform))));
+    }
+    for round in 0..8 {
+        let answers =
+            futures_util::future::join_all(pools.iter().map(async |(id, on, persistent)| {
+                let (edited, saved) =
+                    tokio::join!(put(&f, id, on), save_platforms(&f, id, persistent));
+                anyhow::Ok((edited?.0, saved?.0))
+            }))
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let both: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM runner_pools pool WHERE per_run_runners=1 AND EXISTS (
+               SELECT 1 FROM pool_execution_profiles WHERE pool_id=pool.id AND mode='persistent')",
         )
+        .fetch_all(&f.database)
         .await?;
-    let edit = async |delta: Value| {
-        let body = edit_of(&read(&f, &id).await?, &delta)?;
-        let request = f
-            .client
-            .put(format!("{}/api/v1/runner-pools/{id}", f.origin))
-            .bearer_auth(token.expose())
-            .json(&body);
-        anyhow::Ok(request)
-    };
-    let used = edit(json!({})).await?.send().await?;
-    assert_eq!(used.status(), StatusCode::OK);
-    let request = edit(json!({"perRunRunners": true})).await?;
-
-    let mut other = f.database.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query("UPDATE pool_execution_profiles SET mode='persistent' WHERE pool_id=?")
-        .bind(&id)
-        .execute(&mut *other)
+        assert!(both.is_empty(), "round {round}: {both:?}, {answers:?}");
+        assert!(
+            answers
+                .iter()
+                .any(|(edited, saved)| [edited, saved].contains(&&StatusCode::OK)),
+            "round {round}: {answers:?}"
+        );
+        sqlx::raw_sql(
+            "UPDATE runner_pools SET per_run_runners=0;
+             UPDATE pool_execution_profiles SET mode='ephemeral';",
+        )
+        .execute(&f.database)
         .await?;
-    let finish = async {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        other.commit().await
-    };
-    let (answer, finished) = tokio::join!(request.send(), finish);
-    finished?;
-    let answer = answer?;
-    assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(answer.json::<Value>().await?["error"], REFUSED);
-    assert_eq!(read(&f, &id).await?["perRunRunners"], false);
+    }
     Ok(())
 }
 
