@@ -16,10 +16,11 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 
 use super::{Proxy, UPLOAD_PACK_REQUEST, UPLOAD_PACK_RESULT};
-#[allow(unused_imports)]
-use crate::activity::starts_tests::scaffold::starts;
 use crate::{
-    activity::starts_tests::{MOMENT, ONE_AT_A_TIME, process_starts},
+    activity::{
+        starts,
+        starts_tests::{MOMENT, ONE_AT_A_TIME},
+    },
     git_cache::{
         DEFAULT_CONNECT_BOUND, DEFAULT_STALL_LIMIT,
         maintenance::tests::{TestMirror, upstream_url},
@@ -83,7 +84,7 @@ async fn a_jobs_fetch_starts_the_window_and_a_warm_up_does_not() -> Result<()> {
     tokio::time::sleep(MOMENT).await;
     let mirror = TestMirror::warmed(&store, "widgets").await?;
     ensure!(
-        process_starts!().quiet(began.elapsed()),
+        starts().quiet(began.elapsed()),
         "a warm-up's fetch started the window"
     );
 
@@ -119,7 +120,7 @@ async fn a_jobs_fetch_starts_the_window_and_a_warm_up_does_not() -> Result<()> {
     );
     response.bytes().await?;
     ensure!(
-        !process_starts!().quiet(began.elapsed()),
+        !starts().quiet(began.elapsed()),
         "a job's fetch through the cache did not start the window"
     );
     Ok(())

@@ -31,3 +31,20 @@
   - The real-Docker tests were not run. One existing one may need a new figure (`handoff-F.md`, "Tests that look wrong").
 - **Evidence:**
   - `cargo test -p gridops-host-agent`: every test passes, T's 16 included. Clippy and fmt are clean.
+
+## T (Phase 7, GREEN) - 2026-12-23T10:48:00-07:00
+- **Decided:**
+  - PASS: F's code needs no change.
+  - The Phase 4 scaffolds and their macros are gone; no assertion changed.
+  - The ignored real-Docker INFO case writes 8 MiB instead of 20, so the runner's peak stays under 80% of its cap.
+  - The workspace run, stopped when the machine went YELLOW, was not restarted: the only other crate that depends on the
+    host agent had passed, and the unfinished crates do not depend on it.
+- **Assumed:**
+  - CI runs the whole workspace on the pull request.
+- **Hedged:**
+  - The real-Docker tests were not run.
+  - The second look for quiet with the lock in hand is pinned by no test; only a cross-thread race reaches it.
+  - The peak file's link target is opened, never read (`handoff-T-green.md`, advisory 1).
+- **Evidence:**
+  - Host agent: 299 passed, 0 failed, 10 ignored; clippy and fmt clean; no temporary entries left.
+  - Seven faults in F's code were each caught by the test meant for it.

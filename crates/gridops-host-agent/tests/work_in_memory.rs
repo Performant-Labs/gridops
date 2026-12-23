@@ -2764,7 +2764,9 @@ async fn the_harvest_and_the_go_versions_survive_the_runner_and_follow_no_link_o
     Ok(())
 }
 
-/// Cleanup logs once how much of the folder the job used, with the cap, and warns over 80%.
+/// Cleanup logs once how much of the folder the job used, with the cap, and warns over 80%. The
+/// job under it writes little: the runner's memory peak (#418), which also warns, counts its
+/// processes and page cache too, and must stay under 80% of the small cap.
 #[tokio::test]
 #[ignore = "needs a real Docker daemon and a local Debian image"]
 async fn the_use_of_the_folder_is_logged_once_with_its_cap_and_warned_of_over_80_percent()
@@ -2778,7 +2780,7 @@ async fn the_use_of_the_folder_is_logged_once_with_its_cap_and_warned_of_over_80
     };
     let machine = Machine::new(&directory)?;
     let runtime = machine.runtime("agent", Some(SMALL))?;
-    for (mib, level) in [(20, "INFO"), (58, "WARN")] {
+    for (mib, level) in [(8, "INFO"), (58, "WARN")] {
         let runner = machine.runner(POOL)?;
         runner.started(&runtime).await?;
         let work = machine.work("agent", &runner).display().to_string();
@@ -2800,8 +2802,8 @@ async fn the_use_of_the_folder_is_logged_once_with_its_cap_and_warned_of_over_80
         ensure!(
             lines.len() == 1
                 && lines[0].contains(level)
-                && lines[0].contains(&format!("{mib} MiB")),
-            "expected one {level} line with \"work folder\", \"{mib} MiB\" and \"64 MiB\", got {lines:#?} in:\n{log}"
+                && lines[0].contains(&format!("ended with {mib} MiB")),
+            "expected one {level} line with \"work folder\", \"ended with {mib} MiB\" and \"64 MiB\", got {lines:#?} in:\n{log}"
         );
     }
     Ok(())

@@ -15,88 +15,11 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 
-#[allow(unused_imports)]
-use self::scaffold::{Policy, upkeep};
-use super::{GIT_TIMEOUT, size};
-#[allow(unused_imports)]
-use crate::activity::starts_tests::scaffold::Starts;
+use super::{GIT_TIMEOUT, Policy, size, upkeep};
 use crate::{
-    activity::starts_tests::new_starts,
+    activity::Starts,
     git_cache::store::{Mirror, Store, USED_MARKER, WANT_REFS, Warmed, git},
 };
-
-/// What the tests need of `maintenance` before #413 is there: a policy nobody
-/// reads, and today's pass. The macros below take `maintenance`'s own items as
-/// soon as they exist, and `pass` here stands in once that one is gone.
-/// Removed at Phase 6.
-#[allow(
-    dead_code,
-    unused_imports,
-    clippy::unused_async,
-    clippy::wildcard_imports
-)]
-mod scaffold {
-    use std::time::Duration;
-
-    use crate::{activity::starts_tests::scaffold::Starts, git_cache::store::Store};
-
-    #[derive(Default)]
-    pub(super) struct Policy {
-        pub(super) lock_timeout: Duration,
-        pub(super) loose_objects: u64,
-        pub(super) packs: u64,
-        pub(super) longest: Duration,
-        pub(super) quiet: Duration,
-        pub(super) bound: Duration,
-        pub(super) retry: Duration,
-    }
-
-    pub(super) async fn pass(_store: &Store, _max_bytes: u64, _lock_timeout: Duration) {}
-
-    pub(super) async fn upkeep(store: &Store, max_bytes: u64, policy: &Policy, _starts: &Starts) {
-        use super::super::*;
-        pass(store, max_bytes, policy.lock_timeout).await;
-    }
-}
-
-/// `maintenance`'s policy: nothing is due by its size, a day is the longest
-/// interval, and a wait lasts far longer than a test may take, but for the
-/// `field: value`s given.
-macro_rules! policy {
-    ($($field:ident: $value:expr),*) => {{
-        #[allow(unused_imports, clippy::wildcard_imports)]
-        use super::*;
-        #[allow(clippy::needless_update)]
-        Policy {
-            $($field: $value,)*
-            ..Policy {
-                lock_timeout: Duration::from_millis(200),
-                loose_objects: 1_000_000,
-                packs: 1_000_000,
-                longest: DAY,
-                quiet: WINDOW,
-                bound: NEVER,
-                retry: Duration::from_millis(20),
-                ..Policy::default()
-            }
-        }
-    }};
-}
-/// One pass, given up after [`LIMIT`]; answers how long it took.
-macro_rules! run_pass {
-    ($store:expr, $max_bytes:expr, $policy:expr, $starts:expr) => {{
-        #[allow(unused_imports, clippy::wildcard_imports)]
-        use super::*;
-        let (store, max_bytes, policy, starts) = ($store, $max_bytes, $policy, $starts);
-        let began = Instant::now();
-        async move {
-            tokio::time::timeout(LIMIT, upkeep(store, max_bytes, policy, starts))
-                .await
-                .context("the pass did not end")?;
-            anyhow::Ok(began.elapsed())
-        }
-    }};
-}
 
 const HOUR: Duration = Duration::from_hours(1);
 const DAY: Duration = Duration::from_hours(24);
@@ -112,6 +35,36 @@ const LIMIT: Duration = Duration::from_secs(30);
 const ROOM: u64 = 32 << 10;
 /// What a mirror keeps the time of its last `gc` in.
 const GC_MARKER: &str = "gridops-gc";
+
+/// Nothing is due by its size, a day is the longest interval, and a wait lasts
+/// far longer than a test may take.
+fn test_policy() -> Policy {
+    Policy {
+        lock_timeout: Duration::from_millis(200),
+        loose_objects: 1_000_000,
+        packs: 1_000_000,
+        longest: DAY,
+        quiet: WINDOW,
+        bound: NEVER,
+        retry: Duration::from_millis(20),
+    }
+}
+
+/// One pass, given up after [`LIMIT`]; answers how long it took.
+fn run_pass<'a>(
+    store: &'a Store,
+    max_bytes: u64,
+    policy: &'a Policy,
+    starts: &'a Starts,
+) -> impl Future<Output = Result<Duration>> + 'a {
+    let began = Instant::now();
+    async move {
+        tokio::time::timeout(LIMIT, upkeep(store, max_bytes, policy, starts))
+            .await
+            .context("the pass did not end")?;
+        Ok(began.elapsed())
+    }
+}
 
 /// `git --git-dir <dir> args`, with an identity for commits.
 async fn in_repository(dir: &Path, args: &[&str], input: Option<&str>) -> Result<String> {
@@ -320,12 +273,12 @@ async fn a_pass_skips_a_mirror_a_reader_holds_and_evicts_the_next_least_recently
     let held = mirror(root.path(), "held", ago(HOUR * 2)?).await?;
     let next = mirror(root.path(), "next", ago(HOUR)?).await?;
     let store = agent(root.path());
-    let (policy, starts) = (policy!(), new_starts!());
+    let (policy, starts) = (test_policy(), Starts::default());
     // Over the limit by one byte: removing either mirror is enough.
     let max_bytes = size(&held) + size(&next) - 1;
 
     let reader = Arc::clone(&store.locks(&held).access).read_owned().await;
-    run_pass!(&store, max_bytes, &policy, &starts)
+    run_pass(&store, max_bytes, &policy, &starts)
         .await
         .context("the pass waited for the mirror a reader holds instead of skipping it")?;
     ensure!(held.is_dir(), "the pass removed the mirror a reader holds");
@@ -335,7 +288,7 @@ async fn a_pass_skips_a_mirror_a_reader_holds_and_evicts_the_next_least_recently
     );
 
     drop(reader);
-    run_pass!(&store, 0, &policy, &starts)
+    run_pass(&store, 0, &policy, &starts)
         .await
         .context("the pass waited for a mirror nobody holds")?;
     ensure!(
@@ -349,11 +302,7 @@ async fn a_pass_skips_a_mirror_a_reader_holds_and_evicts_the_next_least_recently
 /// quiet moment of 5 minutes waited for at most 30.
 #[test]
 fn the_agent_collects_at_gits_own_limits_or_after_a_day_and_waits_half_an_hour_at_most() {
-    let policy = {
-        #[allow(unused_imports, clippy::wildcard_imports)]
-        use super::*;
-        Policy::default()
-    };
+    let policy = Policy::default();
     assert_eq!((policy.loose_objects, policy.packs), (6_700, 50));
     assert_eq!(policy.longest, DAY);
     assert_eq!(policy.quiet, Duration::from_mins(5));
@@ -367,20 +316,28 @@ async fn a_mirror_is_collected_at_enough_loose_objects_or_packs_and_not_for_a_re
 {
     let root = scratch()?;
     let store = agent(root.path());
-    let starts = new_starts!();
+    let starts = Starts::default();
     let mirror = TestMirror::warmed(&store, "widgets").await?;
     mirror.add_pack("a pack").await?;
     mirror.last_collected(ago(HOUR)?)?;
     let before = mirror.figures().await?;
     ensure!(before.loose > 0 && before.packs == 1, "{before:?}");
 
-    let under = policy!(loose_objects: before.loose + 1, packs: 2);
-    run_pass!(&store, u64::MAX, &under, &starts).await?;
+    let under = Policy {
+        loose_objects: before.loose + 1,
+        packs: 2,
+        ..test_policy()
+    };
+    run_pass(&store, u64::MAX, &under, &starts).await?;
     mirror
         .untouched(before, "a pass under both limits, after a refresh")
         .await?;
-    let at = policy!(loose_objects: before.loose, packs: 2);
-    run_pass!(&store, u64::MAX, &at, &starts).await?;
+    let at = Policy {
+        loose_objects: before.loose,
+        packs: 2,
+        ..test_policy()
+    };
+    run_pass(&store, u64::MAX, &at, &starts).await?;
     mirror.collected("at the limit of loose objects").await?;
 
     mirror.add_pack("a second pack").await?;
@@ -388,11 +345,19 @@ async fn a_mirror_is_collected_at_enough_loose_objects_or_packs_and_not_for_a_re
     mirror.last_collected(ago(HOUR)?)?;
     let before = mirror.figures().await?;
     ensure!((before.loose, before.packs) == (0, 3), "{before:?}");
-    let under = policy!(loose_objects: 1, packs: 4);
-    run_pass!(&store, u64::MAX, &under, &starts).await?;
+    let under = Policy {
+        loose_objects: 1,
+        packs: 4,
+        ..test_policy()
+    };
+    run_pass(&store, u64::MAX, &under, &starts).await?;
     mirror.untouched(before, "one pack under the limit").await?;
-    let at = policy!(loose_objects: 1, packs: 3);
-    run_pass!(&store, u64::MAX, &at, &starts).await?;
+    let at = Policy {
+        loose_objects: 1,
+        packs: 3,
+        ..test_policy()
+    };
+    run_pass(&store, u64::MAX, &at, &starts).await?;
     mirror.collected("at the limit of packs").await
 }
 
@@ -403,13 +368,13 @@ async fn a_mirror_with_anything_to_collect_is_collected_a_day_after_its_last_gc_
 -> Result<()> {
     let root = scratch()?;
     let mirror = TestMirror::warmed(&agent(root.path()), "widgets").await?;
-    let (policy, starts) = (policy!(), new_starts!());
+    let (policy, starts) = (test_policy(), Starts::default());
     let first = mirror.figures().await?;
     ensure!(first.loose > 0 && first.marker.is_none(), "{first:?}");
 
     // One an older build made: the day starts now, once.
     let store = agent(root.path());
-    run_pass!(&store, u64::MAX, &policy, &starts).await?;
+    run_pass(&store, u64::MAX, &policy, &starts).await?;
     let seen = mirror.figures().await?;
     let marker = seen
         .marker
@@ -437,12 +402,12 @@ async fn a_mirror_with_anything_to_collect_is_collected_a_day_after_its_last_gc_
     mirror.last_collected(ago(HOUR * 23)?)?;
     let before = mirror.figures().await?;
     let store = agent(root.path());
-    run_pass!(&store, u64::MAX, &policy, &starts).await?;
+    run_pass(&store, u64::MAX, &policy, &starts).await?;
     mirror.untouched(before, "an hour under a day").await?;
 
     mirror.last_collected(ago(HOUR * 25)?)?;
     let store = agent(root.path());
-    run_pass!(&store, u64::MAX, &policy, &starts).await?;
+    run_pass(&store, u64::MAX, &policy, &starts).await?;
     mirror
         .collected("over a day later, with loose objects")
         .await?;
@@ -452,7 +417,7 @@ async fn a_mirror_with_anything_to_collect_is_collected_a_day_after_its_last_gc_
     let ahead = SystemTime::now().checked_add(HOUR).context("clock")?;
     mirror.last_collected(ahead)?;
     let store = agent(root.path());
-    run_pass!(&store, u64::MAX, &policy, &starts).await?;
+    run_pass(&store, u64::MAX, &policy, &starts).await?;
     mirror
         .collected("a marker in the future, with two packs")
         .await?;
@@ -461,7 +426,7 @@ async fn a_mirror_with_anything_to_collect_is_collected_a_day_after_its_last_gc_
     mirror.last_collected(ago(DAY * 2)?)?;
     let before = mirror.figures().await?;
     let store = agent(root.path());
-    run_pass!(&store, u64::MAX, &policy, &starts).await?;
+    run_pass(&store, u64::MAX, &policy, &starts).await?;
     mirror
         .untouched(before, "two days later, with nothing to collect")
         .await?;
@@ -469,9 +434,12 @@ async fn a_mirror_with_anything_to_collect_is_collected_a_day_after_its_last_gc_
     // The limits do not wait for a marker.
     mirror.add_loose_object("one more").await?;
     std::fs::remove_file(mirror.path.join(GC_MARKER))?;
-    let policy = policy!(loose_objects: 1);
+    let policy = Policy {
+        loose_objects: 1,
+        ..test_policy()
+    };
     let store = agent(root.path());
-    run_pass!(&store, u64::MAX, &policy, &starts).await?;
+    run_pass(&store, u64::MAX, &policy, &starts).await?;
     mirror.collected("at a limit, with no marker yet").await
 }
 
@@ -491,9 +459,9 @@ async fn a_dropped_want_ref_forces_no_gc_and_its_objects_go_at_the_longest_inter
     // An agent that has run for 8 days and served nothing.
     let mut store = Arc::into_inner(agent(root.path())).context("the only one")?;
     store.started = Instant::now().checked_sub(DAY * 8).context("clock")?;
-    let (policy, starts) = (policy!(), new_starts!());
+    let (policy, starts) = (test_policy(), Starts::default());
 
-    run_pass!(&store, u64::MAX, &policy, &starts).await?;
+    run_pass(&store, u64::MAX, &policy, &starts).await?;
     let refs = in_repository(&mirror.path, &["for-each-ref", WANT_REFS], None).await?;
     ensure!(refs.is_empty(), "the stale want ref is still there: {refs}");
     mirror
@@ -501,7 +469,7 @@ async fn a_dropped_want_ref_forces_no_gc_and_its_objects_go_at_the_longest_inter
         .await?;
 
     mirror.last_collected(ago(DAY * 2)?)?;
-    run_pass!(&store, u64::MAX, &policy, &starts).await?;
+    run_pass(&store, u64::MAX, &policy, &starts).await?;
     let kind = in_repository(&mirror.path, &["cat-file", "-t", &mirror.tip], None).await;
     ensure!(
         kind.is_err(),
@@ -516,7 +484,7 @@ async fn a_dropped_want_ref_forces_no_gc_and_its_objects_go_at_the_longest_inter
 async fn a_failed_gc_does_not_renew_the_marker_or_end_the_pass() -> Result<()> {
     let root = scratch()?;
     let store = agent(root.path());
-    let (policy, starts) = (policy!(), new_starts!());
+    let (policy, starts) = (test_policy(), Starts::default());
     let fails = TestMirror::warmed(&store, "fails").await?;
     let works = TestMirror::warmed(&store, "works").await?;
     for mirror in [&fails, &works] {
@@ -525,7 +493,7 @@ async fn a_failed_gc_does_not_renew_the_marker_or_end_the_pass() -> Result<()> {
     // git's own lock, held by a process of another machine.
     std::fs::write(fails.path.join("gc.pid"), "1 another-machine.invalid")?;
     let before = fails.figures().await?;
-    run_pass!(&store, u64::MAX, &policy, &starts).await?;
+    run_pass(&store, u64::MAX, &policy, &starts).await?;
     fails.untouched(before, "a `gc` that failed").await?;
     works.collected("beside one that failed").await
 }
@@ -536,7 +504,7 @@ async fn a_failed_gc_does_not_renew_the_marker_or_end_the_pass() -> Result<()> {
 async fn a_pass_that_collects_nothing_still_evicts_and_waits_for_no_quiet_moment() -> Result<()> {
     let root = scratch()?;
     let store = agent(root.path());
-    let (policy, starts) = (policy!(), new_starts!());
+    let (policy, starts) = (test_policy(), Starts::default());
     let kept = TestMirror::warmed(&store, "kept").await?;
     kept.last_collected(ago(HOUR)?)?;
     let before = kept.figures().await?;
@@ -545,7 +513,7 @@ async fn a_pass_that_collects_nothing_still_evicts_and_waits_for_no_quiet_moment
 
     // A runner is being started for as long as the pass runs.
     let _start = starts.begin();
-    run_pass!(&store, max_bytes, &policy, &starts).await?;
+    run_pass(&store, max_bytes, &policy, &starts).await?;
     ensure!(!old.exists(), "the pass evicted nothing");
     kept.untouched(before, "a pass that only had to evict")
         .await
@@ -561,7 +529,13 @@ async fn due_mirrors_wait_for_a_quiet_moment_with_no_lock_held_and_are_collected
     const BOUND: Duration = Duration::from_secs(4);
     let root = scratch()?;
     let store = agent(root.path());
-    let (policy, starts) = (policy!(bound: BOUND), new_starts!());
+    let (policy, starts) = (
+        Policy {
+            bound: BOUND,
+            ..test_policy()
+        },
+        Starts::default(),
+    );
     let mirrors = [
         TestMirror::warmed(&store, "first").await?,
         TestMirror::warmed(&store, "second").await?,
@@ -576,7 +550,7 @@ async fn due_mirrors_wait_for_a_quiet_moment_with_no_lock_held_and_are_collected
     let max_bytes = size(&mirrors[0].path) + size(&mirrors[1].path) + ROOM;
 
     let _start = starts.begin();
-    let pass = run_pass!(&store, max_bytes, &policy, &starts);
+    let pass = run_pass(&store, max_bytes, &policy, &starts);
     let watch = async {
         evicted(&old.path).await?;
         let waiting = Instant::now();
@@ -627,7 +601,7 @@ async fn due_mirrors_wait_for_a_quiet_moment_with_no_lock_held_and_are_collected
 async fn a_due_mirror_is_collected_once_the_window_has_passed_since_the_last_start() -> Result<()> {
     let root = scratch()?;
     let store = agent(root.path());
-    let (policy, starts) = (policy!(), new_starts!());
+    let (policy, starts) = (test_policy(), Starts::default());
     let mirror = TestMirror::warmed(&store, "widgets").await?;
     mirror.last_collected(ago(DAY * 2)?)?;
     let before = mirror.figures().await?;
@@ -636,7 +610,7 @@ async fn a_due_mirror_is_collected_once_the_window_has_passed_since_the_last_sta
 
     let start = starts.begin();
     let began = Instant::now();
-    let pass = run_pass!(&store, max_bytes, &policy, &starts);
+    let pass = run_pass(&store, max_bytes, &policy, &starts);
     let watch = async {
         evicted(&old).await?;
         tokio::time::sleep(WINDOW * 2).await;
@@ -664,7 +638,7 @@ async fn a_due_mirror_is_collected_once_the_window_has_passed_since_the_last_sta
 async fn a_start_that_comes_while_the_mirror_is_in_use_is_waited_out_too() -> Result<()> {
     let root = scratch()?;
     let store = agent(root.path());
-    let (policy, starts) = (policy!(), new_starts!());
+    let (policy, starts) = (test_policy(), Starts::default());
     let mirror = TestMirror::warmed(&store, "widgets").await?;
     mirror.last_collected(ago(DAY * 2)?)?;
     let before = mirror.figures().await?;
@@ -672,7 +646,7 @@ async fn a_start_that_comes_while_the_mirror_is_in_use_is_waited_out_too() -> Re
     let max_bytes = size(&mirror.path) + ROOM;
 
     let start = starts.begin();
-    let pass = run_pass!(&store, max_bytes, &policy, &starts);
+    let pass = run_pass(&store, max_bytes, &policy, &starts);
     let watch = async {
         evicted(&old).await?;
         let access = Arc::clone(&store.locks(&mirror.path).access);
@@ -705,8 +679,11 @@ async fn a_mirror_in_use_past_the_bound_is_left_for_the_next_pass_and_takes_new_
 -> Result<()> {
     let root = scratch()?;
     let store = agent(root.path());
-    let policy = policy!(bound: Duration::from_secs(3));
-    let starts = new_starts!();
+    let policy = Policy {
+        bound: Duration::from_secs(3),
+        ..test_policy()
+    };
+    let starts = Starts::default();
     let mirror = TestMirror::warmed(&store, "widgets").await?;
     mirror.last_collected(ago(DAY * 2)?)?;
     let before = mirror.figures().await?;
@@ -714,7 +691,7 @@ async fn a_mirror_in_use_past_the_bound_is_left_for_the_next_pass_and_takes_new_
     let max_bytes = size(&mirror.path) + ROOM;
 
     let start = starts.begin();
-    let mut pass = std::pin::pin!(run_pass!(&store, max_bytes, &policy, &starts));
+    let mut pass = std::pin::pin!(run_pass(&store, max_bytes, &policy, &starts));
     let reading = async {
         evicted(&old).await?;
         let access = Arc::clone(&store.locks(&mirror.path).access);
@@ -744,6 +721,6 @@ async fn a_mirror_in_use_past_the_bound_is_left_for_the_next_pass_and_takes_new_
         .await?;
 
     drop(reader);
-    run_pass!(&store, max_bytes, &policy, &starts).await?;
+    run_pass(&store, max_bytes, &policy, &starts).await?;
     mirror.collected("the next pass, the reader gone").await
 }

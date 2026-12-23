@@ -19,60 +19,12 @@ use gridops_core::fleet::{
 };
 use serde_json::{Value, json};
 
-#[allow(unused_imports)]
-use self::scaffold::{Starts, starts};
-use super::JobLines;
+use super::{JobLines, Starts, starts};
 use crate::{
     dispatch::{Dispatcher, Trust},
     helper::{HelperRequest, HelperResponse, RuntimeHelper},
     journal::Journal,
 };
-
-/// What the tests need of `activity` before #413 is there: a record that knows
-/// nothing, so every moment is quiet. The macros below take `activity`'s own
-/// items as soon as they exist. Removed at Phase 6.
-pub(crate) mod scaffold {
-    #![allow(dead_code)]
-    #[derive(Default)]
-    pub(crate) struct Starts;
-    pub(crate) struct Starting;
-    impl Drop for Starting {
-        fn drop(&mut self) {}
-    }
-    impl Starts {
-        #[allow(clippy::unused_self)]
-        pub(crate) fn begin(&self) -> Starting {
-            Starting
-        }
-        #[allow(clippy::unused_self)]
-        pub(crate) fn happened(&self) {}
-        #[allow(clippy::unused_self)]
-        pub(crate) fn quiet(&self, _window: std::time::Duration) -> bool {
-            true
-        }
-    }
-    pub(crate) fn starts() -> &'static Starts {
-        &Starts
-    }
-}
-
-/// A record of its own, which no other test writes to.
-macro_rules! new_starts {
-    () => {{
-        #[allow(unused_imports, clippy::wildcard_imports)]
-        use $crate::activity::*;
-        Starts::default()
-    }};
-}
-/// The process's record, which the agent writes to.
-macro_rules! process_starts {
-    () => {{
-        #[allow(unused_imports, clippy::wildcard_imports)]
-        use $crate::activity::*;
-        starts()
-    }};
-}
-pub(crate) use {new_starts, process_starts};
 
 /// Held by each test that reads or writes the process's record: the tests of
 /// one binary share it.
@@ -87,7 +39,7 @@ pub(crate) const MOMENT: Duration = Duration::from_millis(50);
 #[test]
 fn a_start_under_way_is_never_quiet_and_its_end_starts_the_window() -> Result<()> {
     let hour = Duration::from_hours(1);
-    let starts = new_starts!();
+    let starts = Starts::default();
     ensure!(starts.quiet(hour), "a new record is not quiet");
 
     let first = starts.begin();
@@ -129,7 +81,7 @@ struct Watching(std::sync::Mutex<Vec<bool>>);
 impl RuntimeHelper for Watching {
     async fn call(&self, request: HelperRequest) -> HelperResponse {
         if let Ok(mut quiet) = self.0.lock() {
-            quiet.push(process_starts!().quiet(Duration::ZERO));
+            quiet.push(starts().quiet(Duration::ZERO));
         }
         match (&request.operation, request.environment_id) {
             (AgentOperation::PrepareEnvironment(_), Some(prepared_environment_id)) => {
@@ -249,7 +201,7 @@ async fn preparing_and_starting_a_runner_are_starts_and_a_routine_check_is_not()
             "{what}: the runtime was called {} time(s); while it ran the agent was quiet: {seen:?}",
             seen.len()
         );
-        let starts = process_starts!();
+        let starts = starts();
         ensure!(
             starts.quiet(Duration::ZERO),
             "{what}: still under way after its outcome {:?}",
@@ -277,7 +229,7 @@ async fn a_job_picked_up_starts_the_window_and_other_output_does_not() -> Result
         b"2026-10-19T15:51:10.0000000Z Job is about to start\n",
     );
     ensure!(
-        process_starts!().quiet(began.elapsed()),
+        starts().quiet(began.elapsed()),
         "a line that names no job started the window"
     );
     jobs.scan(
@@ -285,7 +237,7 @@ async fn a_job_picked_up_starts_the_window_and_other_output_does_not() -> Result
         b"2026-10-19T15:51:11.5828490Z Complete job name: Publish release\n",
     );
     ensure!(
-        !process_starts!().quiet(began.elapsed()),
+        !starts().quiet(began.elapsed()),
         "a job picked up did not start the window"
     );
     Ok(())
