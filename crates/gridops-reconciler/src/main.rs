@@ -2,6 +2,7 @@ mod agent;
 mod builtin_host;
 // #344 (a): the daily cache-gate scan.
 mod cache_gate_scan;
+mod demands;
 mod fleet;
 // #197: the fleet health passes (#190, #191, #200, #204).
 mod fleet_health_backfill;
@@ -71,6 +72,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use futures_util::StreamExt as _;
+use gridops_core::fleet::warm_runner;
 use gridops_core::fleet_health::classifier_cache::{JobOrigin, NewJob, category_for_insert};
 use gridops_core::gitlab::{GitLabApi, GitLabCredentials};
 use gridops_core::idle_runner::{
@@ -84,8 +86,8 @@ use gridops_core::{
     RunnerTarget, Vault, WorkflowJobPage, WorkflowRunPage, assigned_queued_jobs,
     associate_runner_with_job, compatible_runner_provider, connect_database,
     effective_runner_labels, next_runner_provider, next_runner_repository, now_millis,
-    plain_queued_jobs, pool_demand, provider_capacities, provider_capacity_deficit,
-    repository_capacities, repository_capacity_deficit, scale_up_target,
+    plain_queued_jobs, provider_capacities, provider_capacity_deficit, repository_capacities,
+    repository_capacity_deficit, scale_up_target,
 };
 use reqwest::{Method, StatusCode};
 use secrecy::ExposeSecret as _;
@@ -120,6 +122,8 @@ struct Reconciler {
     /// How GitHub showed the fleet runners it was asked about, and since when
     /// ([`evict_idle_fleet_runner`]).
     sightings: Arc<sightings::Sightings>,
+    /// What each pool's demand was when this pass first asked (#405).
+    demands: Arc<demands::PassDemands>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -537,6 +541,7 @@ async fn main() -> Result<()> {
             tart_lane::SLOT_WATCH_INTERVAL,
         )),
         sightings: Arc::default(),
+        demands: Arc::default(),
     };
 
     tracing::info!("GridOps Rust reconciler started");
@@ -694,6 +699,7 @@ async fn fleet_health_passes(database: &SqlitePool) {
 }
 
 async fn reconcile(app: &Reconciler) -> Result<()> {
+    app.demands.begin_pass().await;
     if let Err(error) = retry_github_runner_cleanup(app).await {
         tracing::warn!(error = ?error, "deferred GitHub runner cleanup pass failed");
     }
@@ -1121,14 +1127,15 @@ async fn reconcile_pool(
     // The pool's desired count is of its plain runners. Those for one run share
     // the pool's maximum and are started and removed besides (#409).
     let current = per_run::plain(&runners(app, &pool.id).await?);
-    let demand = pool_demand(
-        &app.database,
-        &pool.id,
-        pool.queue_scale_factor,
-        now_millis() - FLEET_IDLE_EVICTION_GRACE_MS,
-        &app.sightings.last_shown(),
-    )
-    .await?;
+    let demand = app
+        .demands
+        .fresh(
+            &app.database,
+            &pool.id,
+            pool.queue_scale_factor,
+            &app.sightings.last_shown(),
+        )
+        .await?;
     if !provisioning_blocked {
         maybe_scale_up(app, pool, &current).await?;
     }
@@ -1276,6 +1283,11 @@ async fn reconcile_pool(
         if single_probe && any_started {
             break;
         }
+    }
+    if any_started {
+        // A start asked for just now may wait for a machine, with a job behind
+        // it: an eviction later in this pass has to see it (#405).
+        app.demands.forget(&pool.id).await;
     }
     if starting.made_places > 0 {
         rebalanced += starting.made_places;
@@ -1630,6 +1642,15 @@ impl Lookups {
         }
     }
 
+    /// Whether this pass may ask about `runner` now: it has questions left, and
+    /// nobody asked about it a moment ago.
+    fn may_ask(&self, app: &Reconciler, runner: &str) -> bool {
+        self.left > 0
+            && !app
+                .sightings
+                .asked_within(runner, FLEET_EVICTION_LOOKUP_GAP)
+    }
+
     /// Whether `runner`, running since `running_since`, may lose its place by
     /// GitHub's word ([`gives_up_its_place`]). Without an answer it keeps it. A
     /// runner asked about a moment ago is not asked about again, and does not
@@ -1641,11 +1662,7 @@ impl Lookups {
         runner: &Runner,
         running_since: i64,
     ) -> bool {
-        if self.left == 0
-            || app
-                .sightings
-                .asked_within(&runner.id, FLEET_EVICTION_LOOKUP_GAP)
-        {
+        if !self.may_ask(app, &runner.id) {
             return false;
         }
         self.left -= 1;
@@ -1692,7 +1709,14 @@ impl Lookups {
 /// queues rather than reporting a full host, so without this idle runners hold
 /// a machine indefinitely.
 ///
-/// The database says which runners may be idle ([`idle_fleet_runners`]).
+/// A GitHub runner is only given up for a job that waits behind a start
+/// request, and that it cannot take itself (#405). A request with no job behind
+/// it is the pool's own replacement of a runner that finished: giving up a warm
+/// runner for it only gets a cold one of the same kind. A job the runner could
+/// take keeps it.
+///
+/// The database says which runners may be idle ([`idle_fleet_runners`]), and
+/// which of them a waiting job wants the place of ([`a_waiting_job_wants_its_place`]).
 /// GitHub says whether one is ([`gives_up_its_place`]). Asking takes time, so the
 /// database is asked again in the statement that claims the runner: a job that
 /// arrived meanwhile keeps it, and of two passes or processes that chose the same
@@ -1731,10 +1755,18 @@ async fn evict_idle_fleet_runner(
     } else {
         runners(app, &pool.id).await?
     };
+    let mut requests = std::collections::HashMap::new();
     for (id, running_since) in &candidates {
         let Some(runner) = current.iter().find(|runner| runner.id == *id) else {
             continue;
         };
+        // The cheap questions first, so that GitHub is asked about nothing that
+        // stays anyway, and no pool's demand is read for nothing.
+        if !lookups.may_ask(app, &runner.id)
+            || !a_waiting_job_wants_its_place(app, &runner.id, &mut requests).await?
+        {
+            continue;
+        }
         if !lookups.give_up(app, pool, runner, *running_since).await {
             continue;
         }
@@ -1827,6 +1859,51 @@ async fn a_run_start_waits(connection: &mut SqliteConnection, pool_id: &str) -> 
         .fetch_optional(connection)
         .await?
         .is_some())
+}
+
+/// Whether a job waits that the idle runner `runner_id` cannot take itself and
+/// that a queued start request would serve on its place: some request, of any
+/// pool, could be placed on the runner's machine, and has a job behind it. What
+/// is in `requests` (by machine) is read once per pass of the eviction, and each
+/// pool's demand once per pass of the reconciler ([`demands::PassDemands`]).
+async fn a_waiting_job_wants_its_place(
+    app: &Reconciler,
+    runner_id: &str,
+    requests: &mut std::collections::HashMap<String, Vec<warm_runner::QueuedRequest>>,
+) -> Result<bool> {
+    let Some(machine) = warm_runner::machine_of(&app.database, runner_id).await? else {
+        return Ok(false);
+    };
+    if !requests.contains_key(&machine) {
+        let queued = warm_runner::queued_requests_on(&app.database, &machine).await?;
+        requests.insert(machine.clone(), queued);
+    }
+    let on_machine = &requests[&machine];
+    let mut asked = std::collections::HashSet::new();
+    for request in on_machine {
+        if !asked.insert(&request.pool_id) {
+            continue;
+        }
+        let demand = app
+            .demands
+            .of(
+                &app.database,
+                &request.pool_id,
+                request.queue_scale_factor,
+                &app.sightings.last_shown(),
+            )
+            .await?;
+        let has_a_job = |start: &gridops_core::QueuedStart| {
+            start.for_a_job
+                && on_machine.iter().any(|queued| {
+                    queued.pool_id == request.pool_id && queued.runner == start.runner
+                })
+        };
+        if demand.queued_starts.iter().any(has_a_job) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether GitHub's word lets waiting work take the place of `runner`, running
@@ -6630,6 +6707,7 @@ mod tests {
                 tart_lane::SLOT_WATCH_INTERVAL,
             )),
             sightings: Arc::default(),
+            demands: Arc::default(),
         })
     }
 

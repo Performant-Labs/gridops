@@ -789,6 +789,7 @@ impl Setup {
             pass: Arc::default(),
             tart: Arc::new(tart_lane::TartLane::new(Arc::default(), watch_interval)),
             sightings: Arc::default(),
+            demands: Arc::default(),
         };
         Ok(Self {
             app,
@@ -845,6 +846,7 @@ impl Setup {
                 tart_lane::SLOT_WATCH_INTERVAL,
             )),
             sightings: Arc::default(),
+            demands: Arc::default(),
             ..self.app.clone()
         })
     }

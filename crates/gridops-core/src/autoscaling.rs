@@ -1589,6 +1589,9 @@ pub struct QueuedStart {
     /// How many of [`PoolDemand::wanted`] the pool serves before the job this
     /// request is for: all of them when it is for none.
     pub after: usize,
+    /// A job waits for this runner. `false` for a pool's own replacement of a
+    /// runner that finished, or one that no job wants (#405).
+    pub for_a_job: bool,
 }
 
 /// What the jobs pool `pool_id` owns still need, in the order the pool serves
@@ -1726,6 +1729,7 @@ pub async fn pool_demand(
                     demand.queued_starts.push(QueuedStart {
                         runner,
                         after: demand.wanted.len(),
+                        for_a_job: true,
                     });
                 }
                 *covered -= 1;
@@ -1741,6 +1745,7 @@ pub async fn pool_demand(
                     demand.queued_starts.push(QueuedStart {
                         runner: runner.id,
                         after: demand.wanted.len(),
+                        for_a_job: true,
                     });
                 }
             } else {
@@ -1756,7 +1761,11 @@ pub async fn pool_demand(
     let after = demand.wanted.len();
     demand
         .queued_starts
-        .extend(for_nothing.map(|runner| QueuedStart { runner, after }));
+        .extend(for_nothing.map(|runner| QueuedStart {
+            runner,
+            after,
+            for_a_job: false,
+        }));
     if !idle.is_empty()
         && demand
             .wanted

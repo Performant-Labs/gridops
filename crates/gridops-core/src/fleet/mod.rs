@@ -15,6 +15,7 @@ pub mod service;
 pub mod start_health;
 mod store;
 pub mod targets;
+pub mod warm_runner;
 pub mod work_folder;
 pub mod workload;
 
