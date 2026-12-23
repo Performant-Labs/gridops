@@ -197,3 +197,36 @@ Facts in unchanged code that the change relies on.
   **Source:** `migrations/0022_fleet_foundation.sql:259`
   **Verbatim excerpt:**
   >   UNIQUE (workload_id,generation),
+- **Fact:** Admission counts a pool's placements by what has not been proved gone, whatever the runner's row says (the second half of the statement adds proven placements that still hold an allocation). The place-count and built-in-host tests rely on it.
+  **Source:** `crates/gridops-core/src/fleet/admission.rs:1053-1058`
+  **Verbatim excerpt:**
+  > pub(crate) const MANAGED_RUNNER_COUNT: &str = "SELECT
+  >       (SELECT COUNT(*)
+  >          FROM workload_placements p INDEXED BY workload_placements_unsettled_idx
+  >         CROSS JOIN workload_intents i ON i.id=p.intent_id
+  >         WHERE (p.local_absence_proven_at IS NULL OR p.delayed_starts_excluded_at IS NULL)
+  >           AND i.pool_id=?1 AND i.kind='ci_runner')
+- **Fact:** A start not confirmed within five minutes makes the placement `uncertain`. The unconfirmed-start tests set that state directly, with the call the pass uses.
+  **Source:** `crates/gridops-reconciler/src/fleet.rs:865-872`
+  **Verbatim excerpt:**
+  >         let stuck = placement::command_state(&app.database, placement.id, "start_runner")
+  >             .await?
+  >             .is_some_and(|(state, issued)| {
+  >                 matches!(state.as_str(), "cancelled") || issued < now_millis() - 5 * 60_000
+  >             });
+  >         if stuck {
+  >             placement::set_state(&app.database, placement.id, "starting", "uncertain").await?;
+  >         }
+- **Fact:** The pass removes a pool's failed runner rows, so a failed row may read as deleted a pass later.
+  **Source:** `crates/gridops-reconciler/src/main.rs:1046-1051`
+  **Verbatim excerpt:**
+  >         .filter(|runner| runner.status == "failed")
+  >         .collect::<Vec<_>>();
+  >     for runner in &failed {
+  >         delete_runner(app, view, pool, runner).await?;
+  >     }
+- **Fact:** Recovering a machine gives it a new epoch and leaves it paused. The earlier-epoch tests change the epoch alone.
+  **Source:** `crates/gridops-core/src/fleet/registry/mod.rs:601-602`
+  **Verbatim excerpt:**
+  >                 "UPDATE fleet_hosts SET epoch=?,revision=revision+1,enrollment_state='pending',
+  >                  lifecycle_state='paused',integrity_state='unverified',

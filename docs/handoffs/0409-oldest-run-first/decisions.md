@@ -77,3 +77,9 @@
 - **Assumed:** A runner's place in the queue is the last job of its run that it covers. An open circuit with no retry time is one that waits for a Mac slot. A start that waits only for another prepare needs no room freed.
 - **Hedged:** The built-in Mac has no ten-minute limit. One waiting request per platform can start a run's runner a pass later in a pool with several machines. The new behaviour listed under "Tests that look wrong" has no committed test. The `lost` scenario, the web job and the OpenAPI lint were not run.
 - **Evidence:** T's 20 failing tests pass, unedited, with the rest of the core, reconciler and API suites; fmt and workspace clippy clean; `local-run.py` five scenarios, 22 runners, 0 problems. A probe with plain runners only and two passes at once starts 4 runners at a maximum of 3 without the insert guard, and 3 with it. See `handoff-F.md`.
+
+## T (Phase 7, verify, round 5) — 2026-12-23T08:41:06-07:00
+- **Decided:** BLOCK. Round 5 holds, but the brief's "Read this before you finish" asks for the silent-machine rule, B2 and B3, which are not in it. Their tests are written first: rules 1 to 9, 11, 12, a plan test, B2, one test of the old eviction rule for B3, and the plain-only test of two passes at once. Three warm-runner tests are removed. No production code changed.
+- **Assumed:** Setting a placement's state and a machine's epoch directly stands for what the pass and a recovery do.
+- **Hedged:** `local-run.py` was not run (the machine sentinel was YELLOW after the tests). Three results differ from the reviewer's expected ones (test 6, test 8's late case, B2's order of pools); the handoff says why.
+- **Evidence:** Core, reconciler and API: 1361 passed, 13 failed (the intended ones), 8 ignored; fmt, clippy and the OpenAPI parse clean; both two-pass tests fail with the insert guard removed. No test log was kept. See `handoff-T-green.md`.
