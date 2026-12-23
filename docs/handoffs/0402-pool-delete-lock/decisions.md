@@ -35,3 +35,9 @@
 - **Assumed:** Reusing `revision_conflict` is better than a new error code for a warning. A pass has nothing left to do for a pool whose deletion has begun.
 - **Hedged:** The new guards have no test yet (listed for T). A start already under way when the pool is marked can still leave a container behind (see "Known issues").
 - **Evidence:** Format, clippy and the suites of the three crates pass; the inserts and the check's query plan were run on a migrated schema in SQLite 3.46. See `handoff-F.md`.
+
+## T (Phase 7, verify after the REWORK) — 2026-12-22T23:38:27-07:00
+- **Decided:** PASS. Added five tests for the new guards: the stale reconciler pass (built-in host and fleet), the API's own start (a stand-in manager marks the pool during the admission), the three runner actions, the two fleet `PUT`s, and the live check over every placement state. A start already under way when the pool is marked is not treated as blocking.
+- **Assumed:** "Nothing may start new work" is about work begun after the pool is marked; a start recorded before it is the existing single-runner gap F describes.
+- **Hedged:** That in-flight gap was read from the code, not reproduced. The layout tests (`test:a11y`) failed differently in two runs under a load average above 100, then passed in full; no web file changed this round.
+- **Evidence:** Each new test fails with its guard removed, and the production files were restored unchanged. Every workspace crate green (by crate), format and clippy clean, web build, lint, 776 Vitest and 243 Playwright tests. See `handoff-T-green.md`.

@@ -896,3 +896,68 @@ async fn a_runner_whose_tart_start_is_under_way_is_removed_only_once_it_has_ende
     assert_eq!(setup.runners("pool-mac").await?, [], "removed once started");
     setup.finish().await
 }
+
+/// #402: a pass can have loaded a pool before its delete request. It records
+/// and starts no runner for it, on the built-in host or on fleet machines,
+/// and gives back the capacity and the Tart lane it had taken.
+#[tokio::test]
+async fn a_pass_that_loaded_a_pool_before_its_deletion_starts_no_runner_for_it() -> Result<()> {
+    const PROFILE: &str = "40000000-0000-4000-8000-000000000402";
+    // Beside the two pools on the built-in host, one that runs on machines.
+    let setup = Setup::new(
+        &format!(
+            r#"INSERT INTO runner_pools (id,installation_id,name,scope,image,provider,providers,docker_image,tart_image,desired_count,min_count,autoscaling_enabled,created_at,updated_at)
+                 VALUES ('pool-fleet',1,'fleet','organization','runner:latest','docker','["docker"]','runner:latest','',1,1,0,3,3);
+               INSERT INTO pool_execution_profiles (id,pool_id,name,enabled,runtime_kind,execution_os,architecture,mode,image,cpu_millis,memory_mib,disk_bytes,placement,created_at,updated_at)
+                 VALUES ('{PROFILE}','pool-fleet','linux',1,'docker','linux','x64','ephemeral','runner:latest',1000,1024,0,'machines',1,1);"#
+        ),
+        tart_lane::SLOT_WATCH_INTERVAL,
+    )
+    .await?;
+    let database = &setup.app.database;
+    let target = gridops_core::fleet::targets::pool_targets(database, "pool-fleet")
+        .await?
+        .into_iter()
+        .next()
+        .context("pool-fleet has an organization fleet target")?;
+    sqlx::query("INSERT INTO profile_ci_targets (profile_id,target_id,enabled) VALUES (?,?,1)")
+        .bind(PROFILE)
+        .bind(&target)
+        .execute(database)
+        .await?;
+    let loaded = load_pools(database).await?;
+    assert_eq!(loaded.len(), 3);
+    sqlx::query("UPDATE runner_pools SET paused=1,state='deleting'")
+        .execute(database)
+        .await?;
+    let view = ManagerView {
+        container_states: HashMap::new(),
+        exit_reasons: HashMap::new(),
+        unavailable_providers: HashSet::new(),
+        provider_errors: HashMap::new(),
+    };
+    for pool in &loaded {
+        reconcile_pool(&setup.app, pool, &view, false, true).await?;
+    }
+
+    let recorded: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM runners),(SELECT COUNT(*) FROM workload_intents)",
+    )
+    .fetch_one(database)
+    .await?;
+    assert_eq!(recorded, (0, 0), "(runners, fleet intents) recorded");
+    assert_eq!(setup.manager.starts("tart"), Vec::<String>::new());
+    assert_eq!(setup.manager.starts("docker"), Vec::<String>::new());
+    // Both host pools got as far as their admission, and gave it back.
+    assert_eq!(setup.manager.admissions("tart").len(), 1);
+    assert_eq!(setup.manager.admissions("docker").len(), 1);
+    let released = setup
+        .manager
+        .other_requests()
+        .iter()
+        .filter(|request| request.starts_with("DELETE /v1/admissions/"))
+        .count();
+    assert_eq!(released, 2, "capacity leases given back");
+    assert!(!setup.app.tart.claimed(), "the Tart lane stayed taken");
+    setup.finish().await
+}
