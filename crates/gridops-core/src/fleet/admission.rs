@@ -30,7 +30,8 @@ use super::{
     protocol::{
         agent::{
             AgentCommandEnvelope, AgentOperation, CommandScope, ExecutionConfiguration,
-            PrepareEnvironment, PreparedWorkload, RunnerMode,
+            IN_MEMORY_TMP_MIB, PrepareEnvironment, PreparedWorkload, RunnerMode,
+            in_memory_tmp_fits,
         },
         primitives::{IdempotencyKey, ImageReference, ProtocolVersion, WireTimestamp},
     },
@@ -115,6 +116,10 @@ struct Candidate {
 struct OperatorConfiguration {
     #[serde(default)]
     network: Option<UpstreamText>,
+    /// The pool's `inMemoryTmp` (#394), written by
+    /// [`super::targets::save_pool_fleet`] and absent when it is off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    in_memory_tmp: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -594,8 +599,16 @@ async fn candidate_compatible(
                 .all(|label| UpstreamText::new(label).is_ok())
         })
         .unwrap_or(false);
+    let memory_mib = u64::try_from(candidate.memory_mib)
+        .map_err(|_| FleetError::Invariant("invalid profile memory"))?;
+    // A save refuses an in-memory `/tmp` that doesn't fit; a profile edited
+    // behind it must not fail the slice when its command is sealed (#394).
+    let valid_configuration = serde_json::from_str::<OperatorConfiguration>(&candidate.config_json)
+        .is_ok_and(|profile| {
+            !profile.in_memory_tmp || in_memory_tmp_fits(IN_MEMORY_TMP_MIB, memory_mib)
+        });
     if !valid_labels
-        || serde_json::from_str::<OperatorConfiguration>(&candidate.config_json).is_err()
+        || !valid_configuration
         || candidate.image.is_empty()
         || candidate.image.chars().count() > 300
         || candidate.image.chars().any(char::is_control)
@@ -608,8 +621,7 @@ async fn candidate_compatible(
     let resources = ResourceRequest::new(
         u32::try_from(candidate.cpu_millis)
             .map_err(|_| FleetError::Invariant("invalid profile CPU"))?,
-        u64::try_from(candidate.memory_mib)
-            .map_err(|_| FleetError::Invariant("invalid profile memory"))?,
+        memory_mib,
         u64::try_from(candidate.disk_bytes)
             .map_err(|_| FleetError::Invariant("invalid profile disk"))?,
     )
@@ -1519,11 +1531,17 @@ fn effective_configuration(candidate: &Candidate) -> Result<ExecutionConfigurati
     } else {
         None
     };
+    // An agent that didn't declare it would refuse the whole command, so its
+    // runner starts without the pool's in-memory `/tmp` (#394).
+    let in_memory_tmp = profile.in_memory_tmp
+        && BackendCapabilities::parse(candidate.capabilities_json.as_bytes())
+            .is_ok_and(|capabilities| capabilities.report().in_memory_tmp);
     Ok(ExecutionConfiguration {
         network: profile.network,
         session_id,
         requires_interactive: candidate.requires_interactive,
         requires_docker_socket: candidate.requires_docker_socket,
+        in_memory_tmp_mib: in_memory_tmp.then_some(IN_MEMORY_TMP_MIB),
     })
 }
 

@@ -62,6 +62,9 @@ pub(super) struct FakeDocker {
     pub(super) runner_left: Mutex<Option<StartRemains>>,
     /// How often that lookup ran.
     pub(super) lookups: AtomicU64,
+    /// The backend declares that it can keep a runner's `/tmp` in memory
+    /// (#394), as this build's Docker runtime does, while this is set.
+    pub(super) in_memory_tmp: AtomicBool,
 }
 
 impl RuntimeHelper for FakeDocker {
@@ -192,7 +195,7 @@ impl RuntimeHelper for FakeDocker {
     }
 
     async fn backends(&self) -> Vec<ObservedBackend> {
-        serde_json::from_value(json!([{
+        let mut backends = json!([{
             "local_key":"docker","known_id":null,"domain_local_key":"root",
             "runtime_kind":"docker","execution_os":"linux","architecture":"arm64",
             "readiness":"ready","reason":null,"runtime_identity":"docker-fake",
@@ -203,8 +206,11 @@ impl RuntimeHelper for FakeDocker {
                 "resources":{"cpu":"hard_limit","memory":"hard_limit","disk":"estimate"},
                 "interactive":"unsupported","docker_socket":"unsupported"
             }
-        }]))
-        .unwrap_or_default()
+        }]);
+        if self.in_memory_tmp.load(Ordering::SeqCst) {
+            backends[0]["capabilities"]["in_memory_tmp"] = json!(true);
+        }
+        serde_json::from_value(backends).unwrap_or_default()
     }
 }
 
@@ -852,18 +858,23 @@ async fn saving_a_fleet_profile_is_recorded_in_the_audit_trail() -> Result<()> {
         .header(header::COOKIE, &f.cookie)
         .header(header::ORIGIN, &f.origin)
         .json(&json!({
-            "enabled": true, "mode": "ephemeral", "cpuMillis": 1000, "memoryMib": 1024,
-            "diskBytes": 0, "platforms": [linux],
+            "enabled": true, "mode": "ephemeral", "cpuMillis": 1000, "memoryMib": 4096,
+            "diskBytes": 0, "platforms": [linux], "inMemoryTmp": true,
         }))
         .send()
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM audit_events WHERE action='fleet.pool.profile_saved' AND target_id='fleet-pool'",
+    let saved: Value = response.json().await?;
+    assert_eq!(saved["item"]["inMemoryTmp"], true, "{saved}");
+    let recorded: Vec<String> = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events WHERE action='fleet.pool.profile_saved' AND target_id='fleet-pool'",
     )
-    .fetch_one(&f.database)
+    .fetch_all(&f.database)
     .await?;
-    assert_eq!(count, 1);
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    // Who turned a pool's in-memory /tmp on, and when (#394).
+    let metadata: Value = serde_json::from_str(&recorded[0])?;
+    assert_eq!(metadata["inMemoryTmp"], true, "{metadata}");
     Ok(())
 }
 

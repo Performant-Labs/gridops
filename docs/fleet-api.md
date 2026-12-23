@@ -659,6 +659,7 @@ back to an unversioned transport.
 | --- | --- |
 | 1 | Everything else in this document. |
 | 2 | A sample (inventory and heartbeat) may carry `io_pressure` and `io_disks` (#363). |
+| 3 | A backend's capabilities (inventory) may carry `in_memory_tmp` (#394). |
 
 A version above 1 adds only fields the agent sends; commands keep
 `protocol_version: 1`, and the session row records 1. An agent sends a
@@ -670,6 +671,14 @@ The server's range is the control plane's (`fleet_control_plane`), capped at
 what its build speaks. Its start raises the stored maximum to that, never
 lowers it, so a server rolled back to an older build still finds version 1
 in the range.
+
+A command never carries a field its agent can't read. A
+`prepare_environment` carries `configuration.in_memory_tmp_mib` (#394) only
+when the backend it goes to declared `in_memory_tmp`; to any other agent the
+same runner goes without it.
+
+A new backend capability gets a new version too: drop it in
+`ObservedBackend::for_protocol` below that version.
 
 A new sample field gets a new version: drop it in
 `ObservedSample::for_protocol` below that version, and list it in the
@@ -852,6 +861,39 @@ the next compatible pool, which scales up for them.
 applies to runners started after the save; a runner already registered keeps
 the labels it has until it is replaced. To use the pool, a workflow asks for
 one of its own labels (the pool's name is always one).
+
+## In-memory `/tmp`
+
+A runner container's `/tmp` is on the machine's disk, so the throwaway
+repositories, databases and folders a test suite makes there are written to
+it. A pool can keep `/tmp` in memory instead.
+
+`PUT /api/v1/fleet/pools/{pool_id}/profile` takes an optional boolean
+`inMemoryTmp` (default off):
+
+- **left out**: the pool keeps its setting. The web form sends none;
+- **`true`**: each Docker runner the pool starts on a fleet machine gets a
+  `/tmp` of at most 1 GiB in memory (`--tmpfs
+  /tmp:rw,nosuid,nodev,exec,mode=1777,size=1024m`);
+- **`false`**: the pool's runners are created as before, with `/tmp` on disk.
+
+`GET` (and the `PUT` response) returns it as `inMemoryTmp`. The setting
+applies to runners placed after the save. The audit entry
+`fleet.pool.profile_saved` records it.
+
+What is in `/tmp` counts toward the runner's own memory limit, so the pool's
+jobs need room for it. `/tmp` may take at most half of that limit: a save that
+leaves the setting on with `memoryMib` below 2048 is refused with
+`invalid_request`, its details naming the field `inMemoryTmp`, also when the
+save only lowers the memory. A job that fills `/tmp` gets "No space left on
+device" there. A job whose processes and `/tmp` together exceed the limit can
+still be killed for memory.
+
+It needs a machine whose agent has this feature. An older agent's runners
+start with `/tmp` on disk, and so do native and Tart runners and the runners
+of the built-in host. See
+[In-memory `/tmp`](fleet-agent.md#in-memory-tmp) for what it means on the
+machine and what to do before a rollback.
 
 ## Choose-first and choose-last pools
 

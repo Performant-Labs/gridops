@@ -12,8 +12,8 @@ Known problems in the current release are in the README's
 
 ### Upgrading
 
-- The API's start raises the fleet control plane's protocol maximum to 2
-  (#381); it never lowers it, so an API rolled back to an older build still
+- The API's start raises the fleet control plane's protocol maximum to 3
+  (#381, #394); it never lowers it, so an API rolled back to an older build still
   negotiates version 1. No migration.
 - Migration `0050` adds the fleet health tables (job category rules, the
   hourly job and machine rollups, the recompute list and the score
@@ -69,8 +69,20 @@ Known problems in the current release are in the README's
   first; it also says how to roll back. (#402)
 - A pool that an older version left in `deleting` stays as it is after the
   upgrade: delete it again to finish it. (#402)
+- **Before rolling back** GridOps or an agent to a build from before #394,
+  turn `inMemoryTmp` off on every pool that has it on and let the runners
+  placed with it finish: the older build cannot read the setting. No
+  migration. (#394)
 
 ### Added
+- **A pool can keep its runners' `/tmp` in memory.** With `inMemoryTmp` on the
+  pool's fleet profile (API only, off by default), its Docker runners on fleet
+  machines get a `/tmp` of at most 1 GiB in memory, so throwaway test files
+  stay off the machine's disk. It counts toward the runner's own memory limit,
+  so the pool needs at least 2048 MiB per runner, and a job that fills it gets
+  "No space left on device". An agent without the feature starts the pool's
+  runners as before. See [In-memory `/tmp`](docs/fleet-agent.md#in-memory-tmp).
+  (#394)
 - **Host caches for container jobs (#391).** A `container:` job can opt in to the machine's package
   cache and Git cache. The agent publishes `<state dir>/container-job/env.sh` and the variables it
   prints; a workflow mounts the package cache and that folder, and runs the script before
@@ -178,6 +190,15 @@ Known problems in the current release are in the README's
   its runners. A pool with a start that was retried on another machine could not be
   deleted at all; now it can. The reconciler also prunes agent log lines in
   batches. (#402)
+- **The Git cache gives up a hung connection to GitHub after 10 s and tries a
+  new one.** On a lossy link some connections hang in the TCP connect or the
+  TLS handshake. A fetch into a mirror waited libcurl's 300 s on one, while
+  every job that needed it reached the 60 s limit and fetched from GitHub
+  itself. It now starts again on a new connection at once, as do the
+  authorization check, requests passed through, warm-ups and the GitHub App's
+  token; a transfer that is moving is never cut, and no request GitHub may have
+  received is sent again. The log says how many connections a fetch into a
+  mirror needed. (#401)
 - **`npm ci` no longer waits 5 minutes on a stalled request in a runner with the package cache.** On
   a lossy link, a request that stalled held the job for npm's default 5 minutes before npm asked
   again, and `npm ci` took 2 to 23 minutes where a warm cache needs seconds. Runners with the package
