@@ -45,12 +45,18 @@ pub struct Placement {
 
 /// What [`placements`] and [`ended_placements_to_finish`] read of a
 /// placement: `$from` (the placements `p`, or what leads to them), then
-/// `$filter` (its `WHERE` and `ORDER BY`).
+/// `$filter` (its `WHERE` and `ORDER BY`). With three arguments, the first is
+/// more columns to select.
 macro_rules! select_placements {
-    ($from:literal, $filter:literal) => {
+    ($from:literal, $filter:expr) => {
+        select_placements!("", $from, $filter)
+    };
+    ($columns:literal, $from:literal, $filter:expr) => {
         concat!(
             "SELECT p.id,p.workload_id,p.host_id,p.state,p.runner_id,p.target_id,p.updated_at,i.pool_id,i.profile_id,
-                    pr.runtime_kind,pr.mode,pr.labels_json
+                    pr.runtime_kind,pr.mode,pr.labels_json",
+            $columns,
+            "
                FROM ",
             $from,
             "
@@ -61,6 +67,92 @@ macro_rules! select_placements {
         )
     };
 }
+
+/// A command that no result has settled yet.
+macro_rules! open_command {
+    ($alias:literal) => {
+        concat!(
+            $alias,
+            ".state IN ('pending','delivered','accepted','running')"
+        )
+    };
+}
+
+/// The placement's machine holds live work authority on the placement's own
+/// epoch: the only machine a command to this placement is not refused by
+/// (`issue_command`), so the one the end worker (#410) may ask. `?1` is now.
+macro_rules! machine_takes_commands {
+    () => {
+        "EXISTS (SELECT 1 FROM fleet_hosts h WHERE h.id=p.host_id AND h.authority_expires_at>?1
+                  AND h.agent_session_id IS NOT NULL AND h.authority_incarnation IS NOT NULL
+                  AND h.epoch=p.host_epoch)"
+    };
+}
+
+/// The running placements of ephemeral GitHub runners whose job the webhook
+/// has ended (#410): the runner row is not busy, holds no current job and has
+/// a last one (an ephemeral runner never has one before its job), on a machine
+/// that can be asked now (`?1`), with no inspect open. At most `?2`, the ones
+/// idle longest first. The last job comes as `last_job_id`.
+///
+/// Led by the placements in `running` (`workload_placements_state_idx`: tens,
+/// not the history), then the runner by its primary key.
+pub const ENDED_RUNNER_HINTS: &str = select_placements!(
+    ",r.last_job_id",
+    "workload_placements p JOIN runners r ON r.id=p.workload_id",
+    concat!(
+        "WHERE p.state='running' AND r.ci_platform='github' AND r.ephemeral=1 AND pr.mode='ephemeral'
+           AND r.busy=0 AND r.current_job_id IS NULL AND r.last_job_id IS NOT NULL
+           AND r.status IN ('online','idle') AND r.deleted_at IS NULL
+           AND ",
+        machine_takes_commands!(),
+        "
+           AND NOT EXISTS (SELECT 1 FROM host_commands c
+                            WHERE c.placement_id=p.id AND c.kind='inspect' AND ",
+        open_command!("c"),
+        ")
+          ORDER BY p.updated_at,p.id LIMIT ?2"
+    )
+);
+
+/// The placements whose newest inspect failed and have no cleanup command at
+/// all yet, on a machine that can be asked now (`?1`), at most `?2` (#410).
+/// A failed inspect is only the cheap filter: the caller confirms with
+/// [`reported_gone`], which reads the result.
+///
+/// Led by the `running` and `stopped` placements, then the placement's own
+/// commands (`host_commands_placement_idx`).
+pub const GONE_WITHOUT_CLEANUP: &str = select_placements!(
+    "workload_placements p",
+    concat!(
+        "WHERE p.state IN ('running','stopped')
+           AND NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.placement_id=p.id AND c.kind='cleanup')
+           AND (SELECT c.state FROM host_commands c WHERE c.placement_id=p.id AND c.kind='inspect'
+                 ORDER BY c.cursor DESC LIMIT 1)='failed'
+           AND ",
+        machine_takes_commands!(),
+        "
+          ORDER BY p.updated_at,p.id LIMIT ?2"
+    )
+);
+
+/// The cleaned placements still on the finish queue, at most `?1` (#410): the
+/// queue leads, so the read costs one primary-key lookup per queued
+/// placement.
+pub const CLEANED_TO_FINISH: &str = select_placements!(
+    "placement_finish_queue q CROSS JOIN workload_placements p ON p.id=q.placement_id",
+    "WHERE p.state='cleaned'
+      ORDER BY p.created_at,p.id LIMIT ?1"
+);
+
+/// How many inspects are open on one machine (`?1`) (#410), through the
+/// poll index: the planner would take `host_commands_host_kind_issued_idx`,
+/// which holds every inspect the machine was ever sent.
+pub const OPEN_INSPECTS_ON_HOST: &str = concat!(
+    "SELECT COUNT(*) FROM host_commands c INDEXED BY host_commands_poll_idx WHERE c.host_id=?1 AND ",
+    open_command!("c"),
+    " AND c.kind='inspect'"
+);
 
 /// Placements in any of `states`, oldest first.
 pub async fn placements(pool: &SqlitePool, states: &[&str]) -> Result<Vec<Placement>, FleetError> {
@@ -74,6 +166,74 @@ pub async fn placements(pool: &SqlitePool, states: &[&str]) -> Result<Vec<Placem
     .fetch_all(pool)
     .await?;
     to_placements(rows)
+}
+
+/// An ephemeral GitHub runner's running placement whose job has ended
+/// according to the webhook, with that job's id ([`ENDED_RUNNER_HINTS`]).
+#[derive(Debug, Clone)]
+pub struct EndedJob {
+    pub placement: Placement,
+    pub job_id: i64,
+}
+
+/// The placements of runners whose job has ended, to be inspected at once
+/// ([`ENDED_RUNNER_HINTS`]). The webhook is only a hint: nothing here says
+/// the runner is gone.
+pub async fn ended_job_hints(
+    pool: &SqlitePool,
+    now: i64,
+    limit: i64,
+) -> Result<Vec<EndedJob>, FleetError> {
+    let rows = sqlx::query(ENDED_RUNNER_HINTS)
+        .bind(now)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    let jobs = rows
+        .iter()
+        .map(|row| row.get::<i64, _>("last_job_id"))
+        .collect::<Vec<_>>();
+    Ok(to_placements(rows)?
+        .into_iter()
+        .zip(jobs)
+        .map(|(placement, job_id)| EndedJob { placement, job_id })
+        .collect())
+}
+
+/// The placements whose newest inspect failed and that were never sent a
+/// cleanup ([`GONE_WITHOUT_CLEANUP`]).
+pub async fn gone_without_cleanup(
+    pool: &SqlitePool,
+    now: i64,
+    limit: i64,
+) -> Result<Vec<Placement>, FleetError> {
+    let rows = sqlx::query(GONE_WITHOUT_CLEANUP)
+        .bind(now)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    to_placements(rows)
+}
+
+/// The placements the agent cleaned that are still to be finished
+/// ([`CLEANED_TO_FINISH`]).
+pub async fn cleaned_to_finish(
+    pool: &SqlitePool,
+    limit: i64,
+) -> Result<Vec<Placement>, FleetError> {
+    let rows = sqlx::query(CLEANED_TO_FINISH)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    to_placements(rows)
+}
+
+/// How many inspects are open on the machine.
+pub async fn open_inspects_on_host(pool: &SqlitePool, host: HostId) -> Result<i64, FleetError> {
+    Ok(sqlx::query_scalar(OPEN_INSPECTS_ON_HOST)
+        .bind(host.to_string())
+        .fetch_one(pool)
+        .await?)
 }
 
 /// The ended placements (`failed`, `cleaned` or `uncertain`) the reconciler
@@ -872,4 +1032,146 @@ fn counter(value: i64) -> Result<u64, FleetError> {
 
 fn timestamp(value: i64) -> Result<WireTimestamp, FleetError> {
     WireTimestamp::from_millis(value).map_err(|_| FleetError::Invariant("timestamp"))
+}
+
+/// The end worker's reads (#410) run every second on a database that holds the
+/// whole history of the fleet (production's is about 10 GB, and slow). Each
+/// must lead with an index that holds only what is live, however long the
+/// history of ended placements, commands and runners grows, and must never
+/// scan a table.
+#[cfg(test)]
+mod end_worker_plan_tests {
+    use super::*;
+
+    /// Ended placements, each with a start, inspects and a cleanup, ahead of
+    /// the few live ones.
+    const HISTORY: i64 = 4_000;
+    const NOW: i64 = 1_800_000_000_000;
+
+    async fn plan(pool: &SqlitePool, statement: &str) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {statement}"
+        )))
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect())
+    }
+
+    /// A database with `HISTORY` ended placements and, live: three running
+    /// placements whose jobs have ended, one finished and cleaned but still on
+    /// the finish queue, one running that is not finished.
+    async fn history() -> anyhow::Result<(tempfile::TempDir, SqlitePool)> {
+        let directory = tempfile::tempdir()?;
+        let pool = crate::connect_database_path(&directory.path().join("gridops.sqlite")).await?;
+        let mut connection = pool.acquire().await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO fleet_hosts (id,name,host_os,architecture,enrollment_state,lifecycle_state,integrity_state,epoch,agent_session_id,authority_incarnation,authority_expires_at,created_at,updated_at)
+               VALUES ('00000000-0000-4000-8000-0000000000aa','host','linux','x64','approved','active','verified',1,'session','incarnation',{later},1,1);
+             INSERT INTO pool_execution_profiles (id,pool_id,name,enabled,runtime_kind,execution_os,architecture,mode,image,cpu_millis,memory_mib,disk_bytes,created_at,updated_at)
+               VALUES ('profile','pool','linux',1,'docker','linux','x64','ephemeral','runner:test',1000,1024,0,1,1);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{total})
+             INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,target_id,expected_profile_revision,status,created_at,updated_at)
+               SELECT 'intent-'||i,'workload-'||i,1,'ci_runner','pool','profile','target',1,'admitted',1,1 FROM n;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{total})
+             INSERT INTO runners (id,pool_id,name,status,busy,last_job_id,created_at,updated_at)
+               SELECT 'workload-'||i,'pool','runner-'||i,
+                      CASE WHEN i>{history} THEN 'online' ELSE 'failed' END,0,
+                      CASE WHEN i>{history} AND i<={ended} THEN i END,1,1 FROM n;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{total})
+             INSERT INTO workload_placements (id,intent_id,workload_id,generation,host_id,backend_id,host_epoch,profile_revision,target_id,config_snapshot_json,cpu_millis,memory_mib,disk_bytes,state,created_at,updated_at)
+               SELECT {pid},'intent-'||i,'workload-'||i,1,{host},'backend',1,1,'target','{{}}',1000,1024,0,
+                      CASE WHEN i<={history} THEN 'cleaned' WHEN i={cleaned} THEN 'cleaned' ELSE 'running' END,i,i FROM n;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{history})
+             INSERT INTO host_commands (id,operation_id,scope,placement_id,host_id,backend_id,host_epoch,generation,kind,state,protocol_version,request_hash,payload_json,expected_revision,issued_at,deadline_at,idempotency_key)
+               SELECT 'inspect-'||i,'intent-'||i,'placement',{pid},{host},'backend',1,1,'inspect','failed',1,'test','{{}}',1,i,i+1,'inspect-'||i FROM n;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{history})
+             INSERT INTO host_commands (id,operation_id,scope,placement_id,host_id,backend_id,host_epoch,generation,kind,state,protocol_version,request_hash,payload_json,expected_revision,issued_at,deadline_at,idempotency_key)
+               SELECT 'cleanup-'||i,'intent-'||i,'placement',{pid},{host},'backend',1,1,'cleanup','succeeded',1,'test','{{}}',1,i,i+1,'cleanup-'||i FROM n;
+             DELETE FROM placement_finish_queue;
+             INSERT OR IGNORE INTO placement_finish_queue (placement_id) SELECT {pid} FROM (SELECT {cleaned} AS i);
+             PRAGMA foreign_keys=ON;",
+            later = NOW + 90_000,
+            total = HISTORY + 5,
+            history = HISTORY,
+            ended = HISTORY + 4,
+            cleaned = HISTORY + 4,
+            pid = "'00000000-0000-4000-8000-'||printf('%012d',i)",
+            host = "'00000000-0000-4000-8000-0000000000aa'",
+        )))
+        .execute(&mut *connection)
+        .await?;
+        drop(connection);
+        Ok((directory, pool))
+    }
+
+    #[tokio::test]
+    async fn the_end_workers_reads_lead_with_the_live_placements_not_the_history()
+    -> anyhow::Result<()> {
+        let (_directory, pool) = history().await?;
+        for (name, statement) in [
+            ("ENDED_RUNNER_HINTS", ENDED_RUNNER_HINTS),
+            ("GONE_WITHOUT_CLEANUP", GONE_WITHOUT_CLEANUP),
+            ("CLEANED_TO_FINISH", CLEANED_TO_FINISH),
+            ("OPEN_INSPECTS_ON_HOST", OPEN_INSPECTS_ON_HOST),
+        ] {
+            let plan = plan(&pool, statement).await?;
+            let lead = plan.first().map(String::as_str).unwrap_or_default();
+            let expected = match name {
+                "ENDED_RUNNER_HINTS" | "GONE_WITHOUT_CLEANUP" => {
+                    "SEARCH p USING INDEX workload_placements_state_idx"
+                }
+                "CLEANED_TO_FINISH" => "SCAN q",
+                _ => "SEARCH c USING INDEX host_commands_poll_idx",
+            };
+            assert!(
+                lead.starts_with(expected),
+                "{name} must lead with {expected}, not the history: {plan:#?}"
+            );
+            let scans = plan
+                .iter()
+                .filter(|step| {
+                    step.starts_with("SCAN ")
+                        && !(name == "CLEANED_TO_FINISH" && step.starts_with("SCAN q"))
+                })
+                .collect::<Vec<_>>();
+            assert!(scans.is_empty(), "{name} scans {scans:?}: {plan:#?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_end_workers_reads_return_the_live_placements_only() -> anyhow::Result<()> {
+        let (_directory, pool) = history().await?;
+        let hints = ended_job_hints(&pool, NOW, 20).await?;
+        assert_eq!(hints.len(), 3, "the three ended running placements");
+        assert!(hints.iter().all(|hint| hint.job_id > HISTORY));
+        // Their inspects, if open, hold them back.
+        let mut connection = pool.acquire().await?;
+        sqlx::query("PRAGMA foreign_keys=OFF")
+            .execute(&mut *connection)
+            .await?;
+        sqlx::query(
+            "INSERT INTO host_commands (id,operation_id,scope,placement_id,host_id,backend_id,host_epoch,generation,kind,state,protocol_version,request_hash,payload_json,expected_revision,issued_at,deadline_at,idempotency_key)
+             VALUES ('open','intent-1','placement',?,'00000000-0000-4000-8000-0000000000aa','backend',1,1,'inspect','pending',1,'test','{}',1,1,2,'open')",
+        )
+        .bind(hints[0].placement.id.to_string())
+        .execute(&mut *connection)
+        .await?;
+        drop(connection);
+        assert_eq!(ended_job_hints(&pool, NOW, 20).await?.len(), 2);
+        assert_eq!(
+            open_inspects_on_host(&pool, hints[0].placement.host_id).await?,
+            1
+        );
+        // A machine whose authority has ended is not asked.
+        assert!(ended_job_hints(&pool, NOW + 120_000, 20).await?.is_empty());
+        assert_eq!(cleaned_to_finish(&pool, 20).await?.len(), 1);
+        // Newest inspect failed and no cleanup: none of the live ones has a
+        // failed inspect, the history all has a cleanup.
+        assert!(gone_without_cleanup(&pool, NOW, 20).await?.is_empty());
+        Ok(())
+    }
 }
