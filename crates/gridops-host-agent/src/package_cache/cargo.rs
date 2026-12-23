@@ -13,15 +13,14 @@
 
 use std::{
     collections::{BTreeSet, HashSet},
-    fmt,
-    fs::{self, File},
+    fmt, fs,
     io::{self, Read as _},
     path::{Path, PathBuf},
 };
 
 use serde::Deserialize;
 
-use crate::tree::is_real_dir;
+use crate::tree::{is_real_dir, open_regular};
 use sha2::{Digest as _, Sha256};
 
 /// `registry/cache`: the downloaded `.crate` files, one folder per index.
@@ -311,47 +310,6 @@ fn read_regular(cargo_home: &Path, relative: &Path, limit: u64) -> Option<Vec<u8
     file.take(limit + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= limit).then_some(bytes)
 }
-
-/// Opens `path` for reading without ever blocking (a FIFO swapped in opens at once), and answers
-/// it only when the open file is a regular file and, given `checked`, the very file it described.
-pub(crate) fn open_regular(path: &Path, checked: Option<&fs::Metadata>) -> Option<File> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(O_NONBLOCK);
-    }
-    let file = options.open(path).ok()?;
-    let opened = file.metadata().ok()?;
-    if !opened.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    if let Some(checked) = checked {
-        use std::os::unix::fs::MetadataExt as _;
-        if (opened.dev(), opened.ino()) != (checked.dev(), checked.ino()) {
-            return None;
-        }
-    }
-    Some(file)
-}
-
-/// `O_NONBLOCK` on Linux for the architectures the agent runs on (the crate has no `libc`). On a
-/// regular file it changes nothing; it only keeps `open` from waiting on a FIFO for a writer.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-const O_NONBLOCK: i32 = 0o4000;
-#[cfg(all(
-    unix,
-    not(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))
-))]
-const O_NONBLOCK: i32 = 0;
 
 /// The metadata of `relative` (an entry of `level/<index>`) without following a link, when
 /// `level` and `level/<index>` are real folders.

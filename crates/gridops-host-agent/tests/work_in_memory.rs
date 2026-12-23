@@ -46,7 +46,7 @@ use gridops_core::{
             primitives::{ImageReference, WireTimestamp},
         },
     },
-    provisioning::{GITLAB_READY_MARKER, instrumented_runner_script},
+    provisioning::GITLAB_READY_MARKER,
 };
 use gridops_host_agent::{
     docker::DockerRuntime,
@@ -1929,42 +1929,14 @@ async fn cleanup_warns_of_a_memory_peak_over_80_percent_that_the_end_figure_hide
     Ok(())
 }
 
-/// A GitHub runner's script before #418. Copied from `github_runner_script` and
-/// `SHARED_RUNNER_ROOT_SETUP` as they were.
-fn script_before_418(runner: &Runner) -> String {
-    let root = if runner.socket {
-        r#"gridops_image_dir=$PWD
-for gridops_entry in "$gridops_image_dir"/* "$gridops_image_dir"/.[!.]* "$gridops_image_dir"/..?*; do
-  [ -e "$gridops_entry" ] || [ -L "$gridops_entry" ] || continue
-  [ "${gridops_entry##*/}" = externals ] && continue
-  cp -a "$gridops_entry" "$GRIDOPS_RUNNER_ROOT/"
-done
-ln -sfn "$GRIDOPS_RUNNER_EXTERNALS" "$GRIDOPS_RUNNER_ROOT/externals"
-gridops_env=$GRIDOPS_RUNNER_ROOT/.env
-if [ -f "$gridops_env" ]; then
-  grep -v -e '^RUNNER_TOOL_CACHE=' -e '^AGENT_TOOLSDIRECTORY=' "$gridops_env" > "$gridops_env.gridops" || true
-  mv "$gridops_env.gridops" "$gridops_env"
-fi
-printf 'RUNNER_TOOL_CACHE=%s\nAGENT_TOOLSDIRECTORY=%s\n' "$RUNNER_TOOL_CACHE" "$RUNNER_TOOL_CACHE" >> "$gridops_env"
-cd "$GRIDOPS_RUNNER_ROOT"
-"#
-    } else {
-        ""
-    };
-    match runner.mode {
-        RunnerMode::Ephemeral => instrumented_runner_script(
-            &format!(
-                "set -euo pipefail\nIFS= read -r S\n[ -n \"$S\" ]\n{root}runner_args=(--jitconfig \"$S\")\nunset S"
-            ),
-            "./run.sh \"${runner_args[@]}\"",
-        ),
-        RunnerMode::Persistent => instrumented_runner_script(
-            &format!(
-                "set -euo pipefail\nIFS= read -r S\n{root}args=(--unattended --url \"$GRIDOPS_REGISTRATION_URL\" --token \"$S\" --name \"$GRIDOPS_RUNNER_NAME\" --labels \"$GRIDOPS_RUNNER_LABELS\" --work \"${{GRIDOPS_RUNNER_WORK:-_work}}\" --replace --disableupdate)\nif [ -n \"${{GRIDOPS_RUNNER_GROUP:-}}\" ]; then args+=(--runnergroup \"$GRIDOPS_RUNNER_GROUP\"); fi\n./config.sh \"${{args[@]}}\"\nunset S"
-            ),
-            "./run.sh",
-        ),
-    }
+/// `script` without the part that records the memory peak (#418).
+fn without_recording(script: &str) -> Result<String> {
+    const LAST: &str = "trap gridops_record_memory_peak EXIT\n";
+    let start = script
+        .find("gridops_record_memory_peak() {")
+        .context("the script has no part that records the memory peak")?;
+    let end = script.find(LAST).context("the script sets no trap")? + LAST.len();
+    Ok(format!("{}{}", &script[..start], &script[end..]))
 }
 
 /// The memory peak of this process's own cgroup, where the machine has one: what a runner's script
@@ -1976,9 +1948,10 @@ fn own_memory_peak() -> Option<u64> {
     peak.trim().parse().ok()
 }
 
-/// Only the script of a runner whose work folder is in memory records its memory peak: every other
-/// one is byte for byte what it was, that of a folder that went on disk after all included. The
-/// recording never changes how the runner's container exits, whether it can write or not.
+/// Only the script of a runner whose work folder is in memory records its memory peak: that part is
+/// all it has more than the script of a folder on disk, one that went there after all included. The
+/// recording never changes how the runner's container exits, whether it can write or not, and a
+/// pipe in its way does not keep the container.
 #[tokio::test]
 async fn only_a_runner_with_its_folder_in_memory_records_its_memory_peak_as_it_exits() -> Result<()>
 {
@@ -2003,10 +1976,22 @@ async fn only_a_runner_with_its_folder_in_memory_records_its_memory_peak_as_it_e
         ..Runner::named("merge-queue-1a2b3c4d")?
     };
     let listed = Some("merge-queue=2560");
+    let mut expected = Vec::new();
+    for runner in [&ephemeral, &persistent] {
+        let stand_in = StandIn::fresh(&directory)?;
+        runner.started(&stand_in.runtime(listed)).await?;
+        ensure!(stand_in.in_memory(runner)?, "not in memory\n{}", log());
+        expected.push(without_recording(&script(&stand_in, runner)?)?);
+    }
+    let stand_in = StandIn::fresh(&directory)?;
+    alone.started(&stand_in.runtime(listed)).await?;
+    ensure!(
+        !script(&stand_in, &alone)?.contains("memory_peak"),
+        "a runner without the socket records its memory peak"
+    );
     for (case, runner, setting, fail) in [
         ("off", &ephemeral, None, ""),
         ("off, persistent", &persistent, None, ""),
-        ("no socket", &alone, listed, ""),
         ("another pool", &ephemeral, Some("linux-x=2560"), ""),
         ("on disk after all", &ephemeral, listed, "create-volume"),
     ] {
@@ -2015,8 +2000,8 @@ async fn only_a_runner_with_its_folder_in_memory_records_its_memory_peak_as_it_e
         runner.started(&stand_in.runtime(setting)).await?;
         assert_eq!(
             script(&stand_in, runner)?,
-            script_before_418(runner),
-            "{case}: the script changed"
+            expected[usize::from(runner.mode == RunnerMode::Persistent)],
+            "{case}: more than the recording differs"
         );
     }
 
@@ -2026,8 +2011,9 @@ async fn only_a_runner_with_its_folder_in_memory_records_its_memory_peak_as_it_e
         // Under `set -e`, before the runner runs.
         ("a registration that fails", &persistent, 3),
     ] {
-        for writable in [true, false] {
-            let case = format!("{case}, writable {writable}");
+        for at_the_path in ["nothing", "a folder", "a pipe"] {
+            let writable = at_the_path == "nothing";
+            let case = format!("{case}, {at_the_path} at the path");
             let stand_in = StandIn::fresh(&directory)?;
             runner.started(&stand_in.runtime(listed)).await?;
             ensure!(stand_in.in_memory(runner)?, "not in memory\n{}", log());
@@ -2045,14 +2031,26 @@ async fn only_a_runner_with_its_folder_in_memory_records_its_memory_peak_as_it_e
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
             }
             let peak = stand_in.runner_root(runner).join(PEAK_FILE);
-            if !writable {
+            let stubs = image.path().join("stubs");
+            fs::create_dir(&stubs)?;
+            match at_the_path {
                 // Even root cannot write a file where a folder is.
-                fs::create_dir(&peak)?;
+                "a folder" => fs::create_dir(&peak)?,
+                // As if a process of the job put it there just after the script's `rm`.
+                "a pipe" => {
+                    ensure!(Command::new("mkfifo").arg(&peak).status()?.success());
+                    let rm = stubs.join("rm");
+                    fs::write(&rm, "#!/bin/bash\n")?;
+                    fs::set_permissions(&rm, fs::Permissions::from_mode(0o755))?;
+                }
+                _ => {}
             }
             let args = stand_in.created(runner)?;
-            let mut command = Command::new("bash");
+            let path = std::env::var("PATH")?;
+            let mut command = Command::new("timeout");
             command
-                .args(["-c", &script])
+                .args(["-s", "KILL", "60", "bash", "-c", &script])
+                .env("PATH", format!("{}:{path}", stubs.display()))
                 .current_dir(image.path())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

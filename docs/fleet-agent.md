@@ -1130,13 +1130,14 @@ and its 24 hours start then. An empty `gridops-dropped` says that commits were
 dropped since.
 
 **It waits for a quiet moment.** A `git gc` that is due waits until no runner is
-being prepared or started, and none was, no runner picked up a job and no job
+being prepared or started, and none was, no GitHub runner picked up a job and no job
 fetched through the cache in the last 5 minutes. That keeps it away from the
 checkouts and installs of jobs that are starting. A pass stops waiting
 30 minutes after its first wait and collects its due mirrors anyway, so a machine
 that is never quiet still gets its upkeep. The wait delays no fetch: it holds no
 lock on a mirror, and the pass takes a mirror only when nothing uses it. One
-still in use after the 30 minutes is left for the next pass.
+still in use after the 30 minutes gets 30 seconds more, then is left for the next
+pass, which the agent logs.
 
 A `git gc` that has started is not interrupted. That repository's jobs wait for
 it, at most `GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS`, then go to GitHub; on

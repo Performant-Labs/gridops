@@ -5,7 +5,8 @@
 use std::{
     ffi::OsStr,
     fmt::Write as _,
-    fs, io,
+    fs::{self, File},
+    io,
     path::{Component, Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -13,6 +14,34 @@ use std::{
 /// Whether `path` is a folder itself, not a link to one.
 pub(crate) fn is_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Opens `path` for reading without following a link and without ever blocking (a FIFO swapped in
+/// opens at once), and answers it only when the open file is a regular file and, given `checked`,
+/// the very file it described.
+pub(crate) fn open_regular(path: &Path, checked: Option<&fs::Metadata>) -> Option<File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = OFlags::NOFOLLOW.union(OFlags::NONBLOCK);
+        options.custom_flags(flags.bits().cast_signed());
+    }
+    let file = options.open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    if let Some(checked) = checked {
+        use std::os::unix::fs::MetadataExt as _;
+        if (opened.dev(), opened.ino()) != (checked.dev(), checked.ino()) {
+            return None;
+        }
+    }
+    Some(file)
 }
 
 /// The first symlink under `tree` that is absolute or does not resolve to a path inside `tree`.
@@ -217,5 +246,23 @@ pub(crate) mod platform {
 
     pub(crate) fn same_file(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
         true
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod open_tests {
+    /// Not even its target is opened: that alone can have an effect, as with a device.
+    #[test]
+    fn a_link_is_not_opened_and_a_regular_file_is() -> std::io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let (file, link) = (folder.path().join("file"), folder.path().join("link"));
+        std::fs::write(&file, "text")?;
+        std::os::unix::fs::symlink(&file, &link)?;
+        assert!(super::open_regular(&file, None).is_some());
+        assert!(
+            super::open_regular(&link, None).is_none(),
+            "it was followed"
+        );
+        Ok(())
     }
 }

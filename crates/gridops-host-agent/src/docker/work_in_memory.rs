@@ -44,9 +44,8 @@ use super::{
 use crate::{
     activity,
     helper::Bootstrap,
-    package_cache::cargo::open_regular,
     runner_cache::{RunnerCache, go},
-    tree::{children, file_name, platform, remove_tree},
+    tree::{children, file_name, open_regular, platform, remove_tree},
 };
 
 /// The setting: `<pool>=<cap MiB>[,<pool>=<cap MiB>…]`.
@@ -102,7 +101,8 @@ done"#;
 /// The part of a runner's script that records the memory peak of its container, in bytes, in
 /// [`MEMORY_PEAK_FILE`] as the script exits (#418): the container's cgroup, and the peak with it,
 /// is gone before Cleanup. Whatever fails is ignored, so it never changes how the script exits. The
-/// folder is the job's too: what it left at that path is removed, not written through.
+/// folder is the job's too: what it left at that path is removed, not written through, and a pipe it
+/// puts there meanwhile holds the exit up for 5 seconds at most.
 pub(super) fn record_memory_peak() -> String {
     format!(
         r#"gridops_record_memory_peak() {{
@@ -111,7 +111,8 @@ pub(super) fn record_memory_peak() -> String {
     gridops_cgroup=$(grep '^0::' /proc/self/cgroup) &&
       IFS= read -r gridops_memory_peak < "/sys/fs/cgroup${{gridops_cgroup#0::}}/memory.peak" &&
       rm -f "$GRIDOPS_RUNNER_ROOT/{MEMORY_PEAK_FILE}" &&
-      printf '%s\n' "$gridops_memory_peak" > "$GRIDOPS_RUNNER_ROOT/{MEMORY_PEAK_FILE}"
+      timeout -s KILL 5 bash -c 'printf "%s\n" "$1" > "$2"' _ \
+        "$gridops_memory_peak" "$GRIDOPS_RUNNER_ROOT/{MEMORY_PEAK_FILE}"
   }} 2>/dev/null || true
 }}
 trap gridops_record_memory_peak EXIT

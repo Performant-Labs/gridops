@@ -63,7 +63,7 @@ const DROPPED_MARKER: &str = "gridops-dropped";
 /// When a pass runs `git gc` on a mirror, and how long it waits.
 struct Policy {
     /// How long a pass waits for a mirror's exclusive lock, to drop its want
-    /// refs or to evict it, before it skips it.
+    /// refs, to evict it or, after `bound`, to collect it, before it skips it.
     lock_timeout: Duration,
     /// A mirror with this many loose objects is due.
     loose_objects: u64,
@@ -75,7 +75,7 @@ struct Policy {
     /// How long nothing may have started before a moment counts as quiet.
     quiet: Duration,
     /// The longest a pass waits in all, for quiet moments and for mirrors in
-    /// use, from its first wait.
+    /// use, from its first wait. A mirror in use then gets `lock_timeout` more.
     bound: Duration,
     /// How long until a pass tries again to lock a mirror in use.
     retry: Duration,
@@ -368,7 +368,7 @@ async fn collect(store: &Store, mirrors: Vec<PathBuf>, policy: &Policy, starts: 
         let began = Instant::now();
         let Some(_exclusive) = at_quiet_moment(store, &mirror, policy, starts, &mut until).await
         else {
-            tracing::debug!(
+            tracing::info!(
                 "Git cache: {} was still in use when the pass's {} min for waiting had passed; its `git gc` is left for the next pass",
                 mirror.display(),
                 policy.bound.as_secs() / 60
@@ -401,7 +401,9 @@ fn passed(until: Option<Instant>) -> bool {
 }
 
 /// The mirror's exclusive lock, taken at a quiet moment or, once `until` has
-/// passed, at any; `None` when the mirror is in use then. The first wait sets
+/// passed, at any; `None` when the mirror stays in use for the policy's
+/// `lock_timeout` then: a fetch that holds it at that very moment is no reason
+/// to leave it for an hour. The first wait sets
 /// `until`. Nothing is held while it waits, and the lock is only ever taken
 /// when it is free: a writer that queued for it would hold up every new fetch
 /// of the mirror.
@@ -413,6 +415,7 @@ async fn at_quiet_moment(
     until: &mut Option<Instant>,
 ) -> Option<OwnedRwLockWriteGuard<()>> {
     let access = Arc::clone(&store.locks(mirror).access);
+    let mut give_up = None;
     loop {
         let late = passed(*until);
         let ready = || late || starts.quiet(policy.quiet);
@@ -423,10 +426,15 @@ async fn at_quiet_moment(
         {
             return Some(held);
         }
-        if late {
-            return None;
-        }
         let now = Instant::now();
+        if late {
+            let give_up = *give_up.get_or_insert(now + policy.lock_timeout);
+            if now >= give_up {
+                return None;
+            }
+            tokio::time::sleep_until(give_up.min(now + policy.retry).into()).await;
+            continue;
+        }
         let until = *until.get_or_insert(now + policy.bound);
         if starts.quiet(policy.quiet) {
             tokio::time::sleep_until(until.min(now + policy.retry).into()).await;

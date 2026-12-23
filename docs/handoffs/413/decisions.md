@@ -69,9 +69,22 @@ for small DevOps fixes: fix, all checks on the final commit, one independent rev
 - **Stages that ran:** plan and its review, T-red, F, T-green, R.
 - **Stages that did not run:** F's rework round was not finished (its fix for finding 1 was written, its checks never ran), and
   no T-green or R followed it.
-- **R's finding 1 (block), fixed:** `memory_peak` returns `None` for what is not a regular file before it opens anything. No test
-  tells "opened and refused" from "never opened"; the order in the source shows it.
+- **R's finding 1 (block), fixed:** `memory_peak` returns `None` for what is not a regular file before it opens anything, and
+  `open_regular` no longer follows a link swapped in after that check. The Cargo and Composer caches share it.
 - **R's finding 2 (warn), fixed:** every "Complete job name" line starts the quiet window, also when the name is the last job's.
-  The name is still logged once. Test: `a_second_job_of_the_same_name_starts_the_window_again`.
-- **R's findings 3 and 4 (warn), left as follow-ups:** moving `open_regular` to `tree.rs`, and the copied script in
-  `script_before_418`. Neither changes what the agent does.
+  The name is still logged once.
+- **R's finding 3 (warn), fixed:** `open_regular` is in `tree.rs`.
+- **R's finding 4 (warn), fixed:** the test compares the script with the one of a folder in memory, less the recording.
+
+### Independent review of 2dda023
+
+No blocker. What it found beyond R's four:
+
+- **One try at the bound, fixed:** a mirror in use at the very moment the 30 minutes end was left for an hour. The pass now
+  tries for `lock_timeout` (30 s) more, and logs a miss at info.
+- **The real-Docker test had not been run:** it is run on the final commit; the result is in the pull request.
+- **A pipe put at the peak file's path between `rm` and the write held the container's exit up, fixed:** 5 seconds at most.
+- **Two tests could fail on a stalled machine, fixed:** longer windows.
+- **Docs, fixed:** only GitHub runners' pickups are seen.
+- **The warning at 80% of the memory peak may be frequent, not changed:** the brief asks for it, and the docs say what it counts.
+- **A `gc` that always fails is tried every hour, and its `repack` child outlives a timeout, not changed:** as before #413.

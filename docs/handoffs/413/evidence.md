@@ -18,7 +18,7 @@
   > set +e
   > exit "$runner_status""#
 - **Fact:** `tree::touch`, which writes both markers, makes an empty file or only sets its time.
-  **Source:** `crates/gridops-host-agent/src/tree.rs:99-106`
+  **Source:** `crates/gridops-host-agent/src/tree.rs:128-135`
   **Verbatim excerpt:**
   > /// Creates `path` if it is missing and sets its mtime to now.
   > pub(crate) fn touch(path: &Path) -> io::Result<()> {
@@ -60,7 +60,7 @@
   >             return Authorization::Allowed;
   >         }
 - **Fact:** the end figure is read from the last line of `df -Pk` (total, then used), which the stand-in `docker` prints.
-  **Source:** `crates/gridops-host-agent/src/docker/work_in_memory.rs:902-907`
+  **Source:** `crates/gridops-host-agent/src/docker/work_in_memory.rs:903-908`
   **Verbatim excerpt:**
   > fn used_and_size(df: &str) -> Option<(u64, u64)> {
   >     let mut fields = df.lines().last()?.split_whitespace().skip(1);

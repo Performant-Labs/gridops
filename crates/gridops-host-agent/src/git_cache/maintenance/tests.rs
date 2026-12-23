@@ -526,7 +526,7 @@ async fn a_pass_that_collects_nothing_still_evicts_and_waits_for_no_quiet_moment
 #[tokio::test]
 async fn due_mirrors_wait_for_a_quiet_moment_with_no_lock_held_and_are_collected_at_the_bound()
 -> Result<()> {
-    const BOUND: Duration = Duration::from_secs(4);
+    const BOUND: Duration = Duration::from_secs(10);
     let root = scratch()?;
     let store = agent(root.path());
     let (policy, starts) = (
@@ -599,9 +599,15 @@ async fn due_mirrors_wait_for_a_quiet_moment_with_no_lock_held_and_are_collected
 /// the whole window, long before the bound.
 #[tokio::test]
 async fn a_due_mirror_is_collected_once_the_window_has_passed_since_the_last_start() -> Result<()> {
+    // Long enough that a stall of the machine does not outlast it.
+    const WINDOW: Duration = Duration::from_secs(2);
     let root = scratch()?;
     let store = agent(root.path());
-    let (policy, starts) = (test_policy(), Starts::default());
+    let policy = Policy {
+        quiet: WINDOW,
+        ..test_policy()
+    };
+    let starts = Starts::default();
     let mirror = TestMirror::warmed(&store, "widgets").await?;
     mirror.last_collected(ago(DAY * 2)?)?;
     let before = mirror.figures().await?;
@@ -613,13 +619,13 @@ async fn a_due_mirror_is_collected_once_the_window_has_passed_since_the_last_sta
     let pass = run_pass(&store, max_bytes, &policy, &starts);
     let watch = async {
         evicted(&old).await?;
-        tokio::time::sleep(WINDOW * 2).await;
+        tokio::time::sleep(WINDOW / 2).await;
         mirror
             .untouched(before, "while a runner was being started")
             .await?;
         drop(start);
         // A job picked up part way through the window starts it again.
-        tokio::time::sleep(WINDOW / 2).await;
+        tokio::time::sleep(WINDOW / 4).await;
         starts.happened();
         Ok(began.elapsed())
     };
@@ -723,4 +729,47 @@ async fn a_mirror_in_use_past_the_bound_is_left_for_the_next_pass_and_takes_new_
     drop(reader);
     run_pass(&store, max_bytes, &policy, &starts).await?;
     mirror.collected("the next pass, the reader gone").await
+}
+
+/// On a machine that is never quiet the bound may fall in the middle of a
+/// fetch. The pass tries a little longer instead of leaving the mirror.
+#[tokio::test]
+async fn a_mirror_in_use_at_the_bound_is_collected_when_it_is_free_soon_after() -> Result<()> {
+    const BOUND: Duration = Duration::from_secs(1);
+    let root = scratch()?;
+    let store = agent(root.path());
+    let policy = Policy {
+        bound: BOUND,
+        lock_timeout: Duration::from_secs(10),
+        ..test_policy()
+    };
+    let starts = Starts::default();
+    let mirror = TestMirror::warmed(&store, "widgets").await?;
+    mirror.last_collected(ago(DAY * 2)?)?;
+    let before = mirror.figures().await?;
+    let old = self::mirror(root.path(), "old", ago(HOUR)?).await?;
+    let max_bytes = size(&mirror.path) + ROOM;
+
+    // A runner is being started for as long as the pass runs.
+    let _start = starts.begin();
+    let pass = run_pass(&store, max_bytes, &policy, &starts);
+    let watch = async {
+        evicted(&old).await?;
+        let access = Arc::clone(&store.locks(&mirror.path).access);
+        let reader = access.read_owned().await;
+        tokio::time::sleep(BOUND * 2).await;
+        mirror
+            .untouched(before, "while a job read the mirror")
+            .await?;
+        ensure!(
+            mirror.takes_readers(&store),
+            "the pass queued for the mirror's lock, so a new fetch would wait"
+        );
+        drop(reader);
+        Ok(())
+    };
+    tokio::try_join!(pass, watch)?;
+    mirror
+        .collected("once the fetch at the bound had ended")
+        .await
 }
