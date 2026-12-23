@@ -415,6 +415,8 @@ pub(crate) struct GitHubRegistrations {
     /// What GitHub answers when asked about one runner, by path: the HTTP
     /// status and the body. A runner that is not here is not found.
     pub(crate) runner_answers: Mutex<HashMap<String, (u16, Value)>>,
+    /// The runners GitHub lists for an organization, for a lookup by name.
+    pub(crate) listed_runners: Mutex<Vec<Value>>,
     /// The paths of the runners it was asked about, in order.
     pub(crate) runners_asked: Mutex<Vec<String>>,
     /// While set, an answer about one runner is given only once as many are
@@ -555,7 +557,21 @@ async fn fake_github() -> Result<(String, GitHubRemovals, Arc<GitHubRegistration
                                 "runners": [{ "id": 7001, "name": name, "status": "online", "busy": false }],
                             })),
                         ),
-                        _ => (Status::NOT_FOUND, Json(json!({ "message": "Not Found" }))),
+                        _ => {
+                            let listed = registrations
+                                .listed_runners
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone();
+                            if listed.is_empty() {
+                                (Status::NOT_FOUND, Json(json!({ "message": "Not Found" })))
+                            } else {
+                                (
+                                    Status::OK,
+                                    Json(json!({ "total_count": listed.len(), "runners": listed })),
+                                )
+                            }
+                        }
                     }
                 }
             }),

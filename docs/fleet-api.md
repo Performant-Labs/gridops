@@ -823,15 +823,18 @@ its retention cleanup on each pass.
   only when all of this holds:
   - GitHub has shown it online and not busy for 2 minutes in a row, as the
     reconciler's passes saw it; the time it needed to connect does not count.
-    A runner GitHub shows offline is only removed after 10 minutes without
-    having connected. A restart of the reconciler restarts the wait. GridOps
+    A runner GitHub shows offline (or does not know, a 404) is only removed
+    once it has run for 10 minutes without having connected and the
+    reconciler has seen it so for 2 minutes. A runner without a GitHub id is
+    looked up by name. A restart of the reconciler restarts the wait. GridOps
     asks GitHub about at most 8 runners per pool and pass, about one runner
     at most once a minute, and waits at most 10 seconds for the answers;
     any error keeps the runner;
   - no open job names it (by runner name, GitHub runner id or current job)
     and no queued job that it can take waits in a repository it serves (for
     an organization's runner: any repository of the organization). A job held
-    for an approval, or one that asks only for a GitHub-hosted label, does not
+    for an approval, one that asks only for a GitHub-hosted label, and one that
+    asks for an architecture other than the runner's own (`x64`, `arm64`) do not
     keep it.
 
   The removal is claimed in the database again after GitHub answers, so a job

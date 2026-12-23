@@ -364,8 +364,86 @@ async fn a_runner_that_never_connects_is_taken_only_past_the_registration_limit(
     seconds_pass(61).await;
     assert_eq!(
         full.after_a_pass().await?,
+        [0],
+        "past the limit, but first seen just now: a restart forgets what was seen"
+    );
+    wait(full.database(), 3).await?;
+    assert_eq!(
+        full.after_a_pass().await?,
         Vec::<usize>::new(),
-        "past the limit"
+        "past the limit, and seen offline for the grace period"
+    );
+    full.finish().await
+}
+
+/// GitHub answering 404 for a runner means it does not know it: it is offline
+/// like one that never connected, not an error that keeps it for ever. Any
+/// other failure keeps the runner (above).
+#[tokio::test]
+async fn a_runner_github_does_not_know_counts_as_offline() -> Result<()> {
+    let full = Full::new(1).await?;
+    // No answer is set for the runner: the stand-in says 404.
+    full.let_work_wait().await?;
+    full.online_for(&full.runners[0], 11).await?;
+    assert_eq!(full.after_a_pass().await?, [0], "first seen just now");
+    wait(full.database(), 3).await?;
+    assert_eq!(
+        full.after_a_pass().await?,
+        Vec::<usize>::new(),
+        "unknown to GitHub past the registration limit"
+    );
+    full.finish().await
+}
+
+/// A runner that has run for less than the registration limit stays, however
+/// GitHub shows it.
+#[tokio::test]
+async fn a_young_runner_github_does_not_know_stays() -> Result<()> {
+    let full = Full::new(1).await?;
+    full.let_work_wait().await?;
+    full.online_for(&full.runners[0], 4).await?;
+    for round in 1..=3 {
+        wait(full.database(), 1).await?;
+        seconds_pass(61).await;
+        assert_eq!(
+            full.after_a_pass().await?,
+            [0],
+            "round {round}, running for less than 10 minutes"
+        );
+    }
+    full.finish().await
+}
+
+/// A runner that has no GitHub id yet, as a persistent one before its first
+/// job, is looked up by name, inside the same limits.
+#[tokio::test]
+async fn a_runner_without_a_github_id_is_looked_up_by_name() -> Result<()> {
+    let full = Full::new(1).await?;
+    let name = full.runners[0].name.clone();
+    sql(
+        full.database(),
+        "UPDATE runners SET github_runner_id=NULL WHERE status='online'",
+    )
+    .await?;
+    locked(&full.github().listed_runners)
+        .push(json!({ "id": 900, "name": name, "status": "online", "busy": false }));
+    full.let_work_wait().await?;
+    assert_eq!(full.after_a_pass().await?, [0], "first seen listening");
+    // GitHub says it is busy: kept, however long.
+    locked(&full.github().listed_runners)[0] =
+        json!({ "id": 900, "name": name, "status": "online", "busy": true });
+    seconds_pass(61).await;
+    wait(full.database(), 3).await?;
+    assert_eq!(full.after_a_pass().await?, [0], "busy");
+    locked(&full.github().listed_runners)[0] =
+        json!({ "id": 900, "name": name, "status": "online", "busy": false });
+    seconds_pass(61).await;
+    assert_eq!(full.after_a_pass().await?, [0], "idle again, first seen so");
+    wait(full.database(), 3).await?;
+    assert_eq!(
+        full.after_a_pass().await?,
+        Vec::<usize>::new(),
+        "listening for the grace period"
     );
     full.finish().await
 }
@@ -399,12 +477,11 @@ async fn a_runner_that_lost_its_connection_is_taken_only_after_the_limit_offline
 }
 
 /// Without an answer from GitHub nobody knows whether the runner listens or has
-/// a job, so it is kept: GitHub fails (then also past the registration limit,
-/// which is for a runner GitHub says is not there), the runner has no GitHub id
-/// on record, or there are no credentials to ask with.
+/// a job, so it is kept: GitHub fails (then also past the registration limit;
+/// only a 404 means "not there"), or there are no credentials to ask with.
 #[tokio::test]
 async fn a_runner_github_cannot_be_asked_about_is_kept() -> Result<()> {
-    for reason in ["GitHub fails", "no GitHub id", "no credentials"] {
+    for reason in ["GitHub fails", "no credentials"] {
         let full = Full::new(1).await?;
         shows(full.github(), &full.runners[0], "online", false);
         match reason {
@@ -413,13 +490,6 @@ async fn a_runner_github_cannot_be_asked_about_is_kept() -> Result<()> {
                     full.runners[0].path.clone(),
                     (500, json!({ "message": "Server Error" })),
                 );
-            }
-            "no GitHub id" => {
-                sql(
-                    full.database(),
-                    "UPDATE runners SET github_runner_id=NULL WHERE status='online'",
-                )
-                .await?;
             }
             _ => sql(full.database(), "DELETE FROM runtime_secrets").await?,
         }
@@ -923,6 +993,46 @@ async fn only_a_queued_job_the_pool_runs_keeps_an_idle_runner() -> Result<()> {
             left,
             if kept { vec![0] } else { Vec::new() },
             "idle for the grace period; {what}"
+        );
+        full.finish().await?;
+    }
+    Ok(())
+}
+
+/// A pool with an x64 and an arm64 platform: a queued job that asks for arm64
+/// is one the arm64 runners could take, not the x64 runner, which gives up its
+/// place; one that asks for x64 keeps it.
+#[tokio::test]
+async fn a_job_for_another_architecture_of_its_pool_does_not_keep_an_idle_runner() -> Result<()> {
+    for (what, label, kept) in [("arm64", "arm64", false), ("x64", "x64", true)] {
+        let full = Full::new(1).await?;
+        let database = full.database();
+        let target: String = sqlx::query_scalar("SELECT target_id FROM profile_ci_targets LIMIT 1")
+            .fetch_one(database)
+            .await?;
+        sql(
+            database,
+            &format!(
+                "INSERT INTO pool_execution_profiles (id,pool_id,name,revision,enabled,runtime_kind,execution_os,architecture,mode,
+                     requires_docker_socket,all_authorized_hosts,image,labels_json,cpu_millis,memory_mib,disk_bytes,placement,created_at,updated_at)
+                   SELECT 'c1000000-0000-4000-8000-000000000003',pool_id,'linux-arm64-docker',revision,enabled,runtime_kind,execution_os,'arm64',mode,
+                     requires_docker_socket,all_authorized_hosts,image,labels_json,cpu_millis,memory_mib,disk_bytes,placement,3,3
+                     FROM pool_execution_profiles WHERE pool_id='pool-gh' AND architecture='x64';
+                 INSERT INTO profile_ci_targets (profile_id,target_id,enabled)
+                   VALUES ('c1000000-0000-4000-8000-000000000003','{target}',1);
+                 {}",
+                queued_job(40, 11, &format!(r#"["self-hosted","linux-large","{label}"]"#))
+            ),
+        )
+        .await?;
+        shows(full.github(), &full.runners[0], "online", false);
+        full.let_work_wait().await?;
+        assert_eq!(full.after_a_pass().await?, [0], "first seen; {what}");
+        wait(database, 3).await?;
+        assert_eq!(
+            full.after_a_pass().await?,
+            if kept { vec![0] } else { Vec::new() },
+            "idle for the grace period; a job for {what}"
         );
         full.finish().await?;
     }
