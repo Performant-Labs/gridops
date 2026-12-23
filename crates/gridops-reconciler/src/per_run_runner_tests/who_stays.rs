@@ -398,14 +398,15 @@ async fn the_pick_finds_exactly_the_runners_the_claim_takes() -> Result<()> {
                 .await?;
                 let mut connection = database.acquire().await?;
                 let (picked, _) =
-                    idle_fleet_runners(&mut connection, "pool-gh", now, &shown).await?;
+                    idle_fleet_runners(&mut connection, "pool-gh", now, &shown, false).await?;
                 drop(connection);
                 let picked = picked.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
                 let mut taken = Vec::new();
                 for runner in runners.iter().rev() {
                     let mut transaction = database.begin_with("BEGIN IMMEDIATE").await?;
                     let claim =
-                        claim_for_waiting_work(&mut transaction, "pool-gh", runner, &shown).await?;
+                        claim_for_waiting_work(&mut transaction, "pool-gh", runner, &shown, false)
+                            .await?;
                     transaction.rollback().await?;
                     if claim == per_run::Claim::Taken {
                         taken.push(runner.clone());
@@ -481,7 +482,7 @@ async fn two_processes_give_up_one_runner_for_a_request_on_a_full_machine() -> R
     the_clock_moves(3).await;
 
     let pool = load_pool(database, "pool-gh").await?.context("the pool")?;
-    let claim = claim_idle_fleet_runner(&setup.app, &pool, &runners[0]).await?;
+    let claim = claim_idle_fleet_runner(&setup.app, &pool, &runners[0], false).await?;
     assert_eq!(claim, per_run::Claim::Taken, "the setup");
     fleet.fresh().await?;
     tokio::time::timeout(PASS_LIMIT, run_pass(&other)).await?;

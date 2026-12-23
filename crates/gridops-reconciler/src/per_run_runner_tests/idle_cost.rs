@@ -167,7 +167,7 @@ impl Read {
                 .count()
                 .to_string(),
             Self::Pick => {
-                let picked = idle_fleet_runners(connection, "pool-gh", now_millis(), &shown);
+                let picked = idle_fleet_runners(connection, "pool-gh", now_millis(), &shown, false);
                 picked.await?.0.len().to_string()
             }
             Self::ClaimForAPlace => {
@@ -182,7 +182,7 @@ impl Read {
                 format!("{:?}", claim.await?)
             }
             Self::ClaimForWaitingWork => {
-                let claim = claim_for_waiting_work(connection, "pool-gh", runner, &shown);
+                let claim = claim_for_waiting_work(connection, "pool-gh", runner, &shown, false);
                 format!("{:?}", claim.await?)
             }
         })
