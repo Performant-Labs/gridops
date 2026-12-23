@@ -7219,9 +7219,28 @@ async fn two_checks_at_once_never_hold_more_memory_than_the_amount() -> Result<(
 /// is. The leftover is a real one: a running check's, put back after it.
 #[tokio::test]
 async fn a_copy_a_killed_agent_left_in_memory_is_removed_at_start() -> Result<()> {
-    let Some((run, memory)) =
-        rerun_with_tmpfs("a_copy_a_killed_agent_left_in_memory_is_removed_at_start")?
-    else {
+    leftover_removed_by_a_restart(
+        "a_copy_a_killed_agent_left_in_memory_is_removed_at_start",
+        8 * MIB,
+    )
+    .await
+}
+
+/// #406: it is removed too when the amount was set to 0 before that start, so
+/// an operator who turns the check in memory off is left with no copy.
+#[tokio::test]
+async fn a_copy_a_killed_agent_left_in_memory_is_removed_with_the_amount_at_0() -> Result<()> {
+    leftover_removed_by_a_restart(
+        "a_copy_a_killed_agent_left_in_memory_is_removed_with_the_amount_at_0",
+        0,
+    )
+    .await
+}
+
+/// `test`: with 8 MiB set, a check's copy is put back after it as a killed
+/// agent leaves it, and the agent restarted with `amount`.
+async fn leftover_removed_by_a_restart(test: &str, amount: u64) -> Result<()> {
+    let Some((run, memory)) = rerun_with_tmpfs(test)? else {
         return Ok(());
     };
     let mut fixture = fixture_with(run, |config| in_memory(config, &memory, 8 * MIB)).await?;
@@ -7255,7 +7274,7 @@ async fn a_copy_a_killed_agent_left_in_memory_is_removed_at_start() -> Result<()
     fs::create_dir(&other)?;
     fs::write(other.join("file"), "another program's\n")?;
     fixture
-        .restart_with(|config| in_memory(config, &memory, 8 * MIB))
+        .restart_with(|config| in_memory(config, &memory, amount))
         .await?;
     until_freed(&memory)
         .await

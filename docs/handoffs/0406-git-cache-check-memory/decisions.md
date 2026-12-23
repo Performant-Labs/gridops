@@ -29,3 +29,9 @@
 - **Assumed:** A reboot clears `/dev/shm`, as it does wherever that is a tmpfs.
 - **Hedged:** The tests ran before T-green's changes and must run again before the push. Disk writes per check on a CI host are still to be measured.
 - **Evidence:** fmt and workspace clippy clean; 21 Git cache unit tests and 79 integration tests pass on a real tmpfs, on top of the merge of `origin/master`.
+
+## T (Phase 7, fix round on PR #416) — 2026-12-23T02:04:54-07:00
+- **Decided:** PASS. Tests only: a restart with amount 0 removes a leftover copy (R 3), and the real-memory test writes a `SKIPPED` line naming cgroup v1 (R 4). It now skips only when the v1 memory controller is listed, so another unreadable limit fails it. No production change.
+- **Assumed:** Six build jobs, as the request for this round says, in place of the brief's two.
+- **Hedged:** The workspace suite ran in two parts, `gridops-manager` under a short `TMPDIR`. The `SKIPPED` path was shown with a substituted cgroup line, not on a cgroup v1 machine. Disk writes per check on a CI host are still to be measured.
+- **Evidence:** 21 Git cache unit tests and 80 integration tests pass on a real tmpfs; fmt and workspace clippy clean. With `remove_leftovers` inside the `if`, only the new test failed; restored.

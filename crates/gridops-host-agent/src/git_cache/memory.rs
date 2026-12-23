@@ -504,8 +504,18 @@ mod tests {
     #[test]
     fn the_machines_available_memory_can_be_read() -> Result<()> {
         let own = std::fs::read_to_string("/proc/self/cgroup")?;
-        if cgroup_room(&own, Path::new("/sys/fs/cgroup")).is_none() {
+        // `<hierarchy>:<controllers>:<path>`; only cgroup v1 names `memory`.
+        let v1 = own.lines().any(|line| {
+            line.split(':')
+                .nth(1)
+                .is_some_and(|names| names.split(',').any(|name| name == "memory"))
+        });
+        if v1 {
             // cgroup v1 limits memory here: unread, by design.
+            writeln!(
+                std::io::stderr(),
+                "SKIPPED the_machines_available_memory_can_be_read: cgroup v1 limits memory on this machine, and the agent does not read it"
+            )?;
             return Ok(());
         }
         let meminfo = std::fs::read_to_string("/proc/meminfo")?;
