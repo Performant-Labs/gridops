@@ -1,0 +1,1025 @@
+//! Which fleet runner gives up its place to fleet work that waits (#405): one
+//! that has listened for jobs for the whole grace period and has none, never
+//! one that is still connecting or has accepted a job.
+//!
+//! As whole reconciler passes over the real database file, with the fleet
+//! machine of `gitlab_lifecycle_tests::Fleet` and the stand-in GitHub of
+//! `start_tests`, which here also says how a single runner is. The tests named
+//! A, B and F are the runners of the same letters in the issue.
+//!
+//! Two clocks run here, and [`wait`] moves both: the times in the database, and
+//! `tokio`'s, which is what the reconciler measures "listening since" on.
+
+use super::*;
+use gitlab_lifecycle_tests::Fleet;
+use gridops_core::fleet::PlacementId;
+use start_tests::{GitHubRegistrations, PASS_LIMIT, Setup};
+use std::sync::{MutexGuard, PoisonError};
+
+const MINUTE: i64 = 60_000;
+
+/// Runs `statements` (SQL) on the database.
+pub(crate) async fn sql(database: &SqlitePool, statements: &str) -> Result<()> {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(statements.to_owned()))
+        .execute(database)
+        .await?;
+    Ok(())
+}
+
+/// Lets `minutes` pass for everything recorded about pools, runs, jobs and
+/// runners: every time in those tables moves that far into the past.
+pub(crate) async fn later(database: &SqlitePool, minutes: i64) -> Result<()> {
+    let columns: Vec<(String, String)> = sqlx::query_as(
+        r"SELECT t.name,c.name FROM sqlite_master t JOIN pragma_table_info(t.name) c
+           WHERE t.type='table' AND (t.name LIKE 'runner%' OR t.name LIKE 'workflow%')
+             AND c.name LIKE '%\_at' ESCAPE '\'",
+    )
+    .fetch_all(database)
+    .await?;
+    for (table, column) in columns {
+        sql(
+            database,
+            &format!(
+                "UPDATE {table} SET {column}={column}-{} WHERE typeof({column})='integer'",
+                minutes * MINUTE
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Repositories 10 and 11 of the pools' organization, and 20 of another one.
+const REPOSITORIES: &str = "INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
+      VALUES (2,2,'other-org','Organization','Organization','all',1,1);
+    INSERT INTO repositories (id,installation_id,owner,name,full_name,private,default_branch,html_url,last_synced_at,created_at,updated_at)
+      VALUES (10,1,'octo-org','app','octo-org/app',0,'main','https://github.com/octo-org/app',1,1,1),
+             (11,1,'octo-org','web','octo-org/web',0,'main','https://github.com/octo-org/web',1,1,1),
+             (20,2,'other-org','tool','other-org/tool',0,'main','https://github.com/other-org/tool',1,1,1);";
+
+/// Run `id` of `repository`, not finished, with one queued job of the same id
+/// that asks for `labels`.
+fn queued_job(id: i64, repository: i64, labels: &str) -> String {
+    format!(
+        "INSERT INTO workflow_runs (id,repository_id,workflow_name,run_number,event,status,head_sha,html_url,github_created_at,github_updated_at,created_at,updated_at)
+           VALUES ({id},{repository},'CI',1,'push','in_progress','abc','https://github.com/octo-org/app/actions/runs/{id}',1,1,1,1);
+         INSERT INTO workflow_jobs (id,run_id,name,status,labels,html_url,created_at,updated_at)
+           VALUES ({id},{id},'job-{id}','queued','{labels}','https://github.com/octo-org/app/actions/runs/{id}/job/{id}',1,1);"
+    )
+}
+
+/// The job has started on the runner called `name`, as the `in_progress` event
+/// is stored, before the runner's own row says it is busy.
+async fn job_started_on(database: &SqlitePool, job: i64, name: &str) -> Result<()> {
+    sqlx::query("UPDATE workflow_jobs SET status='in_progress',runner_name=?,started_at=updated_at WHERE id=?")
+        .bind(name)
+        .bind(job)
+        .execute(database)
+        .await?;
+    Ok(())
+}
+
+async fn job_completed(database: &SqlitePool, job: i64) -> Result<()> {
+    sqlx::query("UPDATE workflow_jobs SET status='completed',conclusion='success',completed_at=updated_at WHERE id=?")
+        .bind(job)
+        .execute(database)
+        .await?;
+    Ok(())
+}
+
+/// Lets `minutes` pass, in the database and on `tokio`'s clock.
+async fn wait(database: &SqlitePool, minutes: u64) -> Result<()> {
+    later(database, i64::try_from(minutes)?).await?;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(minutes * 60)).await;
+    tokio::time::resume();
+    Ok(())
+}
+
+/// A runner of the pool, as its row has it.
+#[derive(Clone, Debug, FromRow)]
+struct Listed {
+    id: String,
+    name: String,
+    /// Where GitHub keeps it.
+    path: String,
+    in_service: bool,
+}
+
+async fn runner(database: &SqlitePool, id: &str) -> Result<Listed> {
+    sqlx::query_as(
+        "SELECT r.id,r.name,
+                CASE WHEN repo.id IS NULL THEN '/orgs/octo-org' ELSE '/repos/'||repo.full_name END
+                  ||'/actions/runners/'||COALESCE(r.github_runner_id,'none') AS path,
+                r.deleted_at IS NULL AND r.status NOT IN ('failed','deleted') AS in_service
+           FROM runners r LEFT JOIN repositories repo ON repo.id=r.target_repository_id WHERE r.id=?",
+    )
+    .bind(id)
+    .fetch_one(database)
+    .await
+    .context("the runner's row")
+}
+
+fn locked<T>(mutex: &std::sync::Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// GitHub shows `runner` as `status` and `busy` from now on.
+fn shows(github: &GitHubRegistrations, runner: &Listed, status: &str, busy: bool) {
+    let id = runner
+        .path
+        .rsplit('/')
+        .next()
+        .and_then(|id| id.parse::<i64>().ok());
+    locked(&github.runner_answers).insert(
+        runner.path.clone(),
+        (
+            200,
+            json!({ "id": id, "name": runner.name, "os": "Linux", "status": status, "busy": busy, "labels": [] }),
+        ),
+    );
+}
+
+/// The machine is full: it has room for exactly the runners it runs, while the
+/// pool may have fifteen, so from [`Full::let_work_wait`] on the pool always has
+/// fleet work waiting.
+struct Full {
+    fleet: Fleet,
+    /// The runners it runs, longest running first, two minutes apart; the
+    /// newest came online three minutes ago.
+    runners: Vec<Listed>,
+    placements: Vec<PlacementId>,
+}
+
+impl Full {
+    async fn new(count: usize) -> Result<Self> {
+        let fleet = Fleet::github().await?;
+        let database = &fleet.setup.app.database;
+        sql(
+            database,
+            &format!(
+                "{REPOSITORIES} UPDATE runner_pools SET max_count=15 WHERE id='pool-gh';
+                 UPDATE host_resource_domains SET cpu_millis={};",
+                count * 1_000
+            ),
+        )
+        .await?;
+        let (mut runners, mut placements) = (Vec::new(), Vec::new());
+        for wanted in 1..=count {
+            want(database, wanted).await?;
+            let (id, placement) = fleet.running().await?;
+            runners.push(runner(database, &id).await?);
+            placements.push(placement);
+        }
+        let full = Self {
+            fleet,
+            runners,
+            placements,
+        };
+        full.age().await?;
+        Ok(full)
+    }
+
+    async fn age(&self) -> Result<()> {
+        for (behind, runner) in self.runners.iter().rev().enumerate() {
+            self.online_for(runner, 3 + 2 * i64::try_from(behind)?)
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn database(&self) -> &SqlitePool {
+        &self.fleet.setup.app.database
+    }
+
+    fn github(&self) -> &GitHubRegistrations {
+        &self.fleet.setup.github_registrations
+    }
+
+    /// The machine reported the runner's container running `minutes` ago, and
+    /// nothing has happened to its row since.
+    async fn online_for(&self, runner: &Listed, minutes: i64) -> Result<()> {
+        let at = now_millis() - minutes * MINUTE;
+        sqlx::query("UPDATE runners SET registered_at=?,updated_at=? WHERE id=?")
+            .bind(at)
+            .bind(at)
+            .bind(&runner.id)
+            .execute(self.database())
+            .await?;
+        Ok(())
+    }
+
+    /// Two more runners are wanted than the machine has room for, and their
+    /// requests wait. The pass that makes them finds the runners just started,
+    /// so it takes none.
+    async fn let_work_wait(&self) -> Result<()> {
+        for runner in &self.runners {
+            self.online_for(runner, 0).await?;
+        }
+        want(self.database(), self.runners.len() + 2).await?;
+        self.fleet.pass().await?;
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM workload_intents WHERE pool_id='pool-gh' AND status='queued'",
+        )
+        .fetch_one(self.database())
+        .await?;
+        anyhow::ensure!(waiting == 2, "{waiting} start requests wait, not 2");
+        self.age().await
+    }
+
+    /// Which of the machine's runners are in service after a pass, by index.
+    async fn after_a_pass(&self) -> Result<Vec<usize>> {
+        self.fleet.pass().await?;
+        self.in_service().await
+    }
+
+    async fn in_service(&self) -> Result<Vec<usize>> {
+        let mut left = Vec::new();
+        for (index, listed) in self.runners.iter().enumerate() {
+            if runner(self.database(), &listed.id).await?.in_service {
+                left.push(index);
+            }
+        }
+        Ok(left)
+    }
+
+    /// The registrations GitHub was asked to remove.
+    fn removals(&self) -> Vec<String> {
+        locked(&self.fleet.setup.github_removals).clone()
+    }
+
+    async fn finish(self) -> Result<()> {
+        self.fleet.finish().await
+    }
+}
+
+async fn want(database: &SqlitePool, runners: usize) -> Result<()> {
+    sql(
+        database,
+        &format!(
+            "UPDATE runner_pools SET min_count={runners},desired_count={runners} WHERE id='pool-gh'"
+        ),
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// When it may be taken
+// ---------------------------------------------------------------------------
+
+/// The issue's runner A: started minutes ago, its connection to GitHub timed
+/// out and it tries again. It is kept while GitHub does not show it online, and
+/// then for the whole grace period from when a pass first saw it online. Then
+/// it is really idle: it is removed, and the work that waited gets its place.
+/// A runner of an organization and one of a repository are each asked about
+/// where they are registered.
+#[tokio::test]
+async fn a_slow_connection_is_not_idle_time_and_an_idle_runner_makes_room() -> Result<()> {
+    for repository in [None, Some(10)] {
+        let mut full = Full::new(1).await?;
+        let id = full.runners[0].id.clone();
+        sqlx::query("UPDATE runners SET target_repository_id=? WHERE id=?")
+            .bind(repository)
+            .bind(&id)
+            .execute(full.database())
+            .await?;
+        full.runners[0] = runner(full.database(), &id).await?;
+        let connecting = full.runners[0].clone();
+        full.let_work_wait().await?;
+        let what = format!("repository: {repository:?}");
+
+        shows(full.github(), &connecting, "offline", false);
+        assert_eq!(full.after_a_pass().await?, [0], "3 minutes in; {what}");
+        wait(full.database(), 3).await?;
+        assert_eq!(full.after_a_pass().await?, [0], "6 minutes in; {what}");
+
+        shows(full.github(), &connecting, "online", false);
+        assert_eq!(full.after_a_pass().await?, [0], "just connected; {what}");
+        wait(full.database(), 1).await?;
+        assert_eq!(
+            full.after_a_pass().await?,
+            [0],
+            "listening for a minute; {what}"
+        );
+        assert_eq!(full.removals(), Vec::<String>::new(), "{what}");
+
+        wait(full.database(), 2).await?;
+        assert_eq!(
+            full.after_a_pass().await?,
+            Vec::<usize>::new(),
+            "idle for 3 minutes; {what}"
+        );
+        assert_eq!(full.removals(), [connecting.path], "{what}");
+        full.fleet.pass().await?;
+        full.fleet.cleaned(full.placements[0]).await?;
+        full.fleet.pass().await?;
+        assert_ne!(
+            full.fleet.newest().await?.0,
+            id,
+            "the waiting runner got no place; {what}"
+        );
+        full.finish().await?;
+    }
+    Ok(())
+}
+
+/// A runner that loses its connection is connecting again: what it listened
+/// before does not count.
+#[tokio::test]
+async fn a_lost_connection_starts_the_grace_period_again() -> Result<()> {
+    let full = Full::new(1).await?;
+    full.let_work_wait().await?;
+    for (status, minutes, when) in [
+        ("online", 0, "first seen listening"),
+        ("offline", 1, "connection lost"),
+        ("online", 1, "connected again"),
+        ("online", 1, "listening for a minute since"),
+    ] {
+        wait(full.database(), minutes).await?;
+        shows(full.github(), &full.runners[0], status, false);
+        assert_eq!(full.after_a_pass().await?, [0], "{when}");
+    }
+    wait(full.database(), 2).await?;
+    assert_eq!(full.after_a_pass().await?, Vec::<usize>::new());
+    full.finish().await
+}
+
+/// A runner GitHub never shows online does not hold its place for ever: past
+/// the registration limit (ten minutes from when it came online) it is taken
+/// like an idle one. Like an idle one, only while other fleet work waits:
+/// without any, GitHub is not even asked.
+#[tokio::test]
+async fn a_runner_that_never_connects_is_taken_only_past_the_registration_limit() -> Result<()> {
+    let full = Full::new(1).await?;
+    let lost = &full.runners[0];
+    shows(full.github(), lost, "offline", false);
+    full.online_for(lost, 11).await?;
+    assert_eq!(full.after_a_pass().await?, [0], "nothing waits");
+    assert_eq!(*locked(&full.github().runners_asked), Vec::<String>::new());
+
+    full.online_for(lost, 9).await?;
+    full.let_work_wait().await?;
+    assert_eq!(full.after_a_pass().await?, [0], "before the limit");
+    full.online_for(lost, 11).await?;
+    seconds_pass(61).await;
+    assert_eq!(
+        full.after_a_pass().await?,
+        Vec::<usize>::new(),
+        "past the limit"
+    );
+    full.finish().await
+}
+
+/// A runner that listened may have accepted a job just before it lost its
+/// connection, so it is not taken as soon as it is offline, however long it has
+/// run: only once passes have seen it offline for the registration limit.
+#[tokio::test]
+async fn a_runner_that_lost_its_connection_is_taken_only_after_the_limit_offline() -> Result<()> {
+    let full = Full::new(1).await?;
+    let lost = &full.runners[0];
+    full.let_work_wait().await?;
+    shows(full.github(), lost, "online", false);
+    assert_eq!(full.after_a_pass().await?, [0], "first seen listening");
+    wait(full.database(), 1).await?;
+    shows(full.github(), lost, "offline", false);
+    assert_eq!(full.after_a_pass().await?, [0], "connection lost");
+    wait(full.database(), 8).await?;
+    assert_eq!(
+        full.after_a_pass().await?,
+        [0],
+        "running for more than the limit, offline for less"
+    );
+    wait(full.database(), 3).await?;
+    assert_eq!(
+        full.after_a_pass().await?,
+        Vec::<usize>::new(),
+        "offline for more than the limit"
+    );
+    full.finish().await
+}
+
+/// Without an answer from GitHub nobody knows whether the runner listens or has
+/// a job, so it is kept: GitHub fails (then also past the registration limit,
+/// which is for a runner GitHub says is not there), the runner has no GitHub id
+/// on record, or there are no credentials to ask with.
+#[tokio::test]
+async fn a_runner_github_cannot_be_asked_about_is_kept() -> Result<()> {
+    for reason in ["GitHub fails", "no GitHub id", "no credentials"] {
+        let full = Full::new(1).await?;
+        shows(full.github(), &full.runners[0], "online", false);
+        match reason {
+            "GitHub fails" => {
+                locked(&full.github().runner_answers).insert(
+                    full.runners[0].path.clone(),
+                    (500, json!({ "message": "Server Error" })),
+                );
+            }
+            "no GitHub id" => {
+                sql(
+                    full.database(),
+                    "UPDATE runners SET github_runner_id=NULL WHERE status='online'",
+                )
+                .await?;
+            }
+            _ => sql(full.database(), "DELETE FROM runtime_secrets").await?,
+        }
+        full.let_work_wait().await?;
+        assert_eq!(full.after_a_pass().await?, [0], "{reason}");
+        wait(full.database(), 4).await?;
+        assert_eq!(full.after_a_pass().await?, [0], "{reason}, 4 minutes on");
+        if reason == "GitHub fails" {
+            wait(full.database(), 5).await?;
+            assert_eq!(full.after_a_pass().await?, [0], "{reason}, past the limit");
+        }
+        full.finish().await?;
+    }
+    Ok(())
+}
+
+/// The longest running runner is still connecting; the one behind it is idle
+/// and is found.
+#[tokio::test]
+async fn a_connecting_runner_does_not_hide_an_idle_one_behind_it() -> Result<()> {
+    let full = Full::new(2).await?;
+    shows(full.github(), &full.runners[0], "offline", false);
+    shows(full.github(), &full.runners[1], "online", false);
+    full.let_work_wait().await?;
+    assert_eq!(full.after_a_pass().await?, [0, 1], "neither is known idle");
+    wait(full.database(), 3).await?;
+    assert_eq!(full.after_a_pass().await?, [0]);
+    full.finish().await
+}
+
+/// GitHub is asked about few runners: at most eight in one pass, the longest
+/// unchanged first, and none after the one whose place is taken.
+#[tokio::test]
+async fn a_pass_asks_github_about_eight_runners_at_most_and_stops_at_an_idle_one() -> Result<()> {
+    let full = Full::new(9).await?;
+    for runner in &full.runners {
+        shows(full.github(), runner, "online", true);
+    }
+    let paths = full
+        .runners
+        .iter()
+        .map(|runner| runner.path.clone())
+        .collect::<Vec<_>>();
+    let asked = || std::mem::take(&mut *locked(&full.github().runners_asked));
+    full.let_work_wait().await?;
+    asked();
+    full.fleet.pass().await?;
+    assert_eq!(asked(), paths[..8], "all busy");
+
+    shows(full.github(), &full.runners[0], "online", false);
+    seconds_pass(61).await;
+    full.fleet.pass().await?;
+    assert_eq!(asked(), paths[..8], "the first not yet idle for long");
+    wait(full.database(), 3).await?;
+    assert_eq!(full.after_a_pass().await?, [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(asked(), paths[..1], "the first is idle");
+    full.finish().await
+}
+
+// ---------------------------------------------------------------------------
+// When it has a job, or could take one
+// ---------------------------------------------------------------------------
+
+/// The issue's runner B: it accepted a job, and its `acquirejob` request hangs.
+/// GitHub shows the runner online and not busy, and the job still queued. The
+/// runner is an organization's, tied to no repository, so a queued job in any
+/// repository of the organization keeps it for as long as it waits.
+///
+/// Once no such job waits it is idle, whatever else is queued: a job for
+/// another system, one for its own run's runner, one of a run that is over,
+/// one of another organization.
+#[tokio::test]
+async fn a_job_queued_anywhere_in_its_organization_keeps_a_runner_that_could_take_it() -> Result<()>
+{
+    let full = Full::new(1).await?;
+    let database = full.database();
+    sql(
+        database,
+        &queued_job(30, 11, r#"["self-hosted","linux-large"]"#),
+    )
+    .await?;
+    shows(full.github(), &full.runners[0], "online", false);
+    full.let_work_wait().await?;
+    assert_eq!(full.after_a_pass().await?, [0], "the job waits");
+    wait(database, 6).await?;
+    assert_eq!(full.after_a_pass().await?, [0], "6 minutes on");
+
+    job_completed(database, 30).await?;
+    sql(
+        database,
+        &format!(
+            "{}{}{} UPDATE workflow_runs SET status='completed' WHERE id=33;",
+            queued_job(31, 10, r#"["self-hosted","macos"]"#),
+            queued_job(33, 11, r#"["linux-large"]"#),
+            queued_job(34, 20, r#"["linux-large"]"#),
+        ),
+    )
+    .await?;
+    // Seen listening at the latest now, and idle for the grace period after.
+    full.fleet.pass().await?;
+    wait(database, 3).await?;
+    assert_eq!(
+        full.after_a_pass().await?,
+        Vec::<usize>::new(),
+        "none of these jobs is one it could take"
+    );
+    full.finish().await
+}
+
+/// The issue's runner F: it accepted a job seconds before the pass. Either
+/// `GridOps` has not heard of the job and GitHub shows the runner busy, or the
+/// job's row names the runner while GitHub and the runner's own row still show
+/// it idle. It is kept, also after the whole grace period, and without a removal
+/// being tried: GitHub does not refuse every one.
+#[tokio::test]
+async fn a_runner_that_accepted_a_job_is_kept_before_its_row_says_so() -> Result<()> {
+    for heard_of_it in [false, true] {
+        let full = Full::new(1).await?;
+        let taken = &full.runners[0];
+        full.let_work_wait().await?;
+        shows(full.github(), taken, "online", !heard_of_it);
+        if heard_of_it {
+            sql(full.database(), &queued_job(30, 11, r#"["linux-large"]"#)).await?;
+            job_started_on(full.database(), 30, &taken.name).await?;
+        }
+        for minutes in [0, 1, 2] {
+            wait(full.database(), minutes).await?;
+            let what = format!("GridOps has heard of the job: {heard_of_it}; {minutes} minutes on");
+            assert_eq!(full.after_a_pass().await?, [0], "{what}");
+            assert_eq!(full.removals(), Vec::<String>::new(), "{what}");
+        }
+        full.finish().await?;
+    }
+    Ok(())
+}
+
+/// A job reaches `GridOps` while a pass waits for GitHub's answer about an idle
+/// runner, which by then has listened long enough: the runner is kept, whether
+/// the job names it or only waits for one like it.
+#[tokio::test]
+async fn a_job_that_arrives_while_github_is_asked_keeps_the_runner() -> Result<()> {
+    for names_it in [false, true] {
+        let full = Full::new(1).await?;
+        let idle = &full.runners[0];
+        let database = full.database();
+        shows(full.github(), idle, "online", false);
+        full.let_work_wait().await?;
+        assert_eq!(full.after_a_pass().await?, [0], "first seen listening");
+        wait(database, 3).await?;
+
+        // The answer is held until the job is stored.
+        let held = Arc::new(tokio::sync::Barrier::new(2));
+        *locked(&full.github().lookups_meet) = Some(Arc::clone(&held));
+        let asked_before = locked(&full.github().runners_asked).len();
+        let arrival = async {
+            while locked(&full.github().runners_asked).len() == asked_before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            sql(database, &queued_job(30, 11, r#"["linux-large"]"#)).await?;
+            if names_it {
+                job_started_on(database, 30, &idle.name).await?;
+            }
+            held.wait().await;
+            anyhow::Ok(())
+        };
+        let (left, arrived) = tokio::time::timeout(PASS_LIMIT, async {
+            tokio::join!(full.after_a_pass(), arrival)
+        })
+        .await?;
+        arrived?;
+        let what = format!("the job names it: {names_it}");
+        assert_eq!(left?, [0], "{what}");
+        assert_eq!(full.removals(), Vec::<String>::new(), "{what}");
+        full.finish().await?;
+    }
+    Ok(())
+}
+
+/// Two passes of one reconciler at once, or of two processes during a deploy,
+/// both asking GitHub about the same runner before either acts: the idle runner
+/// is removed once, the one with a job and the one still connecting are not, and
+/// neither pass spoils what the other noted about how long a runner has
+/// listened.
+#[tokio::test]
+async fn two_passes_at_once_take_one_idle_runner_once() -> Result<()> {
+    for other_process in [false, true] {
+        Box::pin(two_passes(other_process))
+            .await
+            .with_context(|| format!("two processes: {other_process}"))?;
+    }
+    Ok(())
+}
+
+async fn two_passes(other_process: bool) -> Result<()> {
+    let full = Full::new(3).await?;
+    let database = full.database();
+    let [working, connecting, idle] = [0, 1, 2].map(|index| &full.runners[index]);
+    sql(database, &queued_job(30, 11, r#"["linux-large"]"#)).await?;
+    job_started_on(database, 30, &working.name).await?;
+    shows(full.github(), working, "online", false);
+    shows(full.github(), connecting, "offline", false);
+    shows(full.github(), idle, "online", false);
+    full.let_work_wait().await?;
+
+    let first = &full.fleet.setup.app;
+    // One process shares what it keeps in memory; another has its own.
+    let second = if other_process {
+        full.fleet.setup.second_reconciler().await?
+    } else {
+        first.clone()
+    };
+    *locked(&full.github().lookups_meet) = Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let both = async || {
+        tokio::time::timeout(PASS_LIMIT * 2, async {
+            tokio::join!(run_pass(first), run_pass(&second))
+        })
+        .await
+    };
+    both().await?;
+    assert_eq!(full.in_service().await?, [0, 1, 2], "first seen");
+    wait(database, 1).await?;
+    both().await?;
+    assert_eq!(full.in_service().await?, [0, 1, 2], "a minute on");
+    wait(database, 2).await?;
+    both().await?;
+    assert_eq!(full.in_service().await?, [0, 1], "three minutes on");
+    assert_eq!(full.removals(), [idle.path.as_str()], "removed once");
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_events WHERE action='runner.deleted' AND target_id=?",
+    )
+    .bind(&idle.id)
+    .fetch_one(database)
+    .await?;
+    assert_eq!(recorded, 1, "recorded once");
+    if other_process {
+        second.database.close().await;
+    }
+    full.finish().await
+}
+
+// ---------------------------------------------------------------------------
+// The other rules that remove idle runners, on the built-in host
+// ---------------------------------------------------------------------------
+
+/// `Setup` with only the pool `ci` wanting runners: `scope`, Docker,
+/// `desired` runners.
+async fn built_in(scope: &str, repository: &str, desired: i64) -> Result<Setup> {
+    Setup::new(
+        &format!(
+            r#"{REPOSITORIES} UPDATE runner_pools SET desired_count=0;
+               INSERT INTO runner_pools (id,installation_id,repository_id,name,scope,image,provider,providers,labels,docker_image,tart_image,desired_count,min_count,max_count,autoscaling_enabled,created_at,updated_at)
+                 VALUES ('ci',1,{repository},'ci','{scope}','runner:latest','docker','["docker"]','["ci"]','runner:latest','',{desired},{desired},{desired},1,9,9);"#
+        ),
+        tart_lane::SLOT_WATCH_INTERVAL,
+    )
+    .await
+}
+
+async fn pass(setup: &Setup) -> Result<()> {
+    tokio::time::timeout(PASS_LIMIT, run_pass(&setup.app)).await?;
+    Ok(())
+}
+
+/// The pool's runners in service, oldest first.
+async fn ci_runners(setup: &Setup) -> Result<Vec<Listed>> {
+    let database = &setup.app.database;
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM runners WHERE pool_id='ci' AND deleted_at IS NULL ORDER BY created_at,rowid",
+    )
+    .fetch_all(database)
+    .await?;
+    let mut listed = Vec::new();
+    for id in ids {
+        listed.push(runner(database, &id).await?);
+    }
+    Ok(listed)
+}
+
+/// Moving a runner to a repository with work takes only an idle one: not one
+/// that has only just started, nor one an open job names though its row is not
+/// marked busy.
+#[tokio::test]
+async fn rebalancing_takes_no_runner_that_connects_or_has_a_job() -> Result<()> {
+    let setup = built_in("repository", "10", 1).await?;
+    let database = &setup.app.database;
+    sql(
+        database,
+        &format!(
+            "INSERT INTO runner_pool_repositories (pool_id,repository_id,created_at) VALUES ('ci',10,1),('ci',11,2);
+             {}",
+            queued_job(30, 11, r#"["ci"]"#)
+        ),
+    )
+    .await?;
+    pass(&setup).await?;
+    let started = ci_runners(&setup).await?;
+    assert_eq!(started.len(), 1, "{started:?}");
+    let first = &started[0];
+    assert!(first.path.starts_with("/repos/octo-org/web/"), "{first:?}");
+
+    // Its job is gone before it took it, and repository 10 has one.
+    job_completed(database, 30).await?;
+    sql(database, &queued_job(31, 10, r#"["ci"]"#)).await?;
+    pass(&setup).await?;
+    assert!(
+        runner(database, &first.id).await?.in_service,
+        "removed while it connects"
+    );
+
+    sql(database, &queued_job(32, 11, r#"["ci"]"#)).await?;
+    job_started_on(database, 32, &first.name).await?;
+    wait(database, 5).await?;
+    pass(&setup).await?;
+    assert!(
+        runner(database, &first.id).await?.in_service,
+        "removed with a job"
+    );
+
+    job_completed(database, 32).await?;
+    pass(&setup).await?;
+    assert!(
+        !runner(database, &first.id).await?.in_service,
+        "an idle runner no longer moves to the repository with work"
+    );
+    setup.finish().await
+}
+
+/// An operator lowers a pool's size: an idle runner goes at once, however new
+/// it is, and not the one an open job names though its row is not marked busy.
+#[tokio::test]
+async fn a_smaller_pool_loses_an_idle_runner_at_once_and_none_with_a_job() -> Result<()> {
+    let setup = built_in("organization", "NULL", 2).await?;
+    let database = &setup.app.database;
+    pass(&setup).await?;
+    let started = ci_runners(&setup).await?;
+    assert_eq!(started.len(), 2, "{started:?}");
+    let (idle, working) = (&started[0], &started[1]);
+    // The newest is the first to be looked at.
+    sqlx::query("UPDATE runners SET created_at=created_at+1 WHERE id=?")
+        .bind(&working.id)
+        .execute(database)
+        .await?;
+    sql(database, &queued_job(30, 11, r#"["ci"]"#)).await?;
+    job_started_on(database, 30, &working.name).await?;
+
+    sql(
+        database,
+        "UPDATE runner_pools SET min_count=1,desired_count=1 WHERE id='ci'",
+    )
+    .await?;
+    pass(&setup).await?;
+    let left = ci_runners(&setup)
+        .await?
+        .into_iter()
+        .map(|runner| runner.id)
+        .collect::<Vec<_>>();
+    assert_eq!(left, [working.id.as_str()], "{idle:?} is the idle one");
+    setup.finish().await
+}
+
+// ---------------------------------------------------------------------------
+// What it reads
+// ---------------------------------------------------------------------------
+
+/// The pick and the claim search `runners` and `workflow_jobs` through an index,
+/// and read no finished job: production's database is large.
+#[tokio::test]
+async fn the_pick_and_the_claim_read_runners_and_jobs_through_indexes() -> Result<()> {
+    const OPEN: &str = "workflow_jobs_open_created_idx";
+    let directory = tempfile::Builder::new()
+        .prefix("gridops-eviction-plan-")
+        .tempdir()?;
+    let database = gridops_core::connect_database_path(&directory.path().join("db.sqlite")).await?;
+    let mut wrong = Vec::new();
+    for (name, statement, runner_index) in [
+        (
+            "IDLE_FLEET_RUNNERS",
+            IDLE_FLEET_RUNNERS,
+            "runners_pool_status_idx",
+        ),
+        (
+            "CLAIM_IDLE_FLEET_RUNNER",
+            CLAIM_IDLE_FLEET_RUNNER,
+            "sqlite_autoindex_runners_1",
+        ),
+    ] {
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {statement}"
+        )))
+        .fetch_all(&database)
+        .await?
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        // Each table read, and every index it may be read through; all of them
+        // are used.
+        for (table, indexes) in [
+            ("r", &[runner_index][..]),
+            // Only plain runners are candidates: every open job is read, through
+            // the partial index of the open jobs.
+            ("taken", &[OPEN]),
+            ("wj", &[OPEN]),
+            ("run", &["INTEGER PRIMARY KEY"]),
+        ] {
+            let steps = plan
+                .iter()
+                .filter(|step| {
+                    step.starts_with(&format!("SEARCH {table} "))
+                        || step.starts_with(&format!("SCAN {table} "))
+                        || **step == format!("SCAN {table}")
+                })
+                .collect::<Vec<_>>();
+            // Walking the partial index of the open jobs reads no finished one.
+            let bounded = steps.iter().all(|step| {
+                (step.starts_with("SEARCH ") || step.contains(OPEN))
+                    && indexes.iter().any(|index| step.contains(index))
+            });
+            let used = indexes
+                .iter()
+                .all(|index| steps.iter().any(|step| step.contains(index)));
+            if !(bounded && used) {
+                wrong.push(format!("{name}, {table}: {plan:#?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    database.close().await;
+    directory.close()?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// What counts as a job it could take, and how long GitHub may take to answer
+// ---------------------------------------------------------------------------
+
+/// Only a job that is `queued`, in a repository the runner serves, and that
+/// the runner's pool runs by its labels keeps an idle runner. One held for a
+/// deployment approval (`waiting`) or asking only for a GitHub-hosted label may
+/// wait for ever, and would keep every idle runner of an organization for as
+/// long, while the work that waits for a place gets none.
+#[tokio::test]
+async fn only_a_queued_job_the_pool_runs_keeps_an_idle_runner() -> Result<()> {
+    for (what, labels, status, kept) in [
+        (
+            "a job held for an approval",
+            r#"["self-hosted","linux-large"]"#,
+            "waiting",
+            false,
+        ),
+        (
+            "a job for a GitHub-hosted label",
+            r#"["ubuntu-latest"]"#,
+            "queued",
+            false,
+        ),
+        (
+            "a job for a GitHub-hosted label and one the pool has",
+            r#"["ubuntu-latest","linux-large"]"#,
+            "queued",
+            false,
+        ),
+        (
+            "a job for a system the pool does not run",
+            r#"["self-hosted","macos"]"#,
+            "queued",
+            false,
+        ),
+        (
+            "a queued job the pool runs",
+            r#"["self-hosted","linux-large"]"#,
+            "queued",
+            true,
+        ),
+        (
+            "a queued job asking for the system labels only",
+            r#"["self-hosted","linux"]"#,
+            "queued",
+            true,
+        ),
+    ] {
+        let full = Full::new(1).await?;
+        let database = full.database();
+        sql(
+            database,
+            &format!(
+                "{} UPDATE workflow_jobs SET status='{status}' WHERE id=40;",
+                queued_job(40, 11, labels)
+            ),
+        )
+        .await?;
+        shows(full.github(), &full.runners[0], "online", false);
+        full.let_work_wait().await?;
+        assert_eq!(
+            full.after_a_pass().await?,
+            [0],
+            "first seen listening; {what}"
+        );
+        wait(database, 3).await?;
+        let left = full.after_a_pass().await?;
+        assert_eq!(
+            left,
+            if kept { vec![0] } else { Vec::new() },
+            "idle for the grace period; {what}"
+        );
+        full.finish().await?;
+    }
+    Ok(())
+}
+
+/// GitHub does not answer: the pass stops waiting after ten seconds and takes
+/// no runner of the pool, however many it had still to ask about. Once GitHub
+/// answers again the idle runner is found.
+#[tokio::test]
+async fn a_github_that_does_not_answer_holds_a_pass_for_ten_seconds_at_most() -> Result<()> {
+    let full = Full::new(2).await?;
+    let database = full.database();
+    for runner in &full.runners {
+        shows(full.github(), runner, "online", false);
+    }
+    full.let_work_wait().await?;
+    assert_eq!(full.after_a_pass().await?, [0, 1], "first seen listening");
+    wait(database, 3).await?;
+
+    *locked(&full.github().lookups_hang) = true;
+    let asked = || locked(&full.github().runners_asked).len();
+    let asked_before = asked();
+    let stuck = async {
+        full.fleet.fresh().await?;
+        let elapsed = tokio::time::Instant::now();
+        run_pass(&full.fleet.setup.app).await;
+        anyhow::Ok(elapsed.elapsed())
+    };
+    let clock = async {
+        while asked() == asked_before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        // Not yet: the limit is ten seconds from the first question.
+        assert_eq!(asked(), asked_before + 1);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+    };
+    let (elapsed, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(stuck, clock)
+    })
+    .await?;
+    let elapsed = elapsed?;
+    assert!(
+        elapsed >= Duration::from_secs(10) && elapsed < Duration::from_secs(12),
+        "the pass waited {elapsed:?}"
+    );
+    assert_eq!(
+        asked(),
+        asked_before + 1,
+        "it asked about one runner and gave up on the rest"
+    );
+    assert_eq!(full.in_service().await?, [0, 1]);
+    assert_eq!(full.removals(), Vec::<String>::new());
+
+    *locked(&full.github().lookups_hang) = false;
+    seconds_pass(61).await;
+    assert_eq!(full.after_a_pass().await?, [1], "GitHub answers again");
+    full.finish().await
+}
+
+// ---------------------------------------------------------------------------
+// What it costs
+// ---------------------------------------------------------------------------
+
+/// Lets `seconds` pass on `tokio`'s clock only.
+async fn seconds_pass(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+/// GitHub is asked about the same runner at most once a minute, however close
+/// the passes are, and also when it does not answer.
+#[tokio::test]
+async fn a_runner_is_not_asked_about_again_within_a_minute() -> Result<()> {
+    let full = Full::new(2).await?;
+    // The first answers busy; GitHub knows nothing of the second (404).
+    shows(full.github(), &full.runners[0], "online", true);
+    full.let_work_wait().await?;
+    locked(&full.github().runners_asked).clear();
+    for _ in 0..5 {
+        full.fleet.pass().await?;
+    }
+    assert_eq!(
+        locked(&full.github().runners_asked).len(),
+        2,
+        "five passes, one question about each, answered or not"
+    );
+    seconds_pass(61).await;
+    full.fleet.pass().await?;
+    assert_eq!(
+        locked(&full.github().runners_asked).len(),
+        4,
+        "a minute later"
+    );
+    full.finish().await
+}
