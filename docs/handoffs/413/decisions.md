@@ -48,3 +48,15 @@
 - **Evidence:**
   - Host agent: 299 passed, 0 failed, 10 ignored; clippy and fmt clean; no temporary entries left.
   - Seven faults in F's code were each caught by the test meant for it.
+
+## R (combined review) - 2026-12-23T10:52:00-07:00
+- **Decided:**
+  - REWORK, production: `memory_peak` must reject what is not a regular file before it opens it, as the brief's "never following
+    a link" asks.
+  - No parallel path: F extended the objects the brief names. The other three findings are follow-ups (`handoff-R.md`).
+- **Assumed:**
+  - T-green's results stand; this review ran no build or test.
+- **Hedged:**
+  - The exposure of finding 1 is small: only a runner that shares the Docker socket gets the script that writes the file.
+- **Evidence:**
+  - `open_regular` opens before it compares inodes (`crates/gridops-host-agent/src/package_cache/cargo.rs`).
