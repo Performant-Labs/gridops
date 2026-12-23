@@ -2171,7 +2171,7 @@ impl Fleet {
 
     /// The agent's failure of the placement's `kind` command, with the
     /// published codes.
-    async fn failed(
+    pub(crate) async fn failed(
         &self,
         placement: PlacementId,
         kind: &str,
