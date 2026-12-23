@@ -9,6 +9,7 @@ use super::{
     tart_outage::send,
     *,
 };
+use gridops_core::api_tokens::{ApiTokenScope, ApiTokenService};
 
 /// What every refusal says. The web app shows a fleet message only when it has
 /// at most 128 characters.
@@ -283,45 +284,87 @@ async fn a_pool_that_already_has_both_keeps_working_and_can_leave_it() -> Result
     Ok(())
 }
 
-/// Two saves at once, each right for what it read, must not add up to the
-/// combination: the second one judges what the first one stored.
+/// An edit reads the pool, then waits for the database while another save makes
+/// the platforms persistent. It judges what that save stored, not what it read.
+///
+/// The edit comes with an API token used a moment before: a browser request, or
+/// a token's first one, writes on its way in, and so would wait before it has
+/// read anything.
 #[tokio::test]
-async fn a_save_judges_what_another_save_stored_while_it_waited() -> Result<()> {
+async fn an_edit_judges_the_platforms_stored_while_it_waited() -> Result<()> {
     let f = Fixture::new().await?;
     seed_pool(&f).await?;
-    for by_edit in [true, false] {
-        let name = if by_edit { "edited" } else { "given-platforms" };
-        let id = create(&f, name, &docker(&json!({}))?).await?;
-        let platform = platforms_are_saved(&f, &id, &platforms("ephemeral", true, None)).await?;
-        let body = edit_of(&read(&f, &id).await?, &json!({"perRunRunners": true}))?;
+    let id = create(&f, "edited", &docker(&json!({}))?).await?;
+    platforms_are_saved(&f, &id, &platforms("ephemeral", true, None)).await?;
+    let token = ApiTokenService::new(f.database.clone())
+        .create(
+            "fleet-user",
+            "editor",
+            &[ApiTokenScope::PoolsManage],
+            gridops_core::now_millis() + 86_400_000,
+        )
+        .await?;
+    let edit = async |delta: Value| {
+        let body = edit_of(&read(&f, &id).await?, &delta)?;
+        let request = f
+            .client
+            .put(format!("{}/api/v1/runner-pools/{id}", f.origin))
+            .bearer_auth(token.expose())
+            .json(&body);
+        anyhow::Ok(request)
+    };
+    let used = edit(json!({})).await?.send().await?;
+    assert_eq!(used.status(), StatusCode::OK);
+    let request = edit(json!({"perRunRunners": true})).await?;
 
-        // The other save holds the database while this one arrives.
-        let mut other = f.database.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query(if by_edit {
-            "UPDATE pool_execution_profiles SET mode='persistent' WHERE pool_id=?"
-        } else {
-            "UPDATE runner_pools SET per_run_runners=1 WHERE id=?"
-        })
+    let mut other = f.database.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query("UPDATE pool_execution_profiles SET mode='persistent' WHERE pool_id=?")
         .bind(&id)
         .execute(&mut *other)
         .await?;
-        let persistent = platforms("persistent", true, Some(&platform));
-        let save = async {
-            if by_edit {
-                let (status, answer) = put(&f, &id, &body).await?;
-                anyhow::Ok((status, answer["error"].clone()))
-            } else {
-                let (status, answer) = save_platforms(&f, &id, &persistent).await?;
-                Ok((status, answer["message"].clone()))
-            }
-        };
-        let finish = async {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            other.commit().await
-        };
-        let (answer, finished) = tokio::join!(save, finish);
-        finished?;
-        assert_eq!(answer?, (StatusCode::BAD_REQUEST, json!(REFUSED)), "{name}");
-    }
+    let finish = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        other.commit().await
+    };
+    let (answer, finished) = tokio::join!(request.send(), finish);
+    finished?;
+    let answer = answer?;
+    assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(answer.json::<Value>().await?["error"], REFUSED);
+    assert_eq!(read(&f, &id).await?["perRunRunners"], false);
+    Ok(())
+}
+
+/// The setting comes on after a fleet save has begun. The save writes the CI
+/// targets before its own transaction, so a trigger there stands in for the
+/// other save.
+#[tokio::test]
+async fn a_fleet_save_judges_the_setting_stored_since_it_began() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_pool(&f).await?;
+    let id = create(&f, "given-platforms", &docker(&json!({}))?).await?;
+    let platform = platforms_are_saved(&f, &id, &platforms("ephemeral", true, None)).await?;
+    sqlx::raw_sql(
+        "CREATE TRIGGER another_save BEFORE INSERT ON fleet_ci_targets
+         BEGIN UPDATE runner_pools SET per_run_runners=1 WHERE name='given-platforms'; END;",
+    )
+    .execute(&f.database)
+    .await?;
+    let persistent = platforms("persistent", true, Some(&platform));
+    let (status, answer) = save_platforms(&f, &id, &persistent).await?;
+    assert_eq!(
+        (status, &answer["message"]),
+        (StatusCode::BAD_REQUEST, &json!(REFUSED)),
+        "{answer}"
+    );
+    // The trigger did its part: the save began with the setting off.
+    let detail = read(&f, &id).await?;
+    assert_eq!(detail["perRunRunners"], true);
+    let modes: Vec<String> =
+        sqlx::query_scalar("SELECT mode FROM pool_execution_profiles WHERE pool_id=?")
+            .bind(&id)
+            .fetch_all(&f.database)
+            .await?;
+    assert_eq!(modes, ["ephemeral"]);
     Ok(())
 }

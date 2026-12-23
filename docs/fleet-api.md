@@ -992,7 +992,7 @@ have it on together with a persistent `mode`, its own or that of a machine
 platform that is on, answers `400` with the reason in `error`. So does `PUT
 /api/v1/fleet/pools/{pool_id}/profile` with `mode` `persistent` and `enabled`
 `true` while the pool has the setting on: `invalid_request`, with the reason in
-`message`. A pool that already has both is refused no other change.
+`message`. A pool that already has both can still be saved.
 
 `desiredCount`, here and in the pool action `scale`, means the pool's plain
 runners. Runners for one run are never counted in it; all of a pool's runners
