@@ -159,10 +159,16 @@ async fn full_machine_unanswered() -> Result<(Fleet, String, PlacementId)> {
 }
 
 /// [`full_machine_unanswered`], with the agent's last word on the first
-/// runner being that it is still there.
+/// runner being that it is still there. It answers every open inspect: the
+/// passes before made two when a half minute of the real clock began between
+/// them, and one left open keeps the worker from asking.
 async fn full_machine() -> Result<(Fleet, String, PlacementId)> {
     let (fleet, runner, placement) = full_machine_unanswered().await?;
-    still_there(&fleet, placement).await?;
+    for (id, _) in pending(&fleet, "inspect").await? {
+        fleet.pin(Some(id));
+        still_there(&fleet, placement).await?;
+    }
+    fleet.pin(None);
     Ok((fleet, runner, placement))
 }
 
