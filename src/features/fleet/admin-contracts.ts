@@ -84,6 +84,8 @@ export const profileSchema = profileInputSchema.extend({
   hostIds: z.array(fleetIdSchema).max(64).default([]),
   // Exclusive labels (#134); a server from before it sends none.
   exclusiveLabels: z.boolean().default(false),
+  // In-memory /tmp (#394); a server from before it sends none.
+  inMemoryTmp: z.boolean().default(false),
 });
 export const profileResultSchema = z.strictObject({ item: profileSchema.nullable() });
 export const savedProfileResultSchema = z.strictObject({ item: profileSchema });

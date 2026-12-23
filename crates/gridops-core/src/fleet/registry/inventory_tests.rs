@@ -16,18 +16,14 @@ mod tests {
 
     use crate::fleet::{
         Architecture, BackendReadiness, ExecutionOs, RuntimeKind,
-        capabilities::{
-            BackendCapabilities, CapabilityReport, CpuMemoryEnforcement, DockerSocketCapability,
-            EnvironmentCapability, EnvironmentReadiness, InteractiveCapability,
-            ResourceEnforcement,
-        },
+        capabilities::{BackendCapabilities, CapabilityReport},
         ids::{AuthoritySessionId, ControlPlaneIncarnation, HostEpoch, UpstreamText},
         protocol::{
             inventory::{
                 DomainKind, InventoryReport, ObservedBackend, ObservedCapacity, ObservedDomain,
                 ObservedSample, SampleCoverage,
             },
-            primitives::{BrowserCounter, ProtocolVersion, WireTimestamp},
+            primitives::{BrowserCounter, WireTimestamp},
         },
     };
     use crate::fleet::{
@@ -49,31 +45,15 @@ mod tests {
     }
 
     fn report() -> Result<InventoryReport> {
-        let report = CapabilityReport {
-            schema_version: must(ProtocolVersion::new(1), "protocol")?,
-            runtime_kind: RuntimeKind::NativeProcess,
-            execution_os: ExecutionOs::Linux,
-            architecture: Architecture::X64,
-            supported_runners: Vec::new(),
-            environments: vec![EnvironmentCapability {
-                reference: must(
-                    crate::fleet::protocol::primitives::ImageReference::try_from(
-                        "runner:latest".to_owned(),
-                    ),
-                    "image",
-                )?,
-                readiness: EnvironmentReadiness::Unknown,
-                version: None,
-            }],
-            any_image: false,
-            resources: ResourceEnforcement {
-                cpu: CpuMemoryEnforcement::Reservation,
-                memory: CpuMemoryEnforcement::Reservation,
-                disk: crate::fleet::capabilities::DiskEnforcement::Estimate,
-            },
-            interactive: InteractiveCapability::Unsupported,
-            docker_socket: DockerSocketCapability::Unsupported,
-        };
+        // Through the wire form, so a capability that is left out when absent
+        // (`in_memory_tmp`, #394) needs no change here.
+        let report: CapabilityReport = serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "runtime_kind": "native_process", "execution_os": "linux",
+            "architecture": "x64", "supported_runners": [],
+            "environments": [{"reference": "runner:latest", "readiness": "unknown", "version": null}],
+            "resources": {"cpu": "reservation", "memory": "reservation", "disk": "estimate"},
+            "interactive": "unsupported", "docker_socket": "unsupported",
+        }))?;
         Ok(InventoryReport {
             host_epoch: must(HostEpoch::new(1), "epoch")?,
             control_plane_incarnation: must(

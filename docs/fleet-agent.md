@@ -386,6 +386,41 @@ sudo systemctl daemon-reload && sudo systemctl restart gridops-host-agent
 Once the agent reconnects, the queued placements should clear on the next
 admission pass.
 
+## In-memory `/tmp`
+
+A pool can keep its Docker runners' `/tmp` in memory, so what its jobs write
+there stays off the machine's disk. It is a setting of the pool, not of the
+agent, and off by default: `inMemoryTmp` on the pool's profile (see
+[the API](fleet-api.md#in-memory-tmp)). The agent adds one `--tmpfs` for
+`/tmp`, 1 GiB at most, to the runner containers of a pool that has it on, and
+creates every other runner as before.
+
+- **It uses the runner's own memory.** Files in `/tmp` count toward the
+  container's `--memory`, not on top of it. Turn it on only for a pool whose
+  jobs leave 1 GiB of their limit free.
+- **Full means "No space left on device".** A job that needs more than 1 GiB
+  in `/tmp` fails there. `/tmp` has its usual mode (1777), and programs run
+  from it; `nosuid` and `nodev` apply.
+- **What GridOps writes there counts too**: the runner's diagnostics log and
+  job state, and the working folder of a GitLab runner's start script. They
+  are small.
+- **Files the runner image ships in `/tmp` are hidden**, and `/tmp` is empty
+  again when the container restarts.
+- **Only the runner container's `/tmp`.** The work folder, and the containers
+  a job starts itself (`container:`, `services:`, GitLab job containers), stay
+  as they were.
+- **Swap.** On a machine with swap, the kernel can still move some of it to
+  disk.
+
+**Turning it off:** save the profile with `"inMemoryTmp": false`. Runners placed
+after that have `/tmp` on disk; running ones keep theirs until they end.
+
+**Before a rollback** of GridOps or of an agent to a build without this
+feature, turn it off on every pool and let the runners placed with it finish.
+An older GridOps cannot read such a pool's profile (its work waits with the
+reason `invalid_profile`, and it cannot turn the setting off), and an older
+agent cannot read the journal of a runner that has it.
+
 ## GitLab runners
 
 GitLab runners run the official `gitlab-runner` image with its Docker
