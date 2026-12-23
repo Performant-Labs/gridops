@@ -803,11 +803,6 @@ mod uncertain {
             assert_eq!(fleet.commands(placement, "cleanup").await?, 0, "{state}");
             assert_eq!(fleet.commands(placement, "inspect").await?, 1, "{state}");
             assert_eq!(placement_state(&fleet, placement).await?, state);
-            sqlx::query("DELETE FROM host_commands WHERE placement_id=? AND kind='inspect'")
-                .bind(placement.to_string())
-                .execute(&fleet.setup.app.database)
-                .await?;
-
             fleet
                 .failed(placement, "inspect", FailureCode::ResourceUnavailable, None)
                 .await?;
