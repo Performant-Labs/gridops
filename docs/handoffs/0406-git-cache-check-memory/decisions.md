@@ -35,3 +35,9 @@
 - **Assumed:** Six build jobs, as the request for this round says, in place of the brief's two.
 - **Hedged:** The workspace suite ran in two parts, `gridops-manager` under a short `TMPDIR`. The `SKIPPED` path was shown with a substituted cgroup line, not on a cgroup v1 machine. Disk writes per check on a CI host are still to be measured.
 - **Evidence:** 21 Git cache unit tests and 80 integration tests pass on a real tmpfs; fmt and workspace clippy clean. With `remove_leftovers` inside the `if`, only the new test failed; restored.
+
+## R (combined review, fix round on PR #416) — 2026-12-23T02:07:36-07:00
+- **Decided:** PASS, no new finding. The first round's four warnings are fixed; the round changes comments, docs and tests only.
+- **Assumed:** The CI failure on `520afcd` is a timing failure: it is in `gridops-core`, which this branch does not change.
+- **Hedged:** Tests were not run again; T-green's results are relied on. The host agent's tests have not yet run in CI, because cargo stopped at the `gridops-core` failure. Disk writes per check on a CI host are still to be measured.
+- **Evidence:** `git diff e8c6f12..22a7868`; the log of CI run 51285877561; `origin/master` is e8c6f12.
