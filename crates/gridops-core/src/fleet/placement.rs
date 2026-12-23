@@ -744,12 +744,13 @@ pub async fn issue_command(
             operation,
             AgentOperation::Cleanup { .. } | AgentOperation::CleanupPlacement
         )
-        && open_job_names_runner_of(&mut tx, placement).await?
         // A runner whose last inspect reported it gone has exited, so no job
         // of it can be killed any more, whatever its record says (the
         // `completed` event may be late or lost). It is cleaned up at once,
         // as before, so a plain pool's place and budget are not held for it.
+        // Asked first: it reads this placement's own results only.
         && !reported_gone_on(&mut tx, placement, "inspect").await?
+        && open_job_names_runner_of(&mut tx, placement).await?
     {
         tx.rollback().await?;
         tracing::debug!(
@@ -866,9 +867,15 @@ pub async fn issue_command(
 /// workload; the jobs are read through the partial index of open jobs, which
 /// the statement names so that a different plan can't scan the finished ones
 /// (`workflow_jobs` is about 10 GB in production).
+///
+/// Not for a runner somebody deleted in the console or through the API, or
+/// with its pool: that is an order to stop it, job or no job. The API records
+/// each as the runner's `Runner deleted` event; the reconciler's own removals
+/// never write one. Found by `runner_events_runner_idx (runner_id,event,…)`.
 pub const OPEN_JOB_NAMES_PLACEMENT_RUNNER: &str = concat!(
     "SELECT EXISTS (SELECT 1 FROM workload_placements p JOIN runners runner ON runner.id=p.workload_id
-      WHERE p.id=?1 AND ",
+      WHERE p.id=?1 AND NOT EXISTS (SELECT 1 FROM runner_events told
+                                     WHERE told.runner_id=runner.id AND told.event='Runner deleted') AND ",
     crate::open_job_names_runner!(" INDEXED BY workflow_jobs_open_created_idx", "", "runner"),
     ")"
 );

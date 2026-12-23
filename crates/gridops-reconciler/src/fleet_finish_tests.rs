@@ -779,6 +779,101 @@ mod uncertain {
         fleet.finish().await
     }
 
+    /// While a cleanup is withheld the machine is still asked whether the
+    /// runner is there, with a row that has failed and while uncertain: its
+    /// "gone" ends the wait although the job's end is never heard.
+    #[tokio::test]
+    async fn a_withheld_runner_is_inspected_and_cleaned_once_it_is_gone() -> Result<()> {
+        for state in ["running", "uncertain"] {
+            let fleet = Fleet::github().await?;
+            let (runner, placement) = fleet.running().await?;
+            job_of(&fleet, &runner, "in_progress", Names::Name).await?;
+            sqlx::query("UPDATE runners SET status='failed' WHERE id=?")
+                .bind(&runner)
+                .execute(&fleet.setup.app.database)
+                .await?;
+            set_state(&fleet, placement, state).await?;
+            let before = fleet.commands(placement, "inspect").await?;
+            fleet::tick(&fleet.setup.app).await?;
+            assert_eq!(fleet.commands(placement, "cleanup").await?, 0, "{state}");
+            assert_eq!(
+                fleet.commands(placement, "inspect").await?,
+                before + 1,
+                "{state}"
+            );
+            assert_eq!(placement_state(&fleet, placement).await?, state);
+            sqlx::query("DELETE FROM host_commands WHERE placement_id=? AND kind='inspect'")
+                .bind(placement.to_string())
+                .execute(&fleet.setup.app.database)
+                .await?;
+
+            fleet
+                .failed(placement, "inspect", FailureCode::ResourceUnavailable, None)
+                .await?;
+            fleet::tick(&fleet.setup.app).await?;
+            assert_eq!(fleet.commands(placement, "cleanup").await?, 1, "{state}");
+            fleet.finish().await?;
+        }
+        Ok(())
+    }
+
+    /// Somebody who deletes a busy runner (or its pool) wants it stopped: the
+    /// API's `Runner deleted` event lets its cleanup through. A row deleted by
+    /// the reconciler has no such event, and its runner keeps its job.
+    #[tokio::test]
+    async fn an_operators_delete_stops_a_runner_that_has_a_job() -> Result<()> {
+        for by_operator in [true, false] {
+            let fleet = Fleet::github().await?;
+            let (runner, placement) = fleet.running().await?;
+            job_of(&fleet, &runner, "in_progress", Names::Name).await?;
+            let database = &fleet.setup.app.database;
+            sqlx::query("UPDATE runners SET status='deleted',busy=0,deleted_at=1 WHERE id=?")
+                .bind(&runner)
+                .execute(database)
+                .await?;
+            sqlx::query(
+                "INSERT INTO runner_events (id,runner_id,pool_id,level,event,message,created_at)
+                 SELECT 'told',id,pool_id,'info',?,'x',1 FROM runners WHERE id=?",
+            )
+            .bind(if by_operator {
+                "Runner deleted"
+            } else {
+                "Runner started"
+            })
+            .bind(&runner)
+            .execute(database)
+            .await?;
+            fleet::tick(&fleet.setup.app).await?;
+            assert_eq!(
+                fleet.commands(placement, "cleanup").await?,
+                i64::from(by_operator),
+                "by an operator: {by_operator}"
+            );
+            fleet.finish().await?;
+        }
+        Ok(())
+    }
+
+    /// The pass works from a list it read earlier: a placement that was
+    /// cleaned since gets no second cleanup.
+    #[tokio::test]
+    async fn a_placement_cleaned_since_the_pass_listed_it_is_left_alone() -> Result<()> {
+        let fleet = Fleet::github().await?;
+        let (runner, placement) = fleet.running().await?;
+        sqlx::query("UPDATE runners SET status='failed' WHERE id=?")
+            .bind(&runner)
+            .execute(&fleet.setup.app.database)
+            .await?;
+        let listed =
+            gridops_core::fleet::placement::placements(&fleet.setup.app.database, &["running"])
+                .await?;
+        assert_eq!(listed.len(), 1);
+        set_state(&fleet, placement, "cleaned").await?;
+        fleet::follow(&fleet.setup.app, &listed[0]).await?;
+        assert_eq!(fleet.commands(placement, "cleanup").await?, 0);
+        fleet.finish().await
+    }
+
     /// The command itself, called as a worker other than the pass would
     /// call it: withheld while a job names the runner, whatever the
     /// machine's authority (nothing is asked of it, so nothing is refused or

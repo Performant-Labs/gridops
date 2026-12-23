@@ -2091,13 +2091,18 @@ was never confirmed may still have started and taken a job, and cleaning it
 up would kill that job. The placement keeps its place in the pool and its
 share of the machine's budget until the job has ended, then the next pass
 issues the cleanup as usual. This is neither logged as a warning nor counted
-on the machine: nothing was asked of it. It applies to every pool.
+on the machine: nothing was asked of it. It covers the jobs of GitHub runners,
+in every pool; an unconfirmed GitLab runner is cleaned up as before.
+
+A runner that somebody deletes, or whose pool somebody deletes, is stopped at
+once even if it has a job, as before: that is an order to stop it.
 
 While the placement waits it is still uncertain, so its machine takes no new
 work for as long as the job runs; before, the cleanup killed the job and freed
 the machine at once. A runner whose last inspect reported it gone has exited:
 nothing is left to kill, so its cleanup is issued at once as before, whatever
-its job record says. An unconfirmed runner is never inspected, so it waits
+its job record says. GridOps keeps asking the machine about a withheld runner
+whose start was confirmed. An unconfirmed one can't be inspected, so it waits
 until GridOps hears its job ended. GridOps asks GitHub about an open job it
 has heard nothing of for five minutes, at most ten jobs a minute, open jobs of
 unfinished runs first and waiting ones before running ones, so the wait is

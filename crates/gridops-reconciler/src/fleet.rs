@@ -627,6 +627,20 @@ fn worker_waiting(what: &str, placement: &Placement, now: i64) -> bool {
         .is_some_and(|(count, at)| *count >= WORKER_ATTEMPTS || now - at < WORKER_RETRY_MILLIS)
 }
 
+/// Gives back the try [`worker_tried`] noted: nothing was asked of the machine.
+fn worker_refunded(what: &str, placement: &Placement) {
+    let mut tried = ATTEMPTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = format!("{what}:{}", placement.id);
+    if let Some(entry) = tried.get_mut(&key) {
+        entry.0 = entry.0.saturating_sub(1);
+        if entry.0 == 0 {
+            tried.remove(&key);
+        }
+    }
+}
+
 /// Notes that the worker tried the placement's `what` now.
 fn worker_tried(what: &str, placement: &Placement, now: i64) {
     let mut tried = ATTEMPTS
@@ -739,7 +753,15 @@ async fn clean_gone(app: &Reconciler, now: i64) -> Result<()> {
             continue;
         };
         worker_tried("cleanup", &placement, now);
-        end_and_clean(app, &placement, identity, false, true).await?;
+        // An open job names the runner and the machine's newest word is no
+        // longer "gone" (#421): nothing was asked of the machine, so the try
+        // is not used up; the placement leaves the read until the agent says
+        // "gone" again.
+        if end_and_clean(app, &placement, identity, false, true).await?
+            == placement::IssuedCommand::Withheld
+        {
+            worker_refunded("cleanup", &placement);
+        }
     }
     Ok(())
 }
@@ -1151,7 +1173,7 @@ async fn start_with_material(
 
 /// Tracks a started runner: mark it online, check it's still running, and
 /// clean it up once it exits or its runner row is deleted.
-async fn follow(app: &Reconciler, placement: &Placement) -> Result<()> {
+pub(super) async fn follow(app: &Reconciler, placement: &Placement) -> Result<()> {
     let runner_status: Option<String> = sqlx::query_scalar("SELECT status FROM runners WHERE id=?")
         .bind(&placement.workload_id)
         .fetch_optional(&app.database)
@@ -1200,9 +1222,33 @@ async fn follow(app: &Reconciler, placement: &Placement) -> Result<()> {
         let Some(_claim) = EndClaim::take(placement) else {
             return Ok(());
         };
-        end_and_clean(app, placement, identity, deleted, exited).await?;
+        // Read again under the claim: the pass listed it a while ago, and the
+        // worker may have cleaned and finished it since. A second cleanup that
+        // got no answer would make a finished placement uncertain.
+        if !matches!(
+            placement_state(app, placement).await?.as_deref(),
+            Some("running" | "stopped")
+        ) {
+            return Ok(());
+        }
+        if end_and_clean(app, placement, identity.clone(), deleted, exited).await?
+            == placement::IssuedCommand::Withheld
+        {
+            inspect(app, placement, identity).await?;
+        }
         return Ok(());
     }
+    inspect(app, placement, identity).await
+}
+
+/// Asks the placement's machine whether its runner is still there, once per
+/// [`INSPECT_INTERVAL_MILLIS`]. Also while a cleanup is withheld for an open
+/// job (#421): "gone" is what ends that wait when the job's end was never heard.
+async fn inspect(
+    app: &Reconciler,
+    placement: &Placement,
+    identity: LocalResourceIdentity,
+) -> Result<()> {
     let bucket = now_millis() / INSPECT_INTERVAL_MILLIS;
     let _ = placement::issue_command(
         &app.database,
@@ -1221,13 +1267,13 @@ async fn follow(app: &Reconciler, placement: &Placement) -> Result<()> {
 /// service (once, counting the exit for a GitLab runner, #139) and ask its
 /// machine to clean it up. The one place this is done, for the pass's
 /// [`follow`] and for [`clean_gone`].
-async fn end_and_clean(
+pub(super) async fn end_and_clean(
     app: &Reconciler,
     placement: &Placement,
     identity: LocalResourceIdentity,
     deleted: bool,
     exited: bool,
-) -> Result<()> {
+) -> Result<placement::IssuedCommand> {
     if !deleted {
         // The runner exited by itself (an ephemeral runner after its job).
         let left = sqlx::query("UPDATE runners SET status='failed',failure_reason=NULL,updated_at=? WHERE id=? AND status NOT IN ('deleted','failed')")
@@ -1245,7 +1291,7 @@ async fn end_and_clean(
     }
     // Issued, a duplicate of this minute's, or refused (logged and
     // counted inside); the next pass issues it again either way.
-    let _ = placement::issue_command(
+    Ok(placement::issue_command(
         &app.database,
         placement.id,
         AgentOperation::Cleanup {
@@ -1254,8 +1300,7 @@ async fn end_and_clean(
         &format!("cleanup:{}:{}", placement.id, now_millis() / 60_000),
         55_000,
     )
-    .await?;
-    Ok(())
+    .await?)
 }
 
 /// A placement that ended: retire its runner row so the pool can replace it.
@@ -1314,9 +1359,13 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
                 _ => None,
             };
         if let Some(cleanup) = cleanup {
+            let known = match &cleanup {
+                AgentOperation::Cleanup { expected_resource } => Some(expected_resource.clone()),
+                _ => None,
+            };
             // Issued, a duplicate of this minute's, or refused (logged and
             // counted inside); the next pass issues it again either way.
-            let _ = placement::issue_command(
+            let answer = placement::issue_command(
                 &app.database,
                 placement.id,
                 cleanup,
@@ -1324,6 +1373,9 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
                 55_000,
             )
             .await?;
+            if let (placement::IssuedCommand::Withheld, Some(identity)) = (answer, known) {
+                inspect(app, placement, identity).await?;
+            }
         }
     }
     let left = sqlx::query(
