@@ -61,6 +61,14 @@ Known problems in the current release are in the README's
   older GridOps refuses a sample from a newer agent. Migration `0062` adds
   seven nullable columns to `host_samples` (a schema change only; the table
   is not rewritten). (#352, #363)
+- **Migrations `0063` to `0067` can take minutes on a large database.** They
+  index the lookups a runner pool's deletion makes, and each holds the write
+  lock while it reads its whole table (`fleet_events` and `host_commands` are
+  the large ones). The API answers nothing until they are done. Read
+  [Upgrade a large database](docs/disaster-recovery.md#upgrade-a-large-database)
+  first; it also says how to roll back. (#402)
+- A pool that an older version left in `deleting` stays as it is after the
+  upgrade: delete it again to finish it. (#402)
 - **Before rolling back** GridOps or an agent to a build from before #394,
   turn `inMemoryTmp` off on every pool that has it on and let the runners
   placed with it finish: the older build cannot read the setting. No
@@ -178,6 +186,18 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **Deleting a runner pool with a long history no longer locks the database.**
+  The whole history went in one transaction whose foreign-key checks read every
+  event and command of the pool's machines once per placement, so every other
+  write failed for minutes and machines lost their sessions. It now goes in
+  short batches, in a task that goes on when the client goes away; a request
+  that has waited 20 seconds is answered `202` with `deleting: true`. An
+  interrupted deletion keeps its progress and is finished by deleting the pool
+  again. A pool in `deleting` gets no new runners, not even from a reconciler
+  pass that was already under way, and refuses edits, pool actions and starting
+  its runners. A pool with a start that was retried on another machine could not be
+  deleted at all; now it can. The reconciler also prunes agent log lines in
+  batches. (#402)
 - **The Git cache gives up a hung connection to GitHub after 10 s and tries a
   new one.** On a lossy link some connections hang in the TCP connect or the
   TLS handshake. A fetch into a mirror waited libcurl's 300 s on one, while

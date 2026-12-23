@@ -425,6 +425,33 @@ pools with the booleans `chooseFirst` and `chooseLast`, on `POST` or `PUT
 from each item of the list. A `PUT` that leaves them out keeps the stored
 values. See [Choose-first and choose-last pools](#choose-first-and-choose-last-pools).
 
+## Deleting a runner pool
+
+`DELETE /api/v1/runner-pools/{pool_id}` deletes a pool, its runners and its
+whole history: platforms, workloads, placements, commands, events and capacity
+samples. A task in the API does it, in short batches with a pause between them,
+so other writes go on meanwhile. The request waits up to 20 seconds for it:
+
+| Answer | Meaning |
+|---|---|
+| `200 { "ok": true }` | The pool is gone. |
+| `202 { "ok": true, "deleting": true }` | The deletion is still running: it takes longer than the request waits, or an earlier request started it. Read the pool until it answers `404`. |
+| `409` | A workload of the pool is still running on a fleet machine. For a pool that was not yet `deleting`, nothing was deleted or changed: scale it to zero, wait for its runners to stop, then delete it. For a pool already `deleting` (an earlier deletion stopped at a workload), what was deleted stays deleted and the pool stays `deleting`: send the same `DELETE` again once the workload has ended. |
+| `404` | There is no such pool, or no longer. |
+
+The deletion goes on when the client goes away. While it runs, and until it is
+finished, the pool is paused and its `state` is `deleting`: it gets no new
+runners. Editing it, any pool action (pause, resume, scale, retry, reconcile)
+and starting, resuming or restarting one of its runners are refused with `409`.
+So are saving its fleet profile and its capacity, with the code
+`revision_conflict`; repeating those does not help. It can't be taken back.
+
+A deletion that was interrupted (the API restarted, or a step failed, which the
+API log names as `runner pool was not deleted`) leaves the pool in `deleting`.
+What was deleted stays deleted. **Nothing resumes it on its own**, not even a
+restart or an upgrade: send the `DELETE` again and it finishes the rest. This
+also finishes a pool that an older version left in `deleting`.
+
 ## Pinning a pool to machines
 
 A pool's fleet execution profile can name the machines the pool may run on.

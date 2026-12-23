@@ -44,6 +44,8 @@ pub struct AppState {
     /// processor (#342), which [`AppState::start_webhook_processor`] starts.
     /// Until then nothing is processed in the background.
     pub(crate) webhook_queue: crate::webhooks::WebhookQueue,
+    /// The runner pools this process is deleting (#402).
+    pub(crate) pool_deletions: crate::resources::PoolDeletions,
 }
 
 /// The GitLab client until #146's lands: every call fails with `Upstream`,
@@ -152,6 +154,7 @@ impl AppState {
                 .build()?,
             fleet_health,
             webhook_queue: crate::webhooks::WebhookQueue::new(),
+            pool_deletions: crate::resources::PoolDeletions::default(),
         })
     }
 

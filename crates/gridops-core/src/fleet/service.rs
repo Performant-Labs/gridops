@@ -85,6 +85,8 @@ pub enum FleetError {
     IdempotencyConflict,
     #[error("profile revision is stale")]
     StaleProfileRevision,
+    #[error("runner pool is being deleted")]
+    PoolDeleting,
     #[error("fleet admission invariant failed: {0}")]
     Invariant(&'static str),
     #[error("fleet request remains queued: {0}")]

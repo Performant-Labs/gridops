@@ -43,10 +43,10 @@ pub const MAX_START_ATTEMPTS: i64 = 3;
 /// that was wanted then and may not be now.
 pub const RETRY_WINDOW_MILLIS: i64 = 5 * 60_000;
 
-/// The placement's newest failure event. It runs under the write lock, and
-/// `fleet_events` has no index on `placement_id`, so without the host the read
-/// walks every machine's events back to the failure (#179). A placement's
-/// events always carry its host (the table's foreign key on
+/// The placement's newest failure event. It runs under the write lock, so it
+/// must not walk other placements' events (#179): it names the placement and
+/// its host, the columns of `fleet_events_placement_host_idx` (0063). A
+/// placement's events always carry its host (the table's foreign key on
 /// `(placement_id,host_id,target_id)`), so naming it finds the same row.
 /// Binds the placement's host, the placement and the event kind.
 pub(super) const LAST_FAILURE: &str = "SELECT created_at,detail_json FROM fleet_events

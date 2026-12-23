@@ -107,6 +107,7 @@ const waitingReason: Record<string, string> = {
   child_resource_exhausted: "The machine’s VM or container budget is full.",
   pool_capacity_exhausted: "The pool is at its maximum runner count.",
   pool_paused: "The pool is paused.",
+  pool_deleting: "The pool is being deleted.",
   pool_draining: "The pool has more runners than it needs and is winding some down.",
   provisioning_paused: "New runner provisioning is paused in Settings › General.",
   image_unavailable: "No machine can run this image. Agents up to 0.1.2 only run the images in their GRIDOPS_AGENT_IMAGES; upgrade them by running the installer again.",
