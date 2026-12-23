@@ -101,7 +101,9 @@ sqlite3 gridops.sqlite 'DELETE FROM _sqlx_migrations WHERE version BETWEEN 63 AN
 
 The indexes stay and the older version works with them. Upgrading again finds
 them and builds nothing. If the release you roll back from had other
-migrations too, restore the backup instead.
+migrations too, restore the backup instead. Migration `0068` (#409) can be taken
+out as well, before these: see [Runners for one workflow
+run](per-run-runners.md#the-migration).
 
 ## Recovery drill
 

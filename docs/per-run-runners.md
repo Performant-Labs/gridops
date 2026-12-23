@@ -1,0 +1,373 @@
+# Runners for one workflow run
+
+GitHub promises no order between waiting jobs: it gives a free runner any job
+whose labels the runner has, so a newer run often starts before an older one.
+With per-run runners, GridOps decides. A job asks for a label made of its
+pool's label and its own run, and GridOps registers a runner with that label
+only. GitHub can then give the runner to no other run, so the order in which
+GridOps starts runners is the order in which runs are served. (#409)
+
+## The label
+
+```yaml
+runs-on: ${{ format('self-hosted-linux-fast--run-{0}', github.run_id) }}
+```
+
+- The form is `<pool label>--run-<run id>`, split at the last `--run-`, upper
+  or lower case. The number has no leading zero and must be the run's own id.
+- It must be the job's only label, apart from GitHub's system labels
+  (`self-hosted`, `linux`, `macos`, `windows`, `x64`, `arm64`, `arm`, `x86`): the
+  runner has no other.
+- Jobs of one run that ask for the same run label must ask for the same system
+  labels, best none. GridOps counts a run's jobs and runners by the run label
+  alone, so an idle `x64` runner would count for a job that also asks for
+  `arm64`, and that job could wait for ever.
+- The pool label is matched as if the job had asked for it: the same pools
+  serve the job, with the same host pins, maximums, repository access and
+  choose-first or choose-last order.
+- All attempts of a run use one label.
+
+The runner's name still starts with the pool's name. A label that breaks these
+rules is an ordinary label no pool has, and the job is shown with a missing
+label.
+
+## What the pool setting does
+
+`perRunRunners` is a setting of each runner pool, off by default.
+
+| | Off | On |
+|---|---|---|
+| A job asks for its run's label | It gets a runner for its run | The same |
+| Order | By when each job was queued, as for plain labels | By run, below |
+| An idle runner whose run has no waiting job | Removed after the pool's idle timeout | Removed after about 2 minutes |
+| No job in the queue asks for its run's label | The pool works as it always did | The same |
+
+With the setting on, a pool serves its waiting jobs in this order:
+
+1. runs GitHub started for its merge queue, and anything that has waited
+   longer than the pool's priority window (`priorityWaitMinutes`, 10 minutes
+   unless set);
+2. everything else.
+
+Within each group the run whose jobs have waited longest goes first, and it
+gets all its runners before the next run gets one. A job that asks for the
+plain label takes its turn by its own age, so neither kind starves the other.
+What makes a merge queue run is the event GitHub records, `merge_group`: a
+branch named like the queue's gains nothing. The jobs of a re-run are new, so
+a re-run counts from when it was started again. The pool's prioritised
+repositories have no effect on this order: they only decide which repository
+the next plain runner is for.
+
+A run never gets more runners than it has waiting jobs, over all pools and
+machines. A pool's minimum stays plain runners, and no runner is kept warm for
+a run. When a pool is at its maximum, an idle plain runner that no job needs
+makes room for a waiting run, even one of the minimum; the minimum comes back
+when there is room. It stays when the pool can't start the run's runner now,
+for example because the Mac its jobs need is out of reach or full. When the
+runner is for the built-in host or its Mac, GridOps asks there first, and gives
+up the warm runner only once the host has admitted the new one. The pool keeps
+its place in the line for the Mac's slots meanwhile. If the host is full, only a
+warm runner of the same kind, Docker or macOS, can make way. One exception: for
+a platform that runs both on machines and on the built-in host, a machine that
+is up counts as able to start the runner, even when it is full.
+
+The warm runner also stays when its own machine is paused or has not been heard
+from for 45 seconds, since removing it would free nothing. On a machine the
+place is free only once the machine has proved the runner gone, and until then
+GridOps gives up no other. A pool with more runners than its maximum, because
+that was lowered, starts none until enough of them are gone.
+
+**A place that comes free is for the run that waits for it.** Until the run has
+its place, plain runners behind it start only where another place is left, also
+when that leaves the pool short of its minimum for a while. Plain start requests
+behind the run that would take its place are withdrawn, and made again later.
+Places of runners that are gone but not proven gone don't count as left. If the
+built-in host has already replaced such a runner, the pool can hold more than its
+maximum in this count. It then gives up its warm runners for the run one after
+the other, until the run has a place.
+
+**Where no place can come free, a run waits for none.** That is so when runners
+that are stuck, out of sight or idle on a machine that can't clean up hold the
+pool's whole maximum (see
+[Runners on machines that say nothing](#runners-on-machines-that-say-nothing)).
+The run then holds back no plain job in that pool and costs it no warm runner.
+It starts in another pool with room, or here once a machine is back.
+
+**A run that can't be served now keeps its turn but holds no place,** so the
+jobs behind it go on. A start that is refused or put off, because the Mac's
+slots are taken for example, stops only the jobs that need the same provider.
+On machines a pool has at most one start request waiting per platform for its
+runs, for the run it serves next. When a run with an earlier turn arrives, a
+request of a later run that still waits is withdrawn, and asked for again
+afterwards. A request that can't be served, because the pool was paused, has no
+room left for a run or its machines went offline, is withdrawn at once. While a
+run waits, for a place or for a machine, the pool also has at most one new plain
+start request waiting per platform.
+
+**The pool's desired count means its plain runners.** Those for one run come on
+top, and all of them together stay within the pool's maximum. The same goes for
+the number you give when you scale a pool: a pool scaled to five keeps five plain
+runners, within its maximum, however many runs it serves. So a pool can show
+more runners online than its desired count, and a job that asks for its run's
+label never raises the count.
+
+A runner that is still connecting, or that a job names, is never removed by the
+clean-up or to make room, even while it is not shown as busy yet. A machine's
+plain runner makes room for a run only once GitHub has shown it online and
+without a job for 2 minutes, as for [any other waiting
+work](fleet-api.md#domain-relationships) (#405).
+
+**A run and a plain job wait at once.** GitHub may have given the plain job to
+any idle runner that could take it, and still show the job as queued. So while a
+run waits:
+
+- For the job's first 2 minutes in the queue, every idle runner that could take
+  it stays. The 2 minutes count from when GridOps learned that the job is
+  queued: from a late webhook or sync, or from the end of a wait for an
+  approval, whatever GitHub's own times say.
+- After that one such runner stays for each waiting plain job, and the others may
+  make room for the run. A machine's runner counts as the one that stays only
+  once GitHub was last seen showing it online and without a job. Until GitHub has
+  shown enough of them so, they all stay.
+- A runner that GitHub shows offline stays only for a job in its first 2 minutes.
+  An older job doesn't keep it. It goes once it has been offline for long enough
+  that it can't be connecting any more, by the same limits as for [any other
+  waiting work](fleet-api.md#domain-relationships).
+
+This holds when the pool is full and when the machine is. GridOps asks GitHub
+about the runners that stay too, within the limits of those questions, so a run
+may wait a few passes longer. If GitHub gives no answer about a runner, the
+runner stays. A job that nobody takes keeps its runner for as long as it is
+queued.
+
+One risk is left: if
+GitHub hands out a job that has been queued for longer than 2 minutes at just
+the moment its runner makes room, the job can lose that runner. When GitHub
+already shows the runner busy, or a job in GridOps names it, it stays however
+long the job has waited.
+
+**Only a pool with autoscaling on starts runners for these jobs**, whether the
+setting is on or off. With autoscaling off (manual mode) a pool keeps its fixed
+number of runners. Those have the plain label, so they can't take a per-run job.
+
+## Changes for every pool
+
+One thing changes for a pool that serves no per-run label too:
+
+- **The maximum holds with two passes at once.** The statement that records a
+  runner checks it, so two reconcilers, or a pass and an action in the web app,
+  can't both take the last place. An action that comes too late answers `409`.
+
+Everything else is as it was. In particular an idle runner on a machine still
+gives way when a request of its own pool waits there, also when that request is
+only the replacement of a runner that just finished.
+
+## Runners on machines that say nothing
+
+**A runner covers its run only while GridOps can still hear of it. It holds its
+pool's place and its machine's budget until the machine proves it gone. And a
+place that has been unusable for ten minutes attracts no more per-run jobs.**
+
+The words:
+
+- **Silent:** the machine's last heartbeat is more than 10 minutes old, by the
+  server's clock. One heartbeat ends the silence.
+- **Out of reach:** no heartbeat for 45 seconds. The machine gets no new work,
+  and nothing is taken from the runners already there.
+- **Not proven gone:** the machine has not yet confirmed that the runner is gone
+  and can't start later. A runner may exist, whatever GridOps shows for it.
+- **Leaving:** the runner is out of service but not proven gone, for less than
+  10 minutes, and its machine is not silent. This is normal after every job.
+  A runner that a job still holds is not leaving, though its row is out of
+  service: its place counts like that of a busy runner until the job ends.
+- **Stuck:** the same, but for 10 minutes or more, or the machine is silent. The
+  10 minutes also cover a machine that answers but can't clean up: one that is
+  paused, or whose agent is old.
+- **Earlier epoch:** the machine was recovered or enrolled again after the runner
+  was placed. The runner can't be looked at any more, only cleaned up.
+- **Out of sight:** in service on a silent machine, or of an earlier epoch.
+
+What each state counts for. "Before / after" is the 10-minute limit:
+
+| The runner's state | Covers a job of its run | Holds a place against a run | Holds the machine's budget | Leaves the pool room for a per-run job |
+|---|---|---|---|---|
+| Its request waits for a machine | yes | no | no | yes |
+| Preparing | yes / no | yes | yes | yes / no |
+| Registering | yes / given up | yes / no | yes / no | yes |
+| Starting, asked for under 5 minutes ago | yes | yes | yes | yes |
+| Running, idle | yes / no | yes | yes | yes / no |
+| Running, with a job | no, the job no longer waits | yes | yes | no |
+| Start not confirmed within 5 minutes | no | yes | yes | yes / no |
+| Out of service, not proven gone | no | yes | yes | yes (leaving) / no (stuck, or held by a job) |
+| Proven gone | no | no | no | yes |
+| Earlier epoch | no, at once | yes | yes | no, at once; once out of service, as in that row |
+
+**Plain runners** count this way only when the question is asked for a per-run
+job. For plain jobs they cover, and leave room, as they always did. A plain
+runner without a job on a machine that is heard from but can't clean up, such as
+a paused one, leaves no room for a per-run job, at once: it can't make way.
+
+**When a job goes to another pool.** At once when no platform of the pool that
+runs the job can take work, or the pool's circuit is open and its next attempt
+not due. Otherwise when the pool has no room left for a run, so a machine that
+fell silent keeps a job from the other pools for at most 10 minutes. Two pools
+never both start a runner for one job: each start asks again, over all pools, in
+the statement that records it. If the silent runner comes back after that, there
+is one runner too many, which the clean-up removes.
+
+**Meanwhile GridOps may** withdraw a request that waits, give up a runner that
+could not be registered within 10 minutes (no start was sent, so none exists),
+and start another runner for the run where there is a free place. **It never**
+counts a place or a budget as free because time has passed, starts a runner on
+the built-in host in place of one not proven gone, or gives up a warm runner on a
+machine out of reach. It leaves the idle runner of a silent machine alone.
+
+**When the machine comes back:**
+
+| What it brings | What happens |
+|---|---|
+| An idle runner whose job was served elsewhere | It covers its run again. With no job waiting it goes after about 2 minutes |
+| A runner that took the job itself | It is kept. The other pool's runner is the one too many |
+| A runner still connecting | It is not removed. Once connected it is like the first row |
+| A preparation that failed, or a start that never arrived | It is given up, and its place is free |
+| A start that succeeded after GridOps gave it up | The runner is cleaned up, and its place is free after that. If it has taken a job, it stays until the job ends (#421) |
+| A new epoch, with its data | The runner covers nothing. Its row goes and the machine cleans it up |
+
+**Two cases are accepted as they are:**
+
+- **GridOps itself was down for more than 10 minutes.** Every machine looks
+  silent until its first heartbeat. The built-in host may then start one extra
+  runner per waiting job, within the pool's maximum. It is removed after about 2
+  minutes without a job.
+- **A machine that is heard from only every 9 minutes** is never silent. If its
+  runner lives but can't reach GitHub, its run waits as long as this lasts.
+
+A machine that never comes back, or comes back without its data, can't prove a
+running runner gone. That costs its pool one place until an administrator
+releases the runner: the machine's page lists it once the machine has been silent
+for 10 minutes or has a new epoch, and **Repair** frees its place and its budget
+(#422). Nothing is released by itself. It holds up no run elsewhere.
+
+## Switch it on
+
+In this order. An older GridOps starts no runner for such a label, so the
+server comes first.
+
+1. **Deploy this version of GridOps.**
+2. **Check that every pool that carries the label has autoscaling on, and turn
+   the setting on for it.** Several pools can share one label. With a token that
+   has `pools:read` and `pools:manage`:
+
+   ```sh
+   LABEL=self-hosted-linux-fast
+   curl -sS "$GRIDOPS_URL/api/v1/runner-pools?perPage=100" \
+     -H "Authorization: Bearer $GRIDOPS_API_TOKEN" |
+     jq -r --arg label "$LABEL" '.items[] | select(.labels | index($label)) | .id' |
+     while read -r id; do
+       curl -sS "$GRIDOPS_URL/api/v1/runner-pools/$id" \
+         -H "Authorization: Bearer $GRIDOPS_API_TOKEN" |
+         jq -c '{id, name, paused, maxCount, autoscalingEnabled, perRunRunners}'
+     done
+   ```
+
+   A pool with `"autoscalingEnabled": false` serves plain jobs today and would
+   serve no per-run job. Turn its autoscaling on first, in the pool's settings,
+   and check its minimum and maximum there: from then on it starts and stops
+   runners by its queue. If it has to stay manual, another pool with autoscaling
+   must carry the label and have room for all its jobs; if none does, leave the
+   label out of step 3.
+
+   Then for each of those pools:
+
+   ```sh
+   curl -sS "$GRIDOPS_URL/api/v1/runner-pools/$POOL_ID" \
+     -H "Authorization: Bearer $GRIDOPS_API_TOKEN" |
+     jq '.perRunRunners = true
+         | if (.repositoryIds | length) == 0 then del(.repositoryIds) else . end' > pool.json
+   curl -sS -X PUT "$GRIDOPS_URL/api/v1/runner-pools/$POOL_ID" \
+     -H "Authorization: Bearer $GRIDOPS_API_TOKEN" \
+     -H 'Content-Type: application/json' -d @pool.json
+   # → 200 { "ok": true, "configurationVersion": <unchanged>, "rollingReplacement": false }
+   ```
+
+   No runner is replaced. List the pools again: each that should serve these
+   jobs shows `"autoscalingEnabled": true` and `"perRunRunners": true`. There is
+   no switch for `perRunRunners` in the web app yet.
+3. **Let the workflows ask for the label.** For workflows that read the
+   repository variable `CI_RUNNER_PER_RUN`, add the pool label to it. It is a
+   list of pool labels separated by spaces, and only jobs on a listed label ask
+   for their run's. Start with the merge queue's label, for example
+   `self-hosted-linux-queue`, and add `self-hosted-linux-fast` once that works.
+
+While `CI_RUNNER_PER_RUN` is unset, a new GridOps with old workflows and an old
+GridOps with new workflows both change nothing.
+
+**To see that it works,** open a new run's job on GitHub: its runner's labels
+are the system labels and `<pool label>--run-<run id>`. In GridOps the waiting
+job is under its pool on the Overview and in Queued jobs, as any job is.
+
+## Switch it off
+
+Exactly the reverse, for one label at a time:
+
+1. Remove the label from `CI_RUNNER_PER_RUN`. New runs ask for the plain label.
+2. Let the per-run jobs still waiting finish, or cancel them. Queued jobs in
+   GridOps shows their labels. Until they are gone, keep autoscaling on.
+3. Turn `perRunRunners` off for every pool that carries the label: step 2
+   above, with `false`. Jobs that still wait get their runners all the same.
+4. The deployment can stay.
+
+**Never roll GridOps back while `CI_RUNNER_PER_RUN` is set** or per-run jobs
+wait. An older version starts nothing for them, and GitHub fails them after
+24 hours. To roll back once they are gone, see
+[the migration](#the-migration).
+
+## When a job waits
+
+| Why it waits | What GridOps shows | What ends it |
+|---|---|---|
+| The setting is off | As any waiting job | Nothing to do: it is served in the order jobs were queued |
+| Every pool with the label is paused, or its provisioning circuit is open | "… no available pool" on the Overview | Resuming the pool. A pool with an open circuit tries once more every 15 minutes, also when the label's other pools are full; until then the job goes to another pool that has the label and room |
+| Only pools with autoscaling off (manual mode) have the label | `manual_pool` in Queued jobs, "Manual pool, no runner started". The run's page says why. The hint in Queued jobs says the job waits for one of the pool's runners to be free; **that is not true for a per-run job:** those runners have the plain label | Turning autoscaling on for one of them. A higher desired count does not help. Otherwise GitHub fails the job after 24 hours |
+| The pool is full, or its maximum is 0 | `pool_at_capacity` in Queued jobs | A finished job, or a higher maximum |
+| The Mac its jobs need is out of reach | As any waiting job. The pool's other jobs go on | The first pass that reaches the Mac |
+| Its runner is on a machine that stopped answering | As any waiting job; the machine is shown offline | After **10 minutes** without word from the machine the runner no longer counts for the run, and another pool, or another platform of the same pool, starts one. See [Runners on machines that say nothing](#runners-on-machines-that-say-nothing) |
+| The pool's last place is held by a runner that is gone but not proven gone | As any waiting job | The machine's proof, normally within a minute. After **10 minutes** without it the job goes to another pool with the label. If there is none, it waits for the proof |
+| Its start request waits in a pool that was then paused or filled up, or whose machines went offline | As any waiting job | The next pass withdraws the request, and another pool with the label can start the runner |
+| No room on the machine or the built-in host | The pool is `waiting`, with the reason | Room on it. A start no machine took is given up after 10 minutes and asked for again |
+| The label's pool part is wrong, or the number is another run's | "… no pool has it", with the label | A corrected workflow. GridOps never starts a runner for it |
+| A webhook got lost | Nothing until the next sync | The periodic GitHub sync finds the job, and the end of its run. A runner may be started for a job that is over but not yet known to be; it goes after about 2 minutes |
+| Its runner died, or GitHub put the job back in the queue | As any waiting job | The next pass sees the runner gone and starts another |
+| GridOps was restarted while it started the runner | "Runner start lost" in the pool's events | The start is given up after 10 minutes, and another is made |
+| An older GridOps runs | Depends on that version | Upgrading it. GitHub fails the job after 24 hours |
+
+The Overview also warns when a job that a pool with autoscaling serves has
+waited for more than five minutes. A job only a manual pool matches gets no
+warning: the Queued jobs tile counts it as "on a manual pool".
+
+## The migration
+
+Migration `0068` adds three columns and an index: `runner_pools.per_run_runners`,
+`runners.target_run_id`, `runners.target_run_label` and
+`runners_target_run_idx`. No table is rewritten. Building the index reads
+`runners` once; it took 0.03 s on a test table of 200,000 runners.
+
+An older version refuses to start on a database with a migration it does not
+know. To go back to one, stop the API and the reconciler, and take the
+migration out before you start it:
+
+```sh
+sqlite3 gridops.sqlite "
+  BEGIN IMMEDIATE;
+  DROP INDEX runners_target_run_idx;
+  ALTER TABLE runners DROP COLUMN target_run_label;
+  ALTER TABLE runners DROP COLUMN target_run_id;
+  ALTER TABLE runner_pools DROP COLUMN per_run_runners;
+  DELETE FROM _sqlx_migrations WHERE version=68;
+  COMMIT;"
+```
+
+This rewrites `runners` (0.2 s for 200,000 rows on a test machine), and leaves
+the schema as it was before. Per-run runners that still exist then count as
+plain ones, so let them finish first. Every pool's setting is off after the next
+upgrade.

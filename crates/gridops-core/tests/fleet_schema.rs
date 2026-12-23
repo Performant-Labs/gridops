@@ -192,7 +192,7 @@ const CATEGORY_0050: &str = "category TEXT\n  CHECK (category IS NULL OR categor
 /// The column clauses `ALTER TABLE ... ADD COLUMN` in 0050 (#197), 0053 and
 /// #310's migration, 0055 (#318) and 0056 (#316) append to a table's
 /// stored definition, in order.
-const ADDED_BY_0050: [(&str, &[&str]); 7] = [
+const ADDED_BY_0050: [(&str, &[&str]); 8] = [
     ("workflow_jobs", &[CATEGORY_0050]),
     (
         "gitlab_jobs",
@@ -206,12 +206,19 @@ const ADDED_BY_0050: [(&str, &[&str]); 7] = [
     ),
     // 0053: when a different boot contended for a live session.
     ("fleet_observation_sessions", &["contended_at INTEGER"]),
+    // #409: the run a runner was registered for, and the label it got.
+    (
+        "runners",
+        &["target_run_id INTEGER", "target_run_label TEXT"],
+    ),
     // #310: Choose first and Choose last, never both.
     (
         "runner_pools",
         &[
             "choose_first INTEGER NOT NULL DEFAULT 0",
             "choose_last INTEGER NOT NULL DEFAULT 0 CHECK (NOT (choose_first AND choose_last))",
+            // #409.
+            "per_run_runners INTEGER NOT NULL DEFAULT 0",
         ],
     ),
     // 0055 (#318): a machine's cap on runners preparing at once. 0056 (#316):
@@ -274,7 +281,7 @@ fn without_0050_columns(name: &str, definition: &str) -> String {
 /// Every index on `runners` after 0047: name, unique, columns. The first eight
 /// are the ones the table has after 0046; 0013's `runners_github_id_unique`
 /// must not come back.
-const RUNNERS_INDEXES: [(&str, bool, &str); 10] = [
+const RUNNERS_INDEXES: [(&str, bool, &str); 11] = [
     ("runners_container_id_unique", true, "container_id"),
     ("runners_pool_status_idx", false, "pool_id,status"),
     ("runners_last_job_idx", false, "last_job_id"),
@@ -301,6 +308,8 @@ const RUNNERS_INDEXES: [(&str, bool, &str); 10] = [
         "pool_id,gitlab_connection_id,status",
     ),
     ("runners_gitlab_runner_id_idx", false, "gitlab_runner_id"),
+    // #409: a run's runners on the way, counted under the write lock.
+    ("runners_target_run_idx", false, "target_run_id,status"),
 ];
 
 /// Outbound foreign keys of `runners` after 0047: (from, table, to, on delete).
@@ -337,15 +346,20 @@ const LEGACY_ADDED_COLUMNS: AddedColumns = &[
         &[
             ("gitlab_connection_id", "TEXT", None),
             ("gitlab_runner_id", "INTEGER", None),
+            // #409: no existing runner was registered for one run.
+            ("target_run_id", "INTEGER", None),
+            ("target_run_label", "TEXT", None),
         ],
     ),
-    // #310: 0 for every existing pool, which keeps today's order.
+    // #310: 0 for every existing pool, which keeps today's order. #409: per-run
+    // runners are off until an operator switches them on.
     (
         "runner_pools",
         &[
             ("run_untagged", "INTEGER", Some(0)),
             ("choose_first", "INTEGER", Some(0)),
             ("choose_last", "INTEGER", Some(0)),
+            ("per_run_runners", "INTEGER", Some(0)),
         ],
     ),
     // #197, 0050: NULL until #190's backfill classifies the job.
@@ -367,15 +381,20 @@ const FLEET_ADDED_COLUMNS: AddedColumns = &[
         &[
             ("gitlab_connection_id", "TEXT", None),
             ("gitlab_runner_id", "INTEGER", None),
+            // #409: no existing runner was registered for one run.
+            ("target_run_id", "INTEGER", None),
+            ("target_run_label", "TEXT", None),
         ],
     ),
-    // #310: 0 for every existing pool, which keeps today's order.
+    // #310: 0 for every existing pool, which keeps today's order. #409: per-run
+    // runners are off until an operator switches them on.
     (
         "runner_pools",
         &[
             ("run_untagged", "INTEGER", Some(0)),
             ("choose_first", "INTEGER", Some(0)),
             ("choose_last", "INTEGER", Some(0)),
+            ("per_run_runners", "INTEGER", Some(0)),
         ],
     ),
     (
@@ -1567,6 +1586,15 @@ async fn the_0048_rebuild_keeps_every_target_and_reference() -> Result<()> {
                 &[
                     ("choose_first", "INTEGER", Some(0)),
                     ("choose_last", "INTEGER", Some(0)),
+                    ("per_run_runners", "INTEGER", Some(0)),
+                ],
+            ),
+            // #409.
+            (
+                "runners",
+                &[
+                    ("target_run_id", "INTEGER", None),
+                    ("target_run_label", "TEXT", None),
                 ],
             ),
             // #197, 0050.

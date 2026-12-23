@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::super::commands::{NEXT_DELIVERY, UNDELIVERABLE, UNRECEIVED};
 use super::*;
 use crate::fleet::registry::snapshot_retention::PRUNE_BATCH;
-use crate::fleet::retry::LAST_FAILURE;
+use crate::fleet::retry::{INSERT_REPLACEMENT, LAST_FAILURE};
 use crate::fleet::{
     ids::{AuthoritySessionId, CommandId, HostEpoch, OperationId},
     protocol::{
@@ -836,4 +836,23 @@ impl History {
         .fetch_all(&self.f.pool)
         .await?)
     }
+}
+
+/// #409: recording a replacement counts its run's waiting jobs and runners in
+/// the same statement, under the write lock.
+#[tokio::test]
+async fn the_replacement_insert_scans_neither_runners_nor_workflow_jobs() -> Result<()> {
+    let f = Fixture::new(NOW).await?;
+    let plan = plan(&f.pool, INSERT_REPLACEMENT).await?;
+    for table in ["replaced", "waiting_job", "coming"] {
+        assert!(
+            plan.iter()
+                .any(|step| step.starts_with(&format!("SEARCH {table} ")))
+                && !plan
+                    .iter()
+                    .any(|step| format!("{step} ").starts_with(&format!("SCAN {table} "))),
+            "{table}: {plan:#?}"
+        );
+    }
+    f.close().await
 }

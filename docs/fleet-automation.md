@@ -398,6 +398,14 @@ on one pool, after merging with what is stored, is `400 {"error": "A pool
 can't be both Choose first and Choose last."}` and changes nothing. GET
 returns both on the pool and on each item of the pool list.
 
+To have a pool serve workflow runs in order, with runners registered for one run
+each, set `perRunRunners` the same way; [Runners for one workflow
+run](per-run-runners.md#switch-it-on) has the exact steps and their order.
+
+`GET` of an organization pool returns an empty `repositoryIds`, which `PUT`
+refuses: leave the field out when you send such a pool back
+(`jq 'del(.repositoryIds)'`).
+
 A validation error is `400 {"error": "..."}` with the form's message, a
 duplicate name `409`, and removing a pool that still has runners on fleet
 machines `409` until they stop. Creating a pool starts its `desiredCount`

@@ -834,35 +834,32 @@ fn shared_provisioning_contract_keeps_provider_labels_and_scale_targets_consiste
         None
     );
 
-    let input = CreateRunnerPool {
-        installation_id: 42,
-        repository_id: None,
-        repository_ids: vec![7],
-        bitbucket_connection_ids: vec![],
-        gitlab_connection_ids: vec![],
-        run_untagged: false,
-        choose_first: false,
-        choose_last: false,
-        name: "fixture-pool".into(),
-        scope: "repository".into(),
-        mode: "ephemeral".into(),
-        provider: "docker".into(),
-        providers: vec!["docker".into(), "tart".into()],
-        labels: vec!["gridops".into()],
-        image: "fixture-image".into(),
-        docker_image: "fixture-image".into(),
-        tart_image: "fixture-tart".into(),
-        macos_runtime: "vm".into(),
-        desired_count: 2,
-        min_count: 0,
-        max_count: 4,
-        autoscaling_enabled: true,
-        queue_scale_factor: 1,
-        idle_timeout_minutes: 5,
-        cpu_limit: 2.0,
-        memory_limit_mb: 2_048,
-        runner_group_id: 1,
-    };
+    // From the body a client sends, so an optional field added later needs no
+    // change here (#409).
+    let input: CreateRunnerPool = serde_json::from_value(json!({
+        "installationId": 42,
+        "repositoryId": null,
+        "repositoryIds": [7],
+        "name": "fixture-pool",
+        "scope": "repository",
+        "mode": "ephemeral",
+        "provider": "docker",
+        "providers": ["docker", "tart"],
+        "labels": ["gridops"],
+        "image": "fixture-image",
+        "dockerImage": "fixture-image",
+        "tartImage": "fixture-tart",
+        "macosRuntime": "vm",
+        "desiredCount": 2,
+        "minCount": 0,
+        "maxCount": 4,
+        "autoscalingEnabled": true,
+        "queueScaleFactor": 1,
+        "idleTimeoutMinutes": 5,
+        "cpuLimit": 2.0,
+        "memoryLimitMb": 2_048,
+        "runnerGroupId": 1,
+    }))?;
     input.validate().map_err(|error| anyhow!(error))?;
     Ok(())
 }
@@ -2037,6 +2034,41 @@ async fn a_job_only_a_manual_pool_can_run_is_neither_unmatched_nor_promised_a_ru
     assert!(manual.contains("manual"), "{manual}");
     assert!(manual.contains("does not start"), "{manual}");
     assert!(!manual.contains("headroom"), "{manual}");
+    Ok(())
+}
+
+/// #409: a manual pool's runners have its plain labels, so for a job that asks
+/// for its run's label the run page must not say it waits for one of them.
+#[tokio::test]
+async fn the_run_page_promises_no_manual_pool_runner_to_a_per_run_job() -> Result<()> {
+    let fixture = ApiFixture::start().await?;
+    let database = fixture.database().await?;
+    seed(
+        &database,
+        &[
+            DASHBOARD_REPOSITORIES.to_owned(),
+            org_pool("manual-pool", "[\"needs-manual\"]", ""),
+            "UPDATE runner_pools SET autoscaling_enabled=0 WHERE id='manual-pool';".to_owned(),
+            runner("idle", "manual-pool", "online", 0, false),
+            QUEUED_RUN.to_owned(),
+            job(1000, 100, "queued", "[\"needs-manual--run-100\"]", 10),
+        ],
+    )
+    .await?;
+
+    let run = run_detail(&fixture, 100).await?;
+    assert_eq!(
+        run_page_pools(&run, 1000).get("manual-pool"),
+        Some(&("manual".to_owned(), true))
+    );
+    let summary = run["jobs"][0]["diagnosis"]["summary"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        summary.contains("until autoscaling is turned on"),
+        "{summary}"
+    );
+    assert!(!summary.contains("to be free"), "{summary}");
     Ok(())
 }
 

@@ -15,10 +15,10 @@ use crate::{
     state::AppState,
 };
 use gridops_core::{
-    assigned_queued_jobs, associate_runner_with_job, compatible_runner_provider,
-    finish_earlier_attempts,
+    associate_runner_with_job, compatible_runner_provider, finish_earlier_attempts,
     fleet_health::classifier_cache::{JobOrigin, NewJob, category_for_insert},
-    now_millis, provider_capacities, provider_capacity_deficit, record_job_report, scale_up_target,
+    now_millis, plain_queued_jobs, provider_capacities, provider_capacity_deficit,
+    record_job_report, scale_up_target,
 };
 
 mod gitlab;
@@ -738,7 +738,7 @@ async fn process_workflow_job(
             .await
         }
     };
-    sqlx::query(
+    sqlx::query(concat!(
         r#"INSERT INTO workflow_jobs (
           id,run_id,name,status,conclusion,runner_id,runner_name,runner_group_id,
           runner_group_name,labels,html_url,started_at,completed_at,created_at,updated_at,
@@ -748,8 +748,9 @@ async fn process_workflow_job(
           runner_id=excluded.runner_id,runner_name=excluded.runner_name,
           runner_group_id=excluded.runner_group_id,runner_group_name=excluded.runner_group_name,
           labels=excluded.labels,started_at=excluded.started_at,
-          completed_at=excluded.completed_at,updated_at=excluded.updated_at"#,
-    )
+          completed_at=excluded.completed_at,updated_at="#,
+        gridops_core::job_reported_at!()
+    ))
     .bind(id)
     .bind(run_id)
     .bind(string(job, "name").unwrap_or("Job"))
@@ -927,11 +928,16 @@ async fn scale_for_queued_job(
         .filter_map(Value::as_str)
         .map(ToOwned::to_owned)
         .collect::<Vec<_>>();
+    // A label of the job's own run stands for the pool label in it (#409).
+    let pool_labels = i64_value(job, "run_id").map_or_else(
+        || requested_labels.clone(),
+        |run_id| gridops_core::per_run::requested_labels(&requested_labels, run_id).pool_labels,
+    );
     // Choose-first pools, then unmarked, then choose-last (#310); within a
     // tier, repository pools before organization pools, then age.
     let candidates = sqlx::query(concat!(
         r#"SELECT p.id,p.providers,p.labels,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.desired_count,p.max_count,p.queue_scale_factor,
-          COUNT(CASE WHEN r.deleted_at IS NULL AND r.busy=1
+          COUNT(CASE WHEN r.deleted_at IS NULL AND r.busy=1 AND r.target_run_id IS NULL
             AND r.status IN ('online','idle','busy') THEN 1 END) AS busy_count
         FROM runner_pools p JOIN repositories event_repo ON event_repo.id=?
         LEFT JOIN runners r ON r.pool_id=p.id
@@ -955,7 +961,7 @@ async fn scale_for_queued_job(
             serde_json::from_str(candidate.get::<&str, _>("labels")).unwrap_or_default();
         if compatible_runner_provider(
             &providers,
-            &requested_labels,
+            &pool_labels,
             &labels,
             candidate.get::<bool, _>("exclusive_labels"),
         )
@@ -967,8 +973,8 @@ async fn scale_for_queued_job(
         let desired = candidate.get::<i64, _>("desired_count");
         let maximum = candidate.get::<i64, _>("max_count");
         let busy = candidate.get::<i64, _>("busy_count");
-        let queued = assigned_queued_jobs(database, &pool_id).await?;
         let factor = candidate.get::<i64, _>("queue_scale_factor");
+        let queued = plain_queued_jobs(database, &pool_id).await?;
         let provider_capacity =
             provider_capacities(database, &pool_id, &providers, &labels).await?;
         let active = provider_capacity
@@ -979,6 +985,8 @@ async fn scale_for_queued_job(
             .iter()
             .map(|capacity| provider_capacity_deficit(capacity, factor).max(0))
             .sum::<i64>();
+        // The desired count is of plain runners. A job for its run's own runner
+        // raises nothing: the reconciler's next pass starts it (#409).
         let target = scale_up_target(desired, busy, queued, factor, maximum)
             .max(active.saturating_add(placement_needed))
             .min(maximum);
@@ -1112,9 +1120,14 @@ mod sweep_tests;
 #[cfg(test)]
 mod category_contract_tests;
 
+// #409: per-run labels (T-owned mount).
+#[cfg(test)]
+mod per_run_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use gridops_core::connect_database_path;
 
     #[test]
@@ -1484,6 +1497,94 @@ mod tests {
         directory_temp.close()?;
         Ok(())
     }
+
+    /// A queued job's row says since when `GridOps` knows that it is queued
+    /// (#405, #409), whatever GitHub's own times are: from a late event, from
+    /// now; after an approval, from the event that queued it. An event that only
+    /// repeats it changes nothing, unless the time stored is no sound one.
+    #[tokio::test]
+    async fn a_queued_jobs_row_says_since_when_it_is_known_to_be_queued() -> anyhow::Result<()> {
+        const MINUTE: i64 = 60_000;
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-webhook-test-")
+            .tempdir()?;
+        let directory = directory_temp.path().to_path_buf();
+        let database = connect_database_path(&directory.join("gridops.sqlite")).await?;
+        sqlx::raw_sql(
+            r#"
+            INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
+              VALUES (1,1,'octo','User','User','all',1,1);
+            INSERT INTO repositories (id,installation_id,owner,name,full_name,private,default_branch,html_url,last_synced_at,created_at,updated_at)
+              VALUES (10,1,'octo','app','octo/app',0,'main','https://github.com/octo/app',1,1,1);
+            "#,
+        )
+        .execute(&database)
+        .await?;
+        let deliver = async |id: i64, status: &str| {
+            let old = chrono::DateTime::from_timestamp_millis(now_millis() - 10 * MINUTE)
+                .context("a time")?
+                .to_rfc3339();
+            let payload = json!({
+                "repository": { "id": 10 },
+                "workflow_job": {
+                    "id": id, "run_id": 20, "name": "unit tests", "status": status,
+                    "labels": ["self-hosted", "linux"],
+                    "html_url": "https://github.com/octo/app/actions/runs/20/job/30",
+                    "created_at": old, "started_at": old
+                }
+            });
+            let payload = payload.as_object().context("an object")?;
+            process_workflow_job(&database, Some(status), payload).await?;
+            anyhow::Ok(())
+        };
+        // How long the row says the job has been in its status.
+        let queued_for = async |id: i64| {
+            let since: i64 = sqlx::query_scalar("SELECT updated_at FROM workflow_jobs WHERE id=?")
+                .bind(id)
+                .fetch_one(&database)
+                .await?;
+            anyhow::Ok(now_millis() - since)
+        };
+        let set = async |id: i64, at: i64| {
+            sqlx::query("UPDATE workflow_jobs SET created_at=?,updated_at=? WHERE id=?")
+                .bind(at)
+                .bind(at)
+                .bind(id)
+                .execute(&database)
+                .await
+        };
+
+        deliver(30, "queued").await?;
+        assert!(queued_for(30).await? < MINUTE, "a late event of a new job");
+
+        deliver(31, "waiting").await?;
+        set(31, now_millis() - 10 * MINUTE).await?;
+        deliver(31, "queued").await?;
+        assert!(queued_for(31).await? < MINUTE, "approved just now");
+
+        for (what, at) in [
+            ("missing", 0),
+            ("in the future", now_millis() + 60 * MINUTE),
+        ] {
+            set(30, at).await?;
+            deliver(30, "queued").await?;
+            let age = queued_for(30).await?;
+            assert!((0..MINUTE).contains(&age), "a time that is {what}: {age}");
+        }
+
+        set(30, now_millis() - 10 * MINUTE).await?;
+        for _ in 0..2 {
+            deliver(30, "queued").await?;
+        }
+        assert!(
+            queued_for(30).await? >= 10 * MINUTE,
+            "an event that repeats it makes an old job new"
+        );
+        database.close().await;
+        directory_temp.close()?;
+        Ok(())
+    }
+
     /// #197 (W-15): a new job's category is bound once, in `VALUES`; a later
     /// event for the same job never changes the stored one, whatever the
     /// classifier would say now.

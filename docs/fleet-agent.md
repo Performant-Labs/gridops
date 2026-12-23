@@ -535,7 +535,7 @@ under the cap:
 
 | Job type | Highest work folder seen |
 |---|---|
-| Rust format, lint and tests | 5,278 MB, still growing |
+| Rust format, lint and tests, as the single job it was until 2026-12-23 | 5,278 MB, still growing |
 | OpenCode plugin | 1,866 MB |
 | Hook and script tests | 1,586 MB |
 | Real-Docker tests | 1,414 MB |
@@ -552,8 +552,8 @@ under the cap:
 - To start, use a cap of 2,560 MiB, which is 37% over the largest type that
   would use it, and a runner limit of 5,120 MiB.
 - The agent starts a runner before it knows its job. A pool that also takes the
-  Rust job, or a job type nobody measured, must stay on disk until its labels
-  are split.
+  Rust job (nobody has measured the four it is split into), or any other job
+  type nobody measured, must stay on disk until its labels are split.
 
 ### What the agent logs
 

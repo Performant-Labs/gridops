@@ -18,6 +18,7 @@ use std::{
     time::Duration,
 };
 
+use gridops_core::idle_runner::LastShown;
 use tokio::time::Instant;
 
 /// A runner not asked about for this long is forgotten, which is how those that
@@ -94,6 +95,27 @@ impl Sightings {
         }
     }
 
+    /// What GitHub last showed of every runner it was asked about: it decides
+    /// which one can be the one that stays for a queued job (#409).
+    pub(super) fn last_shown(&self) -> LastShown {
+        let mut last = LastShown::default();
+        for (runner, sighting) in self.seen().iter() {
+            match sighting.shown {
+                Shown::Listening => last.listening.insert(runner.clone()),
+                Shown::Offline => last.offline.insert(runner.clone()),
+                Shown::Busy => false,
+            };
+        }
+        last
+    }
+
+    /// Whether GitHub last showed the runner listening for jobs.
+    pub(super) fn listens(&self, runner_id: &str) -> bool {
+        self.seen()
+            .get(runner_id)
+            .is_some_and(|sighting| sighting.shown == Shown::Listening)
+    }
+
     fn attempts(&self) -> MutexGuard<'_, HashMap<String, Instant>> {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -113,6 +135,11 @@ impl Sightings {
         self.attempts()
             .get(runner_id)
             .is_some_and(|at| Instant::now().duration_since(*at) < within)
+    }
+
+    /// When GitHub was last asked about the runner; never sorts first.
+    pub(super) fn last_asked(&self, runner_id: &str) -> Option<Instant> {
+        self.attempts().get(runner_id).copied()
     }
 
     /// The runner is being removed.

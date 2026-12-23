@@ -72,6 +72,7 @@ mod tests {
             gitlab_connection_id: None,
             gitlab_runner_id: None,
             target_repository_id: None,
+            target_run_id: None,
             repository_owner: None,
             repository_name: None,
             provider: "docker".into(),

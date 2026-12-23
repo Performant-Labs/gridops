@@ -11,6 +11,7 @@ mod fleet_health_snapshot;
 mod fleet_host_rollup;
 mod gitlab_lifecycle;
 mod gitlab_poll;
+mod per_run;
 mod sightings;
 mod tart_lane;
 
@@ -43,6 +44,12 @@ mod jit_conflict_tests;
 #[cfg(test)]
 mod log_filter_tests;
 #[cfg(test)]
+mod per_run_autoscale_tests;
+#[cfg(test)]
+mod per_run_hosts_tests;
+#[cfg(test)]
+mod per_run_runner_tests;
+#[cfg(test)]
 mod registration_cap_tests;
 #[cfg(test)]
 mod snapshot_retention_tests;
@@ -66,15 +73,19 @@ use anyhow::{Context as _, Result, bail};
 use futures_util::StreamExt as _;
 use gridops_core::fleet_health::classifier_cache::{JobOrigin, NewJob, category_for_insert};
 use gridops_core::gitlab::{GitLabApi, GitLabCredentials};
-use gridops_core::idle_runner::{RUNNERS_WITH_AN_OPEN_JOB, SETTLED_RUNNERS};
+use gridops_core::idle_runner::{
+    LastShown, NeededRunners, RUNNERS_WITH_AN_OPEN_JOB, jobs_need_runner, runners_jobs_need,
+};
+use gridops_core::per_run::SETTLED_RUNNERS;
 use gridops_core::retention::{self, RetentionTable};
 use gridops_core::{
     BitbucketClient, BitbucketRunnerTarget, Config, GitHubClient, GitHubWorkflowJob,
-    GitHubWorkflowRun, JitRequest, ProviderCapacity, RepositoryCapacity, RunnerTarget, Vault,
-    WorkflowJobPage, WorkflowRunPage, assigned_queued_jobs, associate_runner_with_job,
-    connect_database, effective_runner_labels, next_runner_provider, next_runner_repository,
-    now_millis, provider_capacities, provider_capacity_deficit, repository_capacities,
-    repository_capacity_deficit, scale_up_target,
+    GitHubWorkflowRun, JitRequest, ProviderCapacity, RepositoryCapacity, RunTarget, RunnerPurpose,
+    RunnerTarget, Vault, WorkflowJobPage, WorkflowRunPage, assigned_queued_jobs,
+    associate_runner_with_job, compatible_runner_provider, connect_database,
+    effective_runner_labels, next_runner_provider, next_runner_repository, now_millis,
+    plain_queued_jobs, pool_demand, provider_capacities, provider_capacity_deficit,
+    repository_capacities, repository_capacity_deficit, scale_up_target,
 };
 use reqwest::{Method, StatusCode};
 use secrecy::ExposeSecret as _;
@@ -159,6 +170,9 @@ struct Pool {
     /// "Choose last" (#310): takes only the overflow, and sheds idle runners
     /// beyond its own demand (see [`maybe_scale_down`]).
     choose_last: bool,
+    /// Serves runs in order and removes the idle runners of a run that needs
+    /// none (#409).
+    per_run_runners: bool,
 }
 
 impl Pool {
@@ -185,6 +199,8 @@ struct Runner {
     gitlab_connection_id: Option<String>,
     gitlab_runner_id: Option<i64>,
     target_repository_id: Option<i64>,
+    /// The one workflow run it is registered for (#409).
+    target_run_id: Option<i64>,
     repository_owner: Option<String>,
     repository_name: Option<String>,
     provider: String,
@@ -466,17 +482,23 @@ enum ProvisionAttempt {
     /// Another Tart start runs, so this one was not asked for (see
     /// `tart_lane`).
     HeldBack,
-    /// No queued job needs another runner, so none was started.
+    /// No queued job needs another runner, or this pool can't start the one
+    /// asked for now, so none was started.
     NoDemand,
+    /// The provider it needs refused or held back a start earlier in this pass,
+    /// so it was not asked again.
+    Refused,
     /// The pool was deleted, or marked `deleting`, after this pass loaded it,
     /// so no runner was recorded or started (#402).
     PoolDeleting,
     /// The host had no safe capacity. `full_provider` names the provider whose
     /// runner budget is exhausted, so idle runners of that provider could make
-    /// room.
+    /// room. `provider` is the one that was asked, whatever its reason; `None`
+    /// when none of the pool's could be reached.
     Deferred {
         reason: Option<String>,
         full_provider: Option<String>,
+        provider: Option<String>,
     },
 }
 
@@ -591,11 +613,8 @@ async fn watch_vm_slots(app: Reconciler) {
             last = None;
             continue;
         }
-        match manager_request::<Value>(&app, Method::GET, "v1/vm-slots", None).await {
-            Ok(view) => {
-                let now = view
-                    .get("vmSlots")
-                    .and_then(tart_lane::SlotView::from_report);
+        match vm_slots(&app).await {
+            Ok(now) => {
                 if let Some(now) = now
                     && tart_lane::wake_for_slots(last, now)
                 {
@@ -750,9 +769,15 @@ async fn reconcile(app: &Reconciler) -> Result<()> {
         if pool.state == PROVIDER_UNAVAILABLE_STATE {
             end_provider_unavailable(&app.database, &mut pool).await?;
         }
-        if let Err(error) =
-            reconcile_pool(app, &pool, &view, provisioning_paused, builtin_enabled).await
-        {
+        // Boxed, since it is by far the largest part of the pass's future.
+        let pass = Box::pin(reconcile_pool(
+            app,
+            &pool,
+            &view,
+            provisioning_paused,
+            builtin_enabled,
+        ));
+        if let Err(error) = pass.await {
             tracing::error!(pool_id = %pool.id, pool = %pool.name, error = ?error, "pool reconciliation failed");
             system_event(
                 app,
@@ -934,7 +959,7 @@ macro_rules! pool_query {
           p.autoscaling_enabled,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.queue_scale_factor,p.idle_timeout_minutes,p.configuration_version,
           p.provision_failure_count,p.provision_retry_at,p.provision_circuit_open,
           EXISTS(SELECT 1 FROM runner_pool_waits w WHERE w.pool_id=p.id) AS wait_recorded,
-          p.choose_first,p.choose_last FROM runner_pools p
+          p.choose_first,p.choose_last,p.per_run_runners FROM runner_pools p
           JOIN installations i ON i.id=p.installation_id
           WHERE p.state != 'deleting'"#
     };
@@ -1028,6 +1053,7 @@ async fn reconcile_pool(
         pool
     };
 
+    let cleaned_up = per_run::clean_up(app, view, pool, builtin_enabled).await?;
     let failed = runners(app, &pool.id)
         .await?
         .into_iter()
@@ -1041,11 +1067,9 @@ async fn reconcile_pool(
     // finish their job first. Nothing replaces them there.
     let mut retired = 0;
     if !builtin_enabled {
-        for runner in runners(app, &pool.id)
-            .await?
-            .iter()
-            .filter(|runner| builtin_host::retire_when_off(builtin_enabled, runner))
-        {
+        for runner in runners(app, &pool.id).await?.iter().filter(|runner| {
+            !per_run::is_for_a_run(runner) && builtin_host::retire_when_off(builtin_enabled, runner)
+        }) {
             if delete_runner(app, view, pool, runner).await? {
                 retired += 1;
             }
@@ -1081,6 +1105,9 @@ async fn reconcile_pool(
         && let Some(stale) = current.iter().find(|runner| {
             runner.ci_platform != "bitbucket"
                 && !runner.busy
+                // It serves one run and goes when that is done; it may have
+                // accepted a job already (#409).
+                && !per_run::is_for_a_run(runner)
                 && runner_needs_update(pool, runner)
                 && !view.out_of_sight(runner)
         })
@@ -1090,38 +1117,64 @@ async fn reconcile_pool(
         }
     }
 
-    let current = runners(app, &pool.id).await?;
+    // The pool's desired count is of its plain runners. Those for one run share
+    // the pool's maximum and are started and removed besides (#409).
+    let current = per_run::plain(&runners(app, &pool.id).await?);
+    let demand = pool_demand(
+        &app.database,
+        &pool.id,
+        pool.queue_scale_factor,
+        now_millis() - FLEET_IDLE_EVICTION_GRACE_MS,
+        &app.sightings.last_shown(),
+    )
+    .await?;
     if !provisioning_blocked {
         maybe_scale_up(app, pool, &current).await?;
     }
     maybe_scale_down(app, pool, &current).await?;
+    let Some(desired) =
+        sqlx::query_scalar::<_, i64>("SELECT desired_count FROM runner_pools WHERE id=?")
+            .bind(&pool.id)
+            .fetch_optional(&app.database)
+            .await?
+    else {
+        // Its deletion finished during this pass.
+        return Ok(());
+    };
     let desired = if pool.paused {
         0
     } else {
-        sqlx::query("SELECT desired_count FROM runner_pools WHERE id=?")
-            .bind(&pool.id)
-            .fetch_one(&app.database)
-            .await?
-            .get::<i64, _>("desired_count")
-            .clamp(pool.min_count, pool.max_count)
+        desired.clamp(pool.min_count, pool.max_count)
     };
     let mut rebalanced = if provisioning_blocked {
         0
     } else {
         rebalance_repository_capacity(app, view, pool, desired).await?
     };
-    let refreshed = runners(app, &pool.id).await?;
-    let active = refreshed
+    let mut refreshed = runners(app, &pool.id).await?;
+    let plain_active = |runners: &[Runner]| {
+        runners
+            .iter()
+            .filter(|runner| !per_run::is_for_a_run(runner) && active_status(&runner.status))
+            .count()
+    };
+    let mut starts = Vec::new();
+    if !provisioning_blocked && !pool.paused {
+        let missing = usize::try_from(desired)?.saturating_sub(plain_active(&refreshed));
+        starts = per_run::starts(&demand, missing);
+    }
+    let runs_wait = starts
         .iter()
-        .filter(|runner| active_status(&runner.status))
-        .collect::<Vec<_>>();
+        .any(|purpose| matches!(purpose, RunnerPurpose::Run(_)));
     let mut provisioned = 0;
-    let mut removed = 0;
+    let mut removed = cleaned_up;
     let mut capacity_deferred = false;
     let mut held_back = false;
+    let mut starting = per_run::Starting::new(&demand);
+    // The deferral this pass records, once, however many starts were refused.
+    let mut refusal: Option<Refusal> = None;
     // A Tart start that ran beside an earlier pass is recorded now, as the
     // pass that started it would have recorded it (`tart_lane`).
-    let mut start_ended = false;
     match app.tart.take_finished(&pool.id) {
         None => {}
         Some(tart_lane::Finished::Provisioned) => provisioned += 1,
@@ -1130,15 +1183,16 @@ async fn reconcile_pool(
             full_provider,
         }) => {
             note_line_wait(app, reason.as_deref(), full_provider.as_deref());
-            defer_pool_capacity(
-                &app.database,
-                pool,
-                reason.as_deref(),
-                full_provider.as_deref(),
-            )
-            .await?;
-            capacity_deferred = true;
-            start_ended = true;
+            refusal = Some(Refusal {
+                reason,
+                full_provider,
+            });
+            starting.refused.insert("tart".to_owned());
+            // A pool of plain runners starts none after a deferred start; one
+            // that runs wait for goes on without the Mac (#409).
+            if !runs_wait {
+                starts.clear();
+            }
         }
         Some(tart_lane::Finished::Failed { error, counts }) => {
             if counts {
@@ -1152,63 +1206,112 @@ async fn reconcile_pool(
     // registration, which only the runner's exit or refusal shows (#139).
     let single_probe = pool.provision_circuit_open
         && gridops_core::fleet::targets::is_gitlab_pool(&app.database, &pool.id).await?;
-    if !provisioning_blocked && !start_ended && active.len() < desired as usize {
-        for _ in active.len()..desired as usize {
-            let mut attempt = provision(app, view, pool, builtin_enabled).await?;
-            // An idle runner parked on a repository without work does not make
-            // the host full: reclaim its slot and retry straight away.
-            // Rebalancing waits for the pool to reach its desired size, which
-            // a full host never allows, so it cannot free the slot itself.
-            if let ProvisionAttempt::Deferred {
-                full_provider: Some(provider),
-                ..
-            } = &attempt
-            {
-                let current = runners(app, &pool.id).await?;
-                if evict_surplus_runner(app, view, pool, &current, Some(provider)).await? > 0 {
-                    rebalanced += 1;
-                    attempt = provision(app, view, pool, builtin_enabled).await?;
-                }
-            }
-            let started = matches!(
-                attempt,
-                ProvisionAttempt::Provisioned | ProvisionAttempt::Started
-            );
-            match attempt {
-                ProvisionAttempt::Provisioned => provisioned += 1,
-                // Counted when it ends, by the pass that records it.
-                ProvisionAttempt::Started => {}
-                ProvisionAttempt::HeldBack => {
-                    held_back = true;
-                    break;
-                }
-                ProvisionAttempt::NoDemand => break,
-                // What is left of the pool belongs to its deletion.
-                ProvisionAttempt::PoolDeleting => {
-                    tracing::info!(pool_id = %pool.id, "started no runner: the pool is being deleted");
-                    return Ok(());
-                }
-                ProvisionAttempt::Deferred {
-                    reason,
-                    full_provider,
-                } => {
-                    note_line_wait(app, reason.as_deref(), full_provider.as_deref());
-                    defer_pool_capacity(
-                        &app.database,
-                        pool,
-                        reason.as_deref(),
-                        full_provider.as_deref(),
-                    )
-                    .await?;
-                    capacity_deferred = true;
-                    break;
-                }
-            }
-            if started && single_probe {
+    let mut any_started = false;
+    let mut failure = None;
+    // A start that can't be made now, or is refused, stops only what needs the
+    // same provider, machine or kind of place: the jobs behind it go on.
+    for (at, purpose) in starts.iter().enumerate() {
+        if starting.done.contains(purpose) {
+            continue;
+        }
+        let attempt = start_next(
+            app,
+            view,
+            pool,
+            builtin_enabled,
+            &starts[at..],
+            &mut starting,
+            &mut rebalanced,
+        )
+        .await;
+        let attempt = match attempt {
+            Ok(Some(attempt)) => attempt,
+            Ok(None) => continue,
+            // It ends the pass, which first records what was deferred before it.
+            Err(error) => {
+                failure = Some(error);
                 break;
             }
+        };
+        match attempt {
+            ProvisionAttempt::Provisioned => {
+                provisioned += 1;
+                any_started = true;
+            }
+            // Counted when it ends, by the pass that records it.
+            ProvisionAttempt::Started => any_started = true,
+            ProvisionAttempt::HeldBack => {
+                held_back = true;
+                starting.refused.insert("tart".to_owned());
+                starting.done.push(purpose.clone());
+            }
+            ProvisionAttempt::NoDemand | ProvisionAttempt::Refused => {
+                starting.done.push(purpose.clone());
+            }
+            // What is left of the pool belongs to its deletion.
+            ProvisionAttempt::PoolDeleting => {
+                tracing::info!(pool_id = %pool.id, "started no runner: the pool is being deleted");
+                return Ok(());
+            }
+            ProvisionAttempt::Deferred {
+                reason,
+                full_provider,
+                provider,
+            } => {
+                note_line_wait(app, reason.as_deref(), full_provider.as_deref());
+                starting.refused.extend(provider);
+                starting.done.push(purpose.clone());
+                Refusal {
+                    reason,
+                    full_provider,
+                }
+                .note(&mut refusal);
+            }
         }
-    } else if active.len() > desired as usize {
+        if single_probe && any_started {
+            break;
+        }
+    }
+    if starting.made_places > 0 {
+        rebalanced += starting.made_places;
+        refreshed = runners(app, &pool.id).await?;
+    }
+    if let Some(Refusal {
+        reason,
+        full_provider,
+    }) = &refusal
+    {
+        let (reason, full_provider) = (reason.as_deref(), full_provider.as_deref());
+        // A failure that counted has set the pool's state and its own pause.
+        let failed = match &failure {
+            Some(_) => load_pool(&app.database, &pool.id)
+                .await?
+                .filter(|now| now.provision_failure_count > pool.provision_failure_count),
+            None => None,
+        };
+        if let Some(failed) = failed {
+            tell_pool_waits(&app.database, pool, reason, failed.provision_retry_at).await?;
+        } else if runs_wait && any_started {
+            // The pause before the pool asks again would hold back the
+            // platforms that do start.
+            let wait = PoolWait {
+                retry_after_ms: None,
+                ..pool_wait(reason, full_provider)
+            };
+            record_pool_wait(&app.database, pool, reason, &wait).await?;
+        } else {
+            defer_pool_capacity(&app.database, pool, reason, full_provider).await?;
+        }
+        capacity_deferred = true;
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    let active = refreshed
+        .iter()
+        .filter(|runner| !per_run::is_for_a_run(runner) && active_status(&runner.status))
+        .collect::<Vec<_>>();
+    if active.len() > desired as usize {
         let excess = active.len() - desired as usize;
         // A smaller pool loses its idle runners at once, however new they are,
         // but not one with a job whose own row does not say so yet (#405).
@@ -1234,10 +1337,16 @@ async fn reconcile_pool(
             }
         }
     }
-    if !provisioning_blocked && evict_idle_fleet_runner(app, view, pool).await? {
+    // One place costs one warm runner: a pass that gave one up for a run gives
+    // up no other (#409).
+    if !provisioning_blocked
+        && starting.made_places == 0
+        && evict_idle_fleet_runner(app, view, pool, &mut starting.lookups).await?
+    {
         removed += 1;
     }
     let final_runners = runners(app, &pool.id).await?;
+    let desired = desired.saturating_add(per_run::active_for_runs(&final_runners));
     let active_count = final_runners
         .iter()
         .filter(|runner| active_status(&runner.status))
@@ -1374,11 +1483,13 @@ async fn finish_pool_pass(database: &SqlitePool, pool_id: &str, state: &str) -> 
     Ok(())
 }
 
+/// Raises the pool's desired count for the plain jobs it owns. `runners` are its
+/// plain runners; those for one run are started besides (#409).
 async fn maybe_scale_up(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> Result<()> {
     if !pool.autoscaling_enabled || pool.paused {
         return Ok(());
     }
-    let queued = assigned_queued_jobs(&app.database, &pool.id).await?;
+    let queued = plain_queued_jobs(&app.database, &pool.id).await?;
     if queued == 0 {
         return Ok(());
     }
@@ -1456,7 +1567,6 @@ async fn maybe_scale_up(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> Re
     .await?;
     Ok(())
 }
-
 async fn rebalance_repository_capacity(
     app: &Reconciler,
     view: &ManagerView,
@@ -1469,7 +1579,7 @@ async fn rebalance_repository_capacity(
     let current = runners(app, &pool.id).await?;
     let active = current
         .iter()
-        .filter(|runner| active_status(&runner.status))
+        .filter(|runner| !per_run::is_for_a_run(runner) && active_status(&runner.status))
         .count();
     if active < usize::try_from(desired).unwrap_or(usize::MAX) {
         return Ok(0);
@@ -1495,6 +1605,79 @@ const FLEET_EVICTION_LOOKUP_GAP: Duration = Duration::from_secs(60);
 /// answer cannot hold up the pass.
 const FLEET_EVICTION_LOOKUP_LIMIT: Duration = Duration::from_secs(10);
 
+/// What a pass may still ask GitHub about a pool's fleet runners, whoever wants
+/// the place of one: fleet work that waits ([`evict_idle_fleet_runner`]) or a run
+/// that waits in a full pool (`per_run::make_room`, #409).
+struct Lookups {
+    left: usize,
+    time_left: Duration,
+}
+
+impl Lookups {
+    fn new() -> Self {
+        Self {
+            left: FLEET_EVICTION_LOOKUPS,
+            time_left: FLEET_EVICTION_LOOKUP_LIMIT,
+        }
+    }
+
+    /// Whether `runner`, running since `running_since`, may lose its place by
+    /// GitHub's word ([`gives_up_its_place`]). Without an answer it keeps it. A
+    /// runner asked about a moment ago is not asked about again, and does not
+    /// use up the pass's share of questions.
+    async fn give_up(
+        &mut self,
+        app: &Reconciler,
+        pool: &Pool,
+        runner: &Runner,
+        running_since: i64,
+    ) -> bool {
+        if self.left == 0
+            || app
+                .sightings
+                .asked_within(&runner.id, FLEET_EVICTION_LOOKUP_GAP)
+        {
+            return false;
+        }
+        self.left -= 1;
+        app.sightings.asking(&runner.id);
+        let asked = tokio::time::Instant::now();
+        let answer = gives_up_its_place(app, pool, runner, running_since);
+        let answer = tokio::time::timeout(self.time_left, answer).await;
+        self.time_left = self.time_left.saturating_sub(asked.elapsed());
+        match answer {
+            Ok(Ok(gives_up)) => gives_up,
+            Ok(Err(error)) => {
+                tracing::warn!(runner_id = %runner.id, error = ?error, "could not ask GitHub whether a fleet runner is idle; keeping it");
+                false
+            }
+            Err(_) => {
+                tracing::warn!(pool = %pool.id, "GitHub did not say in time which fleet runners are idle; keeping them");
+                self.left = 0;
+                false
+            }
+        }
+    }
+
+    /// Asks GitHub about those of `runners` that are on machines, only to note
+    /// what it shows ([`sightings::Sightings::last_shown`]). They stay for queued
+    /// jobs while a run waits (#409): unless one of them turns out to be offline,
+    /// or another one listens, and then the next pass gives one up. The one asked
+    /// about longest ago is first, so that each has its turn.
+    async fn look_at(&mut self, app: &Reconciler, pool: &Pool, runners: &[String]) -> Result<()> {
+        if self.left == 0 || runners.is_empty() {
+            return Ok(());
+        }
+        let mut on_machines = self::runners(app, &pool.id).await?;
+        on_machines.retain(|runner| runner.fleet && runners.contains(&runner.id));
+        on_machines.sort_by_key(|runner| app.sightings.last_asked(&runner.id));
+        for runner in &on_machines {
+            self.give_up(app, pool, runner, now_millis()).await;
+        }
+        Ok(())
+    }
+}
+
 /// Deletes one idle fleet runner while fleet work in the pool waits for host
 /// capacity. Rebalancing leaves fleet runners alone, and the fleet scheduler
 /// queues rather than reporting a full host, so without this idle runners hold
@@ -1513,6 +1696,7 @@ async fn evict_idle_fleet_runner(
     app: &Reconciler,
     view: &ManagerView,
     pool: &Pool,
+    lookups: &mut Lookups,
 ) -> Result<bool> {
     if let Some(idle) = idle_other_fleet_runner(&app.database, &pool.id, now_millis()).await? {
         let current = runners(app, &pool.id).await?;
@@ -1522,66 +1706,98 @@ async fn evict_idle_fleet_runner(
         tracing::info!(pool = %pool.id, runner = %runner.name, "evicting an idle fleet runner for queued work");
         return delete_runner(app, view, pool, runner).await;
     }
-    let candidates = idle_fleet_runners(&app.database, &pool.id, now_millis()).await?;
-    if candidates.is_empty() {
-        return Ok(false);
-    }
-    let current = runners(app, &pool.id).await?;
-    // Runners asked about a moment ago are not asked again, and do not use up
-    // the pass's share of questions.
-    let mut lookups = Vec::new();
+    let now = now_millis();
+    let shown = app.sightings.last_shown();
+    let (candidates, needed) = idle_fleet_runners(&app.database, &pool.id, now, &shown).await?;
+    let current = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        runners(app, &pool.id).await?
+    };
     for (id, running_since) in &candidates {
         let Some(runner) = current.iter().find(|runner| runner.id == *id) else {
             continue;
         };
-        if lookups.len() == FLEET_EVICTION_LOOKUPS {
-            break;
-        }
-        if app
-            .sightings
-            .asked_within(&runner.id, FLEET_EVICTION_LOOKUP_GAP)
-        {
+        if !lookups.give_up(app, pool, runner, *running_since).await {
             continue;
         }
-        lookups.push((runner, *running_since));
-    }
-    let deadline = tokio::time::Instant::now() + FLEET_EVICTION_LOOKUP_LIMIT;
-    for (runner, running_since) in lookups {
-        app.sightings.asking(&runner.id);
-        let answer = gives_up_its_place(app, pool, runner, running_since);
-        match tokio::time::timeout_at(deadline, answer).await {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => continue,
-            Ok(Err(error)) => {
-                tracing::warn!(runner_id = %runner.id, error = ?error, "could not ask GitHub whether a fleet runner is idle; keeping it");
-                continue;
-            }
-            Err(_) => {
-                tracing::warn!(pool = %pool.id, "GitHub did not say in time which fleet runners are idle; keeping them");
-                return Ok(false);
-            }
-        }
-        let now = now_millis();
-        let (arch, cutoff, heartbeat_now) = label_binds();
-        let claimed = sqlx::query(CLAIM_IDLE_FLEET_RUNNER)
-            .bind(&runner.id)
-            .bind(now - FLEET_IDLE_EVICTION_GRACE_MS)
-            .bind(now)
-            .bind(arch)
-            .bind(cutoff)
-            .bind(heartbeat_now)
-            .execute(&app.database)
-            .await?
-            .rows_affected()
-            == 1;
-        if !claimed {
-            return Ok(false);
+        match claim_idle_fleet_runner(app, pool, &runner.id).await? {
+            per_run::Claim::Taken => {}
+            per_run::Claim::Needed => continue,
+            per_run::Claim::Refused => return Ok(false),
         }
         app.sightings.forget(&runner.id);
         tracing::info!(pool = %pool.id, runner = %runner.name, "evicting an idle fleet runner for queued work");
         return delete_runner(app, view, pool, runner).await;
     }
+    let kept = needed.by_older_jobs.into_iter().collect::<Vec<_>>();
+    lookups.look_at(app, pool, &kept).await?;
     Ok(false)
+}
+
+/// Claims `runner` for its removal ([`CLAIM_IDLE_FLEET_RUNNER`]), if it can.
+/// While a run waits, whether a queued job needs the runner is read under the
+/// same write lock, so that two passes never give up the last one a job needs.
+async fn claim_idle_fleet_runner(
+    app: &Reconciler,
+    pool: &Pool,
+    runner: &str,
+) -> Result<per_run::Claim> {
+    let shown = app.sightings.last_shown();
+    let mut transaction = app.database.begin_with("BEGIN IMMEDIATE").await?;
+    let claim = claim_for_waiting_work(&mut transaction, &pool.id, runner, &shown).await?;
+    transaction.commit().await?;
+    Ok(claim)
+}
+
+/// The part of [`claim_idle_fleet_runner`] under the write lock, for which every
+/// webhook waits.
+async fn claim_for_waiting_work(
+    connection: &mut SqliteConnection,
+    pool_id: &str,
+    runner: &str,
+    shown: &LastShown,
+) -> Result<per_run::Claim> {
+    let now = now_millis();
+    let grace = now - FLEET_IDLE_EVICTION_GRACE_MS;
+    let (arch, cutoff, heartbeat_now) = label_binds();
+    if a_run_start_waits(connection, pool_id).await?
+        && jobs_need_runner(connection, pool_id, runner, grace, shown).await?
+    {
+        return Ok(per_run::Claim::Needed);
+    }
+    let claimed = sqlx::query(CLAIM_IDLE_FLEET_RUNNER)
+        .bind(now)
+        .bind(runner)
+        .bind(grace)
+        .bind(grace)
+        .bind(cutoff)
+        .bind(heartbeat_now)
+        .bind(arch)
+        .bind(cutoff)
+        .bind(heartbeat_now)
+        .bind(cutoff)
+        .bind(heartbeat_now)
+        // None is needed: the runner, the only one this is about, is not.
+        .bind("[]")
+        .execute(connection)
+        .await?
+        .rows_affected()
+        == 1;
+    Ok(if claimed {
+        per_run::Claim::Taken
+    } else {
+        per_run::Claim::Refused
+    })
+}
+
+/// Whether a start request of the pool for a run's runner waits for a machine.
+async fn a_run_start_waits(connection: &mut SqliteConnection, pool_id: &str) -> Result<bool> {
+    Ok(sqlx::query(gridops_core::per_run::QUEUED_RUN_STARTS)
+        .bind(pool_id)
+        .fetch_optional(connection)
+        .await?
+        .is_some())
 }
 
 /// Whether GitHub's word lets waiting work take the place of `runner`, running
@@ -1648,21 +1864,39 @@ fn label_binds() -> (&'static str, i64, i64) {
 
 /// The fleet runners of `pool_id` that may be idle, as far as the database
 /// knows, while fleet work in the pool waits: longest unchanged first, each with
-/// when it was first seen running.
+/// when it was first seen running. And the runners that queued jobs need while a
+/// run's start request waits, which are not among them; none otherwise, since
+/// every runner that could take a queued job stays then
+/// (`fleet_runner_may_be_idle!`).
 async fn idle_fleet_runners(
     database: &SqlitePool,
     pool_id: &str,
     now: i64,
-) -> Result<Vec<(String, i64)>> {
+    shown: &LastShown,
+) -> Result<(Vec<(String, i64)>, NeededRunners)> {
+    let grace = now - FLEET_IDLE_EVICTION_GRACE_MS;
     let (arch, cutoff, heartbeat_now) = label_binds();
-    Ok(sqlx::query_as(IDLE_FLEET_RUNNERS)
+    let mut connection = database.acquire().await?;
+    let needed = if a_run_start_waits(&mut connection, pool_id).await? {
+        runners_jobs_need(&mut connection, pool_id, grace, shown).await?
+    } else {
+        NeededRunners::default()
+    };
+    let candidates = sqlx::query_as(IDLE_FLEET_RUNNERS)
         .bind(pool_id)
-        .bind(now - FLEET_IDLE_EVICTION_GRACE_MS)
+        .bind(grace)
+        .bind(grace)
+        .bind(cutoff)
+        .bind(heartbeat_now)
         .bind(arch)
         .bind(cutoff)
         .bind(heartbeat_now)
-        .fetch_all(database)
-        .await?)
+        .bind(cutoff)
+        .bind(heartbeat_now)
+        .bind(serde_json::to_string(&needed.iter().collect::<Vec<_>>())?)
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok((candidates, needed))
 }
 
 /// The first of [`idle_fleet_runners`].
@@ -1672,11 +1906,14 @@ async fn idle_fleet_runner_to_evict(
     pool_id: &str,
     now: i64,
 ) -> Result<Option<String>> {
-    Ok(idle_fleet_runners(database, pool_id, now)
-        .await?
-        .into_iter()
-        .next()
-        .map(|(id, _)| id))
+    Ok(
+        idle_fleet_runners(database, pool_id, now, &LastShown::default())
+            .await?
+            .0
+            .into_iter()
+            .next()
+            .map(|(id, _)| id),
+    )
 }
 
 /// The idle fleet runner of `pool_id` of another CI platform than GitHub that
@@ -1690,87 +1927,126 @@ async fn idle_other_fleet_runner(
     pool_id: &str,
     now: i64,
 ) -> Result<Option<String>> {
-    Ok(sqlx::query_scalar(
-        r#"SELECT r.id FROM runners r
+    let (cutoff, heartbeat_now) = gridops_core::platform_eligibility();
+    Ok(sqlx::query_scalar(IDLE_OTHER_FLEET_RUNNER)
+        .bind(pool_id)
+        .bind(now - FLEET_IDLE_EVICTION_GRACE_MS)
+        .bind(cutoff)
+        .bind(heartbeat_now)
+        .fetch_optional(database)
+        .await?)
+}
+
+/// SQL: a start request of the pool of fleet runner `r` waits for a machine, and
+/// `r` may cost its place for it. A request for a run's runner costs only a
+/// runner whose machine could take it, and none while another runner of the pool
+/// is leaving that machine: its room is on its way back (#409). With `a_run`,
+/// only such a request counts. Binds the heartbeat cutoff and now of
+/// [`fleet_authorized_backends!`](gridops_core::fleet_authorized_backends).
+macro_rules! fleet_work_waits {
+    () => {
+        fleet_work_waits!(@request "NOT", "OR")
+    };
+    (a_run) => {
+        fleet_work_waits!(@request "", "AND")
+    };
+    (@request $is_for_a_run:literal, $and_or_or:literal) => {
+        concat!(
+            r#"EXISTS (SELECT 1 FROM workload_intents waiting
+                         WHERE waiting.pool_id=r.pool_id AND waiting.status='queued'
+                           AND ("#,
+            $is_for_a_run,
+            r#" EXISTS (SELECT 1 FROM runners asking
+                                             WHERE asking.id=waiting.workload_id AND asking.target_run_id IS NOT NULL) "#,
+            $and_or_or,
+            " EXISTS (",
+            gridops_core::fleet_authorized_backends!("waiting.profile_id"),
+            " AND ",
+            gridops_core::fleet_profile_selects_host!("p", "b"),
+            " AND b.host_id IN (SELECT placed.host_id FROM workload_placements placed WHERE placed.workload_id=r.id) AND ",
+            gridops_core::unsettled_without_row!(
+                "r.pool_id",
+                concat!(
+                    "left_over.host_id=b.host_id AND NOT ",
+                    gridops_core::not_coming_back!()
+                )
+            ),
+            "=0)))"
+        )
+    };
+}
+
+/// [`idle_other_fleet_runner`]. Binds the pool, the end of the grace period, and
+/// the two of `fleet_work_waits!`. A runner for one run is GitHub's, so it is
+/// never one of these; a job that only such a runner can take keeps none (#409).
+const IDLE_OTHER_FLEET_RUNNER: &str = concat!(
+    r#"SELECT r.id FROM runners r
           WHERE r.pool_id=? AND r.status IN ('online','idle') AND r.busy=0 AND r.updated_at<?
             AND r.ci_platform<>'github'
             AND EXISTS (SELECT 1 FROM workload_intents own WHERE own.workload_id=r.id)
-            AND EXISTS (SELECT 1 FROM workload_intents waiting
-                         WHERE waiting.pool_id=r.pool_id AND waiting.status='queued')
+            AND "#,
+    fleet_work_waits!(),
+    r#"
             AND NOT EXISTS (SELECT 1 FROM workflow_jobs job JOIN workflow_runs run ON run.id=job.run_id
                              WHERE run.repository_id=r.target_repository_id AND job.status IN ('queued','waiting')
                                AND run.status!='completed'
                                AND (instr(lower(job.labels),'"'||lower(r.os)||'"')>0
                                     OR (instr(lower(job.labels),'"linux"')=0 AND instr(lower(job.labels),'"windows"')=0
-                                        AND instr(lower(job.labels),'"macos"')=0)))
-          ORDER BY r.updated_at LIMIT 1"#,
-    )
-    .bind(pool_id)
-    .bind(now - FLEET_IDLE_EVICTION_GRACE_MS)
-    .fetch_optional(database)
-    .await?)
-}
+                                        AND instr(lower(job.labels),'"macos"')=0))
+                               AND NOT EXISTS (SELECT 1 FROM json_each(job.labels) asked WHERE "#,
+    gridops_core::own_run_label!("job", "CAST(asked.value AS TEXT)"),
+    r#"))
+          ORDER BY r.updated_at LIMIT 1"#
+);
 
-/// SQL: fleet runner `r` may be idle, and fleet work of its pool waits. `?2` is
-/// the end of the grace period. The anonymous `?` that follow the numbered ones
-/// are those of [`gridops_core::pool_runs_job_on_runners_system!`]: bind
-/// [`label_binds`] after them.
+/// SQL: fleet runner `r` may be idle, and fleet work of its pool waits. Binds the
+/// end of the grace period twice, then the two of `fleet_work_waits!` (the
+/// heartbeat cutoff and now), then those of
+/// [`gridops_core::queued_jobs_runner_could_take!`] ([`label_binds`]), then the
+/// two of `fleet_work_waits!` again and the runners queued jobs need, as a JSON
+/// array ([`runners_jobs_need`]). None is
+/// numbered: `sqlx` gives the anonymous binds of a statement that also has
+/// numbered ones its first values again, not the ones after the numbered.
 ///
+/// - It is registered for no run: such a runner has its own clean-up (#409).
 /// - It is idle for certain, as far as jobs that name a runner tell.
 /// - Its status has not changed in the grace period: it may just have finished
 ///   a job.
-/// - No job waits in a repository it serves (its own or, for an organization's
-///   runner, any of the pool's installation) that its pool runs on the runner's
-///   system, by the labels the pool is given jobs by. GitHub may have given it
-///   that job already, and show it as queued still. A job held for an approval
-///   (`waiting`), one that asks only for a label the pool does not carry (a
-///   GitHub-hosted one) do not count, nor does one that asks for an
-///   architecture other than the runner's own (`x64`, `arm64`): a pool with
-///   both runs it on its other platform.
-///
-/// The open jobs lead (`CROSS JOIN` keeps that order), through their partial
-/// index: they are few, while an organization's runs are not.
+/// - No job waits that it could take
+///   ([`gridops_core::queued_jobs_runner_could_take!`]): GitHub may have given it
+///   that job already, and show it as queued still. Or a run's request waits that
+///   its machine could take, and no queued job needs this runner
+///   ([`runners_jobs_need`]): a run doesn't wait for as long as a job does that
+///   nobody takes (#409).
 macro_rules! fleet_runner_may_be_idle {
     () => {
         concat!(
-            gridops_core::runner_is_settled_idle!("r", "?2"),
-            r#" AND r.updated_at<=?2 AND r.ci_platform='github'
+            gridops_core::runner_is_settled_idle!("r", "?"),
+            " AND r.updated_at<=? AND r.ci_platform='github' AND r.target_run_id IS NULL
             AND EXISTS (SELECT 1 FROM workload_intents own WHERE own.workload_id=r.id)
-            AND EXISTS (SELECT 1 FROM workload_intents waiting
-                         WHERE waiting.pool_id=r.pool_id AND waiting.status='queued')
-            AND NOT EXISTS (SELECT 1 FROM workflow_jobs wj INDEXED BY workflow_jobs_open_created_idx
-                             CROSS JOIN workflow_runs run ON run.id=wj.run_id
-                             CROSS JOIN repositories repo ON repo.id=run.repository_id
-                             WHERE wj.status<>'completed' AND wj.status='queued'
-                               AND run.status!='completed'
-                               AND CASE WHEN r.target_repository_id IS NULL
-                                     THEN repo.installation_id=(SELECT pool.installation_id FROM runner_pools pool WHERE pool.id=r.pool_id)
-                                     ELSE repo.id=r.target_repository_id END
-                               AND "#,
-            gridops_core::pool_runs_job_on_runners_system!("r"),
-            r#"
-                               AND NOT EXISTS (SELECT 1 FROM json_each(wj.labels) asked
-                                    WHERE lower(CAST(asked.value AS TEXT)) IN ('x64','arm64','arm','x86')
-                                      AND lower(CAST(asked.value AS TEXT))<>COALESCE((
-                                          SELECT lower(profile.architecture)
-                                            FROM workload_intents mine
-                                            JOIN pool_execution_profiles profile ON profile.id=mine.profile_id
-                                           WHERE mine.workload_id=r.id),lower(CAST(asked.value AS TEXT))))"#,
-            ")"
+            AND ((",
+            fleet_work_waits!(),
+            " AND NOT EXISTS (SELECT 1 FROM ",
+            gridops_core::queued_jobs_runner_could_take!(),
+            ")) OR (",
+            fleet_work_waits!(a_run),
+            " AND r.id NOT IN (SELECT value FROM json_each(?))))"
         )
     };
 }
 
-/// [`idle_fleet_runners`]. Binds the pool and the end of the grace period.
+/// [`idle_fleet_runners`]. Binds the pool, then those of
+/// `fleet_runner_may_be_idle!`.
 const IDLE_FLEET_RUNNERS: &str = concat!(
-    "SELECT r.id,COALESCE(r.registered_at,r.updated_at) FROM runners r WHERE r.pool_id=?1 AND ",
+    "SELECT r.id,COALESCE(r.registered_at,r.updated_at) FROM runners r WHERE r.pool_id=? AND ",
     fleet_runner_may_be_idle!(),
     " ORDER BY r.updated_at,r.id"
 );
 
-/// Claims runner `?1` for its removal at `?3`, if it still may be idle.
+/// Claims a runner for its removal, if it still may be idle. Binds now and the
+/// runner, then those of `fleet_runner_may_be_idle!`.
 const CLAIM_IDLE_FLEET_RUNNER: &str = concat!(
-    "UPDATE runners AS r SET updated_at=?3 WHERE r.id=?1 AND ",
+    "UPDATE runners AS r SET updated_at=? WHERE r.id=? AND ",
     fleet_runner_may_be_idle!()
 );
 
@@ -1798,7 +2074,9 @@ async fn evict_surplus_runner(
     // not be removed, so it is not a candidate either.
     let current = current
         .iter()
-        .filter(|runner| !runner.fleet && !view.out_of_sight(runner))
+        .filter(|runner| {
+            !runner.fleet && !per_run::is_for_a_run(runner) && !view.out_of_sight(runner)
+        })
         .cloned()
         .collect::<Vec<_>>();
     // Nor is one that is still connecting or has a job (#405).
@@ -1882,6 +2160,8 @@ fn surplus_runner<'a>(
     })
 }
 
+/// Lowers the pool's desired count once its plain `runners` are idle and no
+/// plain job waits; runners for one run have their own clean-up (#409).
 async fn maybe_scale_down(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> Result<()> {
     if !pool.autoscaling_enabled || pool.paused || pool.desired_count <= pool.min_count {
         return Ok(());
@@ -1902,7 +2182,7 @@ async fn maybe_scale_down(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> 
         if runners.iter().any(|runner| runner.busy) {
             return Ok(());
         }
-        if assigned_queued_jobs(&app.database, &pool.id).await? > 0 {
+        if plain_queued_jobs(&app.database, &pool.id).await? > 0 {
             return Ok(());
         }
     }
@@ -1926,7 +2206,7 @@ async fn maybe_scale_down(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> 
                 .count(),
         )
         .unwrap_or(i64::MAX);
-        let queued = assigned_queued_jobs(&app.database, &pool.id).await?;
+        let queued = plain_queued_jobs(&app.database, &pool.id).await?;
         scale_up_target(
             pool.min_count,
             busy,
@@ -2538,7 +2818,7 @@ async fn upsert_workflow_job(
         )
         .await
     };
-    sqlx::query(
+    sqlx::query(concat!(
         r#"INSERT INTO workflow_jobs (
           id,run_id,name,status,conclusion,runner_id,runner_name,runner_group_id,
           runner_group_name,labels,html_url,started_at,completed_at,created_at,updated_at,
@@ -2549,8 +2829,9 @@ async fn upsert_workflow_job(
           runner_name=excluded.runner_name,runner_group_id=excluded.runner_group_id,
           runner_group_name=excluded.runner_group_name,labels=excluded.labels,
           html_url=excluded.html_url,started_at=excluded.started_at,
-          completed_at=excluded.completed_at,updated_at=excluded.updated_at"#,
-    )
+          completed_at=excluded.completed_at,updated_at="#,
+        gridops_core::job_reported_at!()
+    ))
     .bind(job.id)
     .bind(job.run_id)
     .bind(&job.name)
@@ -2827,30 +3108,140 @@ fn bitbucket_runner_labels(pool_name: &str, labels: &[String]) -> Result<Vec<Str
     Ok(output)
 }
 
-/// Starts one runner for the pool, on the built-in host or a fleet machine as
-/// the pool's fleet platforms and placement say.
+/// Starts the runner that the first of `starts` asks for. `None` when it has no
+/// place in the pool ([`per_run::has_place`]).
+async fn start_next(
+    app: &Reconciler,
+    view: &ManagerView,
+    pool: &Pool,
+    builtin_enabled: bool,
+    starts: &[RunnerPurpose],
+    starting: &mut per_run::Starting<'_>,
+    rebalanced: &mut i64,
+) -> Result<Option<ProvisionAttempt>> {
+    let Some(purpose) = starts.first() else {
+        return Ok(None);
+    };
+    if !per_run::has_place(app, view, pool, builtin_enabled, starts, starting).await? {
+        return Ok(None);
+    }
+    let attempt = provision(app, view, pool, builtin_enabled, purpose, starting).await?;
+    let full_provider = match &attempt {
+        ProvisionAttempt::Deferred {
+            full_provider: Some(provider),
+            ..
+        } => Some(provider.clone()),
+        // A warm runner of the pool's own may hold the Mac's slot.
+        ProvisionAttempt::Deferred { reason, .. }
+            if starting.makes_way && in_tart_line(reason.as_deref(), None) =>
+        {
+            Some("tart".to_owned())
+        }
+        _ => None,
+    };
+    // An idle runner parked on a repository without work does not make
+    // the host full: reclaim its slot and retry straight away.
+    // Rebalancing waits for the pool to reach its desired size, which
+    // a full host never allows, so it cannot free the slot itself.
+    if let Some(provider) = &full_provider {
+        let made_room = if *purpose == RunnerPurpose::Plain && !starting.makes_way {
+            let current = runners(app, &pool.id).await?;
+            evict_surplus_runner(app, view, pool, &current, Some(provider)).await? > 0
+        } else {
+            let room = per_run::Room::Provider(provider);
+            // Only the host is full, unless the pool has no place either.
+            let for_place = starting.makes_way.then_some(purpose);
+            let lookups = &mut starting.lookups;
+            per_run::make_room(app, view, pool, starting.demand, room, for_place, lookups).await?
+                == per_run::Freed::One
+        };
+        if made_room {
+            if starting.makes_way {
+                starting.made_places += 1;
+            } else {
+                *rebalanced += 1;
+            }
+            return Ok(Some(
+                provision(app, view, pool, builtin_enabled, purpose, starting).await?,
+            ));
+        }
+    }
+    Ok(Some(attempt))
+}
+
+/// Starts one runner for the pool, for any job or for one run (#409), on the
+/// built-in host or a fleet machine as the pool's fleet platforms and placement
+/// say.
 async fn provision(
     app: &Reconciler,
     view: &ManagerView,
     pool: &Pool,
     builtin_enabled: bool,
+    purpose: &RunnerPurpose,
+    starting: &mut per_run::Starting<'_>,
 ) -> Result<ProvisionAttempt> {
     use gridops_core::fleet::targets::Placement;
-    let profiles = fleet::profiles(app, &pool.id).await?;
-    let Some((profile, behind)) = fleet::choose_profile(app, pool, &profiles).await? else {
-        return provision_on_host(app, view, pool, builtin_enabled).await;
+    let run = match purpose {
+        RunnerPurpose::Plain => None,
+        RunnerPurpose::Run(run) => Some(run),
     };
-    // With the built-in host off a Linux platform runs on machines only,
-    // whatever placement was saved.
-    let os = profile.input.execution_os;
-    let placement = builtin_host::effective_placement(builtin_enabled, os, profile.input.placement);
+    // Asked again where the runner is recorded; here it saves the manager or
+    // the fleet a request for capacity nobody uses.
+    if let Some(run) = run
+        && !gridops_core::per_run::run_needs_runner(&app.database, run.run_id, &run.label).await?
+    {
+        return Ok(ProvisionAttempt::NoDemand);
+    }
+    let all_profiles = fleet::profiles(app, &pool.id).await?;
+    let mut profiles = all_profiles.as_slice();
+    let mut chosen = match run {
+        None => fleet::choose_profile(app, pool, profiles).await?,
+        Some(run) => fleet::run_profile(app, pool, profiles, run)
+            .await?
+            .map(|profile| (profile, true)),
+    };
+    // While a run waits, a platform that has its one plain request waiting gets
+    // no other: the runner is for another platform that is behind, or for none.
+    let others;
+    if run.is_none()
+        && let Some((profile, _)) = chosen
+    {
+        let asked = per_run::platforms_asked(app, pool, starting).await?;
+        let has_its_request = |profile: &gridops_core::fleet::targets::Profile| {
+            let (placement, host) = platform_placement(pool, builtin_enabled, profile);
+            asked.contains(&profile.id) && (placement == Placement::Machines || !host)
+        };
+        if has_its_request(profile) {
+            others = profiles
+                .iter()
+                .filter(|profile| !has_its_request(profile))
+                .cloned()
+                .collect::<Vec<_>>();
+            profiles = &others;
+            chosen = fleet::choose_profile(app, pool, profiles)
+                .await?
+                .filter(|(_, behind)| *behind);
+            if chosen.is_none() {
+                return Ok(ProvisionAttempt::NoDemand);
+            }
+        }
+    }
+    let Some((profile, behind)) = chosen else {
+        // A run's jobs that no machine's platform runs are for the built-in
+        // host, unless the pool runs on machines only.
+        if machines_only(profiles) {
+            return Ok(ProvisionAttempt::NoDemand);
+        }
+        return provision_on_host(app, view, pool, builtin_enabled, run, starting).await;
+    };
+    let (placement, host) = platform_placement(pool, builtin_enabled, profile);
     // A fleet runner without queued work only sits on a repository holding
     // machine capacity, and the desired count can stay high while a job no
     // platform can run stays queued. Above the pool's minimum, start fleet
     // runners only for platforms that are behind.
     if !behind && placement == Placement::Machines {
         let active: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM runners WHERE pool_id=? AND deleted_at IS NULL
+            "SELECT COUNT(*) FROM runners WHERE pool_id=? AND deleted_at IS NULL AND target_run_id IS NULL
                AND status IN ('starting','online','idle','busy','paused','stopped')",
         )
         .bind(&pool.id)
@@ -2860,50 +3251,168 @@ async fn provision(
             return Ok(ProvisionAttempt::NoDemand);
         }
     }
-    let host =
-        fleet::host_serves(pool, profile) && builtin_host::host_may_serve(builtin_enabled, os);
+    let demand = starting.demand;
+    let on_machine = || fleet::provision(app, pool, profiles, profile, run, demand);
     match placement {
-        Placement::Machines => fleet::provision(app, pool, &profiles, profile).await,
+        Placement::Machines => on_machine().await,
         Placement::MachinesFirst => {
-            if !host || fleet::machine_ready(app, pool, profile).await? {
-                fleet::provision(app, pool, &profiles, profile).await
+            if !host || fleet::machine_ready(app, pool, profile, run).await? {
+                on_machine().await
             } else {
-                provision_on_host(app, view, pool, builtin_enabled).await
+                provision_on_host(app, view, pool, builtin_enabled, run, starting).await
             }
         }
         Placement::HostFirst => {
             if !host {
-                return fleet::provision(app, pool, &profiles, profile).await;
+                return on_machine().await;
             }
-            let attempt = provision_on_host(app, view, pool, builtin_enabled).await?;
-            if matches!(attempt, ProvisionAttempt::Deferred { .. })
-                && fleet::machine_ready(app, pool, profile).await?
+            let attempt =
+                provision_on_host(app, view, pool, builtin_enabled, run, starting).await?;
+            if (matches!(
+                attempt,
+                ProvisionAttempt::Deferred { .. } | ProvisionAttempt::Refused
+            ) || (run.is_some() && matches!(attempt, ProvisionAttempt::NoDemand)))
+                && fleet::machine_ready(app, pool, profile, run).await?
             {
-                return fleet::provision(app, pool, &profiles, profile).await;
+                return on_machine().await;
             }
             Ok(attempt)
         }
     }
 }
 
-async fn provision_on_host(
+/// Whether [`provision`] can start a runner for one run now.
+enum RunStart {
+    Possible,
+    /// On one of these machines, once an idle runner there has made room.
+    PossibleOn(Vec<String>),
+    /// On the built-in host with this provider, if the host admits it: whether it
+    /// has room only shows when it is asked.
+    PossibleOnHost(String),
+    /// The run needs no runner, or nothing that runs its jobs is in reach or
+    /// free.
+    Impossible,
+}
+
+/// What [`provision`] would do for `run`, as far as that shows without asking
+/// the manager or a machine for capacity. A full pool gives up a warm runner
+/// only for a start that is possible.
+async fn run_start(
     app: &Reconciler,
     view: &ManagerView,
     pool: &Pool,
     builtin_enabled: bool,
-) -> Result<ProvisionAttempt> {
-    let runner_id = uuid::Uuid::new_v4().to_string();
-    let suffix = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
-    let runner_name = format!("{}-{suffix}", pool.name);
-    let target_repository = if pool.scope == "repository" {
-        Some(
-            next_runner_repository(&app.database, &pool.id, pool.queue_scale_factor)
-                .await?
-                .context("runner pool has no available repositories")?,
-        )
-    } else {
-        None
+    run: &RunTarget,
+    starting: &per_run::Starting<'_>,
+) -> Result<RunStart> {
+    use gridops_core::fleet::targets::{self, Placement};
+    if !gridops_core::per_run::run_needs_runner(&app.database, run.run_id, &run.label).await? {
+        return Ok(RunStart::Impossible);
+    }
+    let on_host = || {
+        let (providers, _) = reachable_providers(view, pool, builtin_enabled);
+        let labels = serde_json::from_str::<Vec<String>>(&pool.labels).unwrap_or_default();
+        match compatible_runner_provider(&providers, &run.labels, &labels, pool.exclusive_labels)
+            .as_deref()
+        {
+            Some(provider) if !starting.refused.contains(provider) => {
+                RunStart::PossibleOnHost(provider.to_owned())
+            }
+            _ => RunStart::Impossible,
+        }
     };
+    let profiles = fleet::profiles(app, &pool.id).await?;
+    let Some(profile) = fleet::run_profile(app, pool, &profiles, run).await? else {
+        return Ok(if machines_only(&profiles) {
+            RunStart::Impossible
+        } else {
+            on_host()
+        });
+    };
+    let (placement, host) = platform_placement(pool, builtin_enabled, profile);
+    if placement == Placement::Machines || !host {
+        if per_run::requests_behind(app, pool, &profile.id, starting.demand, run)
+            .await?
+            .is_none()
+        {
+            return Ok(RunStart::Impossible);
+        }
+        let (machines, has_room) = targets::platform_machines(&app.database, profile).await?;
+        return Ok(if has_room {
+            RunStart::Possible
+        } else {
+            RunStart::PossibleOn(machines)
+        });
+    }
+    // The machine takes it at the latest once the host has refused it.
+    if fleet::machine_ready(app, pool, profile, Some(run)).await? {
+        return Ok(RunStart::Possible);
+    }
+    Ok(on_host())
+}
+
+/// Whether the built-in host may admit a runner of `provider` now, as far as that
+/// shows without asking it to: not on the Mac while another start runs there
+/// (`tart_lane`) or every VM slot is taken. A manager that can't say counts as
+/// one that may.
+async fn host_may_admit(app: &Reconciler, pool: &Pool, provider: &str) -> bool {
+    if provider != "tart" {
+        return true;
+    }
+    if app.tart.claimed() {
+        return false;
+    }
+    // Only a VM takes a slot.
+    if pool.macos_runtime == "native" {
+        return true;
+    }
+    match vm_slots(app).await {
+        Ok(slots) => slots.is_none_or(tart_lane::SlotView::any_free),
+        Err(error) => {
+            tracing::debug!(error = ?error, "could not read the Mac's VM slots");
+            true
+        }
+    }
+}
+
+/// The Mac's VM slots as the manager reports them; `None` without a report.
+async fn vm_slots(app: &Reconciler) -> Result<Option<tart_lane::SlotView>> {
+    let view = manager_request::<Value>(app, Method::GET, "v1/vm-slots", None).await?;
+    Ok(view
+        .get("vmSlots")
+        .and_then(tart_lane::SlotView::from_report))
+}
+
+/// Where a platform's runners start now, and whether the built-in host can start
+/// them. With that host off a Linux platform runs on machines only, whatever
+/// placement was saved.
+fn platform_placement(
+    pool: &Pool,
+    builtin_enabled: bool,
+    profile: &gridops_core::fleet::targets::Profile,
+) -> (gridops_core::fleet::targets::Placement, bool) {
+    let os = profile.input.execution_os;
+    (
+        builtin_host::effective_placement(builtin_enabled, os, profile.input.placement),
+        fleet::host_serves(pool, profile) && builtin_host::host_may_serve(builtin_enabled, os),
+    )
+}
+
+/// Whether the pool runs on machines only, so that the built-in host takes none
+/// of the jobs no machine's platform runs.
+fn machines_only(profiles: &[gridops_core::fleet::targets::Profile]) -> bool {
+    profiles
+        .iter()
+        .any(|profile| profile.input.placement == gridops_core::fleet::targets::Placement::Machines)
+}
+
+/// The providers the built-in host can start the pool's runners with now, and
+/// the first it could not reach this pass, if any.
+fn reachable_providers(
+    view: &ManagerView,
+    pool: &Pool,
+    builtin_enabled: bool,
+) -> (Vec<String>, Option<String>) {
     // The manager would refuse Docker while the host is off; do not ask.
     let mut providers = builtin_host::host_providers(builtin_enabled, pool_providers(pool));
     // Nor a provider it could not reach this pass: it would only refuse.
@@ -2912,46 +3421,107 @@ async fn provision_on_host(
         .find(|provider| view.provider_unavailable(provider))
         .cloned();
     providers.retain(|provider| !view.provider_unavailable(provider));
+    (providers, unavailable)
+}
+
+/// Records a runner the built-in host was asked for: only if the pool may still
+/// get one (#402, and its maximum) and, for a run's runner, only if the run still
+/// needs it (#409). The host's own budget is kept by the capacity lease the
+/// runner already has. Binds the runner's columns, its run and label, and the pool.
+const INSERT_HOST_RUNNER: &str = concat!(
+    "INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,bitbucket_connection_id,gitlab_connection_id,os,architecture,status,ephemeral,configuration_version,runtime,created_at,updated_at,target_run_id,target_run_label)
+     SELECT ?,?,?,?,?,?,?,?,?,?,'starting',?,?,?,?,?,wanted.run_id,wanted.label
+       FROM (SELECT ? AS run_id,? AS label) wanted
+      WHERE ",
+    gridops_core::pool_takes_a_runner!("?", "wanted.run_id IS NOT NULL"),
+    " AND (wanted.run_id IS NULL OR ",
+    gridops_core::run_needs_runner!("wanted.run_id", "wanted.label"),
+    ")"
+);
+
+async fn provision_on_host(
+    app: &Reconciler,
+    view: &ManagerView,
+    pool: &Pool,
+    builtin_enabled: bool,
+    run: Option<&RunTarget>,
+    starting: &mut per_run::Starting<'_>,
+) -> Result<ProvisionAttempt> {
+    let runner_id = uuid::Uuid::new_v4().to_string();
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
+    let runner_name = format!("{}-{suffix}", pool.name);
+    let target_repository = if pool.scope == "repository" {
+        Some(match run {
+            Some(run) => per_run::repository(app, run).await?,
+            None => next_runner_repository(&app.database, &pool.id, pool.queue_scale_factor)
+                .await?
+                .context("runner pool has no available repositories")?,
+        })
+    } else {
+        None
+    };
+    let (providers, unavailable) = reachable_providers(view, pool, builtin_enabled);
     if providers.is_empty() {
         // The host cannot start the runner now, as when it has no room: the
         // pool waits, and a host-first pool falls back to a ready fleet
-        // machine. It is not "nothing to do".
-        if let Some(provider) = unavailable {
+        // machine. It is not "nothing to do". For a run it is only that run's
+        // jobs that wait: the pool may have others for its machines (#409).
+        if run.is_none()
+            && let Some(provider) = unavailable
+        {
             return Ok(ProvisionAttempt::Deferred {
                 reason: Some(format!(
                     "[provider_unavailable]: {}",
                     view.unavailable_reason(&provider)
                 )),
                 full_provider: None,
+                provider: None,
             });
         }
         return Ok(ProvisionAttempt::NoDemand);
     }
     let labels = serde_json::from_str::<Vec<String>>(&pool.labels).unwrap_or_default();
-    // A pool with a GitLab connection runs GitLab runners (#139).
-    let gitlab_connection = gitlab_lifecycle::next_connection(app, &pool.id).await?;
-    let pending_bitbucket_connection = if gitlab_connection.is_some() {
+    // A pool with a GitLab connection runs GitLab runners (#139). A run is
+    // always GitHub's (#409).
+    let gitlab_connection = if run.is_some() {
+        None
+    } else {
+        gitlab_lifecycle::next_connection(app, &pool.id).await?
+    };
+    let pending_bitbucket_connection = if gitlab_connection.is_some() || run.is_some() {
         None
     } else {
         next_bitbucket_connection(app, &pool.id).await?
     };
-    let provider =
-        if pending_bitbucket_connection.is_some() && providers.iter().any(|item| item == "tart") {
-            "tart".to_owned()
-        } else {
-            next_runner_provider(
-                &app.database,
-                &pool.id,
-                target_repository
-                    .as_ref()
-                    .map(|repository| repository.repository_id),
-                &providers,
-                &labels,
-                pool.queue_scale_factor,
-            )
-            .await?
-            .context("runner pool has no configured providers")?
+    let provider = if let Some(run) = run {
+        // `None` when the one that runs the job is out of reach: the
+        // pool's other jobs go on.
+        let Some(provider) =
+            compatible_runner_provider(&providers, &run.labels, &labels, pool.exclusive_labels)
+        else {
+            return Ok(ProvisionAttempt::NoDemand);
         };
+        provider
+    } else if pending_bitbucket_connection.is_some() && providers.iter().any(|item| item == "tart")
+    {
+        "tart".to_owned()
+    } else {
+        next_runner_provider(
+            &app.database,
+            &pool.id,
+            target_repository
+                .as_ref()
+                .map(|repository| repository.repository_id),
+            &providers,
+            &labels,
+            pool.queue_scale_factor,
+        )
+        .await?
+        .context("runner pool has no configured providers")?
+    };
+    if starting.refused.contains(&provider) {
+        return Ok(ProvisionAttempt::Refused);
+    }
     let bitbucket_connection = (provider == "tart")
         .then_some(pending_bitbucket_connection)
         .flatten();
@@ -3003,10 +3573,21 @@ async fn provision_on_host(
     .await?;
     let Some(capacity_lease) = admission.lease_id else {
         return Ok(ProvisionAttempt::Deferred {
-            full_provider: host_capacity_exhausted(admission.reason.as_deref()).then_some(provider),
+            full_provider: host_capacity_exhausted(admission.reason.as_deref())
+                .then(|| provider.clone()),
             reason: admission.reason,
+            provider: Some(provider),
         });
     };
+    if starting.makes_way {
+        let made = per_run::make_way(app, view, pool, run, starting).await;
+        if !matches!(made, Ok(true)) {
+            release_runner_capacity(app, &capacity_lease).await;
+        }
+        if !made? {
+            return Ok(ProvisionAttempt::NoDemand);
+        }
+    }
     let now = now_millis();
     let (runner_os, runner_architecture) = if provider == "tart" {
         ("macOS", "ARM64")
@@ -3015,15 +3596,30 @@ async fn provision_on_host(
     };
     // The pass loaded the pool earlier, so the insert itself asks whether it
     // may still get a runner: one recorded after the pool was marked would
-    // start for a pool whose deletion no longer looks for it (#402).
-    let recorded = sqlx::query("INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,bitbucket_connection_id,gitlab_connection_id,os,architecture,status,ephemeral,configuration_version,runtime,created_at,updated_at) SELECT ?,?,?,?,?,?,?,?,?,?,'starting',?,?,?,?,? WHERE EXISTS (SELECT 1 FROM runner_pools WHERE id=? AND state!='deleting')")
+    // start for a pool whose deletion no longer looks for it (#402). It counts
+    // the pool's runners against its maximum and the run's against its jobs
+    // too, so that no other pass, pool or process adds one between the count
+    // and the row (#409).
+    let recorded = sqlx::query(INSERT_HOST_RUNNER)
         .bind(&runner_id)
         .bind(&pool.id)
-        .bind((platform == "github").then(|| target_repository.as_ref().map(|repository| repository.repository_id)).flatten())
+        .bind(
+            (platform == "github")
+                .then(|| {
+                    target_repository
+                        .as_ref()
+                        .map(|repository| repository.repository_id)
+                })
+                .flatten(),
+        )
         .bind(&runner_name)
         .bind(&provider)
         .bind(platform)
-        .bind(bitbucket_connection.as_ref().map(|connection| &connection.id))
+        .bind(
+            bitbucket_connection
+                .as_ref()
+                .map(|connection| &connection.id),
+        )
         .bind(gitlab_connection.as_ref().map(|connection| &connection.id))
         .bind(runner_os)
         .bind(runner_architecture)
@@ -3032,6 +3628,8 @@ async fn provision_on_host(
         .bind(&plan.runtime)
         .bind(now)
         .bind(now)
+        .bind(run.map(|run| run.run_id))
+        .bind(run.map(|run| run.label.as_str()))
         .bind(&pool.id)
         .execute(&app.database)
         .await
@@ -3042,8 +3640,14 @@ async fn provision_on_host(
         release_runner_capacity(app, &capacity_lease).await;
     }
     if !recorded? {
-        return Ok(ProvisionAttempt::PoolDeleting);
+        return per_run::not_recorded(app, &pool.id).await;
     }
+    // GitHub gives a job to any runner with all the labels it asks for, so a
+    // run's runner has none another run's job could ask for.
+    let (labels, exclusive_labels) = match run {
+        Some(run) => (vec![run.label.clone()], true),
+        None => (labels, pool.exclusive_labels),
+    };
     let start = AdmittedStart {
         runner_id,
         runner_name,
@@ -3053,12 +3657,14 @@ async fn provision_on_host(
         runtime: plan.runtime,
         image: plan.image,
         labels,
+        exclusive_labels,
         target_repository,
         bitbucket_connection,
         gitlab_connection,
         capacity_lease,
     };
     let Some(mut claim) = tart_claim else {
+        let provider = Some(start.provider.clone());
         return match start_admitted_runner(app, pool, start).await? {
             StartOutcome::Provisioned => Ok(ProvisionAttempt::Provisioned),
             StartOutcome::Deferred {
@@ -3067,6 +3673,7 @@ async fn provision_on_host(
             } => Ok(ProvisionAttempt::Deferred {
                 reason,
                 full_provider,
+                provider,
             }),
             StartOutcome::Failed(error) => {
                 record_provision_failure(&app.database, pool).await?;
@@ -3112,7 +3719,10 @@ struct AdmittedStart {
     mode: String,
     runtime: String,
     image: String,
+    /// The pool's labels, or the one label of the run it is for (#409).
     labels: Vec<String>,
+    /// It registers without the catch-all label.
+    exclusive_labels: bool,
     target_repository: Option<RepositoryCapacity>,
     bitbucket_connection: Option<BitbucketPoolConnection>,
     gitlab_connection: Option<gitlab_lifecycle::GitlabConnection>,
@@ -3149,6 +3759,7 @@ async fn start_admitted_runner(
         runtime,
         image,
         labels,
+        exclusive_labels,
         target_repository,
         bitbucket_connection,
         gitlab_connection,
@@ -3232,7 +3843,7 @@ async fn start_admitted_runner(
                         &JitRequest {
                             name: runner_name.clone(),
                             runner_group_id: pool.runner_group_id,
-                            labels: effective_runner_labels(&provider, &labels, pool.exclusive_labels),
+                            labels: effective_runner_labels(&provider, &labels, exclusive_labels),
                             work_folder: "_work".into(),
                         },
                     )
@@ -3696,7 +4307,7 @@ async fn runners(app: &Reconciler, pool_id: &str) -> Result<Vec<Runner>> {
            runner.name,runner.container_id,runner.github_runner_id,runner.ci_platform,
            runner.bitbucket_connection_id,runner.bitbucket_runner_uuid,
            runner.gitlab_connection_id,runner.gitlab_runner_id,
-           runner.target_repository_id,repo.owner AS repository_owner,repo.name AS repository_name,
+           runner.target_repository_id,runner.target_run_id,repo.owner AS repository_owner,repo.name AS repository_name,
            runner.provider,runner.status,runner.busy,runner.last_job_id,runner.configuration_version,runner.updated_at,
            EXISTS(SELECT 1 FROM workload_intents intent WHERE intent.workload_id=runner.id) AS fleet
            FROM runners runner JOIN runner_pools pool ON pool.id=runner.pool_id
@@ -4259,13 +4870,46 @@ fn pool_wait(reason: Option<&str>, full_provider: Option<&str>) -> PoolWait {
     }
 }
 
+/// A start that was refused or deferred, as the pass records it.
+struct Refusal {
+    reason: Option<String>,
+    full_provider: Option<String>,
+}
+
+impl Refusal {
+    /// Keeps the one to record of several in a pass: the first, unless a later
+    /// one waits in the Mac's line. That one asks again on the next pass, and
+    /// would lose its place in the line if the pool paused for the other.
+    fn note(self, noted: &mut Option<Self>) {
+        let in_line = |refusal: &Self| {
+            in_tart_line(refusal.reason.as_deref(), refusal.full_provider.as_deref())
+        };
+        if noted
+            .as_ref()
+            .is_none_or(|noted| in_line(&self) && !in_line(noted))
+        {
+            *noted = Some(self);
+        }
+    }
+}
+
+/// Records that the pool waits for the host, and pauses it as [`pool_wait`] says.
 async fn defer_pool_capacity(
     database: &SqlitePool,
     pool: &Pool,
     reason: Option<&str>,
     full_provider: Option<&str>,
 ) -> Result<()> {
-    let wait = pool_wait(reason, full_provider);
+    record_pool_wait(database, pool, reason, &pool_wait(reason, full_provider)).await
+}
+
+/// Records that the pool waits, and tells of it once: on the pass it began.
+async fn record_pool_wait(
+    database: &SqlitePool,
+    pool: &Pool,
+    reason: Option<&str>,
+    wait: &PoolWait,
+) -> Result<()> {
     let retry_at = wait
         .retry_after_ms
         .map(|delay| now_millis().saturating_add(delay));
@@ -4278,6 +4922,16 @@ async fn defer_pool_capacity(
     .execute(database)
     .await?;
     set_pool_wait_reason(database, &pool.id, wait.reason.as_deref()).await?;
+    tell_pool_waits(database, pool, reason, retry_at).await
+}
+
+/// Writes the event of a pool that waits, on the pass it began.
+async fn tell_pool_waits(
+    database: &SqlitePool,
+    pool: &Pool,
+    reason: Option<&str>,
+    retry_at: Option<i64>,
+) -> Result<()> {
     if pool.state != "waiting" {
         let mut metadata = json!({ "retryAt": retry_at });
         if let Some(reason) = reason {
@@ -4613,6 +5267,7 @@ mod tests {
             exclusive_labels: false,
             choose_first: false,
             choose_last: false,
+            per_run_runners: false,
             queue_scale_factor: 1,
             idle_timeout_minutes: 5,
             configuration_version,
@@ -4636,6 +5291,7 @@ mod tests {
             gitlab_connection_id: None,
             gitlab_runner_id: None,
             target_repository_id: None,
+            target_run_id: None,
             repository_owner: None,
             repository_name: None,
             provider: "docker".into(),
