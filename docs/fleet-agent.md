@@ -843,16 +843,18 @@ reads it (see [Security](#security)):
     keeps moving is never cut, and one that stalls is the 60 s rule's.
   - The cache's other requests (the authorization check, `info/refs` and
     anything else passed through, a warm-up's listing, the GitHub App's
-    token) are asked again on a new connection, three connections in all.
+    token) are asked again on a new connection, three connections per try.
     Only a request that got no connection is: one GitHub may have received
-    is not sent again for this.
+    is not sent again for this. A fetch passed through is tried up to three
+    times (below), so it can open nine.
 
   git has no setting for this, so the cache follows its own `git fetch`
   through git's HTTP trace (`GIT_TRACE_CURL`, without data and with
   credentials redacted), which it reads in memory and never logs or writes
   to a file. git still makes the connection itself, so TLS stays between git
   and GitHub, and `HTTPS_PROXY` and `NO_PROXY` in the agent's environment
-  apply as before.
+  apply as before. A `git` whose trace the cache can't read is not held to
+  the 10 s; the agent warns of it once, without quoting the trace.
 - **Busy mirrors are kept warm.** Every
   `GRIDOPS_AGENT_GIT_CACHE_WARM_INTERVAL_SECS` (default 180, plus up to a
   quarter more at random), the cache warms each mirror a job used within
