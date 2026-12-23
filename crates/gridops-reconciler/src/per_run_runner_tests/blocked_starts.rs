@@ -1040,6 +1040,53 @@ async fn a_warm_runner_stays_while_another_tart_start_runs() -> Result<()> {
     setup.finish().await
 }
 
+/// The same while other software holds every VM slot of the Mac: the warm
+/// runner stays for as long as that lasts, past the grace period too, and goes
+/// once a slot is free.
+#[tokio::test]
+async fn a_warm_runner_stays_while_every_slot_of_the_mac_is_taken() -> Result<()> {
+    let setup = setup(&format!(
+        "{} UPDATE runner_pools SET min_count=1,desired_count=1 WHERE id='ci';",
+        two_provider_pool("ci", 1, 9),
+    ))
+    .await?;
+    let database = &setup.app.database;
+    switch(database, true).await?;
+    pass(&setup).await?;
+    assert_eq!(registered(&setup), [None], "the pool's minimum");
+    setup.manager.refuse_tart.store(true, Ordering::SeqCst);
+    sql(
+        database,
+        &format!(
+            "{}{}",
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 5, "macos")
+        ),
+    )
+    .await?;
+    for round in 1..=6 {
+        later(database, 3).await?;
+        pass(&setup).await?;
+        assert_eq!(
+            (warm(&setup).await?, setup.manager.starts("docker").len()),
+            (1, 1),
+            "pass {round}: (warm runners in service, Docker runners started so far)"
+        );
+    }
+    setup.manager.refuse_tart.store(false, Ordering::SeqCst);
+    setup.manager.tart_gate.add_permits(1);
+    for _ in 0..2 {
+        pass(&setup).await?;
+        setup.tart_start_ended().await?;
+    }
+    assert_eq!(
+        in_service(&setup).await?,
+        BTreeMap::from([(Some(100), 1)]),
+        "a slot is free: the run's runner has the pool's place"
+    );
+    setup.finish().await
+}
+
 /// A pool whose only host provider is a Mac out of reach, with a platform for
 /// Linux that takes machines first: the older macOS run does not defer the whole pool.
 #[tokio::test]

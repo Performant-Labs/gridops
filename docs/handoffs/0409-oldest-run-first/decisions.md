@@ -101,3 +101,9 @@
 - **Assumed:** A machine without work authority for a few seconds, as on a reconnect, may send a run to another pool for that pass. A plain request for another platform is worth starting while a run waits only if that platform is behind.
 - **Hedged:** The paused-machine rule, the second platform under S1, the quiet passes while a run waits and S5 with an uncounted failure have no committed test. The `lost` scenario, the web job and the OpenAPI lint were not run.
 - **Evidence:** Core, reconciler and API: 1383 passed, 0 failed, 8 ignored, with T's 8 failing tests unedited; fmt and workspace clippy clean; `local-run.py` five scenarios, 22 runners, 0 problems. Throwaway tests covered the first three hedged cases; without the paused-machine rule the first of them fails. No test log was kept. See `handoff-F.md`.
+
+## T (Phase 4, RED, fresh run) — 2026-12-23T13:01:00-07:00
+- **Decided:** The RED is valid. Three tests for B1 and one for M1, all in the reconciler. One goes beyond the brief's list: a place held by an idle runner on a silent or paused machine, since the rule names it. The stand-in manager's slot report now agrees with its admissions, so that a fix may read either.
+- **Assumed:** A row removed eleven minutes ago on a machine silent for eleven minutes stands for a stuck runner, as in the committed tests.
+- **Hedged:** What the M1 fix does to a pool's place in the Mac's line is not pinned. The core and API tests were not run, since nothing there changed.
+- **Evidence:** Reconciler: 273 passed, 4 failed (the new ones); fmt and clippy on the reconciler clean; a rough fix in a scratch copy, since deleted, passed all four and the other per-run and start tests (81). See `handoff-T-red.md`.
