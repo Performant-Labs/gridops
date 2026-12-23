@@ -9,6 +9,7 @@
 // Starts that cannot be made, and the limits a pool and a machine keep.
 mod blocked_starts;
 mod place_kept;
+mod queued_jobs;
 mod silent_machines;
 
 use std::collections::{BTreeMap, HashMap};
@@ -149,10 +150,12 @@ async fn the_clock_moves(minutes: u64) {
 /// GitHub shows the machines' runners in service as `status` and `busy` from now
 /// on; answers their ids.
 async fn github_shows(setup: &Setup, status: &str, busy: bool) -> Result<Vec<String>> {
-    let runners: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT id,name,github_runner_id FROM runners
-          WHERE deleted_at IS NULL AND github_runner_id IS NOT NULL AND target_repository_id IS NULL
-            AND EXISTS (SELECT 1 FROM workload_intents own WHERE own.workload_id=runners.id)",
+    let runners: Vec<(String, String, i64, String)> = sqlx::query_as(
+        "SELECT r.id,r.name,r.github_runner_id,
+                CASE WHEN repo.id IS NULL THEN '/orgs/octo-org' ELSE '/repos/'||repo.full_name END
+           FROM runners r LEFT JOIN repositories repo ON repo.id=r.target_repository_id
+          WHERE r.deleted_at IS NULL AND r.github_runner_id IS NOT NULL
+            AND EXISTS (SELECT 1 FROM workload_intents own WHERE own.workload_id=r.id)",
     )
     .fetch_all(&setup.app.database)
     .await?;
@@ -163,9 +166,9 @@ async fn github_shows(setup: &Setup, status: &str, busy: bool) -> Result<Vec<Str
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     Ok(runners
         .into_iter()
-        .map(|(id, name, github)| {
+        .map(|(id, name, github, owner)| {
             answers.insert(
-                format!("/orgs/octo-org/actions/runners/{github}"),
+                format!("{owner}/actions/runners/{github}"),
                 (
                     200,
                     json!({ "id": github, "name": name, "os": "Linux", "status": status, "busy": busy, "labels": [] }),
