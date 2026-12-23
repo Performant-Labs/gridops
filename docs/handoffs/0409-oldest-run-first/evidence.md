@@ -305,3 +305,28 @@ Facts in unchanged code that the change relies on.
   >     } else {
   >         Some(30_000)
   >     };
+- **Fact:** A capacity admission is given back with `DELETE /v1/admissions/{leaseId}`. The test of a warm runner on a machine reads that request from the stand-in manager.
+  **Source:** `crates/gridops-reconciler/src/main.rs:4345-4356`
+  **Verbatim excerpt:**
+  > async fn release_runner_capacity(app: &Reconciler, lease_id: &str) {
+  >     if let Err(error) = manager_request::<Value>(
+  >         app,
+  >         Method::DELETE,
+  >         &format!("v1/admissions/{lease_id}"),
+  >         None,
+  >     )
+  >     .await
+  >     {
+  >         tracing::warn!(lease_id, error = ?error, "could not release runner capacity reservation");
+  >     }
+  > }
+- **Fact:** A pass of one pool that ends on an error is recorded as `Pool reconciliation failed`. The test of an uncounted later error reads that event to see that the pass ended on it.
+  **Source:** `crates/gridops-reconciler/src/main.rs:763-769`
+  **Verbatim excerpt:**
+  >         if let Err(error) = pass.await {
+  >             tracing::error!(pool_id = %pool.id, pool = %pool.name, error = ?error, "pool reconciliation failed");
+  >             system_event(
+  >                 app,
+  >                 Some(&pool.id),
+  >                 "error",
+  >                 "Pool reconciliation failed",

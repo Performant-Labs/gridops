@@ -22,6 +22,10 @@ pub(crate) struct ManagerLog {
     pub(crate) running: Mutex<Vec<Value>>,
     /// Refuse Tart admissions for want of a VM slot.
     pub(crate) refuse_tart: AtomicBool,
+    /// A runner of `GridOps`'s own that holds the Mac's last VM slot, by its
+    /// container ID: until its removal is asked for, Tart admissions are
+    /// refused and no slot is free.
+    pub(crate) slot_held_by: Mutex<Option<String>>,
     /// Refuse Docker admissions for want of room on the host.
     pub(crate) refuse_docker: AtomicBool,
     /// A Tart start waits for a permit here, so a test decides when it ends.
@@ -72,6 +76,7 @@ impl Default for ManagerLog {
             starts: Mutex::default(),
             running: Mutex::default(),
             refuse_tart: AtomicBool::default(),
+            slot_held_by: Mutex::default(),
             refuse_docker: AtomicBool::default(),
             tart_gate: Semaphore::new(0),
             tart_fails: AtomicBool::default(),
@@ -117,6 +122,17 @@ impl ManagerLog {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Whether `refuse_tart` is set, or a runner still holds the last slot.
+    fn every_slot_taken(&self) -> bool {
+        let held = self
+            .slot_held_by
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        self.refuse_tart.load(Ordering::SeqCst)
+            || held.is_some_and(|holder| !self.removed().contains(&holder))
     }
 
     pub(crate) fn list_queries(&self) -> Vec<String> {
@@ -339,7 +355,7 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
                     if provider == "tart" && log.tart_down.load(Ordering::SeqCst) {
                         return tart_agent_unavailable();
                     }
-                    if provider == "tart" && log.refuse_tart.load(Ordering::SeqCst) {
+                    if provider == "tart" && log.every_slot_taken() {
                         return (
                             Status::TOO_MANY_REQUESTS,
                             Json(json!({
@@ -369,7 +385,7 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
             get(move || {
                 let log = Arc::clone(&slots);
                 async move {
-                    let (in_use, free) = if log.refuse_tart.load(Ordering::SeqCst) {
+                    let (in_use, free) = if log.every_slot_taken() {
                         (2, 0)
                     } else {
                         (

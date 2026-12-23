@@ -10,7 +10,7 @@ use gridops_core::fleet::{PlacementId, placement};
 
 use super::blocked_starts::{
     SECOND_HOST, add_platform, heard, job_on, last_heard, number, removed, rows_in_service,
-    two_provider_pool, warm_fleet,
+    two_provider_pool, warm_fleet, written,
 };
 use super::silent_machines::{add_a_way_out, another_run, one_place};
 use super::*;
@@ -914,6 +914,435 @@ async fn a_later_start_that_fails_does_not_lose_the_deferral_of_the_same_pass() 
         .await?,
         1,
         "the setup: the Docker start failed"
+    );
+    assert_eq!(
+        number(
+            database,
+            "SELECT COUNT(*) FROM runner_events WHERE pool_id='ci' AND event='Runner provisioning waiting'"
+        )
+        .await?,
+        1,
+        "the deferred macOS start left no word"
+    );
+    setup.finish().await
+}
+
+// ---------------------------------------------------------------------------
+// A full pool and a full built-in host
+// ---------------------------------------------------------------------------
+
+/// Pool `ci` of one place, filled by the warm runner of `provider` it keeps,
+/// and able to run Docker and Tart runners. The runner is past every grace
+/// period.
+async fn full_with_a_warm(provider: &str) -> Result<Setup> {
+    let setup = setup(&format!(
+        "{} UPDATE runner_pools SET min_count=1,desired_count=1,provider='{provider}',providers='[\"{provider}\"]',tart_image='base' WHERE id='ci';",
+        pool("ci", 1, 9),
+    ))
+    .await?;
+    let database = &setup.app.database;
+    switch(database, true).await?;
+    setup.manager.tart_gate.add_permits(1);
+    pass(&setup).await?;
+    setup.tart_start_ended().await?;
+    pass(&setup).await?;
+    assert_eq!(registered(&setup), [None], "the setup: the pool's minimum");
+    later(database, PAST_GRACE).await?;
+    sql(
+        database,
+        "UPDATE runner_pools SET providers='[\"docker\",\"tart\"]' WHERE id='ci'",
+    )
+    .await?;
+    Ok(setup)
+}
+
+/// The pool's own warm macOS runner holds the Mac's last slot, so admission
+/// refuses the run's runner for as long as it stays. It makes way, and the run
+/// starts in the same pass.
+#[tokio::test]
+async fn a_warm_runner_that_holds_the_macs_slot_makes_way_for_the_run() -> Result<()> {
+    let setup = full_with_a_warm("tart").await?;
+    let database = &setup.app.database;
+    let holder: String = sqlx::query_scalar("SELECT container_id FROM runners WHERE pool_id='ci'")
+        .fetch_one(database)
+        .await?;
+    *setup
+        .manager
+        .slot_held_by
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(holder.clone());
+    sql(
+        database,
+        &format!(
+            "{}{}",
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 5, "macos")
+        ),
+    )
+    .await?;
+    setup.manager.tart_gate.add_permits(1);
+    pass(&setup).await?;
+    setup.tart_start_ended().await?;
+    assert_eq!(setup.manager.removed(), [holder]);
+    assert_eq!(in_service(&setup).await?, BTreeMap::from([(Some(100), 1)]));
+    setup.finish().await
+}
+
+/// The other way round from the full Mac: the Docker host is full and the warm
+/// runner is a macOS one, which would free nothing. It stays, pass after pass
+/// writes nothing new, and it goes once the host has room.
+#[tokio::test]
+async fn a_full_docker_host_costs_no_warm_macos_runner() -> Result<()> {
+    let setup = full_with_a_warm("tart").await?;
+    let database = &setup.app.database;
+    setup.manager.refuse_docker.store(true, Ordering::SeqCst);
+    sql(
+        database,
+        &format!(
+            "{}{}",
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 5, "linux")
+        ),
+    )
+    .await?;
+    let mut first = None;
+    for round in 1..=5 {
+        later(database, 3).await?;
+        pass(&setup).await?;
+        let now = written(database).await?;
+        let first = *first.get_or_insert(now);
+        assert_eq!(
+            now, first,
+            "pass {round}: [events, audits, runners, requests]"
+        );
+        assert!(setup.manager.removed().is_empty(), "pass {round}");
+    }
+    setup.manager.refuse_docker.store(false, Ordering::SeqCst);
+    later(database, 3).await?;
+    pass(&setup).await?;
+    assert_eq!(in_service(&setup).await?, BTreeMap::from([(Some(100), 1)]));
+    setup.finish().await
+}
+
+/// The warm runner is on a machine and the run's runner is for the built-in
+/// host. The warm runner goes once that host has admitted the run's, but its
+/// place is free only when the machine proves it: the admission is given back,
+/// the plain runner the pool is short of does not take the place, and the run
+/// starts then. The pool's other place is a busy runner of an earlier run.
+#[tokio::test]
+async fn a_warm_machine_runner_makes_way_for_a_run_on_the_built_in_host() -> Result<()> {
+    let (fleet, runners) = warm_fleet(1, 1, 1).await?;
+    let database = &fleet.setup.app.database;
+    switch(database, true).await?;
+    sql(
+        database,
+        "UPDATE runner_pools SET providers='[\"docker\",\"tart\"]',tart_image='base' WHERE id='pool-gh';
+         UPDATE pool_execution_profiles SET placement='machines_first' WHERE pool_id='pool-gh';",
+    )
+    .await?;
+    later(database, 5).await?;
+    seen_listening(&fleet.setup).await?;
+    sql(
+        database,
+        &format!(
+            "UPDATE runner_pools SET min_count=2,desired_count=2,max_count=2 WHERE id='pool-gh';
+             INSERT INTO runners (id,pool_id,name,status,busy,target_run_id,created_at,updated_at)
+               VALUES ('at-work','pool-gh','at-work','busy',1,50,unixepoch()*1000,unixepoch()*1000);
+             {}{}",
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 1, "macos")
+        ),
+    )
+    .await?;
+    let placement = placement_of(database, &runners[0]).await?;
+    for _ in 0..2 {
+        fleet.pass().await?;
+    }
+    assert!(removed(database, &runners[0]).await?, "the warm runner");
+    assert_eq!(fleet.setup.manager.admissions("tart").len(), 1);
+    assert!(
+        fleet
+            .setup
+            .manager
+            .other_requests()
+            .iter()
+            .any(|request| request.starts_with("DELETE /v1/admissions/")),
+        "the admission is not held while the place comes back"
+    );
+    assert_eq!(
+        number(database, "SELECT COUNT(*) FROM runners").await?,
+        2,
+        "nothing is recorded while the place is not free"
+    );
+    fleet.setup.manager.tart_gate.add_permits(1);
+    fleet.cleaned(placement).await?;
+    for _ in 0..2 {
+        fleet.pass().await?;
+        fleet.setup.tart_start_ended().await?;
+    }
+    assert_eq!(rows_in_service(database, "pool-gh", Some(100)).await?, 1);
+    assert_eq!(rows_in_service(database, "pool-gh", None).await?, 0);
+    fleet.finish().await
+}
+
+/// A plain job older than the run is served first when a place is made for the
+/// two of them: a warm Docker runner makes way for the macOS runner it asks
+/// for. If the Mac refuses that one, the run gets the place instead.
+#[tokio::test]
+async fn an_older_plain_job_goes_first_when_a_warm_runner_makes_way() -> Result<()> {
+    for mac_full in [false, true] {
+        let what = format!("every slot of the Mac taken: {mac_full}");
+        let setup = setup(&format!(
+            "{} UPDATE runner_pools SET min_count=1,desired_count=1 WHERE id='ci';",
+            two_provider_pool("ci", 2, 9),
+        ))
+        .await?;
+        let database = &setup.app.database;
+        switch(database, true).await?;
+        pass(&setup).await?;
+        assert_eq!(setup.manager.starts("docker").len(), 1, "{what}: the setup");
+        later(database, PAST_GRACE).await?;
+        setup.manager.refuse_tart.store(mac_full, Ordering::SeqCst);
+        // The pool's other place is a busy runner of an earlier run.
+        sql(
+            database,
+            &format!(
+                "INSERT INTO runners (id,pool_id,name,status,busy,target_run_id,created_at,updated_at)
+                   VALUES ('at-work','ci','at-work','busy',1,50,unixepoch()*1000,unixepoch()*1000);
+                 {}{}{}{}",
+                run(200, "pull_request", "topic"),
+                job(2000, 200, 8, &format!("{LABEL}\",\"macos")),
+                run(100, "pull_request", "topic"),
+                job_on(1000, 100, 1, "linux"),
+            ),
+        )
+        .await?;
+        setup.manager.tart_gate.add_permits(1);
+        pass(&setup).await?;
+        setup.tart_start_ended().await?;
+        let started = (
+            setup.manager.starts("tart").len(),
+            rows_in_service(database, "ci", Some(100)).await?,
+        );
+        assert_eq!(
+            started,
+            if mac_full { (0, 1) } else { (1, 0) },
+            "{what}: (macOS runners started for the plain job, runners for the run)"
+        );
+        assert_eq!(
+            setup.manager.removed().len(),
+            1,
+            "{what}: warm runners gone"
+        );
+        setup.finish().await?;
+    }
+    Ok(())
+}
+
+/// One place is stuck and the other busy, so the run waits for the busy one. A
+/// macOS run that can't start, every slot of the Mac taken, has no place kept:
+/// the younger plain Linux job takes the one a plain start still has. With a
+/// slot free the place is the run's.
+#[tokio::test]
+async fn a_run_for_a_full_mac_holds_back_no_younger_plain_job() -> Result<()> {
+    for mac_full in [false, true] {
+        let what = format!("every slot of the Mac taken: {mac_full}");
+        let (fleet, runners) = warm_fleet(2, 2, 2).await?;
+        let database = &fleet.setup.app.database;
+        switch(database, true).await?;
+        stuck(database, &runners[0]).await?;
+        fleet
+            .setup
+            .manager
+            .refuse_tart
+            .store(mac_full, Ordering::SeqCst);
+        sql(
+            database,
+            &format!(
+                "UPDATE runners SET status='busy',busy=1 WHERE id='{}';
+                 UPDATE runner_pools SET min_count=0,providers='[\"docker\",\"tart\"]',tart_image='base' WHERE id='pool-gh';
+                 UPDATE pool_execution_profiles SET placement='machines_first' WHERE pool_id='pool-gh';
+                 {}{}{}{}",
+                runners[1],
+                run(100, "pull_request", "topic"),
+                job_on(1000, 100, 5, "macos"),
+                run(200, "pull_request", "topic"),
+                job(2000, 200, 1, LABEL),
+            ),
+        )
+        .await?;
+        for _ in 0..3 {
+            fleet.pass().await?;
+        }
+        assert_eq!(
+            rows_in_service(database, "pool-gh", None).await?,
+            1 + i64::from(mac_full),
+            "{what}: the busy runner, and one for the plain job"
+        );
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Which pool serves the run, and what a waiting run leaves to others
+// ---------------------------------------------------------------------------
+
+/// A paused machine can't clean up its idle plain runner, and only that would
+/// free the pool's one place for a run: the run goes to another pool for its
+/// label, though this pool has a second machine to start on. With the first
+/// machine up it stays, and the warm runner makes way.
+#[tokio::test]
+async fn a_run_leaves_a_pool_whose_only_place_is_on_a_paused_machine() -> Result<()> {
+    for paused in [false, true] {
+        let fleet = one_place(true).await?;
+        let database = &fleet.setup.app.database;
+        fleet.running().await?;
+        add_a_way_out(database).await?;
+        sql(
+            database,
+            "UPDATE runner_pools SET min_count=0 WHERE id='pool-gh'",
+        )
+        .await?;
+        later(database, 5).await?;
+        seen_listening(&fleet.setup).await?;
+        another_run(database, 100, 1).await?;
+        heard(database, HOST).await?;
+        if paused {
+            sql(
+                database,
+                &format!(
+                    "UPDATE fleet_hosts SET lifecycle_state='paused',authority_expires_at=NULL WHERE id='{HOST}'"
+                ),
+            )
+            .await?;
+        }
+        heard(database, SECOND_HOST).await?;
+        pass(&fleet.setup).await?;
+        assert_eq!(
+            rows_in_service(database, "ci", Some(100)).await?,
+            i64::from(paused),
+            "paused: {paused}: the other pool's runners for the run"
+        );
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
+/// While a run waits, the one plain request a platform has stops no plain job
+/// of the pool's other platform.
+#[tokio::test]
+async fn a_waiting_plain_request_stops_no_other_platform() -> Result<()> {
+    let fleet = fleet(1).await?;
+    let database = &fleet.setup.app.database;
+    add_platform(database, true, 0).await?;
+    sql(
+        database,
+        &format!(
+            "UPDATE host_resource_domains SET cpu_millis=0;
+             UPDATE runner_pools SET providers='[\"docker\",\"tart\"]',tart_image='base' WHERE id='pool-gh';
+             UPDATE workflow_jobs SET created_at=created_at-{} WHERE run_id=100;
+             {}{}{}{}",
+            5 * MINUTE,
+            run(200, "pull_request", "topic"),
+            job(2000, 200, 3, &format!("{LABEL}\",\"linux")),
+            job(2001, 200, 3, &format!("{LABEL}\",\"linux")),
+            job(2002, 200, 1, &format!("{LABEL}\",\"macos")),
+        ),
+    )
+    .await?;
+    for _ in 0..3 {
+        heard(database, SECOND_HOST).await?;
+        fleet.pass().await?;
+    }
+    let asked: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT profile.execution_os,COUNT(*) FROM workload_intents request
+           JOIN runners asking ON asking.id=request.workload_id
+           JOIN pool_execution_profiles profile ON profile.id=request.profile_id
+          WHERE request.status='queued' AND asking.target_run_id IS NULL
+          GROUP BY profile.execution_os ORDER BY profile.execution_os",
+    )
+    .fetch_all(database)
+    .await?;
+    assert_eq!(
+        asked,
+        [("linux".to_owned(), 1), ("macos".to_owned(), 1)],
+        "plain requests waiting, by platform"
+    );
+    fleet.finish().await
+}
+
+/// A run that waits for the busy runner of a full pool asks the host for nothing
+/// and writes nothing new, pass after pass, with younger plain jobs waiting
+/// behind it.
+#[tokio::test]
+async fn a_run_that_waits_in_a_full_pool_writes_nothing_new() -> Result<()> {
+    let setup = setup(&format!(
+        "{} INSERT INTO runners (id,pool_id,name,status,busy,created_at,updated_at)
+              VALUES ('taken','ci','taken','busy',1,unixepoch()*1000,unixepoch()*1000);
+         {}{}{}{}",
+        pool("ci", 1, 9),
+        waiting_run(100, 1, 5),
+        run(200, "pull_request", "topic"),
+        job(2000, 200, 1, LABEL),
+        job(2001, 200, 1, LABEL),
+    ))
+    .await?;
+    let database = &setup.app.database;
+    switch(database, true).await?;
+    let mut first = None;
+    for round in 1..=6 {
+        pass(&setup).await?;
+        later(database, 1).await?;
+        let now = written(database).await?;
+        let first = *first.get_or_insert(now);
+        assert_eq!(
+            now, first,
+            "pass {round}: [events, audits, runners, requests]"
+        );
+    }
+    assert!(setup.manager.admissions("docker").is_empty());
+    assert!(registered(&setup).is_empty());
+    setup.finish().await
+}
+
+/// The older run's start is deferred and the younger one's then fails in a way
+/// that counts against no one, its row refused by the database: the pool still
+/// says that it waits for what was deferred.
+#[tokio::test]
+async fn an_uncounted_later_error_does_not_lose_the_deferral_of_the_same_pass() -> Result<()> {
+    let setup = setup(&format!(
+        "{}{}{}{}{}
+         CREATE TRIGGER no_row_for_101 BEFORE INSERT ON runners WHEN NEW.target_run_id=101
+           BEGIN SELECT RAISE(ABORT,'no row'); END;",
+        two_provider_pool("ci", 5, 9),
+        run(100, "pull_request", "topic"),
+        job_on(1000, 100, 5, "macos"),
+        run(101, "pull_request", "topic"),
+        job_on(1010, 101, 3, "linux"),
+    ))
+    .await?;
+    let database = &setup.app.database;
+    switch(database, true).await?;
+    setup.manager.refuse_tart.store(true, Ordering::SeqCst);
+    pass(&setup).await?;
+    assert_eq!(
+        number(
+            database,
+            "SELECT provision_failure_count FROM runner_pools WHERE id='ci'"
+        )
+        .await?,
+        0,
+        "the setup: the error is not a counted failure"
+    );
+    assert_eq!(
+        number(
+            database,
+            "SELECT COUNT(*) FROM runner_events WHERE pool_id='ci' AND event='Pool reconciliation failed'"
+        )
+        .await?,
+        1,
+        "the setup: the pass ended on the error"
     );
     assert_eq!(
         number(
