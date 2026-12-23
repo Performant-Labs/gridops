@@ -4402,10 +4402,20 @@ async fn a_request_whose_runner_went_after_the_scan_is_not_admitted() -> Result<
 
 /// Requests of runners that are gone take no turn, and leaving them out changes
 /// nothing about the order of the others (#295; #409 relies on that order):
-/// pools take turns, a prioritised repository goes first in its pool, then the
+/// pools take turns; in a pool, a prioritised repository goes first, and so does
+/// one with a job queued for longer than the pool's priority window; then the
 /// oldest. A request with no runner row, of whichever kind, keeps its turn.
 #[tokio::test]
 async fn requests_of_runners_that_are_gone_take_no_turn_and_the_others_keep_theirs() -> Result<()> {
+    // (request, pool, kind, target, created, its runner's status)
+    type Request = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        i64,
+        Option<&'static str>,
+    );
     let database = Database::ready().await?;
     let mut conn = database.pool.acquire().await?;
     // Bare rows, without the operations, profiles and pools they reference.
@@ -4417,41 +4427,70 @@ async fn requests_of_runners_that_are_gone_take_no_turn_and_the_others_keep_thei
     )
     .execute(&mut *conn)
     .await?;
-    // (request, pool, kind, target, created, its runner's status)
-    type Request = (
-        &'static str,
-        &'static str,
-        &'static str,
-        &'static str,
-        i64,
-        Option<&'static str>,
-    );
-    let live: [Request; 6] = [
+    // A job of TARGET's repository has been queued for five minutes: longer than
+    // pool q's window of three, shorter than the ten of pools p and s, which
+    // set none.
+    sqlx::query(
+        "INSERT INTO runner_pool_priorities (pool_id,wait_minutes,updated_at) VALUES ('q',3,1)",
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO workflow_runs (id,repository_id,workflow_name,run_number,event,status,head_sha,
+           html_url,github_created_at,github_updated_at,created_at,updated_at)
+         VALUES (295,10,'CI',295,'push','in_progress','sha','https://example.invalid/295',1,1,1,1)",
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO workflow_jobs (id,run_id,name,status,html_url,created_at,updated_at)
+         VALUES (295,295,'job','queued','https://example.invalid/295/job',?1,?1)",
+    )
+    .bind(now_millis() - 5 * 60_000)
+    .execute(&mut *conn)
+    .await?;
+    let live: [Request; 9] = [
         ("p-oldest", "p", "ci_runner", "other", 10, Some("starting")),
         ("p-no-row", "p", "ci_runner", "other", 20, None),
         ("p-flagged", "p", "ci_runner", TARGET, 30, Some("starting")),
         ("q-oldest", "q", "ci_runner", "other", 15, Some("starting")),
         ("q-sandbox", "q", "fix_sandbox", "other", 25, None),
         ("q-newest", "q", "ci_runner", "other", 40, Some("online")),
+        ("q-waited", "q", "ci_runner", TARGET, 50, Some("starting")),
+        ("s-oldest", "s", "ci_runner", "other", 12, Some("starting")),
+        (
+            "s-in-window",
+            "s",
+            "ci_runner",
+            TARGET,
+            60,
+            Some("starting"),
+        ),
     ];
-    let gone: [Request; 6] = [
+    let gone: [Request; 8] = [
         ("p-gone-1", "p", "ci_runner", "other", 1, Some("deleted")),
         ("p-gone-2", "p", "ci_runner", "other", 15, Some("failed")),
         ("p-gone-3", "p", "ci_runner", TARGET, 2, Some("deleted")),
         ("q-gone-1", "q", "ci_runner", "other", 1, Some("failed")),
         ("q-gone-2", "q", "ci_runner", "other", 20, Some("deleted")),
+        ("q-gone-3", "q", "ci_runner", TARGET, 3, Some("failed")),
         ("r-gone-1", "r", "ci_runner", "other", 3, Some("deleted")),
+        ("s-gone-1", "s", "ci_runner", TARGET, 2, Some("deleted")),
     ];
     let expected = [
-        "q-oldest",
+        // Each pool's first, the oldest of them first, and so on.
+        "s-oldest",
         "p-flagged",
+        "q-waited",
         "p-oldest",
-        "q-sandbox",
+        "q-oldest",
+        "s-in-window",
         "p-no-row",
+        "q-sandbox",
         "q-newest",
     ];
-    for (requests, which) in [(live, "without"), (gone, "with")] {
-        for (id, pool, kind, target, created, status) in requests {
+    for (requests, which) in [(&live[..], "without"), (&gone[..], "with")] {
+        for (id, pool, kind, target, created, status) in requests.iter().copied() {
             sqlx::query(
                 "INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,
                    target_id,expected_profile_revision,agent_run_id,created_at,updated_at)
@@ -4492,12 +4531,23 @@ async fn requests_of_runners_that_are_gone_take_no_turn_and_the_others_keep_thei
 }
 
 /// What tells a request's runner is gone is one look-up by the runner's key,
-/// and neither statement of admission walks a table that keeps history (#295).
-/// Production keeps no planner statistics, and neither does this database.
+/// and neither statement of admission walks a table that keeps history (#295):
+/// the scan reads the requests that are queued, the other statement the one it
+/// is about. Production keeps no planner statistics, and neither does this
+/// database.
 #[tokio::test]
 async fn whether_a_requests_runner_is_gone_is_looked_up_by_its_key() -> Result<()> {
     let database = Database::ready().await?;
-    for sql in [super::QUEUED_SCAN, super::INTENT_TO_ADMIT] {
+    for (sql, requests) in [
+        (
+            super::QUEUED_SCAN,
+            "SEARCH i USING INDEX workload_intents_queue_idx (status=?)",
+        ),
+        (
+            super::INTENT_TO_ADMIT,
+            "SEARCH i USING INDEX sqlite_autoindex_workload_intents_1 (id=?)",
+        ),
+    ] {
         let plan: Vec<String> =
             sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
                 .fetch_all(&database.pool)
@@ -4510,6 +4560,11 @@ async fn whether_a_requests_runner_is_gone_is_looked_up_by_its_key() -> Result<(
                 .any(|step| step == "SEARCH gone USING INDEX sqlite_autoindex_runners_1 (id=?)"),
             "the runner is looked up by its key: {plan:?}"
         );
+        let reads: Vec<&String> = plan
+            .iter()
+            .filter(|step| step.starts_with("SEARCH i ") || step.starts_with("SCAN i"))
+            .collect();
+        assert_eq!(reads, [requests], "how the requests are read: {plan:?}");
         for step in &plan {
             assert!(
                 !step.contains("AUTOMATIC")
