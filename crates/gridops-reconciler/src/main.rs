@@ -596,11 +596,8 @@ async fn watch_vm_slots(app: Reconciler) {
             last = None;
             continue;
         }
-        match manager_request::<Value>(&app, Method::GET, "v1/vm-slots", None).await {
-            Ok(view) => {
-                let now = view
-                    .get("vmSlots")
-                    .and_then(tart_lane::SlotView::from_report);
+        match vm_slots(&app).await {
+            Ok(now) => {
                 if let Some(now) = now
                     && tart_lane::wake_for_slots(last, now)
                 {
@@ -2701,16 +2698,25 @@ async fn start_next(
         return Ok(None);
     }
     let attempt = provision(app, view, pool, builtin_enabled, purpose, starting).await?;
+    let full_provider = match &attempt {
+        ProvisionAttempt::Deferred {
+            full_provider: Some(provider),
+            ..
+        } => Some(provider.clone()),
+        // A warm runner of the pool's own may hold the Mac's slot.
+        ProvisionAttempt::Deferred { reason, .. }
+            if starting.makes_way && in_tart_line(reason.as_deref(), None) =>
+        {
+            Some("tart".to_owned())
+        }
+        _ => None,
+    };
     // An idle runner parked on a repository without work does not make
     // the host full: reclaim its slot and retry straight away.
     // Rebalancing waits for the pool to reach its desired size, which
     // a full host never allows, so it cannot free the slot itself.
-    if let ProvisionAttempt::Deferred {
-        full_provider: Some(provider),
-        ..
-    } = &attempt
-    {
-        let made_room = if *purpose == RunnerPurpose::Plain {
+    if let Some(provider) = &full_provider {
+        let made_room = if *purpose == RunnerPurpose::Plain && !starting.makes_way {
             let current = runners(app, &pool.id).await?;
             evict_surplus_runner(app, view, pool, &current, Some(provider)).await? > 0
         } else {
@@ -2718,7 +2724,11 @@ async fn start_next(
             per_run::make_room(app, view, pool, starting.demand, room).await?
         };
         if made_room {
-            *rebalanced += 1;
+            if starting.makes_way {
+                starting.made_places += 1;
+            } else {
+                *rebalanced += 1;
+            }
             return Ok(Some(
                 provision(app, view, pool, builtin_enabled, purpose, starting).await?,
             ));
@@ -2736,7 +2746,7 @@ async fn provision(
     pool: &Pool,
     builtin_enabled: bool,
     purpose: &RunnerPurpose,
-    starting: &per_run::Starting<'_>,
+    starting: &mut per_run::Starting<'_>,
 ) -> Result<ProvisionAttempt> {
     use gridops_core::fleet::targets::Placement;
     let run = match purpose {
@@ -2790,7 +2800,7 @@ async fn provision(
         if machines_only(profiles) {
             return Ok(ProvisionAttempt::NoDemand);
         }
-        return provision_on_host(app, view, pool, builtin_enabled, run, &starting.refused).await;
+        return provision_on_host(app, view, pool, builtin_enabled, run, starting).await;
     };
     let (placement, host) = platform_placement(pool, builtin_enabled, profile);
     // A fleet runner without queued work only sits on a repository holding
@@ -2809,22 +2819,23 @@ async fn provision(
             return Ok(ProvisionAttempt::NoDemand);
         }
     }
-    let on_host = || provision_on_host(app, view, pool, builtin_enabled, run, &starting.refused);
-    let on_machine = || fleet::provision(app, pool, profiles, profile, run, starting.demand);
+    let demand = starting.demand;
+    let on_machine = || fleet::provision(app, pool, profiles, profile, run, demand);
     match placement {
         Placement::Machines => on_machine().await,
         Placement::MachinesFirst => {
             if !host || fleet::machine_ready(app, pool, profile, run).await? {
                 on_machine().await
             } else {
-                on_host().await
+                provision_on_host(app, view, pool, builtin_enabled, run, starting).await
             }
         }
         Placement::HostFirst => {
             if !host {
                 return on_machine().await;
             }
-            let attempt = on_host().await?;
+            let attempt =
+                provision_on_host(app, view, pool, builtin_enabled, run, starting).await?;
             if (matches!(
                 attempt,
                 ProvisionAttempt::Deferred { .. } | ProvisionAttempt::Refused
@@ -2843,9 +2854,11 @@ enum RunStart {
     Possible,
     /// On one of these machines, once an idle runner there has made room.
     PossibleOn(Vec<String>),
+    /// On the built-in host with this provider, if the host admits it: whether it
+    /// has room only shows when it is asked.
+    PossibleOnHost(String),
     /// The run needs no runner, or nothing that runs its jobs is in reach or
-    /// free: the Mac, for one, while another start runs there (see
-    /// `tart_lane`).
+    /// free.
     Impossible,
 }
 
@@ -2870,8 +2883,9 @@ async fn run_start(
         match compatible_runner_provider(&providers, &run.labels, &labels, pool.exclusive_labels)
             .as_deref()
         {
-            Some("tart") if app.tart.claimed() => RunStart::Impossible,
-            Some(provider) if !starting.refused.contains(provider) => RunStart::Possible,
+            Some(provider) if !starting.refused.contains(provider) => {
+                RunStart::PossibleOnHost(provider.to_owned())
+            }
             _ => RunStart::Impossible,
         }
     };
@@ -2898,14 +2912,43 @@ async fn run_start(
             RunStart::PossibleOn(machines)
         });
     }
-    let machine_ready = fleet::machine_ready(app, pool, profile, Some(run)).await?;
-    if machine_ready && placement == Placement::MachinesFirst {
+    // The machine takes it at the latest once the host has refused it.
+    if fleet::machine_ready(app, pool, profile, Some(run)).await? {
         return Ok(RunStart::Possible);
     }
-    Ok(match on_host() {
-        RunStart::Impossible if machine_ready => RunStart::Possible,
-        start => start,
-    })
+    Ok(on_host())
+}
+
+/// Whether the built-in host may admit a runner of `provider` now, as far as that
+/// shows without asking it to: not on the Mac while another start runs there
+/// (`tart_lane`) or every VM slot is taken. A manager that can't say counts as
+/// one that may.
+async fn host_may_admit(app: &Reconciler, pool: &Pool, provider: &str) -> bool {
+    if provider != "tart" {
+        return true;
+    }
+    if app.tart.claimed() {
+        return false;
+    }
+    // Only a VM takes a slot.
+    if pool.macos_runtime == "native" {
+        return true;
+    }
+    match vm_slots(app).await {
+        Ok(slots) => slots.is_none_or(tart_lane::SlotView::any_free),
+        Err(error) => {
+            tracing::debug!(error = ?error, "could not read the Mac's VM slots");
+            true
+        }
+    }
+}
+
+/// The Mac's VM slots as the manager reports them; `None` without a report.
+async fn vm_slots(app: &Reconciler) -> Result<Option<tart_lane::SlotView>> {
+    let view = manager_request::<Value>(app, Method::GET, "v1/vm-slots", None).await?;
+    Ok(view
+        .get("vmSlots")
+        .and_then(tart_lane::SlotView::from_report))
 }
 
 /// Where a platform's runners start now, and whether the built-in host can start
@@ -2970,7 +3013,7 @@ async fn provision_on_host(
     pool: &Pool,
     builtin_enabled: bool,
     run: Option<&RunTarget>,
-    refused: &HashSet<String>,
+    starting: &mut per_run::Starting<'_>,
 ) -> Result<ProvisionAttempt> {
     let runner_id = uuid::Uuid::new_v4().to_string();
     let suffix = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
@@ -3044,7 +3087,7 @@ async fn provision_on_host(
         .await?
         .context("runner pool has no configured providers")?
     };
-    if refused.contains(&provider) {
+    if starting.refused.contains(&provider) {
         return Ok(ProvisionAttempt::Refused);
     }
     let bitbucket_connection = (provider == "tart")
@@ -3104,6 +3147,15 @@ async fn provision_on_host(
             provider: Some(provider),
         });
     };
+    if starting.makes_way {
+        let made = per_run::make_way(app, view, pool, run, starting).await;
+        if !matches!(made, Ok(true)) {
+            release_runner_capacity(app, &capacity_lease).await;
+        }
+        if !made? {
+            return Ok(ProvisionAttempt::NoDemand);
+        }
+    }
     let now = now_millis();
     let (runner_os, runner_architecture) = if provider == "tart" {
         ("macOS", "ARM64")

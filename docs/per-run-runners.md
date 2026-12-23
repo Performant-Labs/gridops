@@ -63,12 +63,19 @@ machines. A pool's minimum stays plain runners, and no runner is kept warm for
 a run. When a pool is at its maximum, an idle plain runner that no job needs
 makes room for a waiting run, even one of the minimum; the minimum comes back
 when there is room. It stays when the pool can't start the run's runner now,
-for example because the Mac its jobs need is out of reach or full, or when its
-own machine is paused or has not been heard from for 45 seconds, since removing
-it would free nothing. On a machine the place is free only once the machine has
-proved the runner gone, and until then GridOps gives up no other. A pool with
-more runners than its maximum, because that was lowered, starts none until
-enough of them are gone.
+for example because the Mac its jobs need is out of reach or full. When the
+runner is for the built-in host or its Mac, GridOps asks there first, and gives
+up the warm runner only once the host has admitted the new one. The pool keeps
+its place in the line for the Mac's slots meanwhile. If the host is full, only a
+warm runner of the same kind, Docker or macOS, can make way. One exception: for
+a platform that runs both on machines and on the built-in host, a machine that
+is up counts as able to start the runner, even when it is full.
+
+The warm runner also stays when its own machine is paused or has not been heard
+from for 45 seconds, since removing it would free nothing. On a machine the
+place is free only once the machine has proved the runner gone, and until then
+GridOps gives up no other. A pool with more runners than its maximum, because
+that was lowered, starts none until enough of them are gone.
 
 **A place that comes free is for the run that waits for it.** Until the run has
 its place, plain runners behind it start only where another place is left, also
@@ -78,6 +85,13 @@ Places of runners that are gone but not proven gone don't count as left. If the
 built-in host has already replaced such a runner, the pool can hold more than its
 maximum in this count. It then gives up its warm runners for the run one after
 the other, until the run has a place.
+
+**Where no place can come free, a run waits for none.** That is so when runners
+that are stuck, out of sight or idle on a machine that can't clean up hold the
+pool's whole maximum (see
+[Runners on machines that say nothing](#runners-on-machines-that-say-nothing)).
+The run then holds back no plain job in that pool and costs it no warm runner.
+It starts in another pool with room, or here once a machine is back.
 
 **A run that can't be served now keeps its turn but holds no place,** so the
 jobs behind it go on. A start that is refused or put off, because the Mac's
@@ -137,6 +151,7 @@ The words:
   paused, or whose agent is old.
 - **Earlier epoch:** the machine was recovered or enrolled again after the runner
   was placed. The runner can't be looked at any more, only cleaned up.
+- **Out of sight:** in service on a silent machine, or of an earlier epoch.
 
 What each state counts for. "Before / after" is the 10-minute limit:
 

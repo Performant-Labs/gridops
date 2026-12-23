@@ -107,3 +107,9 @@
 - **Assumed:** A row removed eleven minutes ago on a machine silent for eleven minutes stands for a stuck runner, as in the committed tests.
 - **Hedged:** What the M1 fix does to a pool's place in the Mac's line is not pinned. The core and API tests were not run, since nothing there changed.
 - **Evidence:** Reconciler: 273 passed, 4 failed (the new ones); fmt and clippy on the reconciler clean; a rough fix in a scratch copy, since deleted, passed all four and the other per-run and start tests (81). See `handoff-T-red.md`.
+
+## F (Phase 6, fresh run, round 1) — 2026-12-23T13:52:58-07:00
+- **Decided:** B1 and M1 are fixed together. A run waits for a place, or costs a warm runner, only where one can still come free: the room for runs without counting busy runners. In a full pool the built-in host is asked for admission first, and the warm runner goes only once it has said yes, so the pool also keeps its place in the Mac's line. The rule covers Docker as well as the Mac. A run whose Mac is full holds no place while it waits.
+- **Assumed:** A busy runner on a machine that is heard from ends and gives its place back, also on a paused one. One on a silent machine does not.
+- **Hedged:** Five behaviours of this round have no committed test; each passed a throwaway one. A platform that runs on machines and on the built-in host still takes a full machine for a ready one, which is older and only documented. The `lost` scenario, the web job and the OpenAPI lint were not run.
+- **Evidence:** Core, reconciler and API: 1387 passed, 0 failed, with T's four failing tests unedited; fmt and workspace clippy clean; `local-run.py` five scenarios, 22 runners, 0 problems. No test log was kept. See `handoff-F.md`.
