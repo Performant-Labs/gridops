@@ -114,7 +114,7 @@ Facts in unchanged code that the change relies on.
   **Source:** `crates/gridops-reconciler/src/main.rs:1308`
   **Verbatim excerpt:**
   >     if active.len() > desired as usize {
-- **Fact:** The web app scales a pool from the stored desired count it shows, so `scale` takes a count of all the pool's runners.
+- **Fact:** The web app scales a pool from the stored desired count it shows, so `scale` takes a number with the same meaning as that count (plain runners only, by the brief's decision 1).
   **Source:** `src/features/runner-pools/pool-actions.tsx:38`
   **Verbatim excerpt:**
   >           onSelect={() => void run({ action: () => control({ data: { action: "scale", poolId: pool.id, desiredCount: pool.desiredCount + 1 } }), success: `${pool.name} target raised to ${pool.desiredCount + 1}.` })}
@@ -136,3 +136,36 @@ Facts in unchanged code that the change relies on.
   >                   AND NOT EXISTS (SELECT 1 FROM pool_execution_profiles machines_only
   >                     WHERE machines_only.pool_id=candidate.id AND machines_only.enabled=1
   >                       AND machines_only.archived_at IS NULL AND machines_only.placement='machines')
+- **Fact:** A machine counts as available only with a heartbeat in the last 45 seconds, so job ownership passes a silent machine's job on well before the ten-minute limit. The silent-machine tests assume it.
+  **Source:** `crates/gridops-core/src/fleet/targets.rs:1740-1746`
+  **Verbatim excerpt:**
+  > pub async fn machine_available(pool: &SqlitePool, profile_id: &str) -> Result<bool, FleetError> {
+  >     let now = crate::now_millis();
+  >     Ok(
+  >         sqlx::query_scalar(concat!("SELECT ", authorized_machine!()))
+  >             .bind(profile_id)
+  >             .bind(now - 45_000)
+  >             .bind(now)
+- **Fact:** The queue timeout is ten minutes, the one source the silent-machine limit is to share.
+  **Source:** `crates/gridops-reconciler/src/fleet.rs:41-42`
+  **Verbatim excerpt:**
+  > /// A queued intent that no host could take within this long is given up.
+  > const QUEUE_TIMEOUT_MILLIS: i64 = 10 * 60_000;
+- **Fact:** A machine holds one runner prepared and not started at a time unless set otherwise. The merge-queue test relies on it.
+  **Source:** `crates/gridops-core/src/fleet/admission.rs:54`
+  **Verbatim excerpt:**
+  > pub const DEFAULT_MAX_PENDING_PREPARES: i64 = 1;
+- **Fact:** A refused admission names the full provider only for `host_capacity_exhausted`, so a `vm_slot_busy` refusal of Tart has no `full_provider`.
+  **Source:** `crates/gridops-reconciler/src/main.rs:3005-3008`
+  **Verbatim excerpt:**
+  >         return Ok(ProvisionAttempt::Deferred {
+  >             full_provider: host_capacity_exhausted(admission.reason.as_deref()).then_some(provider),
+  >             reason: admission.reason,
+  >         });
+- **Fact:** An unreachable Tart agent defers a start and is not a failure; the background-start test uses it.
+  **Source:** `crates/gridops-reconciler/src/main.rs:4218-4221`
+  **Verbatim excerpt:**
+  >         // The Mac went to sleep, or its agent stopped, during the admission
+  >         // or the start: the Mac is away, the pool's start is not broken
+  >         // (#122). Counting it opened the pool's circuit after a few nights.
+  >         "[tart_agent_unavailable]",

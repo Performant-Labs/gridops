@@ -3,98 +3,141 @@
 **Date:** 2026-12-23
 **Branch:** issue-409-oldest-run-first
 **Issue:** #409
-**Handoff-F reviewed:** `docs/handoffs/0409-oldest-run-first/handoff-F.md` (round 3, after R's REWORK)
+**Handoff-F reviewed:** `docs/handoffs/0409-oldest-run-first/handoff-F.md` (round 4, after R's second REWORK)
 **Handoff-T-red:** `docs/handoffs/0409-oldest-run-first/handoff-T-red.md`
 
-**Verdict: PASS.** Third round. R's two blocking findings are fixed and now have tests that fail without the fix, the
-suite is green apart from the known socket-path failures under the leak check (they pass without it), and no blocking
-Tier 2 issue remains. No UI surface, so U is N/A: ready for S.
+**Verdict: BLOCK.** Fourth round. F's round-4 fix is right and has tests. But the brief gained requirements after F's
+round 4 began (six faults, two named conditions, a warm-runner rule), and none of them is implemented. Their tests are
+written and **20 fail**: 17 in the reconciler, 3 in the API. F must change production code. No production code changed
+in this phase. No UI surface.
 
-## Tests added in this round
+This stage is the repeat the brief's last note asks for. The tests were written by the previous run of this stage and
+were not written again, and the prototype was not repeated. This run read the changes, compared the tests with the
+design notes' required tests, ran the three crates once with format and lint, and settled the verdict.
 
-F flagged no test as wrong. These are the tests F asked for, and two for required cases that had none. No production
-code changed.
+## What F must address
 
-| Test | Pins | Tier | Fails without |
-|---|---|---|---|
-| `a_pool_lowered_below_its_runners_starts_none_over_the_new_maximum` | R1: a maximum of 0, 1 or 2 is never exceeded, then the run has every place | reconciler pass | Round 3: `max 0, pass 1: {Some(100): 3}` |
-| `a_full_pool_records_an_autoscale_once_and_not_on_every_pass` | R2: one audit and event in a full pool over six passes, none without a plain job | reconciler pass | Round 3: two of each after pass 2 |
-| `a_pool_reconcile_starts_no_plain_runner_in_a_per_run_runners_place` | R6: the API's `reconcile` replaces no per-run runner with a plain one and stays within the maximum | API | Round 3: `"provisioned":1` |
-| `the_run_page_promises_no_manual_pool_runner_to_a_per_run_job` | R5: the run page's text for a manual pool | API | Round 3: "waits for one of the pool's 1 runner to be free" |
-| `the_count_and_the_clean_up_scan_neither_runners_nor_workflow_jobs` (tightened) | R7: a per-run runner's job check searches its run's jobs | core | Round 3: the plan walks the open jobs |
-| `a_machines_runner_counts_for_the_run_on_the_built_in_host_too` | R8, "several hosts": the count is per run across a machine and the built-in host | reconciler pass | Fleet runners left out of the count: a second runner for one job |
-| `a_draining_pool_removes_only_the_per_run_runners_no_job_was_given_to` | A paused pool, and the built-in host once off, remove idle per-run runners and keep one a job names | reconciler pass | The drain condition off: `paused: still online` |
+Fix the six faults and the count change together (brief, "Designs and decisions"). Tests without a path are in
+`crates/gridops-reconciler/src/per_run_runner_tests/blocked_starts.rs`.
 
-"Round 3" means the three production files were set back to `fa5587f` for that run. For the last two, F's code was
-faulted by hand. The files were restored each time, and `git status` showed test files only.
+| # | Required | Failing tests |
+|---|---|---|
+| 1 | The desired count means plain runners only: reconciler, webhook, API `reconcile` and `scale` | `a_failed_per_run_start_removes_no_warm_plain_runner`, `a_failed_machine_start_whose_retry_works_removes_no_plain_runner`; API: `a_pool_reconcile_starts_no_plain_runner_in_a_per_run_runners_place`, `plain_per_run_and_starting_runners_together_never_exceed_…` (in `crates/gridops-api/tests/fleet_http/per_run_runners.rs`), `a_queued_job_raises_a_pools_count_only_for_a_plain_label_it_serves` |
+| 2 | A runner on a silent machine stops counting after ten minutes, everywhere | `a_silent_machine_holds_its_run_for_ten_minutes_only`, `a_silent_machines_job_goes_to_another_platform_of_its_pool`, `a_silent_machines_late_runner_keeps_its_place_and_is_removed_when_the_machine_returns_with_nothing_to_do`, `a_queued_request_that_cannot_be_placed_frees_its_run_at_once` |
+| 3 | An open circuit is tried once when its wait is over | `an_open_circuit_is_tried_once_when_its_wait_is_over` |
+| 4 | A refused, held-back or deferred start stops only its own platform | `a_refused_tart_start_…`, `a_held_back_tart_start_…`, `a_background_tart_start_that_ends_deferred_…` |
+| 5 | A request no machine can take holds no place, delays no earlier run and evicts nothing | `a_merge_queue_run_gets_the_next_machine_start`, `jobs_no_mac_can_take_hold_no_place_against_linux_jobs`, `a_job_no_mac_can_take_evicts_no_warm_linux_runner` |
+| 6 | A quiet pool writes nothing again | `twenty_passes_with_every_second_start_deferred_write_nothing_new` |
+| Condition | A pool never exceeds its maximum, **with two passes at once** | `plain_per_run_and_starting_runners_together_never_exceed_…` (reconciler): 8 runners in a pool of 4 |
+| Warm runner | A request with no waiting job behind it evicts no idle runner | `a_queued_replacement_with_no_waiting_job_removes_no_idle_runner`, `a_replacement_waiting_only_for_the_machines_prepare_limit_removes_no_idle_runner` |
 
-`evidence.md`: two entries added (the host-off retirement rule, and how the API's `reconcile` treats a container the
-manager does not list).
+Also F's: `docs/per-run-runners.md` (the paragraph saying the count covers all runners), the OpenAPI description and
+`CHANGELOG.md`, for decision 1 and for the warm-runner rule.
+
+**Where to take care**
+
+- **The design's rule for fault 4 is not enough.** It says a refusal with no `full_provider` blocks the built-in host.
+  `full_provider` is set only for `host_capacity_exhausted` (see `evidence.md`), so a `vm_slot_busy` refusal of Tart
+  has none, and Docker would still be blocked. `a_refused_tart_start_…` catches this.
+- **Record the deferral once per pass**, not once per refused provider.
+  `a_pool_with_everything_refused_says_once_that_it_waits` passes today and fails on that shortcut.
+- **The maximum with two passes:** the runner inserts check a run's count but not the pool's maximum. From reading the
+  code, plain runners are unguarded the same way without this change. A guard in the insert statements changes nothing
+  for one process.
+- **Fault 2:** job ownership already passes a silent machine's job on after 45 seconds. What holds the run is the count
+  of runners on the way. Placements join runners on `workload_id`.
+
+## The warm-runner item: one thing to report
+
+`an_idle_runner_on_a_full_machine_still_leaves_when_another_pool_there_waits_with_a_job` holds only that the runner
+leaves, which it does today. **The freed place does not reach the other pool:** admission gives it to the first pool's
+own earlier queued request, and the other pool's request stays queued (seen by the previous run of this stage). The
+brief says not to invent a mechanism for this, so the test asserts no more. The way out in the brief (take the item
+out of #409 whole) still applies to F's part.
+
+## Tests added or changed (uncommitted in the working tree)
+
+| File | What |
+|---|---|
+| `per_run_runner_tests/blocked_starts.rs` (new) | 25 tests: 17 red, 4 for F's round-4 probes, 4 that hold today |
+| `per_run_autoscale_tests.rs`, `per_run_hosts_tests.rs`, `gridops-core/tests/per_run_settled_plan.rs` (new) | Taken from `issue-409-prep`. One lint allow added in the hosts test, so a later merge of that branch conflicts there: keep this side |
+| `per_run_runner_tests.rs` | Two tests leave their request queued on a **full** machine instead of a draining one (the question F left to T): under fault 5 a draining machine gets no request |
+| `fleet_http/per_run_runners.rs` | The `reconcile` test now states the new count meaning, with a third case; new `reconcile`/`scale` maximum test; stub ids made unique |
+| `webhooks/per_run_tests.rs` | A per-run job raises no count; renamed to say so |
+| `start_tests.rs`, `main.rs` | A Docker-refusal switch in the stand-in manager; test `mod` lines |
+
+Tests that **passed without a change** (beyond the probes): `a_finished_per_run_machine_runner_is_not_replaced_by_a_plain_one`,
+`a_pool_with_everything_refused_says_once_that_it_waits`, `the_idle_timeout_still_lowers_a_pool_to_its_minimum`, and the
+full-machine test above. Both named conditions of decisions 1 and 2 fail today.
+
+In the maximum condition, a start request that only waits for a machine is not counted as a runner: it holds no
+machine, and admission refuses it beyond the maximum. The test's comment says so.
+
+**Satisfiability** (previous run of this stage). A rough prototype of the six fixes, in a scratch copy since removed,
+passed the new and changed tests of the six faults and the two conditions, except the once-per-pass test, which its
+shortcut failed as intended. The warm-runner tests were written afterwards and were not prototyped.
 
 ## GREEN confirmation
 
-| Command | Result |
-|---|---|
-| `cargo test -p gridops-core -p gridops-reconciler -p gridops-api --locked --no-fail-fast` | 1332 passed, 0 failed, 8 ignored (F's 1326 and the 6 new tests) |
-| `sh scripts/check-temp-leaks.sh cargo test --workspace --locked --no-fail-fast` | 1770 passed, 14 failed, 11 ignored; no temporary entries left |
-| `cargo test -p gridops-manager --locked --no-fail-fast` | 117 passed, 0 failed |
+Not green. One run of the three crates in this stage: **1342 passed, 20 failed, 8 ignored.** The 20 are the tests in
+the table above and no others, each on the assertion of its own behaviour.
 
-As in round 2, the 14 failures are all in `gridops-manager`, which #409 does not change: under the leak check this
-run's temporary directory makes their socket paths too long (`SUN_LEN`). Without the wrapper they pass.
+F's round 4, checked by the previous run of this stage and not repeated: its four probe tests pass, and all four fail
+with the five production files set back to `3738f51`; the prepared plan test fails on the old macro (`SCAN taken`).
 
 ## Tier 1 results
 
+Run in this stage:
+
 | Check | Command | Result |
 |---|---|---|
+| Tests | `cargo test -p gridops-core -p gridops-reconciler -p gridops-api --locked --no-fail-fast` | **FAIL**: 1342 passed, 20 failed (all intended), 8 ignored |
 | Format | `cargo fmt --all -- --check` | PASS |
 | Lint | `cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl` | PASS |
-| Tests | above | PASS |
-| Server starts, real run | `python3 -I docs/handoffs/0409-oldest-run-first/local-run.py <gridops-api> <gridops-reconciler>`, all six scenarios, round 3 build | PASS: 23 runners, 0 problems |
 | OpenAPI file parses | `jq -e . docs/openapi/gridops-v1.json` | PASS |
 
-F did not repeat the local run after round 3; this is that run.
+From the previous run of this stage, on the same production code:
 
-**Not run:** the web job and `redocly lint` (no `node_modules`). #409 changes no web source, and its only OpenAPI
-change is to descriptions. CI runs them.
+| Check | Result |
+|---|---|
+| Workspace suite under `scripts/check-temp-leaks.sh` (before the warm-runner tests) | 1792 passed, 18 failed (all intended), 11 ignored; no temporary entries left |
+| Server starts, real run: `local-run.py`, scenarios `order cancelled restart missed off` | PASS: 22 runners, 0 problems |
+
+Cross-check of F's results: format and lint agree. No test that existed before this round fails, except the two API
+tests rewritten for decision 1.
+
+**Not run:** the `lost` scenario of the local run (about 12 minutes; round 4 does not touch lost starts), the web job
+and `redocly lint` (no `node_modules`).
 
 ## Tier 2 results
 
-| Check | Method | Result |
-|---|---|---|
-| Coverage of the brief's test list | Read against the tests | PASS, gaps under Advisory |
-| Test quality and proportion | One behaviour per test; each new one seen failing without it | PASS |
-| Runner inserts | The API's `provision` statement still has the `WHERE EXISTS` guard and the 409, names no run, with its test | PASS |
-| Each pool keeps its maximum | The round 3 pass and `reconcile`, and their tests | PASS |
-| No rows written for nothing in a full pool | The autoscale test | PASS |
-| Query plans | The plan tests | PASS |
+| Check | Result |
+|---|---|
+| Each test the design notes require exists | PASS |
+| Each test fails on the assertion of its own behaviour, not on setup | PASS (failure locations and messages read) |
+| Migration `0068` and the host agent untouched by this phase | PASS |
+| Each pool keeps its maximum | **FAIL** with two passes at once |
+| No runner or job harmed by a start that can't be made | **FAIL** (faults 1 to 6) |
 
 ## Acceptance criteria status
 
-| Criterion | Status | Backed by |
-|---|---|---|
-| No job starts while an older run has one waiting without a runner | PASS | `the_run_that_has_waited_longest_gets_all_its_runners_first`, local run `order` |
-| Cancelling a run frees its idle runners' slots | PASS | `a_cancelled_runs_idle_runner_makes_room_for_the_next_run`, local run `cancelled` |
-| A runner that has accepted a job is never removed | PASS | `only_a_runner_no_job_was_given_to_is_removed_when_a_runs_jobs_are_taken`, the make-room and draining tests |
-| Without per-run labels, behaviour is as before | PASS | `a_queue_without_per_run_labels_is_served_as_before_whatever_the_setting` |
-| Label contract: only the run's label, own run id only | PASS | registration tests, the label table through both matchers |
-| Merge queue and priority window; a faked branch gains nothing | PASS | `merge_queue_runs_and_long_waits_go_before_other_runs` |
-| Count per run across pools, hosts and passes | PASS | the mixed-pools, cross-host, two-pass and retry tests |
-| Each pool keeps its maximum | PASS | the lowered-maximum and `reconcile` tests |
-| #402's guard holds | PASS | the pool-being-deleted tests and the fleet statement test |
-| Measurement repeated on real runs | Not testable before a deploy | the operator closes #409 |
+| Criterion | Status |
+|---|---|
+| Oldest run first; merge queue and window; label contract; count per run; #402's guard | PASS (their tests pass) |
+| Without per-run labels, behaviour as before | PASS today; the warm-runner rule is the one intended change |
+| Starts that cannot be made (six) | **FAIL** |
+| Pool maximum and machine budget | **FAIL** (two passes) |
+| Silent machine's late runner | **FAIL** (no other pool serves the job) |
+| Warm runner | **FAIL** |
+| Measurement on real runs | Not testable before a deploy |
 
 ## Blocking issues
 
-None.
+The table under "What F must address".
 
 ## Advisory notes
 
-- **For the PR body** (from `handoff-F.md`, known issues): the wrong "Queued jobs" hint for a per-run job only a manual
-  pool matches, the one plain runner a job cancelled before the next pass can leave until the idle timeout, and that
-  prioritised repositories have no effect on the order of runs.
-- A rise of a pool's plain share in the same pass in which a per-run runner leaves can keep the whole count unchanged,
-  and is then not recorded as an autoscale (F's stated assumption; no test).
-- `plain_share` can drop warm plain runners above those in service early, never below the minimum (read from the
-  code, no test).
-- Not covered by a test: a fleet pool of repositories; token registration on a machine; two fleet machines (the
-  cross-host test uses one machine and the built-in host).
+- No test for the "only if cheap" item (an idle plain runner counts as room for a per-run job).
+- For the PR body, from the brief: a section "Changes for every pool, also without per-run labels" (warm-runner rule,
+  the count's new meaning), the follow-up gridops#420, and the refusal of the setting on a non-ephemeral pool as a
+  follow-up.

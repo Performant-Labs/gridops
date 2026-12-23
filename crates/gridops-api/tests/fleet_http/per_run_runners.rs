@@ -119,8 +119,12 @@ async fn github() -> Result<(String, Labels)> {
                             .push(
                                 serde_json::from_value(body["labels"].clone()).unwrap_or_default(),
                             );
+                        let id = accepted
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .len();
                         Json(json!({
-                            "runner": { "id": 1, "name": body["name"], "status": "offline", "busy": false },
+                            "runner": { "id": id, "name": body["name"], "status": "offline", "busy": false },
                             "encoded_jit_config": "jit",
                         }))
                     }
@@ -141,7 +145,8 @@ async fn manager(delete_at_admission: Arc<Mutex<Option<SqlitePool>>>) -> Result<
                 "/v1/runners",
                 get(|| async { Json(json!({ "runners": [] })) }).post(
                     |Json(body): Json<Value>| async move {
-                        Json(json!({ "id": "ctr-1", "name": body["name"], "state": "running" }))
+                        let id = format!("ctr-{}", body["runnerId"].as_str().unwrap_or_default());
+                        Json(json!({ "id": id, "name": body["name"], "state": "running" }))
                     },
                 ),
             )
@@ -257,15 +262,17 @@ async fn a_runner_the_api_starts_is_plain_and_counts_for_no_run() -> Result<()> 
     Ok(())
 }
 
-/// The desired count covers the runners registered for one run, and only the
-/// reconciler starts those. So the API's `reconcile` puts no plain runner in
-/// the place of one whose container is gone, and starts none in a pool that
-/// per-run runners fill, though its minimum is not met.
+/// The desired count means plain runners only, and only the reconciler starts
+/// the ones registered for one run. So the API's `reconcile` removes no plain
+/// runner for a per-run runner that failed or works beside it, puts no plain
+/// runner in the place of one whose container is gone, starts none in a pool
+/// that per-run runners fill, and does not call a pool `draining` for them.
 #[tokio::test]
 async fn a_pool_reconcile_starts_no_plain_runner_in_a_per_run_runners_place() -> Result<()> {
-    for (case, max, minimum, runners, expected) in [
+    for (case, desired, max, minimum, runners, expected) in [
         (
             "a per-run runner is gone",
+            1,
             5,
             0,
             "('plain','ci','plain','docker','online',NULL,NULL,NULL,1,1),
@@ -275,10 +282,21 @@ async fn a_pool_reconcile_starts_no_plain_runner_in_a_per_run_runners_place() ->
         (
             "per-run runners fill the pool",
             2,
+            2,
             1,
             "('for-run-a','ci','for-run-a','docker','online',NULL,100,'self-hosted-linux-fast--run-100',1,1),
              ('for-run-b','ci','for-run-b','docker','online',NULL,100,'self-hosted-linux-fast--run-100',2,2)",
             &["for-run-a", "for-run-b"][..],
+        ),
+        (
+            "per-run runners work beside the plain one",
+            1,
+            5,
+            0,
+            "('plain','ci','plain','docker','online',NULL,NULL,NULL,1,1),
+             ('for-run-a','ci','for-run-a','docker','online',NULL,100,'self-hosted-linux-fast--run-100',2,2),
+             ('for-run-b','ci','for-run-b','docker','online',NULL,100,'self-hosted-linux-fast--run-100',3,3)",
+            &["for-run-a", "for-run-b", "plain"][..],
         ),
     ] {
         let (github, labels) = github().await?;
@@ -298,7 +316,7 @@ async fn a_pool_reconcile_starts_no_plain_runner_in_a_per_run_runners_place() ->
                INSERT INTO user_installations (user_id,installation_id,permission,created_at) VALUES ('fleet-user',1,'admin',1);
                INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES ('builtinRunnerHostEnabled','true',1);
                INSERT INTO runner_pools (id,installation_id,name,scope,provider,providers,labels,image,docker_image,tart_image,desired_count,min_count,max_count,autoscaling_enabled,per_run_runners,created_at,updated_at)
-                 VALUES ('ci',1,'ci','organization','docker','["docker"]','["{LABEL}"]','runner:latest','runner:latest','',2,{minimum},{max},1,1,1,1);
+                 VALUES ('ci',1,'ci','organization','docker','["docker"]','["{LABEL}"]','runner:latest','runner:latest','',{desired},{minimum},{max},1,1,1,1);
                INSERT INTO runners (id,pool_id,name,provider,status,container_id,target_run_id,target_run_label,created_at,updated_at)
                  VALUES {runners};"#
         )))
@@ -322,6 +340,10 @@ async fn a_pool_reconcile_starts_no_plain_runner_in_a_per_run_runners_place() ->
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len();
         assert_eq!(registered, 0, "{case}: a runner was registered");
+        let state: String = sqlx::query_scalar("SELECT state FROM runner_pools WHERE id='ci'")
+            .fetch_one(&f.database)
+            .await?;
+        assert_ne!(state, "draining", "{case}");
     }
     Ok(())
 }
@@ -359,6 +381,64 @@ async fn a_pool_action_leaves_per_run_runners_to_the_reconciler() -> Result<()> 
                 .fetch_all(&f.database)
                 .await?;
         assert_eq!(left, ["for-run"], "paused: {paused}: {answer}");
+    }
+    Ok(())
+}
+
+/// The API's half of the pool's maximum. `scale` sets how many plain runners
+/// the pool has, beside those registered for one run, and neither it nor
+/// `reconcile` takes the pool over its maximum, `starting` runners counted.
+#[tokio::test]
+async fn plain_per_run_and_starting_runners_together_never_exceed_the_pool_maximum_or_the_machine_budget()
+-> Result<()> {
+    for (max, plain) in [(8, 3), (3, 1)] {
+        let (github, _) = github().await?;
+        let f = Fixture::start(
+            Some(manager(Arc::default()).await?),
+            vec![
+                ("GRIDOPS_GITHUB_API_URL".into(), github),
+                ("GITHUB_APP_ID".into(), "1".into()),
+                ("GITHUB_APP_PRIVATE_KEY".into(), app_private_key()?),
+            ],
+            None,
+        )
+        .await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
+                 VALUES (1,1,'octo-org','Organization','Organization','all',1,1);
+               INSERT INTO user_installations (user_id,installation_id,permission,created_at) VALUES ('fleet-user',1,'admin',1);
+               INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES ('builtinRunnerHostEnabled','true',1);
+               INSERT INTO runner_pools (id,installation_id,name,scope,provider,providers,labels,image,docker_image,tart_image,desired_count,min_count,max_count,autoscaling_enabled,per_run_runners,created_at,updated_at)
+                 VALUES ('ci',1,'ci','organization','docker','["docker"]','["{LABEL}"]','runner:latest','runner:latest','',0,0,{max},1,1,1,1);
+               INSERT INTO runners (id,pool_id,name,provider,status,target_run_id,target_run_label,created_at,updated_at)
+                 VALUES ('for-run-a','ci','for-run-a','docker','online',100,'{LABEL}--run-100',1,1),
+                        ('for-run-b','ci','for-run-b','docker','starting',100,'{LABEL}--run-100',2,2);"#
+        )))
+        .execute(&f.database)
+        .await?;
+        for (action, started) in [
+            (json!({ "action": "scale", "desiredCount": 3 }), Some(plain)),
+            (json!({ "action": "reconcile" }), None),
+        ] {
+            let (status, answer) = send(
+                &f,
+                reqwest::Method::POST,
+                "/api/v1/runner-pools/ci/action",
+                Some(action.clone()),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "max {max}, {action}: {answer}");
+            let (all, plain): (i64, i64) = sqlx::query_as(
+                "SELECT COUNT(*),COUNT(*) FILTER (WHERE target_run_id IS NULL) FROM runners
+                  WHERE deleted_at IS NULL AND status IN ('starting','online','idle','busy','paused','stopped')",
+            )
+            .fetch_one(&f.database)
+            .await?;
+            assert!(all <= max, "max {max}, {action}: {all} runners");
+            if let Some(started) = started {
+                assert_eq!(plain, started, "max {max}, {action}: plain runners");
+            }
+        }
     }
     Ok(())
 }

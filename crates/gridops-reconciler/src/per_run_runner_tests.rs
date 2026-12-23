@@ -6,6 +6,9 @@
 //! database file. What a runner is for is read from the registration GitHub
 //! got, since that alone decides which job the runner can be given.
 
+// Starts that cannot be made, and the limits a pool and a machine keep.
+mod blocked_starts;
+
 use std::collections::{BTreeMap, HashMap};
 
 use super::*;
@@ -1328,10 +1331,8 @@ async fn a_failed_fleet_start_is_not_retried_when_the_run_needs_no_other_runner(
 async fn a_cancelled_runs_queued_start_request_is_withdrawn() -> Result<()> {
     let fleet = fleet(1).await?;
     let database = &fleet.setup.app.database;
-    sqlx::query("UPDATE fleet_hosts SET lifecycle_state='draining' WHERE id=?")
-        .bind(HOST)
-        .execute(database)
-        .await?;
+    // The machine is online and full, so the request can only wait.
+    sql(database, "UPDATE host_resource_domains SET cpu_millis=0").await?;
     fleet.pass().await?;
     let requests = async || -> Result<Vec<(String, String)>> {
         Ok(sqlx::query_as(
@@ -1371,11 +1372,8 @@ async fn an_idle_per_run_runner_is_not_evicted_for_other_work() -> Result<()> {
         fleet.setup.github_registrations.accepted()[0].run(),
         Some(100)
     );
-    // Another run waits for a machine that takes no more work.
-    sqlx::query("UPDATE fleet_hosts SET lifecycle_state='draining' WHERE id=?")
-        .bind(HOST)
-        .execute(database)
-        .await?;
+    // Another run waits for the machine, which the first runner fills.
+    sql(database, "UPDATE host_resource_domains SET cpu_millis=1000").await?;
     sql(database, &waiting_run(101, 1, 1)).await?;
     fleet.pass().await?;
     later(database, PAST_GRACE).await?;

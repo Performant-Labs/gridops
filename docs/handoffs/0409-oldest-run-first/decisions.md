@@ -59,3 +59,15 @@
 - **Assumed:** A machine that is online but full can still be worth a warm runner's place, because that runner may be on it.
 - **Hedged:** The new behaviour has no committed test yet. A refused or held-back start still ends the pass for the whole pool. The local run was not repeated.
 - **Evidence:** 1332 passed, 0 failed in the core, reconciler and API suites; fmt and workspace clippy clean. Four throwaway probes pass on the new code and fail on the old; the prepared tests pass. See `handoff-F.md`.
+
+## T (Phase 7, verify, round 4) — 2026-12-23T06:49:54-07:00
+- **Decided:** BLOCK. F's round-4 fix holds and has tests; the requirements added to the brief (six faults, two named conditions, the warm-runner rule) are not implemented and now have failing tests. Two existing tests keep their request queued on a full machine, not a draining one. Two tests now state that the desired count means plain runners. A queued request with no placement is not counted as a runner in the maximum condition. The full-machine eviction test holds only the release, since the freed place goes to the pool's own earlier request.
+- **Assumed:** Ten minutes is tested as 9 minutes held and 11 given up. A machine's runner limit is its resource domains; no other per-machine runner count was found in the migrations.
+- **Hedged:** The warm-runner tests were not checked against a prototype. That plain runners exceed a maximum under two passes without this change is from reading the code. The local run's `lost` scenario, the web job and the OpenAPI lint were not run.
+- **Evidence:** 20 tests fail, each on its own behaviour; workspace 1792 passed and 18 failed before the warm-runner tests, reconciler 237 passed and 17 failed after; fmt and clippy clean; `local-run.py` five scenarios, 22 runners, 0 problems; the four probe tests fail without round 4. See `handoff-T-green.md`.
+
+## T (Phase 7, verify, round 4, repeated stage) — 2026-12-23T07:11:00-07:00
+- **Decided:** BLOCK, the same as the run before. The tests and their scope stand; none was rewritten. One sentence of `evidence.md` about what `scale` counts was corrected for decision 1.
+- **Assumed:** Production code is as the previous run of this stage saw it, so its workspace run, local run and round-4 revert checks still hold.
+- **Hedged:** Those three were not repeated, nor was the prototype; the warm-runner tests were never checked against one.
+- **Evidence:** Core, reconciler and API: 1342 passed, 20 failed (the intended ones), 8 ignored; fmt, clippy and the OpenAPI parse clean. No test log was kept. See `handoff-T-green.md`.
