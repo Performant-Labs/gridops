@@ -282,6 +282,61 @@ async fn ownership_gives_the_first_pools_last_place_to_the_run_served_first() ->
     db.close().await
 }
 
+/// #405: the one test for "idle for certain" also holds for a plain runner. It
+/// was registered for no run, so an open job of any run that names it, by name,
+/// by GitHub id or as its current job, keeps it although it is not marked busy.
+/// A finished job does not.
+#[tokio::test]
+async fn an_open_job_of_any_run_that_names_a_plain_runner_keeps_it() -> Result<()> {
+    let label = "self-hosted-linux-fast";
+    let db = Db::new(&format!(
+        "{}{} INSERT INTO runners (id,pool_id,name,github_runner_id,status,busy,registered_at,created_at,updated_at)
+           VALUES ('r-1','pool','runner-1',501,'online',0,1,1,1);",
+        pool("pool", label, 1, 5),
+        run_with_job(100, 11, "push", 1, label),
+    ))
+    .await?;
+    let settled = async || -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(gridops_core::per_run::SETTLED_RUNNERS)
+            .bind(r#"["r-1"]"#)
+            .bind(now_millis())
+            .fetch_all(&db.pool)
+            .await?)
+    };
+    assert_eq!(settled().await?, ["r-1"], "no job names it");
+    let mut idle = Vec::new();
+    for (named_by, link) in [
+        (
+            "name",
+            "UPDATE workflow_jobs SET runner_name='runner-1' WHERE id=100",
+        ),
+        (
+            "GitHub id",
+            "UPDATE workflow_jobs SET runner_id=501 WHERE id=100",
+        ),
+        (
+            "current job",
+            "UPDATE runners SET current_job_id=100 WHERE id='r-1'",
+        ),
+    ] {
+        db.sql(&format!(
+            "UPDATE workflow_jobs SET status='in_progress',runner_name=NULL,runner_id=NULL WHERE id=100; {link};"
+        ))
+        .await?;
+        if !settled().await?.is_empty() {
+            idle.push(named_by);
+        }
+        db.sql("UPDATE workflow_jobs SET status='completed' WHERE id=100")
+            .await?;
+        assert_eq!(settled().await?, ["r-1"], "finished, named by {named_by}");
+    }
+    assert!(
+        idle.is_empty(),
+        "idle though an open job names it by: {idle:?}"
+    );
+    db.close().await
+}
+
 /// The page at which SQLite keeps a table's rows: another number means the
 /// table was built again, which on production rewrites millions of rows.
 async fn root_page(pool: &SqlitePool, table: &str) -> Result<i64> {

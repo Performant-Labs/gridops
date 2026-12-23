@@ -34,6 +34,8 @@ mod gitlab_lifecycle_tests;
 #[cfg(test)]
 mod gitlab_poll_tests;
 #[cfg(test)]
+mod idle_eviction_tests;
+#[cfg(test)]
 mod jit_conflict_tests;
 #[cfg(test)]
 mod log_filter_tests;

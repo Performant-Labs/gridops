@@ -1,0 +1,7 @@
+# Decisions: #405 idle eviction
+
+## T (Phase 4, RED) — 2026-12-23T02:23:14-07:00
+- **Decided:** 11 new tests, 10 of them whole reconciler passes with GitHub answering for one runner, one for the widened macro. "Listening since" is measured on tokio's clock, so the tests can let the grace pass without waiting. No answer from GitHub keeps a runner at any age, also past the registration limit. Both siblings are pinned: rebalancing takes the settled-idle rule with its grace; the excess removal keeps a runner with a job and still removes an idle one at once.
+- **Assumed:** GitHub's single-runner answer has the shape of its list entries, and a runner that acquires a job may still be shown as not busy (from the issue and the brief, not observed). "Two passes at once" means two passes of one process sharing the map.
+- **Hedged:** Open, and listed in the handoff: two reconciler processes at once, a runner that was online and is offline past the limit, and the OS-only meaning of "could take" over a whole organization. Query plan tests wait for Phase 6, since the SQL does not exist yet.
+- **Evidence:** The core and reconciler suites (11 expected failures, no others), fmt and clippy clean. A throwaway prototype, since removed, passed all, and 16 injected faults each failed the test meant for them. The prototype shared the run's cargo target dir and left binaries cargo took for the worktree's; they were cleaned and RED confirmed again after a rebuild. See `handoff-T-red.md`.

@@ -52,7 +52,7 @@ async fn setup(extra: &str) -> Result<Setup> {
     .await
 }
 
-async fn sql(database: &SqlitePool, sql: &str) -> Result<()> {
+pub(crate) async fn sql(database: &SqlitePool, sql: &str) -> Result<()> {
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
         .execute(database)
         .await?;
@@ -122,7 +122,7 @@ async fn cancel(database: &SqlitePool, job: i64) -> Result<()> {
 
 /// Lets `minutes` pass for everything recorded about pools, runs, jobs and
 /// runners: every time in those tables moves that far into the past.
-async fn later(database: &SqlitePool, minutes: i64) -> Result<()> {
+pub(crate) async fn later(database: &SqlitePool, minutes: i64) -> Result<()> {
     let columns: Vec<(String, String)> = sqlx::query_as(
         r"SELECT t.name,c.name FROM sqlite_master t JOIN pragma_table_info(t.name) c
            WHERE t.type='table' AND (t.name LIKE 'runner%' OR t.name LIKE 'workflow%')
