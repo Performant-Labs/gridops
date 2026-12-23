@@ -125,3 +125,9 @@
 - **Assumed:** A pool with Linux on machines and macOS on the built-in host is a configuration to serve, as the committed tests use it.
 - **Hedged:** The `HostFirst` fallback to a machine comes from reading the code. The suite was not rerun, and code unchanged in this run was not re-audited line by line.
 - **Evidence:** A probe with whole passes on a scratch copy, since removed: on the head, no runner for the older plain job and one for the run over 3 passes; with the production files of 434c07a, the reverse. See `handoff-R.md`.
+
+## F (Phase 6, fresh run, round 2) — 2026-12-23T15:38:00-07:00
+- **Decided:** R's finding 1 is fixed on every machine route. The warm runner goes for an older plain job only if one of its machines can take the start, or once the built-in host has admitted it. If neither can, the run behind goes on, as the document already says for runs. Giving the runner up before every machine start was not chosen: it would cost a warm runner for a request that only waits.
+- **Assumed:** An older plain job that can't start now may be passed by a run that can, since it keeps its turn.
+- **Hedged:** The change has no committed test yet. A warm runner on the full machine itself and the guard against giving up a second one were not tried. That R's finding 3 ends at the next pass comes from reading. `local-run.py`, the web job and the OpenAPI lint were not run.
+- **Evidence:** Core, reconciler and API: 1396 passed, 0 failed, 8 ignored, after cleaning a stale test binary; fmt and workspace clippy clean. A throwaway test with whole passes gives the place to the run on the committed code and to the older plain job with this change, in the four cases where that job can start. See `handoff-F.md`.

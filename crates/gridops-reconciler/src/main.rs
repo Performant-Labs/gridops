@@ -2821,19 +2821,26 @@ async fn provision(
     }
     let demand = starting.demand;
     let on_machine = || fleet::provision(app, pool, profiles, profile, run, demand);
+    // The start may have no place yet: a warm runner gives way for it here, or
+    // on the built-in host once that has admitted it.
+    if placement == Placement::Machines || !host {
+        return if per_run::make_way_on_machines(app, view, pool, profile, run, starting).await? {
+            on_machine().await
+        } else {
+            Ok(ProvisionAttempt::NoDemand)
+        };
+    }
     match placement {
-        Placement::Machines => on_machine().await,
-        Placement::MachinesFirst => {
-            if !host || fleet::machine_ready(app, pool, profile, run).await? {
+        Placement::Machines | Placement::MachinesFirst => {
+            if fleet::machine_ready(app, pool, profile, run).await?
+                && per_run::make_way_on_machines(app, view, pool, profile, run, starting).await?
+            {
                 on_machine().await
             } else {
                 provision_on_host(app, view, pool, builtin_enabled, run, starting).await
             }
         }
         Placement::HostFirst => {
-            if !host {
-                return on_machine().await;
-            }
             let attempt =
                 provision_on_host(app, view, pool, builtin_enabled, run, starting).await?;
             if (matches!(
@@ -2841,6 +2848,7 @@ async fn provision(
                 ProvisionAttempt::Deferred { .. } | ProvisionAttempt::Refused
             ) || (run.is_some() && matches!(attempt, ProvisionAttempt::NoDemand)))
                 && fleet::machine_ready(app, pool, profile, run).await?
+                && per_run::make_way_on_machines(app, view, pool, profile, run, starting).await?
             {
                 return on_machine().await;
             }
@@ -3148,7 +3156,7 @@ async fn provision_on_host(
         });
     };
     if starting.makes_way {
-        let made = per_run::make_way(app, view, pool, run, starting).await;
+        let made = per_run::make_way(app, view, pool, run, per_run::Room::Anywhere, starting).await;
         if !matches!(made, Ok(true)) {
             release_runner_capacity(app, &capacity_lease).await;
         }
