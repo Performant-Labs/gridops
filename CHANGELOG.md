@@ -69,8 +69,23 @@ Known problems in the current release are in the README's
   first; it also says how to roll back. (#402)
 - A pool that an older version left in `deleting` stays as it is after the
   upgrade: delete it again to finish it. (#402)
+- Migration `0068` adds the per-run setting to runner pools and, to runners, the
+  run and label each was registered for, with an index. No table is rewritten;
+  the index reads `runners` once (0.03 s for 200,000 rows). **Never roll back
+  while workflows ask for per-run labels:** an older version starts no runner
+  for them. See [Runners for one workflow
+  run](docs/per-run-runners.md#switch-it-off). (#409)
 
 ### Added
+- **Runs are served in order, with runners registered for one run.** A job can
+  ask for `<pool label>--run-<run id>`. GridOps gives it a runner with that label
+  only, so GitHub can't hand the runner to a newer run. With the new pool setting
+  `perRunRunners` on, a pool serves merge queue runs and long waits first, then
+  the run that has waited longest, and removes a cancelled run's idle runners
+  after about 2 minutes. A run never gets more runners than it has waiting jobs,
+  over all pools. Off by default, and nothing changes for plain labels. See
+  [Runners for one workflow run](docs/per-run-runners.md) for how to switch it
+  on. (#409)
 - **Host caches for container jobs (#391).** A `container:` job can opt in to the machine's package
   cache and Git cache. The agent publishes `<state dir>/container-job/env.sh` and the variables it
   prints; a workflow mounts the package cache and that folder, and runs the script before

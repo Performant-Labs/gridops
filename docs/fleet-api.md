@@ -424,6 +424,8 @@ pools with the booleans `chooseFirst` and `chooseLast`, on `POST` or `PUT
 /api/v1/runner-pools`; a `pools:read` token reads them back from the pool and
 from each item of the list. A `PUT` that leaves them out keeps the stored
 values. See [Choose-first and choose-last pools](#choose-first-and-choose-last-pools).
+The boolean `perRunRunners` is set and read in the same way; see
+[Per-run runners](#per-run-runners).
 
 ## Deleting a runner pool
 
@@ -902,6 +904,9 @@ ownership and the webhook), then the oldest pool. This applies to:
 - which pool a queued-job webhook raises;
 - the order of the reconciler's pass over the pools.
 
+In a pool with its [per-run setting](#per-run-runners) on, a job counts against
+the pool in the order the pool serves runs, not only by age.
+
 ### Choose-last pools drain first
 
 GitHub, not GridOps, decides which online runner takes a job: any idle
@@ -929,3 +934,21 @@ is busy and nothing is queued for them.
 Fleet admission (which pool's runner starts next on a shared machine) is not
 pool choice and is unchanged: it shares machine capacity among pools that
 already own work, so a Choose-first pool cannot starve the others there.
+
+## Per-run runners
+
+`perRunRunners` (boolean, `false` unless set) is a pool's setting for jobs that
+ask for `<pool label>--run-<run id>`, whose runners are registered for that one
+run: with it on, the pool serves runs in order, the merge queue's and those
+past `priorityWaitMinutes` first, then the longest-waiting, and removes a run's
+idle runners once the run has no job waiting. With it off such jobs still get
+their runners, in the order they were queued.
+
+`POST /api/v1/runner-pools` takes it (default `false`), and so does `PUT
+/api/v1/runner-pools/{pool_id}`, where a body that leaves it out keeps the
+stored value. `GET` of a pool and each item of the pool list return it, and the
+`runner_pool.created` and `runner_pool.updated` audits record it. Changing it
+does not replace the pool's runners. Turn it on for every pool that carries the
+label before any workflow asks for one: [Runners for one workflow
+run](per-run-runners.md) has the steps, the way back and what a waiting job
+means.

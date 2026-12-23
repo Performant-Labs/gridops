@@ -1777,19 +1777,51 @@ pub async fn platform_jobs(
     .await?;
     Ok(jobs
         .into_iter()
-        .filter(|(_, index)| Some(*index) == platform)
-        .filter_map(|(job, _)| job.github())
+        .filter(|job| Some(job.platform) == platform)
+        .filter_map(|job| job.job.github())
         .collect())
 }
 
+/// The platform for a runner registered for one run (#409): the one that
+/// counts the first of the run's jobs still without a runner. `None` when no
+/// platform of `profiles` runs those jobs, or none waits any more.
+pub async fn run_platform<'a>(
+    pool: &SqlitePool,
+    pool_id: &str,
+    configured_labels: &[String],
+    profiles: &'a [Profile],
+    run: &crate::RunTarget,
+) -> Result<Option<&'a Profile>, FleetError> {
+    let available = machines_available(pool, profiles).await?;
+    let runners = pool_runners(pool, pool_id).await?;
+    let (jobs, _) = attribute_queued_jobs(
+        pool,
+        pool_id,
+        configured_labels,
+        profiles,
+        &available,
+        &runners,
+    )
+    .await?;
+    Ok(jobs
+        .iter()
+        .filter(|job| {
+            job.run_label()
+                .is_some_and(|label| label.eq_ignore_ascii_case(&run.label))
+        })
+        .min_by_key(|job| job.covered)
+        .map(|job| &profiles[job.platform]))
+}
+
 /// The pool's fleet runners that are up or on their way: each one's platform,
-/// the repository it is registered to, and whether it is on a job.
+/// the repository it is registered to, its label if it is registered for one
+/// run (#409), and whether it is on a job.
 async fn pool_runners(
     pool: &SqlitePool,
     pool_id: &str,
 ) -> Result<Vec<sqlx::sqlite::SqliteRow>, FleetError> {
     Ok(sqlx::query(
-        "SELECT i.profile_id,r.target_repository_id,r.busy
+        "SELECT i.profile_id,r.target_repository_id,r.target_run_label,r.busy
            FROM runners r JOIN workload_intents i ON i.workload_id=r.id
           WHERE r.pool_id=? AND r.deleted_at IS NULL
             AND r.status IN ('starting','online','idle','busy','paused','stopped')",
@@ -1810,6 +1842,25 @@ async fn machines_available(
     Ok(available)
 }
 
+/// A queued job of a pool with the platform it counts for.
+struct AttributedJob {
+    job: FleetQueuedJob,
+    /// Its platform's index in the profiles.
+    platform: usize,
+    /// A runner on its way, or idle, takes it.
+    covered: bool,
+}
+
+impl AttributedJob {
+    /// The label of the job's own run, when it asks for one (#409).
+    fn run_label(&self) -> Option<&str> {
+        match &self.job {
+            FleetQueuedJob::Github(job) => job.run_label.as_deref(),
+            FleetQueuedJob::Gitlab => None,
+        }
+    }
+}
+
 /// The pool's queued jobs, GitHub and GitLab alike
 /// ([`crate::autoscaling::fleet_queued_jobs`]), each with the platform (its
 /// index in `profiles`) it counts for, and the room left on the platforms'
@@ -1821,7 +1872,9 @@ async fn machines_available(
 /// labels, so no system label narrows it (#181).
 ///
 /// A job counts for the platform of one of `runners` not yet on a job that
-/// can take it. A GitHub job is taken by a runner registered to its
+/// can take it. A job that asks for its run's own label (#409) is taken by a
+/// runner with that label only, and such a runner takes no other job. Any other
+/// GitHub job is taken by a runner registered to its
 /// repository or to none; a GitLab job only by a runner registered to none.
 /// A runner with no repository is either an organization GitHub runner or a
 /// GitLab runner, and the rows don't tell them apart, so either covers a
@@ -1841,7 +1894,7 @@ async fn attribute_queued_jobs(
     profiles: &[Profile],
     available: &[bool],
     runners: &[sqlx::sqlite::SqliteRow],
-) -> Result<(Vec<(FleetQueuedJob, usize)>, Room), FleetError> {
+) -> Result<(Vec<AttributedJob>, Room), FleetError> {
     let mut room = Room::load(pool, profiles).await?;
     let waiting_runners: Vec<String> = sqlx::query_scalar(
         "SELECT profile_id FROM workload_intents WHERE pool_id=? AND status='queued'",
@@ -1854,7 +1907,8 @@ async fn attribute_queued_jobs(
             room.take(index);
         }
     }
-    // Per platform: the repository, if any, of each runner not yet on a job.
+    // Per platform: the repository and the run's label, if any, of each runner
+    // not yet on a job.
     // Such a runner takes a queued job it can run wherever it is.
     let mut spare = profiles
         .iter()
@@ -1864,7 +1918,12 @@ async fn attribute_queued_jobs(
                 .filter(|row| {
                     row.get::<String, _>("profile_id") == profile.id && !row.get::<bool, _>("busy")
                 })
-                .map(|row| row.get::<Option<i64>, _>("target_repository_id"))
+                .map(|row| {
+                    (
+                        row.get::<Option<i64>, _>("target_repository_id"),
+                        row.get::<Option<String>, _>("target_run_label"),
+                    )
+                })
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
@@ -1897,11 +1956,15 @@ async fn attribute_queued_jobs(
         let covered = platforms.iter().copied().find(|index| {
             spare[*index]
                 .iter()
-                .position(|repository| match &job {
-                    FleetQueuedJob::Github(job) => {
-                        repository.is_none_or(|repository| repository == job.repository_id)
-                    }
-                    FleetQueuedJob::Gitlab => repository.is_none(),
+                .position(|(repository, run_label)| match &job {
+                    FleetQueuedJob::Github(job) => match (&job.run_label, run_label) {
+                        (Some(asked), Some(carried)) => asked.eq_ignore_ascii_case(carried),
+                        (None, None) => {
+                            repository.is_none_or(|repository| repository == job.repository_id)
+                        }
+                        _ => false,
+                    },
+                    FleetQueuedJob::Gitlab => repository.is_none() && run_label.is_none(),
                 })
                 .map(|at| spare[*index].swap_remove(at))
                 .is_some()
@@ -1921,14 +1984,19 @@ async fn attribute_queued_jobs(
             room.take(index);
             Some(index)
         });
-        if let Some(index) = index {
-            attributed.push((job, index));
+        if let Some(platform) = index {
+            attributed.push(AttributedJob {
+                job,
+                platform,
+                covered: covered.is_some(),
+            });
         }
     }
     Ok((attributed, room))
 }
 
-/// The platform a pool's next runner should use: the one with the
+/// The platform a pool's next plain runner should use (one registered for a
+/// run goes where [`run_platform`] says): the one with the
 /// longest-waiting prioritised job still short of a runner, else the one
 /// furthest behind the queued jobs it would run, else the first with room on a
 /// machine, else the first with a machine available, else the first. The flag
@@ -1960,7 +2028,21 @@ pub async fn choose_platform<'a>(
         &rows,
     )
     .await?;
-    for (job, index) in jobs {
+    // Runners for one run and the jobs they are for (#409) take machines' room
+    // above, and say nothing about how many plain runners are missing.
+    let rows = rows
+        .into_iter()
+        .filter(|row| row.get::<Option<&str>, _>("target_run_label").is_none())
+        .collect::<Vec<_>>();
+    for job in jobs {
+        if job.run_label().is_some() {
+            continue;
+        }
+        let AttributedJob {
+            job,
+            platform: index,
+            ..
+        } = job;
         queued[index] += 1;
         // A GitLab job has no repository and is never prioritised.
         let FleetQueuedJob::Github(job) = job else {

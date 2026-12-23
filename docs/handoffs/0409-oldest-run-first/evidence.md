@@ -1,0 +1,74 @@
+# Evidence: #409 oldest run first
+
+Facts in unchanged code that the change relies on.
+
+- **Fact:** GitHub refuses to remove a runner that runs a job, and the client reports that as `false`, not as removed.
+  **Source:** `crates/gridops-core/src/github.rs:158-162`
+  **Verbatim excerpt:**
+  >             Some((StatusCode::UNPROCESSABLE_ENTITY, details))
+  >                 if details.contains("running a job") =>
+  >             {
+  >                 Ok(false)
+  >             }
+- **Fact:** A runner GitHub refuses to remove is kept and marked busy, unless its container is already known to be gone: the last line behind the clean-up's own test.
+  **Source:** `crates/gridops-reconciler/src/main.rs:3354`
+  **Verbatim excerpt:**
+  >                     Ok(false) if runner.status != "failed" => {
+- **Fact:** A run known only from a job event has the event `unknown`, so it is an ordinary run until GitHub's own run event arrives.
+  **Source:** `crates/gridops-api/src/webhooks.rs:898`
+  **Verbatim excerpt:**
+  >     .bind(string(job, "event").unwrap_or("unknown"))
+- **Fact:** A later run event replaces the placeholder's event.
+  **Source:** `crates/gridops-api/src/webhooks.rs:648`
+  **Verbatim excerpt:**
+  >           run_number=excluded.run_number,run_attempt=excluded.run_attempt,event=excluded.event,
+- **Fact:** An event for a known job never changes when it was first recorded: `created_at` is not in the update.
+  **Source:** `crates/gridops-api/src/webhooks.rs:747-751`
+  **Verbatim excerpt:**
+  >         ON CONFLICT(id) DO UPDATE SET status=excluded.status,conclusion=excluded.conclusion,
+  >           runner_id=excluded.runner_id,runner_name=excluded.runner_name,
+  >           runner_group_id=excluded.runner_group_id,runner_group_name=excluded.runner_group_name,
+  >           labels=excluded.labels,started_at=excluded.started_at,
+  >           completed_at=excluded.completed_at,updated_at=excluded.updated_at"#,
+- **Fact:** The periodic sync marks a runner busy from the job that names it, so a missed `in_progress` event is made up for within a sync.
+  **Source:** `crates/gridops-core/src/db.rs:232`
+  **Verbatim excerpt:**
+  >                 r#"UPDATE runners SET busy=1,status='busy',current_job_id=?,last_job_id=?,
+- **Fact:** A machine's runner gets `registered_at` when its start is confirmed, not when it was asked for.
+  **Source:** `crates/gridops-reconciler/src/fleet.rs:860`
+  **Verbatim excerpt:**
+  >             "UPDATE runners SET status='online',container_name=?,registered_at=?,last_heartbeat_at=?,updated_at=? WHERE id=? AND status='starting'",
+- **Fact:** A start request no machine takes within 10 minutes is given up, for a per-run runner too.
+  **Source:** `crates/gridops-reconciler/src/fleet.rs:552`
+  **Verbatim excerpt:**
+  >           WHERE i.status='queued' AND i.created_at<? AND r.status='starting'",
+- **Fact:** The built-in host's status sync only looks at runners with a container, so a `starting` row without one is never ended by it. This is why the clean-up ends a lost start.
+  **Source:** `crates/gridops-reconciler/src/main.rs:982-983`
+  **Verbatim excerpt:**
+  >         if let Some(container_id) = &runner.container_id {
+  >             let docker_state = view
+- **Fact:** Only stopped containers without a runner row are swept as orphans, so a lost start's container has to be looked for by the runner's id.
+  **Source:** `crates/gridops-reconciler/src/main.rs:3575`
+  **Verbatim excerpt:**
+  >             matches!(runner.state.as_str(), "created" | "exited" | "dead")
+- **Fact:** A run's jobs are read by an index that starts with the run id.
+  **Source:** `migrations/0001_initial.sql:238`
+  **Verbatim excerpt:**
+  > CREATE INDEX `workflow_jobs_run_status_idx` ON `workflow_jobs` (`run_id`,`status`);
+- **Fact:** The open jobs have a partial index of their own, which the ownership query now uses.
+  **Source:** `migrations/0043_workflow_job_attempts.sql:31-32`
+  **Verbatim excerpt:**
+  > CREATE INDEX workflow_jobs_open_created_idx ON workflow_jobs (created_at, id)
+  >   WHERE status<>'completed';
+- **Fact:** The manager passes a token-registered runner exactly the labels in the request.
+  **Source:** `crates/gridops-manager/src/main.rs:2797`
+  **Verbatim excerpt:**
+  >                     format!("GRIDOPS_RUNNER_LABELS={}", input.labels.join(",")),
+- **Fact:** A pool being deleted is not loaded by a pass that starts later.
+  **Source:** `crates/gridops-reconciler/src/main.rs:935`
+  **Verbatim excerpt:**
+  >           WHERE p.state != 'deleting'"#
+- **Fact:** `PUT` refuses an empty `repositoryIds`, which `GET` returns for an organization pool; the documented steps leave it out.
+  **Source:** `crates/gridops-core/src/models.rs:357`
+  **Verbatim excerpt:**
+  >             return Err("Choose between 1 and 1,000 unique repositories for the pool.".into());

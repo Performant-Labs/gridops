@@ -1,0 +1,166 @@
+# Runners for one workflow run
+
+GitHub promises no order between waiting jobs: it gives a free runner any job
+whose labels the runner has, so a newer run often starts before an older one.
+With per-run runners, GridOps decides. A job asks for a label made of its
+pool's label and its own run, and GridOps registers a runner with that label
+only. GitHub can then give the runner to no other run, so the order in which
+GridOps starts runners is the order in which runs are served. (#409)
+
+## The label
+
+```yaml
+runs-on: ${{ format('self-hosted-linux-fast--run-{0}', github.run_id) }}
+```
+
+- The form is `<pool label>--run-<run id>`, split at the last `--run-`, upper
+  or lower case. The number has no leading zero and must be the run's own id.
+- It must be the job's only label, apart from GitHub's system labels
+  (`self-hosted`, `linux`, `macos`, `windows`, `x64`, `arm64`, `arm`, `x86`): the
+  runner has no other.
+- The pool label is matched as if the job had asked for it: the same pools
+  serve the job, with the same host pins, maximums, repository access and
+  choose-first or choose-last order.
+- All attempts of a run use one label.
+
+The runner's name still starts with the pool's name. A label that breaks these
+rules is an ordinary label no pool has, and the job is shown with a missing
+label.
+
+## What the pool setting does
+
+`perRunRunners` is a setting of each runner pool, off by default.
+
+| | Off | On |
+|---|---|---|
+| A job asks for its run's label | It gets a runner for its run | The same |
+| Order | By when each job was queued, as for plain labels | By run, below |
+| An idle runner whose run has no waiting job | Removed after the pool's idle timeout | Removed after about 2 minutes |
+| No job in the queue asks for its run's label | The pool works as it always did | The same |
+
+With the setting on, a pool serves its waiting jobs in this order:
+
+1. runs GitHub started for its merge queue, and anything that has waited
+   longer than the pool's priority window (`priorityWaitMinutes`, 10 minutes
+   unless set);
+2. everything else.
+
+Within each group the run whose jobs have waited longest goes first, and it
+gets all its runners before the next run gets one. A job that asks for the
+plain label takes its turn by its own age, so neither kind starves the other.
+What makes a merge queue run is the event GitHub records, `merge_group`: a
+branch named like the queue's gains nothing. The jobs of a re-run are new, so
+a re-run counts from when it was started again.
+
+A run never gets more runners than it has waiting jobs, over all pools and
+machines. A pool's minimum stays plain runners, and no runner is kept warm for
+a run. When a pool is at its maximum, an idle plain runner that no job needs
+makes room for a waiting run, even one of the minimum; the minimum comes back
+when there is room.
+
+A runner that is still connecting, or that has a job, is never removed by the
+clean-up, even while GitHub does not show it as busy yet.
+
+## Switch it on
+
+In this order. An older GridOps starts no runner for such a label, so the
+server comes first.
+
+1. **Deploy this version of GridOps.**
+2. **Turn the setting on for every pool that carries the label.** Several pools
+   can share one. With a token that has `pools:read` and `pools:manage`:
+
+   ```sh
+   LABEL=self-hosted-linux-fast
+   curl -sS "$GRIDOPS_URL/api/v1/runner-pools?perPage=100" \
+     -H "Authorization: Bearer $GRIDOPS_API_TOKEN" |
+     jq --arg label "$LABEL" '.items[] | select(.labels | index($label))
+        | {id, name, paused, maxCount, perRunRunners}'
+   ```
+
+   Then for each of those pools:
+
+   ```sh
+   curl -sS "$GRIDOPS_URL/api/v1/runner-pools/$POOL_ID" \
+     -H "Authorization: Bearer $GRIDOPS_API_TOKEN" |
+     jq '.perRunRunners = true
+         | if (.repositoryIds | length) == 0 then del(.repositoryIds) else . end' > pool.json
+   curl -sS -X PUT "$GRIDOPS_URL/api/v1/runner-pools/$POOL_ID" \
+     -H "Authorization: Bearer $GRIDOPS_API_TOKEN" \
+     -H 'Content-Type: application/json' -d @pool.json
+   # → 200 { "ok": true, "configurationVersion": <unchanged>, "rollingReplacement": false }
+   ```
+
+   No runner is replaced. List the pools again: each shows
+   `"perRunRunners": true`. There is no switch in the web app yet.
+3. **Let the workflows ask for the label.** For workflows that read the
+   repository variable `CI_RUNNER_PER_RUN`, add the pool label to it. It is a
+   list of pool labels separated by spaces, and only jobs on a listed label ask
+   for their run's. Start with the merge queue's label, for example
+   `self-hosted-linux-queue`, and add `self-hosted-linux-fast` once that works.
+
+While `CI_RUNNER_PER_RUN` is unset, a new GridOps with old workflows and an old
+GridOps with new workflows both change nothing.
+
+**To see that it works,** open a new run's job on GitHub: its runner's labels
+are the system labels and `<pool label>--run-<run id>`. In GridOps the waiting
+job is under its pool on the Overview and in Queued jobs, as any job is.
+
+## Switch it off
+
+Exactly the reverse, for one label at a time:
+
+1. Remove the label from `CI_RUNNER_PER_RUN`. New runs ask for the plain label.
+2. Let the per-run jobs still waiting finish, or cancel them. Queued jobs in
+   GridOps shows their labels.
+3. Turn `perRunRunners` off for every pool that carries the label: step 2
+   above, with `false`. Jobs that still wait get their runners all the same.
+4. The deployment can stay.
+
+**Never roll GridOps back while `CI_RUNNER_PER_RUN` is set** or per-run jobs
+wait. An older version starts nothing for them, and GitHub fails them after
+24 hours. To roll back once they are gone, see
+[the migration](#the-migration).
+
+## When a job waits
+
+| Why it waits | What GridOps shows | What ends it |
+|---|---|---|
+| The setting is off | As any waiting job | Nothing to do: it is served in the order jobs were queued |
+| Every pool with the label is paused, or its provisioning circuit is open | "… no available pool" on the Overview | Resuming the pool. A pool with an open circuit tries again every 15 minutes; meanwhile the job goes to another pool that has the label and room |
+| The pool is full, or its maximum is 0 | `pool_at_capacity` in Queued jobs | A finished job, or a higher maximum |
+| No room on the machine or the built-in host | The pool is `waiting`, with the reason | Room on it. A start no machine took is given up after 10 minutes and asked for again |
+| The label's pool part is wrong, or the number is another run's | "… no pool has it", with the label | A corrected workflow. GridOps never starts a runner for it |
+| A webhook got lost | Nothing until the next sync | The periodic GitHub sync finds the job, and the end of its run. A runner may be started for a job that is over but not yet known to be; it goes after about 2 minutes |
+| Its runner died, or GitHub put the job back in the queue | As any waiting job | The next pass sees the runner gone and starts another |
+| GridOps was restarted while it started the runner | "Runner start lost" in the pool's events | The start is given up after 10 minutes, and another is made |
+| An older GridOps runs | Depends on that version | Upgrading it. GitHub fails the job after 24 hours |
+
+The Overview also warns when any job has waited for more than five minutes.
+
+## The migration
+
+Migration `0068` adds three columns and an index: `runner_pools.per_run_runners`,
+`runners.target_run_id`, `runners.target_run_label` and
+`runners_target_run_idx`. No table is rewritten. Building the index reads
+`runners` once; it took 0.03 s on a test table of 200,000 runners.
+
+An older version refuses to start on a database with a migration it does not
+know. To go back to one, stop the API and the reconciler, and take the
+migration out before you start it:
+
+```sh
+sqlite3 gridops.sqlite "
+  BEGIN IMMEDIATE;
+  DROP INDEX runners_target_run_idx;
+  ALTER TABLE runners DROP COLUMN target_run_label;
+  ALTER TABLE runners DROP COLUMN target_run_id;
+  ALTER TABLE runner_pools DROP COLUMN per_run_runners;
+  DELETE FROM _sqlx_migrations WHERE version=68;
+  COMMIT;"
+```
+
+This rewrites `runners` (0.2 s for 200,000 rows on a test machine), and leaves
+the schema as it was before. Per-run runners that still exist then count as
+plain ones, so let them finish first. Every pool's setting is off after the next
+upgrade.
