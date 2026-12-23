@@ -35,6 +35,7 @@ impl Harness {
                 Arc::default(),
                 tart_lane::SLOT_WATCH_INTERVAL,
             )),
+            sightings: Arc::default(),
         };
         Ok(Self {
             app,
@@ -188,7 +189,10 @@ mod uncertain {
     use crate::gitlab_lifecycle_tests::{Fleet, HOST, Logs};
     use gridops_core::fleet::{
         ids::PlacementId,
-        protocol::{outcomes::CommandOutcome, primitives::WireTimestamp},
+        protocol::{
+            outcomes::{CommandOutcome, FailureCode},
+            primitives::WireTimestamp,
+        },
     };
     use serde_json::{Value, json};
 
@@ -538,5 +542,626 @@ mod uncertain {
             json!({"kind":"cleanup","expected_resource":{"kind":"docker","object_id":"gitlab-runner-container"}})
         );
         fleet.finish().await
+    }
+
+    // -----------------------------------------------------------------------
+    // #421: no cleanup while an open job names the placement's runner.
+    // -----------------------------------------------------------------------
+
+    /// How a job names the runner that holds it.
+    #[derive(Clone, Copy, Debug)]
+    enum Names {
+        /// By the runner's name, as a `workflow_job` event reports it.
+        Name,
+        /// Only by GitHub's id of the runner.
+        GithubId,
+        /// Only by the runner's `current_job_id`.
+        CurrentJob,
+        /// By the name of another runner.
+        Another,
+    }
+
+    const JOB: i64 = 4_210_001;
+
+    /// Records a job of `status` that names `runner` the way `names` says.
+    async fn job_of(fleet: &Fleet, runner: &str, status: &str, names: Names) -> Result<()> {
+        let database = &fleet.setup.app.database;
+        let name: String = sqlx::query_scalar("SELECT name FROM runners WHERE id=?")
+            .bind(runner)
+            .fetch_one(database)
+            .await?;
+        let now = now_millis();
+        sqlx::query(
+            "INSERT OR IGNORE INTO repositories (id,installation_id,owner,name,full_name,private,default_branch,html_url,last_synced_at,created_at,updated_at)
+             VALUES (10,1,'octo-org','app','octo-org/app',0,'main','https://github.com/octo-org/app',1,1,1)",
+        )
+        .execute(database)
+        .await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO workflow_runs (id,repository_id,workflow_name,run_number,event,status,head_sha,html_url,github_created_at,github_updated_at,created_at,updated_at)
+             VALUES (100,10,'CI',1,'push','in_progress','a','https://github.com/octo-org/app/actions/runs/100',1,1,1,1)",
+        )
+        .execute(database)
+        .await?;
+        let (runner_name, github_id) = match names {
+            Names::Name => (Some(name), None),
+            Names::GithubId => (None, Some(777_000_i64)),
+            Names::CurrentJob => (None, None),
+            Names::Another => (Some("some-other-runner".to_owned()), Some(888_000_i64)),
+        };
+        sqlx::query(
+            "INSERT INTO workflow_jobs (id,run_id,name,status,runner_id,runner_name,labels,html_url,created_at,updated_at)
+             VALUES (?,100,'test',?,?,?,'[\"self-hosted\"]','https://github.com/octo-org/app/actions/runs/100/job/1',?,?)",
+        )
+        .bind(JOB)
+        .bind(status)
+        .bind(github_id)
+        .bind(runner_name)
+        .bind(now)
+        .bind(now)
+        .execute(database)
+        .await?;
+        sqlx::query("UPDATE runners SET github_runner_id=?,current_job_id=? WHERE id=?")
+            .bind(matches!(names, Names::GithubId).then_some(777_000_i64))
+            .bind(matches!(names, Names::CurrentJob).then_some(JOB))
+            .bind(runner)
+            .execute(database)
+            .await?;
+        Ok(())
+    }
+
+    async fn end_job(fleet: &Fleet) -> Result<()> {
+        sqlx::query("UPDATE workflow_jobs SET status='completed',conclusion='success' WHERE id=?")
+            .bind(JOB)
+            .execute(&fleet.setup.app.database)
+            .await?;
+        Ok(())
+    }
+
+    /// Nothing was refused, logged or counted for the withheld cleanup, and
+    /// the placement still holds what it held.
+    async fn nothing_released(
+        fleet: &Fleet,
+        logs: &Logs,
+        placement: PlacementId,
+        state: &str,
+    ) -> Result<()> {
+        assert_eq!(fleet.commands(placement, "cleanup").await?, 0);
+        assert_eq!(refused(fleet).await?, 0, "a withheld cleanup is no refusal");
+        assert_eq!(cleanup_warnings(logs, placement), 0, "{}", logs.text());
+        assert_eq!(placement_state(fleet, placement).await?, state);
+        let held: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT state FROM capacity_allocations WHERE placement_id=?",
+        )
+        .bind(placement.to_string())
+        .fetch_all(&fleet.setup.app.database)
+        .await?;
+        assert!(
+            !held.is_empty() && held.iter().all(|state| state != "released"),
+            "it keeps its place and budget: {held:?}"
+        );
+        Ok(())
+    }
+
+    /// An uncertain placement of a confirmed start, whose row `finish`
+    /// fails: its cleanup (by the runtime object) waits for the job.
+    #[tokio::test]
+    async fn an_uncertain_runner_that_took_a_job_is_not_cleaned_before_the_job_ends() -> Result<()>
+    {
+        let fleet = Fleet::github().await?;
+        let (runner, placement) = fleet.running().await?;
+        set_state(&fleet, placement, "uncertain").await?;
+        job_of(&fleet, &runner, "in_progress", Names::Name).await?;
+        let (logs, _guard) = Logs::capture();
+
+        for _ in 0..2 {
+            fleet::tick(&fleet.setup.app).await?;
+            nothing_released(&fleet, &logs, placement, "uncertain").await?;
+        }
+        let status: String = sqlx::query_scalar("SELECT status FROM runners WHERE id=?")
+            .bind(&runner)
+            .fetch_one(&fleet.setup.app.database)
+            .await?;
+        assert_eq!(status, "failed", "its row is failed as before");
+
+        end_job(&fleet).await?;
+        fleet::tick(&fleet.setup.app).await?;
+        assert_eq!(
+            fleet.commands(placement, "cleanup").await?,
+            1,
+            "after the job"
+        );
+        fleet.finish().await
+    }
+
+    /// The same for an unconfirmed start with no runtime object known: the
+    /// cleanup by placement waits for the job as well.
+    #[tokio::test]
+    async fn an_unconfirmed_start_that_took_a_job_is_not_cleaned_by_placement_before_the_job_ends()
+    -> Result<()> {
+        let fleet = Fleet::github().await?;
+        let (runner, placement) = fleet.registered().await?;
+        set_state(&fleet, placement, "uncertain").await?;
+        cleans_by_placement(&fleet, true).await?;
+        job_of(&fleet, &runner, "in_progress", Names::Name).await?;
+        let (logs, _guard) = Logs::capture();
+
+        fleet::tick(&fleet.setup.app).await?;
+        nothing_released(&fleet, &logs, placement, "uncertain").await?;
+
+        end_job(&fleet).await?;
+        fleet::tick(&fleet.setup.app).await?;
+        assert_eq!(fleet.commands(placement, "cleanup").await?, 1);
+        assert_eq!(
+            cleanup_operation(&fleet, placement).await?,
+            json!({"kind":"cleanup_placement"})
+        );
+        fleet.finish().await
+    }
+
+    /// A running placement whose row was failed or deleted (the row's
+    /// owner didn't know of the job): `follow` doesn't clean it either.
+    /// Every way a job can name the runner holds it; a job of another
+    /// runner, a finished job and no job do not.
+    #[tokio::test]
+    async fn a_running_placement_with_a_failed_row_keeps_its_runner_while_a_job_names_it()
+    -> Result<()> {
+        for (names, status, holds) in [
+            (Names::Name, "in_progress", true),
+            (Names::GithubId, "in_progress", true),
+            (Names::CurrentJob, "in_progress", true),
+            (Names::Name, "queued", true),
+            (Names::Another, "in_progress", false),
+            (Names::Name, "completed", false),
+        ] {
+            let fleet = Fleet::github().await?;
+            let (runner, placement) = fleet.running().await?;
+            job_of(&fleet, &runner, status, names).await?;
+            sqlx::query("UPDATE runners SET status='failed' WHERE id=?")
+                .bind(&runner)
+                .execute(&fleet.setup.app.database)
+                .await?;
+            let (logs, _guard) = Logs::capture();
+
+            fleet::tick(&fleet.setup.app).await?;
+            if holds {
+                nothing_released(&fleet, &logs, placement, "running").await?;
+                end_job(&fleet).await?;
+                fleet::tick(&fleet.setup.app).await?;
+                assert_eq!(fleet.commands(placement, "cleanup").await?, 1, "{names:?}");
+            } else {
+                assert_eq!(
+                    fleet.commands(placement, "cleanup").await?,
+                    1,
+                    "{names:?} {status} holds nothing"
+                );
+            }
+            fleet.finish().await?;
+        }
+        Ok(())
+    }
+
+    /// A runner that has exited (its inspect reported it gone) is cleaned up
+    /// at once whatever its job record says, as before #421: a late or lost
+    /// `completed` event must not hold a plain pool's place, and a cleanup of
+    /// a runner that is gone kills nothing.
+    #[tokio::test]
+    async fn an_exited_runner_is_cleaned_up_though_its_job_still_shows_open() -> Result<()> {
+        let fleet = Fleet::github().await?;
+        let (runner, placement) = fleet.running().await?;
+        job_of(&fleet, &runner, "in_progress", Names::Name).await?;
+        fleet
+            .failed(placement, "inspect", FailureCode::ResourceUnavailable, None)
+            .await?;
+        fleet::tick(&fleet.setup.app).await?;
+        assert_eq!(fleet.commands(placement, "cleanup").await?, 1);
+        fleet.finish().await
+    }
+
+    /// The exemption does not reach a runner that was not reported gone: with
+    /// an inspect that reported it gone it is cleaned up even while uncertain
+    /// (the placement state the issue is about), and without one it waits.
+    #[tokio::test]
+    async fn only_a_runner_reported_gone_is_cleaned_up_while_its_job_shows_open() -> Result<()> {
+        let fleet = Fleet::github().await?;
+        let (runner, placement) = fleet.running().await?;
+        job_of(&fleet, &runner, "in_progress", Names::Name).await?;
+        set_state(&fleet, placement, "uncertain").await?;
+        let (logs, _guard) = Logs::capture();
+        fleet::tick(&fleet.setup.app).await?;
+        nothing_released(&fleet, &logs, placement, "uncertain").await?;
+
+        fleet
+            .failed(placement, "inspect", FailureCode::ResourceUnavailable, None)
+            .await?;
+        fleet::tick(&fleet.setup.app).await?;
+        assert_eq!(fleet.commands(placement, "cleanup").await?, 1);
+        fleet.finish().await
+    }
+
+    /// While a cleanup is withheld the machine is still asked whether the
+    /// runner is there, with a row that has failed and while uncertain: its
+    /// "gone" ends the wait although the job's end is never heard.
+    #[tokio::test]
+    async fn a_withheld_runner_is_inspected_and_cleaned_once_it_is_gone() -> Result<()> {
+        for state in ["running", "uncertain"] {
+            let fleet = Fleet::github().await?;
+            let (runner, placement) = fleet.running().await?;
+            job_of(&fleet, &runner, "in_progress", Names::Name).await?;
+            sqlx::query("UPDATE runners SET status='failed' WHERE id=?")
+                .bind(&runner)
+                .execute(&fleet.setup.app.database)
+                .await?;
+            set_state(&fleet, placement, state).await?;
+            // The start's own pass has asked already; asked again within the
+            // same 30 seconds, it is a duplicate.
+            sqlx::query("DELETE FROM host_commands WHERE placement_id=? AND kind='inspect'")
+                .bind(placement.to_string())
+                .execute(&fleet.setup.app.database)
+                .await?;
+            fleet::tick(&fleet.setup.app).await?;
+            assert_eq!(fleet.commands(placement, "cleanup").await?, 0, "{state}");
+            assert_eq!(fleet.commands(placement, "inspect").await?, 1, "{state}");
+            assert_eq!(placement_state(&fleet, placement).await?, state);
+            fleet
+                .failed(placement, "inspect", FailureCode::ResourceUnavailable, None)
+                .await?;
+            fleet::tick(&fleet.setup.app).await?;
+            assert_eq!(fleet.commands(placement, "cleanup").await?, 1, "{state}");
+            fleet.finish().await?;
+        }
+        Ok(())
+    }
+
+    /// Nothing is asked of a machine that is away or has a new epoch while a
+    /// cleanup is withheld, so nothing is refused, logged or counted.
+    #[tokio::test]
+    async fn a_withheld_runner_on_a_machine_that_cant_be_asked_is_left_alone() -> Result<()> {
+        for away in [
+            "UPDATE fleet_hosts SET authority_expires_at=1",
+            "UPDATE fleet_hosts SET epoch=epoch+1",
+        ] {
+            for state in ["running", "uncertain"] {
+                let fleet = Fleet::github().await?;
+                let (runner, placement) = fleet.running().await?;
+                job_of(&fleet, &runner, "in_progress", Names::Name).await?;
+                let database = &fleet.setup.app.database;
+                sqlx::query("UPDATE runners SET status='failed' WHERE id=?")
+                    .bind(&runner)
+                    .execute(database)
+                    .await?;
+                set_state(&fleet, placement, state).await?;
+                sqlx::query(away).execute(database).await?;
+                let (logs, _guard) = Logs::capture();
+                let before = fleet.commands(placement, "inspect").await?;
+                fleet::tick(&fleet.setup.app).await?;
+                nothing_released(&fleet, &logs, placement, state).await?;
+                assert_eq!(fleet.commands(placement, "inspect").await?, before);
+                fleet.finish().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Somebody who deletes a busy runner wants it stopped: the
+    /// API's `Runner deleted` event, marked `ordered`, lets its cleanup
+    /// through. A runner the API removed while pausing or scaling its pool has
+    /// the event without the mark, one the reconciler removed has none, and
+    /// both keep their job.
+    #[tokio::test]
+    async fn only_an_ordered_delete_stops_a_runner_that_has_a_job() -> Result<()> {
+        for (event, metadata, stops) in [
+            ("Runner deleted", r#"{"ordered":true}"#, true),
+            ("Runner deleted", r#"{"ordered":false}"#, false),
+            ("Runner deleted", r#"{"githubCleanup":"complete"}"#, false),
+            ("Runner started", r#"{"ordered":true}"#, false),
+        ] {
+            let fleet = Fleet::github().await?;
+            let (runner, placement) = fleet.running().await?;
+            job_of(&fleet, &runner, "in_progress", Names::Name).await?;
+            let database = &fleet.setup.app.database;
+            sqlx::query("UPDATE runners SET status='deleted',busy=0,deleted_at=1 WHERE id=?")
+                .bind(&runner)
+                .execute(database)
+                .await?;
+            sqlx::query(
+                "INSERT INTO runner_events (id,runner_id,pool_id,level,event,message,metadata,created_at)
+                 SELECT 'told',id,pool_id,'info',?,'x',?,1 FROM runners WHERE id=?",
+            )
+            .bind(event)
+            .bind(metadata)
+            .bind(&runner)
+            .execute(database)
+            .await?;
+            fleet::tick(&fleet.setup.app).await?;
+            assert_eq!(
+                fleet.commands(placement, "cleanup").await?,
+                i64::from(stops),
+                "{event} {metadata}"
+            );
+            fleet.finish().await?;
+        }
+        Ok(())
+    }
+
+    /// The pass works from a list it read earlier: a placement that was
+    /// cleaned since gets no second cleanup.
+    #[tokio::test]
+    async fn a_placement_cleaned_since_the_pass_listed_it_is_left_alone() -> Result<()> {
+        let fleet = Fleet::github().await?;
+        let (runner, placement) = fleet.running().await?;
+        sqlx::query("UPDATE runners SET status='failed' WHERE id=?")
+            .bind(&runner)
+            .execute(&fleet.setup.app.database)
+            .await?;
+        let listed =
+            gridops_core::fleet::placement::placements(&fleet.setup.app.database, &["running"])
+                .await?;
+        assert_eq!(listed.len(), 1);
+        set_state(&fleet, placement, "cleaned").await?;
+        fleet::follow(&fleet.setup.app, &listed[0]).await?;
+        assert_eq!(fleet.commands(placement, "cleanup").await?, 0);
+        fleet.finish().await
+    }
+
+    /// The command itself, called as a worker other than the pass would
+    /// call it: withheld while a job names the runner, whatever the
+    /// machine's authority (nothing is asked of it, so nothing is refused or
+    /// counted), and issued, with the key it was withheld under, once the job
+    /// has ended.
+    #[tokio::test]
+    async fn issue_command_withholds_a_cleanup_while_a_job_names_the_runner() -> Result<()> {
+        use gridops_core::fleet::{
+            placement::{self, IssueRefusal, IssuedCommand},
+            protocol::agent::AgentOperation,
+        };
+        let fleet = Fleet::github().await?;
+        let (runner, placement) = fleet.registered().await?;
+        set_state(&fleet, placement, "uncertain").await?;
+        cleans_by_placement(&fleet, true).await?;
+        job_of(&fleet, &runner, "in_progress", Names::Name).await?;
+        let database = &fleet.setup.app.database;
+        let key = "cleanup:direct";
+
+        for expires in [Some(now_millis() + 90_000), None] {
+            authority(&fleet, expires).await?;
+            let answer = placement::issue_command(
+                database,
+                placement,
+                AgentOperation::CleanupPlacement,
+                key,
+                55_000,
+            )
+            .await?;
+            assert_eq!(answer, IssuedCommand::Withheld, "authority {expires:?}");
+        }
+        assert_eq!(refused(&fleet).await?, 0);
+        assert_eq!(fleet.commands(placement, "cleanup").await?, 0);
+
+        // Without the job, the same call is refused for want of authority as
+        // before, and issued once the machine has it.
+        end_job(&fleet).await?;
+        let answer = placement::issue_command(
+            database,
+            placement,
+            AgentOperation::CleanupPlacement,
+            key,
+            55_000,
+        )
+        .await?;
+        assert_eq!(answer, IssuedCommand::Refused(IssueRefusal::NoAuthority));
+        authority(&fleet, Some(now_millis() + 90_000)).await?;
+        let answer = placement::issue_command(
+            database,
+            placement,
+            AgentOperation::CleanupPlacement,
+            key,
+            55_000,
+        )
+        .await?;
+        assert!(answer.issued().is_some(), "{answer:?}");
+        fleet.finish().await
+    }
+
+    /// Unchanged: an unconfirmed runner with no job is cleaned up, with the
+    /// runtime object or by placement, as today.
+    #[tokio::test]
+    async fn an_unconfirmed_runner_without_a_job_is_still_cleaned_up() -> Result<()> {
+        let fleet = Fleet::github().await?;
+        let (_, confirmed) = fleet.running().await?;
+        set_state(&fleet, confirmed, "uncertain").await?;
+        fleet::tick(&fleet.setup.app).await?;
+        assert_eq!(fleet.commands(confirmed, "cleanup").await?, 1);
+        fleet.finish().await?;
+
+        let fleet = Fleet::github().await?;
+        let (_, unconfirmed) = fleet.registered().await?;
+        set_state(&fleet, unconfirmed, "uncertain").await?;
+        cleans_by_placement(&fleet, true).await?;
+        fleet::tick(&fleet.setup.app).await?;
+        assert_eq!(fleet.commands(unconfirmed, "cleanup").await?, 1);
+        fleet.finish().await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #422: a `running` placement lost with its machine. Only an administrator's
+// repair settles it; a pass never does, and after the repair a pass retires
+// the runner row and starts nothing in its place.
+// ---------------------------------------------------------------------------
+
+mod lost_running {
+    use super::*;
+    use gridops_core::fleet::{
+        Principal,
+        ids::{HostId, PlacementId},
+        registry::RegistryService,
+    };
+
+    const ADMIN: &str = "lost-running-admin";
+
+    impl Harness {
+        /// A started, `running` placement on the seeded machine, charged
+        /// against its budget, with `runner` as its runner row's status.
+        /// Answers the runner id and the placement id.
+        async fn lost_placement(&self, runner: &str) -> Result<(String, PlacementId)> {
+            let workload = self.placement("running", runner).await?;
+            let (placement, domain): (String, String) = sqlx::query_as(
+                "SELECT p.id,d.id FROM workload_placements p
+                   JOIN host_resource_domains d ON d.host_id=p.host_id AND d.parent_domain_id IS NULL
+                  WHERE p.workload_id=?",
+            )
+            .bind(&workload)
+            .fetch_one(&self.app.database)
+            .await?;
+            let host = &self.fleet.hosts[0];
+            sqlx::query(
+                "INSERT INTO capacity_allocations (id,placement_id,host_id,backend_id,host_epoch,domain_id,policy_revision,state,cpu_millis,memory_mib,disk_bytes,created_at,updated_at)
+                 VALUES (?,?,?,?,1,?,1,'committed',2000,4096,0,1,1)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&placement)
+            .bind(&host.id)
+            .bind(&host.backend_id)
+            .bind(&domain)
+            .execute(&self.app.database)
+            .await?;
+            sqlx::query(
+                "INSERT INTO users (id,github_id,login,role,access_token,last_login_at,created_at,updated_at)
+                 VALUES (?,4220,'lost-running-admin','admin','',1,1,1) ON CONFLICT DO NOTHING",
+            )
+            .bind(ADMIN)
+            .execute(&self.app.database)
+            .await?;
+            Ok((workload, PlacementId::try_new(placement.parse()?)?))
+        }
+
+        async fn host_silent_for(&self, millis: i64) -> Result<()> {
+            sqlx::query("UPDATE fleet_hosts SET last_heartbeat_at=? WHERE id=?")
+                .bind(now_millis() - millis)
+                .bind(&self.fleet.hosts[0].id)
+                .execute(&self.app.database)
+                .await?;
+            Ok(())
+        }
+
+        async fn scalar(&self, sql: &str) -> Result<i64> {
+            Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned()))
+                .fetch_one(&self.app.database)
+                .await?)
+        }
+
+        async fn placement_state(&self, placement: PlacementId) -> Result<String> {
+            Ok(
+                sqlx::query_scalar("SELECT state FROM workload_placements WHERE id=?")
+                    .bind(placement.to_string())
+                    .fetch_one(&self.app.database)
+                    .await?,
+            )
+        }
+
+        async fn repair(&self, placement: PlacementId) -> Result<Vec<PlacementId>> {
+            let host: HostId = self.fleet.hosts[0].id.parse()?;
+            Ok(
+                RegistryService::new(self.app.database.clone(), self.app.vault.clone())
+                    .repair_unconfirmed(
+                        &Principal::AuthenticatedUser {
+                            user_id: ADMIN.to_owned(),
+                        },
+                        host,
+                        &[placement],
+                    )
+                    .await?,
+            )
+        }
+    }
+
+    const HELD: &str = "SELECT COUNT(*) FROM capacity_allocations WHERE state!='released'";
+    const CLEANUPS: &str =
+        "SELECT COUNT(*) FROM host_commands WHERE kind IN ('cleanup','cleanup_placement')";
+
+    /// Nothing but an administrator settles it: passes over a machine that
+    /// has been silent for an hour, and over one recovered into a new epoch,
+    /// release nothing and send no cleanup, addressed by the placement or
+    /// otherwise.
+    #[tokio::test]
+    async fn passes_over_a_lost_machine_release_nothing_and_send_no_cleanup() -> Result<()> {
+        for recovered in [false, true] {
+            let h = Harness::new().await?;
+            let (workload, placement) = h.lost_placement("online").await?;
+            if recovered {
+                h.host_silent_for(1_000).await?;
+                sqlx::query("UPDATE fleet_hosts SET epoch=2 WHERE id=?")
+                    .bind(&h.fleet.hosts[0].id)
+                    .execute(&h.app.database)
+                    .await?;
+            } else {
+                h.host_silent_for(3_600_000).await?;
+            }
+            for _ in 0..3 {
+                fleet::tick(&h.app).await?;
+            }
+            assert_eq!(h.placement_state(placement).await?, "running");
+            assert_eq!(h.scalar(HELD).await?, 1, "the budget stays held");
+            assert_eq!(h.scalar(CLEANUPS).await?, 0, "no cleanup of any kind");
+            assert_eq!(
+                h.scalar(
+                    "SELECT COUNT(*) FROM workload_placements WHERE local_absence_proven_at IS NOT NULL"
+                )
+                .await?,
+                0
+            );
+            assert_eq!(h.runner(&workload).await?.0, "online");
+            assert_eq!(
+                h.scalar("SELECT COUNT(*) FROM fleet_events WHERE kind='placement_failed'")
+                    .await?,
+                0
+            );
+            h.finish().await?;
+        }
+        Ok(())
+    }
+
+    /// After the repair the next pass retires the runner row, which removes
+    /// its GitHub registration through the row's usual cleanup, and starts no
+    /// replacement: the failure is an administrator's release, not a start
+    /// that failed. Whether the runner row was `online` or still `starting`
+    /// (its start succeeded, but no pass had marked it online yet).
+    #[tokio::test]
+    async fn a_repaired_lost_runner_is_retired_and_no_replacement_is_started() -> Result<()> {
+        for status in ["online", "starting", "busy"] {
+            let h = Harness::new().await?;
+            let (workload, placement) = h.lost_placement(status).await?;
+            h.host_silent_for(3_600_000).await?;
+            let intents = h.scalar("SELECT COUNT(*) FROM workload_intents").await?;
+            let runners = h.scalar("SELECT COUNT(*) FROM runners").await?;
+
+            assert_eq!(h.repair(placement).await?, [placement]);
+            assert_eq!(h.placement_state(placement).await?, "failed");
+            assert_eq!(h.scalar(HELD).await?, 0, "{status}: the budget is free");
+
+            fleet::tick(&h.app).await?;
+            fleet::tick(&h.app).await?;
+
+            assert_eq!(h.runner(&workload).await?.0, "failed", "{status}");
+            assert_eq!(
+                h.scalar("SELECT COUNT(*) FROM workload_intents").await?,
+                intents,
+                "{status}: no replacement was placed"
+            );
+            assert_eq!(h.scalar("SELECT COUNT(*) FROM runners").await?, runners);
+            assert_eq!(
+                h.scalar("SELECT COUNT(*) FROM fleet_events WHERE kind='placement_retried'")
+                    .await?,
+                0
+            );
+            assert_eq!(h.scalar(CLEANUPS).await?, 0, "{status}: and no cleanup");
+            assert!(
+                h.queued_states().await?.is_empty(),
+                "{status}: the failed placement has left the finish queue"
+            );
+            h.finish().await?;
+        }
+        Ok(())
     }
 }

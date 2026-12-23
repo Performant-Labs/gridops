@@ -116,7 +116,7 @@ async fn delete_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> ApiRes
     }
     let runners = runners_for_pool(state, pool_id).await?;
     for runner in &runners {
-        delete_runner_resources(state, user, runner).await?;
+        delete_runner_resources(state, user, runner, Removal::Ordered).await?;
     }
     if !targets::delete_pool(&state.database, pool_id)
         .await

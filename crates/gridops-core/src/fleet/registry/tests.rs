@@ -36,6 +36,8 @@ mod fault_tests;
 mod invariants_tests;
 #[path = "query_plan_tests.rs"]
 mod query_plan_tests;
+#[path = "repair_lost_tests.rs"]
+mod repair_lost_tests;
 #[path = "retire_tests.rs"]
 mod retire_tests;
 #[path = "snapshot_retention_tests.rs"]
@@ -349,6 +351,12 @@ impl Fixture {
     }
 
     async fn seed_history(&self, host_id: HostId) -> Result<()> {
+        self.seed_history_as(host_id, "registry-placement").await
+    }
+
+    /// [`Self::seed_history`] with the running placement under `placement_id`,
+    /// for a test that has to name it where a UUID is wanted.
+    async fn seed_history_as(&self, host_id: HostId, placement_id: &str) -> Result<()> {
         let now = self.clock.now_millis();
         let host_id_text = host_id.to_string();
         let domain_id: String = sqlx::query_scalar(
@@ -425,9 +433,10 @@ impl Fixture {
             "INSERT INTO workload_placements
              (id,intent_id,workload_id,generation,host_id,backend_id,host_epoch,profile_revision,
               target_id,config_snapshot_json,cpu_millis,memory_mib,disk_bytes,state,created_at,updated_at)
-             VALUES ('registry-placement','registry-workload-op','registry-workload',1,?,'registry-backend',1,1,?,
+             VALUES (?,'registry-workload-op','registry-workload',1,?,'registry-backend',1,1,?,
                      '{}',100,128,0,'running',?,?)",
         )
+        .bind(placement_id)
         .bind(&host_id_text)
         .bind(TARGET)
         .bind(now)
@@ -438,8 +447,9 @@ impl Fixture {
             "INSERT INTO capacity_allocations
              (id,placement_id,host_id,backend_id,host_epoch,domain_id,policy_revision,
               cpu_millis,memory_mib,disk_bytes,created_at,updated_at)
-             VALUES ('registry-allocation','registry-placement',?,'registry-backend',1,?,1,100,128,0,?,?)",
+             VALUES ('registry-allocation',?,?,'registry-backend',1,?,1,100,128,0,?,?)",
         )
+        .bind(placement_id)
         .bind(&host_id_text)
         .bind(&domain_id)
         .bind(now)

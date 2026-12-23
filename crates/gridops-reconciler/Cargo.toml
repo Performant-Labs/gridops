@@ -46,6 +46,7 @@ axum.workspace = true
 gridops-core = { path = "../gridops-core", features = ["test-support"] }
 rsa = { version = "0.9", features = ["getrandom"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -1549,6 +1549,20 @@ macro_rules! fleet_profile_selects_host {
     };
 }
 
+/// The queue timeout in milliseconds, ten minutes, as a literal for SQL; see
+/// [`QUEUE_TIMEOUT_MILLIS`].
+#[macro_export]
+macro_rules! queue_timeout_millis {
+    () => {
+        600_000
+    };
+}
+
+/// How long a start that no machine takes is waited for. A start request older
+/// than this is given up, and a machine that has said nothing for this long can
+/// no longer be asked about its runners (#422).
+pub const QUEUE_TIMEOUT_MILLIS: i64 = crate::queue_timeout_millis!();
+
 /// SQL: each backend, with its host and resource domain, that an active,
 /// online machine offers for the platform whose id is `$profile`, with the
 /// right grants, no pressure, live work authority and nothing uncertain on it

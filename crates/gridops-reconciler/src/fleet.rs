@@ -26,7 +26,7 @@ use gridops_core::{
             primitives::WireTimestamp,
         },
         retry::{self, RetryOutcome},
-        targets::{self, Profile},
+        targets::{self, Profile, QUEUE_TIMEOUT_MILLIS},
     },
     next_runner_repository, now_millis,
 };
@@ -38,13 +38,11 @@ use super::{
     runner_registration_url,
 };
 
-/// A queued intent that no host could take within this long is given up.
-const QUEUE_TIMEOUT_MILLIS: i64 = 10 * 60_000;
 /// A prepared placement whose runner could not be registered and started
 /// within this long is given up and its capacity released (#130). Measured
 /// from the placement's `updated_at`, which is set when it enters
 /// `registering` and not touched again until it leaves that state.
-const REGISTRATION_TIMEOUT_MILLIS: i64 = 10 * 60_000;
+pub(super) const REGISTRATION_TIMEOUT_MILLIS: i64 = 10 * 60_000;
 const INSPECT_INTERVAL_MILLIS: i64 = 30_000;
 /// The agent has this long to fetch registration material and start.
 const START_WINDOW_MILLIS: i64 = 60_000;
@@ -401,6 +399,10 @@ pub(super) async fn tick(app: &Reconciler) -> Result<()> {
         tracing::warn!(error = ?error, "could not queue earlier ended fleet placements");
     }
     for placement in placement::ended_placements_to_finish(&app.database).await? {
+        // The end worker may be finishing it: it does, the pass leaves it.
+        let Some(_claim) = EndClaim::take(&placement) else {
+            continue;
+        };
         // One placement that cannot be finished stays queued for the next
         // pass; it does not stop the others.
         match finish(app, &placement).await {
@@ -413,9 +415,15 @@ pub(super) async fn tick(app: &Reconciler) -> Result<()> {
         // A failed or cleaned placement has nothing left once finished, and
         // leaves the queue; an uncertain one is finished again until it is
         // cleaned.
-        if let Err(error) = placement::finished(&app.database, placement.id, &placement.state).await
-        {
-            tracing::warn!(placement = %placement.id, error = ?error, "could not take a finished fleet runner off the queue");
+        match placement::finished(&app.database, placement.id, &placement.state).await {
+            // Its room was freed since the pass's first admission: the end
+            // worker may have missed this one, so place what waited for it now
+            // (#410).
+            Ok(true) if placement.state == "cleaned" => retried = true,
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(placement = %placement.id, error = ?error, "could not take a finished fleet runner off the queue");
+            }
         }
     }
     if retried {
@@ -436,6 +444,385 @@ pub(super) async fn start_worker(app: Reconciler) {
         }
         tokio::time::sleep(START_WORKER_INTERVAL).await;
     }
+}
+
+/// How often [`end_worker`] ticks (#410). Each tick is three reads that find
+/// nothing when nothing has ended; what it does it does through the
+/// placement's own commands.
+pub(super) const END_WORKER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// How many quick inspects a finished job gets (#410). An ephemeral runner
+/// leaves within seconds of its job, so the first looks find it; ten, three
+/// seconds apart, is thirty: one pass interval, where the pass's own inspect
+/// takes over. A machine that does not answer is asked this often and no
+/// more.
+pub(super) const QUICK_RECHECKS: u32 = 10;
+/// The least time between two quick inspects of one placement (#410).
+pub(super) const QUICK_RECHECK_GAP_MILLIS: i64 = 3_000;
+/// How many inspects may be open on one machine for the end worker to add a
+/// quick one (#410). The agent runs one command at a time and delivers the one
+/// with the earliest deadline first, so a prepare or a start never waits behind
+/// more than this many quick looks.
+const QUICK_INSPECTS_PER_HOST: i64 = 2;
+/// How many placements one step of [`end_tick`] takes at most.
+const END_BATCH: i64 = 20;
+/// How many finished jobs [`inspect_finished`] reads at most: more than a
+/// machine holds, so that a read is rarely cut short.
+const HINT_BATCH: i64 = 100;
+/// The same for [`clean_gone`], which reads placements that may wait out a
+/// cleanup that was not issued.
+const GONE_BATCH: i64 = 50;
+/// How many times the end worker tries one thing on one placement (a cleanup,
+/// a finish), and how far apart: what did not work (the machine refused the
+/// cleanup, the open job of the runner withholds it, a finish fails) is tried
+/// again by the pass, as before; the worker does not retry it every second.
+pub(super) const WORKER_ATTEMPTS: u32 = 3;
+const WORKER_RETRY_MILLIS: i64 = 30_000;
+/// How often the end worker forgets the placements that are no longer running.
+const FORGET_EVERY_MILLIS: i64 = 60_000;
+static LAST_FORGOTTEN: std::sync::Mutex<i64> = std::sync::Mutex::new(0);
+/// How long the end worker remembers a cleanup it issued.
+const QUICK_MEMORY_MILLIS: i64 = 60 * 60_000;
+
+/// The quick inspects each finished job has had, so that no job gets more than
+/// [`QUICK_RECHECKS`] and no two are closer than [`QUICK_RECHECK_GAP_MILLIS`].
+/// In memory: a restart gives each job its ten again, which is bounded and
+/// harmless.
+static QUICK: std::sync::Mutex<std::collections::BTreeMap<String, QuickInspects>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[derive(Clone, Copy)]
+struct QuickInspects {
+    job_id: i64,
+    count: u32,
+    last_at: i64,
+}
+
+impl QuickInspects {
+    fn held() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, Self>> {
+        QUICK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the placement's finished job may be inspected now.
+    fn due(placement: &Placement, job_id: i64, now: i64) -> bool {
+        Self::held()
+            .get(&placement.id.to_string())
+            .is_none_or(|seen| {
+                seen.job_id != job_id
+                    || (seen.count < QUICK_RECHECKS
+                        && now - seen.last_at >= QUICK_RECHECK_GAP_MILLIS)
+            })
+    }
+
+    /// Forgets the placements that are no longer `running`, at most once a
+    /// minute: a finished job's looks are counted for as long as its runner is
+    /// there, and not a moment less (a placement with an inspect open is not
+    /// among the hints, so being listed says nothing).
+    async fn forget_ended(app: &Reconciler, now: i64) -> Result<()> {
+        {
+            if Self::held().is_empty() {
+                return Ok(());
+            }
+            let mut last = LAST_FORGOTTEN
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if now - *last < FORGET_EVERY_MILLIS {
+                return Ok(());
+            }
+            *last = now;
+        }
+        // Of the placements it holds, those this database knows and that are
+        // no longer running; one it does not know (deleted by retention) goes
+        // after [`QUICK_MEMORY_MILLIS`]. One that was used in the last minute
+        // stays whatever its state: the read can be a moment behind.
+        let held: Vec<String> = Self::held().keys().cloned().collect();
+        let states: std::collections::BTreeMap<String, String> = sqlx::query_as(
+            "SELECT id,state FROM workload_placements WHERE id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::to_string(&held)?)
+        .fetch_all(&app.database)
+        .await?
+        .into_iter()
+        .collect();
+        Self::held().retain(|id, seen| {
+            let age = now - seen.last_at;
+            match states.get(id) {
+                Some(state) => state == "running" || age < FORGET_EVERY_MILLIS,
+                None => age < QUICK_MEMORY_MILLIS,
+            }
+        });
+        Ok(())
+    }
+
+    /// Notes that one was made now.
+    fn used(placement: &Placement, job_id: i64, now: i64) {
+        let mut held = Self::held();
+        let seen = held.entry(placement.id.to_string()).or_insert(Self {
+            job_id,
+            count: 0,
+            last_at: now,
+        });
+        if seen.job_id != job_id {
+            *seen = Self {
+                job_id,
+                count: 0,
+                last_at: now,
+            };
+        }
+        seen.count += 1;
+        seen.last_at = now;
+    }
+}
+
+/// The placements whose end (their runner's cleanup, or the finish of a
+/// cleaned one) is under way in this process: the pass and [`end_worker`] both
+/// do that work, and two of them on one placement would issue its cleanup
+/// twice. The cleanup's key allows one a minute, and the runner row's update
+/// counts the exit once, but the claim keeps the second caller from doing
+/// either. Like [`StartClaim`].
+static ENDING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// One placement's claim on its end, given back when dropped.
+pub(super) struct EndClaim(String);
+
+impl EndClaim {
+    /// The claim, unless another caller holds it.
+    pub(super) fn take(placement: &Placement) -> Option<Self> {
+        let id = placement.id.to_string();
+        let mut claimed = ENDING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if claimed.contains(&id) {
+            return None;
+        }
+        claimed.push(id.clone());
+        Some(Self(id))
+    }
+}
+
+impl Drop for EndClaim {
+    fn drop(&mut self) {
+        ENDING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|id| *id != self.0);
+    }
+}
+
+/// How often, and when last, the end worker tried each placement's cleanup and
+/// finish (keyed by what it tried and the placement).
+static ATTEMPTS: std::sync::Mutex<std::collections::BTreeMap<String, (u32, i64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether the worker has to leave the placement's `what` for now: it has used
+/// its [`WORKER_ATTEMPTS`], or the last was under [`WORKER_RETRY_MILLIS`] ago.
+fn worker_waiting(what: &str, placement: &Placement, now: i64) -> bool {
+    let mut tried = ATTEMPTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    tried.retain(|_, (_, at)| now - *at < QUICK_MEMORY_MILLIS);
+    tried
+        .get(&format!("{what}:{}", placement.id))
+        .is_some_and(|(count, at)| *count >= WORKER_ATTEMPTS || now - at < WORKER_RETRY_MILLIS)
+}
+
+/// Gives back the try [`worker_tried`] noted: nothing was asked of the machine.
+fn worker_refunded(what: &str, placement: &Placement) {
+    let mut tried = ATTEMPTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = format!("{what}:{}", placement.id);
+    if let Some(entry) = tried.get_mut(&key) {
+        entry.0 = entry.0.saturating_sub(1);
+        if entry.0 == 0 {
+            tried.remove(&key);
+        }
+    }
+}
+
+/// Notes that the worker tried the placement's `what` now.
+fn worker_tried(what: &str, placement: &Placement, now: i64) {
+    let mut tried = ATTEMPTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = tried
+        .entry(format!("{what}:{}", placement.id))
+        .or_insert((0, 0));
+    *entry = (entry.0 + 1, now);
+}
+
+/// Notices, cleans and refills on its own short schedule
+/// ([`END_WORKER_INTERVAL`]), so a finished runner's slot is refilled within
+/// seconds, not after one to three passes (#410). `main` spawns it beside
+/// [`start_worker`]; the pass never waits for it and stays the fallback for
+/// everything it does.
+pub(super) async fn end_worker(app: Reconciler) {
+    loop {
+        if let Err(error) = end_tick(&app, now_millis()).await {
+            tracing::warn!(error = ?error, "could not follow the ends of fleet runners");
+        }
+        tokio::time::sleep(END_WORKER_INTERVAL).await;
+    }
+}
+
+/// One tick of [`end_worker`] at `now`: [`inspect_finished`], [`clean_gone`]
+/// and [`refill`], each reading first and doing nothing, writing nothing, when
+/// the read finds nothing.
+pub(super) async fn end_tick(app: &Reconciler, now: i64) -> Result<()> {
+    for (step, outcome) in [
+        // The cleanup first: a quick inspect issued now would be the newest, and
+        // hide the answer of the one before it from this tick.
+        ("clean", clean_gone(app, now).await),
+        ("inspect", inspect_finished(app, now).await),
+        ("refill", refill(app, now).await),
+    ] {
+        if let Err(error) = outcome {
+            tracing::warn!(step, error = ?error, "an end worker step failed");
+        }
+    }
+    Ok(())
+}
+
+/// Step A (#410): inspects the runner of a job that the webhook says has
+/// ended, at once and again every [`QUICK_RECHECK_GAP_MILLIS`], at most
+/// [`QUICK_RECHECKS`] times for the job. The webhook is only a hint to look:
+/// the agent's answer decides, and the pass's own inspect is unchanged. At
+/// most one inspect of a placement is open, and [`QUICK_INSPECTS_PER_HOST`]
+/// on a machine.
+async fn inspect_finished(app: &Reconciler, now: i64) -> Result<()> {
+    let hints = placement::ended_job_hints(&app.database, now, HINT_BATCH).await?;
+    QuickInspects::forget_ended(app, now).await?;
+    for ended in hints {
+        let placement = &ended.placement;
+        if !QuickInspects::due(placement, ended.job_id, now) {
+            continue;
+        }
+        if placement::open_inspects_on_host(&app.database, placement.host_id).await?
+            >= QUICK_INSPECTS_PER_HOST
+        {
+            continue;
+        }
+        let Some(identity) = runtime_identity(app, placement).await? else {
+            continue;
+        };
+        // A look is used up whether or not the machine takes it: a refusal or
+        // a duplicate is not asked again at once.
+        QuickInspects::used(placement, ended.job_id, now);
+        let _ = placement::issue_command(
+            &app.database,
+            placement.id,
+            AgentOperation::Inspect {
+                expected_resource: identity,
+            },
+            &format!(
+                "quick-inspect:{}:{}",
+                placement.id,
+                now / QUICK_RECHECK_GAP_MILLIS
+            ),
+            INSPECT_INTERVAL_MILLIS - 5_000,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Step B (#410): a placement whose newest inspect the agent answered with
+/// "gone" and that has no cleanup yet gets the cleanup now: what [`follow`]
+/// does on the pass that finds it, through the same function.
+async fn clean_gone(app: &Reconciler, now: i64) -> Result<()> {
+    for placement in placement::gone_without_cleanup(&app.database, now, GONE_BATCH).await? {
+        // The cheapest test first: one the worker has tried (or is waiting out)
+        // costs nothing more, however long it stays in the read.
+        if worker_waiting("cleanup", &placement, now) {
+            continue;
+        }
+        let Some(_claim) = EndClaim::take(&placement) else {
+            continue;
+        };
+        // Read again under the claim: the pass may have done it, or the
+        // placement moved on.
+        if !matches!(
+            placement_state(app, &placement).await?.as_deref(),
+            Some("running" | "stopped")
+        ) || !placement::reported_gone(&app.database, placement.id, "inspect").await?
+        {
+            continue;
+        }
+        let Some(identity) = runtime_identity(app, &placement).await? else {
+            continue;
+        };
+        worker_tried("cleanup", &placement, now);
+        // An open job names the runner and the machine's newest word is no
+        // longer "gone" (#421): nothing was asked of the machine, so the try
+        // is not used up; the placement leaves the read until the agent says
+        // "gone" again.
+        if end_and_clean(app, &placement, identity, false, true).await?
+            == placement::IssuedCommand::Withheld
+        {
+            worker_refunded("cleanup", &placement);
+        }
+    }
+    Ok(())
+}
+
+/// Step C (#410): a placement the agent has cleaned (its capacity was
+/// released by that result, nothing here releases any) is finished, and then
+/// the requests that waited for its room are placed, once for the tick.
+async fn refill(app: &Reconciler, now: i64) -> Result<()> {
+    let mut finished = false;
+    for placement in placement::cleaned_to_finish(&app.database, END_BATCH).await? {
+        // Like every retry of the worker, a placement that is not finished is
+        // tried [`WORKER_ATTEMPTS`] times, [`WORKER_RETRY_MILLIS`] apart, and
+        // then left to the pass: a finish that keeps failing (GitHub refusing
+        // the deregistration, a database error) must not be repeated every
+        // second on a slow database.
+        if worker_waiting("finish", &placement, now) {
+            continue;
+        }
+        let Some(_claim) = EndClaim::take(&placement) else {
+            continue;
+        };
+        // One that cannot be finished stays queued for the pass; it does not
+        // stop the others, nor the placing of what the others freed.
+        match finish_cleaned(app, &placement).await {
+            Ok(true) => finished = true,
+            Ok(false) => worker_tried("finish", &placement, now),
+            Err(error) => {
+                worker_tried("finish", &placement, now);
+                tracing::warn!(placement = %placement.id, error = ?error, "could not finish fleet runner");
+            }
+        }
+    }
+    if finished {
+        FleetService::new(app.database.clone())
+            .admit_queued(&Principal::Reconciler, 100)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Finishes a placement the agent cleaned and takes it off the finish queue.
+/// Answers whether it did: false when the placement had moved on.
+async fn finish_cleaned(app: &Reconciler, placement: &Placement) -> Result<bool> {
+    if placement_state(app, placement).await?.as_deref() != Some("cleaned") {
+        return Ok(false);
+    }
+    finish(app, placement).await?;
+    Ok(placement::finished(&app.database, placement.id, &placement.state).await?)
+}
+
+/// The runtime object the placement's confirmed start reported.
+async fn runtime_identity(
+    app: &Reconciler,
+    placement: &Placement,
+) -> Result<Option<LocalResourceIdentity>> {
+    Ok(
+        match placement::succeeded_evidence(&app.database, placement.id, "start_runner").await? {
+            Some(SuccessEvidence::RunnerStarted { local_identity, .. }) => Some(local_identity),
+            _ => None,
+        },
+    )
 }
 
 /// [`start_worker`]'s step: registers the runner of every prepared
@@ -786,7 +1173,7 @@ async fn start_with_material(
 
 /// Tracks a started runner: mark it online, check it's still running, and
 /// clean it up once it exits or its runner row is deleted.
-async fn follow(app: &Reconciler, placement: &Placement) -> Result<()> {
+pub(super) async fn follow(app: &Reconciler, placement: &Placement) -> Result<()> {
     let runner_status: Option<String> = sqlx::query_scalar("SELECT status FROM runners WHERE id=?")
         .bind(&placement.workload_id)
         .fetch_optional(&app.database)
@@ -831,35 +1218,38 @@ async fn follow(app: &Reconciler, placement: &Placement) -> Result<()> {
     let deleted = matches!(runner_status.as_deref(), None | Some("deleted" | "failed"));
     let exited = placement::reported_gone(&app.database, placement.id, "inspect").await?;
     if deleted || exited || placement.state == "stopped" {
-        if !deleted {
-            // The runner exited by itself (an ephemeral runner after its job).
-            let left = sqlx::query("UPDATE runners SET status='failed',failure_reason=NULL,updated_at=? WHERE id=? AND status NOT IN ('deleted','failed')")
-                .bind(now_millis())
-                .bind(&placement.workload_id)
-                .execute(&app.database)
-                .await?
-                .rows_affected()
-                == 1;
-            // Once per runner, when it first leaves service: a GitLab
-            // runner's exit resets or counts the pool's failures (#139).
-            if left {
-                gitlab_lifecycle::fleet_runner_exited(app, placement, exited).await?;
-            }
+        // The worker may be at it: it does, the pass leaves it.
+        let Some(_claim) = EndClaim::take(placement) else {
+            return Ok(());
+        };
+        // Read again under the claim: the pass listed it a while ago, and the
+        // worker may have cleaned and finished it since. A second cleanup that
+        // got no answer would make a finished placement uncertain.
+        if !matches!(
+            placement_state(app, placement).await?.as_deref(),
+            Some("running" | "stopped")
+        ) {
+            return Ok(());
         }
-        // Issued, a duplicate of this minute's, or refused (logged and
-        // counted inside); the next pass issues it again either way.
-        let _ = placement::issue_command(
-            &app.database,
-            placement.id,
-            AgentOperation::Cleanup {
-                expected_resource: identity,
-            },
-            &format!("cleanup:{}:{}", placement.id, now_millis() / 60_000),
-            55_000,
-        )
-        .await?;
+        if end_and_clean(app, placement, identity.clone(), deleted, exited).await?
+            == placement::IssuedCommand::Withheld
+            && placement::machine_can_be_asked(&app.database, placement.id).await?
+        {
+            inspect(app, placement, identity).await?;
+        }
         return Ok(());
     }
+    inspect(app, placement, identity).await
+}
+
+/// Asks the placement's machine whether its runner is still there, once per
+/// [`INSPECT_INTERVAL_MILLIS`]. Also while a cleanup is withheld for an open
+/// job (#421): "gone" is what ends that wait when the job's end was never heard.
+async fn inspect(
+    app: &Reconciler,
+    placement: &Placement,
+    identity: LocalResourceIdentity,
+) -> Result<()> {
     let bucket = now_millis() / INSPECT_INTERVAL_MILLIS;
     let _ = placement::issue_command(
         &app.database,
@@ -872,6 +1262,46 @@ async fn follow(app: &Reconciler, placement: &Placement) -> Result<()> {
     )
     .await?;
     Ok(())
+}
+
+/// A runner that exited by itself, was deleted or stopped: take its row out of
+/// service (once, counting the exit for a GitLab runner, #139) and ask its
+/// machine to clean it up. The one place this is done, for the pass's
+/// [`follow`] and for [`clean_gone`].
+pub(super) async fn end_and_clean(
+    app: &Reconciler,
+    placement: &Placement,
+    identity: LocalResourceIdentity,
+    deleted: bool,
+    exited: bool,
+) -> Result<placement::IssuedCommand> {
+    if !deleted {
+        // The runner exited by itself (an ephemeral runner after its job).
+        let left = sqlx::query("UPDATE runners SET status='failed',failure_reason=NULL,updated_at=? WHERE id=? AND status NOT IN ('deleted','failed')")
+            .bind(now_millis())
+            .bind(&placement.workload_id)
+            .execute(&app.database)
+            .await?
+            .rows_affected()
+            == 1;
+        // Once per runner, when it first leaves service: a GitLab
+        // runner's exit resets or counts the pool's failures (#139).
+        if left {
+            gitlab_lifecycle::fleet_runner_exited(app, placement, exited).await?;
+        }
+    }
+    // Issued, a duplicate of this minute's, or refused (logged and
+    // counted inside); the next pass issues it again either way.
+    Ok(placement::issue_command(
+        &app.database,
+        placement.id,
+        AgentOperation::Cleanup {
+            expected_resource: identity,
+        },
+        &format!("cleanup:{}:{}", placement.id, now_millis() / 60_000),
+        55_000,
+    )
+    .await?)
 }
 
 /// A placement that ended: retire its runner row so the pool can replace it.
@@ -930,9 +1360,13 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
                 _ => None,
             };
         if let Some(cleanup) = cleanup {
+            let known = match &cleanup {
+                AgentOperation::Cleanup { expected_resource } => Some(expected_resource.clone()),
+                _ => None,
+            };
             // Issued, a duplicate of this minute's, or refused (logged and
             // counted inside); the next pass issues it again either way.
-            let _ = placement::issue_command(
+            let answer = placement::issue_command(
                 &app.database,
                 placement.id,
                 cleanup,
@@ -940,6 +1374,11 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
                 55_000,
             )
             .await?;
+            if let (placement::IssuedCommand::Withheld, Some(identity)) = (answer, known)
+                && placement::machine_can_be_asked(&app.database, placement.id).await?
+            {
+                inspect(app, placement, identity).await?;
+            }
         }
     }
     let left = sqlx::query(
@@ -955,7 +1394,17 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
     // leaves service: by the update above, or by its retry in this call,
     // which retires it and happens once per placement. Revisiting the
     // placement counts nothing more (#139).
-    if (left || retried) && placement.state == "failed" {
+    // Not for a runner an administrator released with its lost machine
+    // (#422): it did not fail to start, and the pool needs its replacements.
+    if (left || retried)
+        && placement.state == "failed"
+        && !retry::released_with_lost_machine(
+            &app.database,
+            &placement.host_id.to_string(),
+            placement.id,
+        )
+        .await?
+    {
         gitlab_lifecycle::fleet_start_failed(app, placement).await?;
     }
     Ok(retried)

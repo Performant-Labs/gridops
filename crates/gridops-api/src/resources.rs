@@ -2925,13 +2925,13 @@ pub async fn runner_action(
     let runner = runner_access(&state, &user, &runner_id).await?;
     assert_installation_admin(&state, &user, runner.installation_id).await?;
     match input.action.as_str() {
-        "delete" => delete_runner_resources(&state, &user, &runner).await?,
+        "delete" => delete_runner_resources(&state, &user, &runner, Removal::Ordered).await?,
         "rebuild" => {
             // Refuse before deleting: a rebuild starts a runner on this host.
             if !builtin_host_enabled(&state).await {
                 return Err(builtin_host_refusal());
             }
-            delete_runner_resources(&state, &user, &runner).await?;
+            delete_runner_resources(&state, &user, &runner, Removal::Ordered).await?;
             // A pool with Tart gets its replacement from the reconciler.
             let pool = pool_access(&state, &user, &runner.pool_id).await?;
             let gitlab_targets = gitlab::pool_has_gitlab_targets(&state, &runner.pool_id).await?;
@@ -4642,7 +4642,7 @@ async fn set_pool_paused(
             .iter()
             .filter(|runner| !runner.busy)
         {
-            delete_runner_resources(state, user, runner).await?;
+            delete_runner_resources(state, user, runner, Removal::Upkeep).await?;
         }
     } else {
         reconcile_pool(state, user, pool_id).await?;
@@ -4748,7 +4748,7 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
         .filter(|runner| runner.runner_status == "failed" && !out_of_sight(runner))
         .collect::<Vec<_>>();
     for runner in &failed {
-        delete_runner_resources(state, user, runner).await?;
+        delete_runner_resources(state, user, runner, Removal::Upkeep).await?;
     }
     let mut rotated = 0;
     if let Some(stale) = runners_for_pool(state, pool_id)
@@ -4761,7 +4761,7 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
                 && !out_of_sight(runner)
         })
     {
-        delete_runner_resources(state, user, &stale).await?;
+        delete_runner_resources(state, user, &stale, Removal::Upkeep).await?;
         rotated = 1;
     }
     if pool.paused {
@@ -4774,7 +4774,7 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
             .collect::<Vec<_>>();
         let removed = idle.len();
         for runner in &idle {
-            delete_runner_resources(state, user, runner).await?;
+            delete_runner_resources(state, user, runner, Removal::Upkeep).await?;
         }
         let active = runners_for_pool(state, pool_id)
             .await?
@@ -4828,7 +4828,7 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
             })
             .take(count)
         {
-            delete_runner_resources(state, user, runner).await?;
+            delete_runner_resources(state, user, runner, Removal::Upkeep).await?;
             removed += 1;
         }
     }
@@ -4861,10 +4861,22 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
     )
 }
 
+/// Why the API removes a runner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Removal {
+    /// Somebody deleted or rebuilt this runner, or deleted its pool: it is to
+    /// stop, job or no job.
+    Ordered,
+    /// Pausing, scaling or reconciling a pool found it failed, outdated, idle
+    /// or too many: a job that turns up on it is to finish (#421).
+    Upkeep,
+}
+
 async fn delete_runner_resources(
     state: &AppState,
     user: &AuthUser,
     runner: &RunnerAccess,
+    removal: Removal,
 ) -> ApiResult<()> {
     if runner.container_id.is_some()
         && let Err(error) = archive_runner_logs(state, runner).await
@@ -4984,6 +4996,8 @@ async fn delete_runner_resources(
                 json!(if cleanup_error.is_some() { "deferred" } else { "complete" }),
             ),
             ("error".to_owned(), json!(cleanup_error)),
+            // Read by `OPEN_JOB_NAMES_PLACEMENT_RUNNER` (#421).
+            ("ordered".to_owned(), json!(removal == Removal::Ordered)),
         ])).to_string())
         .bind(now).execute(&state.database).await?;
     Ok(())
