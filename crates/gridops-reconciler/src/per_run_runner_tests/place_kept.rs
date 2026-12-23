@@ -16,14 +16,34 @@ use super::silent_machines::{add_a_way_out, another_run, one_place};
 use super::*;
 
 /// The row of plain runner `runner` went eleven minutes ago and its machine has
-/// not proved it gone: it holds its place, and never comes back by itself.
+/// not proved it gone, though it was asked to clean it up then: it holds its
+/// place, and never comes back by itself.
 async fn stuck(database: &SqlitePool, runner: &str) -> Result<()> {
+    left_long_ago(database, runner).await?;
+    asked_when_it_left(database).await
+}
+
+/// The row of plain runner `runner` went eleven minutes ago.
+async fn left_long_ago(database: &SqlitePool, runner: &str) -> Result<()> {
     let then = now_millis() - 11 * MINUTE;
     sql(
         database,
         &format!(
             "UPDATE runners SET status='deleted',deleted_at={then},updated_at={then} WHERE id='{runner}'"
         ),
+    )
+    .await
+}
+
+/// A pass that asks a machine to clean up after a deleted runner did so when the
+/// runner's row went, as in production, though the test has moved that time.
+pub(super) async fn asked_when_it_left(database: &SqlitePool) -> Result<()> {
+    sql(
+        database,
+        "DROP TRIGGER IF EXISTS host_commands_immutable_envelope;
+         CREATE TRIGGER IF NOT EXISTS asked_when_it_left AFTER INSERT ON host_commands WHEN NEW.kind='cleanup'
+           BEGIN UPDATE host_commands SET issued_at=COALESCE((SELECT gone.deleted_at FROM workload_placements placed
+                   JOIN runners gone ON gone.id=placed.workload_id WHERE placed.id=NEW.placement_id),issued_at) WHERE id=NEW.id; END",
     )
     .await
 }
@@ -834,6 +854,62 @@ async fn a_place_held_by_a_long_job_is_still_the_waiting_runs() -> Result<()> {
     Ok(())
 }
 
+/// A long job has ended, of a runner that left service more than ten minutes ago.
+/// Its machine is only now asked to clean it up, so the place is about to come
+/// free: a run that arrives waits for it, and costs no warm runner.
+#[tokio::test]
+async fn the_place_of_a_long_job_that_ended_costs_no_warm_runner() -> Result<()> {
+    let (fleet, runners) = warm_fleet(2, 2, 2).await?;
+    let database = &fleet.setup.app.database;
+    switch(database, true).await?;
+    later(database, 5).await?;
+    let (warm_runner, working) = (&runners[0], &runners[1]);
+    sql(
+        database,
+        &format!(
+            "UPDATE runner_pools SET min_count=1,desired_count=1 WHERE id='pool-gh';
+             {}{} UPDATE workflow_jobs SET status='in_progress',started_at=updated_at,
+               runner_name=(SELECT name FROM runners WHERE id='{working}') WHERE id=2000;",
+            run(200, "pull_request", "topic"),
+            job(2000, 200, 30, LABEL),
+        ),
+    )
+    .await?;
+    left_long_ago(database, working).await?;
+    seen_listening(&fleet.setup).await?;
+    fleet.pass().await?;
+    cancel(database, 2000).await?;
+    fleet.pass().await?;
+    let placement = placement_of(database, working).await?;
+    assert_eq!(
+        fleet.commands(placement, "cleanup").await?,
+        1,
+        "the setup: the machine is asked to clean up"
+    );
+    another_run(database, 100, 1).await?;
+    for round in 1..=3 {
+        fleet.pass().await?;
+        assert!(
+            !removed(database, warm_runner).await?,
+            "pass {round}: the warm runner went"
+        );
+        the_clock_moves(2).await;
+    }
+    fleet.cleaned(placement).await?;
+    for _ in 0..2 {
+        fleet.pass().await?;
+    }
+    assert_eq!(
+        (
+            placed(database, 100).await?,
+            removed(database, warm_runner).await?
+        ),
+        (1, false),
+        "(the run's runners placed, the warm runner went)"
+    );
+    fleet.finish().await
+}
+
 /// The run can only go on a machine that is full, whose warm runner GitHub has
 /// not shown idle for long enough yet. The run waits for that place like any
 /// other: a younger plain start, which could go on another machine, doesn't take
@@ -948,6 +1024,7 @@ async fn the_eviction_reads_live_placements_and_walks_no_pools_history() -> Resu
         IDLE_FLEET_RUNNERS,
         CLAIM_IDLE_FLEET_RUNNER,
         IDLE_OTHER_FLEET_RUNNER,
+        REQUESTS_WITH_A_PLACE_COMING,
     ] {
         let steps: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {statement}"

@@ -319,9 +319,10 @@ macro_rules! unsettled_without_row {
 
 /// SQL: a placement of [`unsettled_without_row!`](crate::unsettled_without_row)
 /// has been unusable for the queue timeout: its machine is silent, or its
-/// runner left service that long ago. The row's own clock covers a machine that
-/// answers but can't or won't clean up. Any other is on its way back, as after
-/// every job. Binds nothing.
+/// runner left service that long ago and the machine was not first asked to clean
+/// it up since: after a long job it is asked only when the job has ended. The
+/// row's own clock covers a machine that answers but can't or won't clean up. Any
+/// other is on its way back, as after every job. Binds nothing.
 #[macro_export]
 macro_rules! stuck {
     () => {
@@ -333,6 +334,9 @@ macro_rules! stuck {
             "(",
             $crate::machine_unheard_for!("gone_host", $crate::queue_timeout_millis!()),
             " OR (COALESCE(gone.deleted_at,gone.updated_at,0)<=unixepoch()*1000-",
+            $crate::queue_timeout_millis!(),
+            " AND COALESCE((SELECT MIN(first.issued_at) FROM host_commands first
+                    WHERE first.placement_id=left_over.id AND first.kind='cleanup'),0)<=unixepoch()*1000-",
             $crate::queue_timeout_millis!(),
             $and,
             "))"
@@ -376,20 +380,13 @@ macro_rules! not_coming_back {
 
 /// SQL: nothing gives back the place of a placement of
 /// [`unsettled_without_row!`](crate::unsettled_without_row), so nobody waits for
-/// it. It is [`stuck!`](crate::stuck), but its job doesn't hold it, which ends,
-/// and its machine was first asked to clean it up longer ago than that too: after
-/// a long job it is asked only when the job has ended. On a silent machine not
-/// even the end of a job gives the place back. Binds nothing.
+/// it. It is [`stuck!`](crate::stuck), and its job, which ends, doesn't hold it.
+/// On a silent machine not even the end of a job gives the place back. Binds
+/// nothing.
 #[macro_export]
 macro_rules! nothing_gives_back {
     () => {
-        $crate::stuck!(concat!(
-            " AND NOT ",
-            $crate::kept_by_its_job!(),
-            " AND COALESCE((SELECT MIN(first.issued_at) FROM host_commands first
-                    WHERE first.placement_id=left_over.id AND first.kind='cleanup'),0)<=unixepoch()*1000-",
-            $crate::queue_timeout_millis!()
-        ))
+        $crate::stuck!(concat!(" AND NOT ", $crate::kept_by_its_job!()))
     };
 }
 

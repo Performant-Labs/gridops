@@ -805,6 +805,9 @@ async fn the_place_count_agrees_with_admission() -> Result<()> {
             )
             .await?;
         }
+        if state == "row long removed" {
+            super::place_kept::asked_when_it_left(database).await?;
+        }
         match state {
             "uncertain" => {
                 placement::set_state(database, placed, "running", "uncertain").await?;
