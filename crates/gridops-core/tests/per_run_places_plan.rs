@@ -17,8 +17,8 @@ async fn a_pools_free_places_are_counted_from_the_live_placement_indexes() -> Re
         .tempdir()?;
     let pool = connect_database_path(&directory.path().join("db.sqlite")).await?;
     sqlx::raw_sql(
-        "INSERT INTO github_installations (id,account_id,account_login,account_type,repository_selection,permissions,created_at,updated_at)
-           VALUES (1,1,'octo-org','Organization','all','{}',1,1);
+        "INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
+           VALUES (1,1,'octo-org','Organization','Organization','all',1,1);
          INSERT INTO runner_pools (id,installation_id,name,scope,image,labels,docker_image,created_at,updated_at)
            VALUES ('ci',1,'ci','organization','runner:latest','[]','runner:latest',1,1);
          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5000)
@@ -53,6 +53,13 @@ async fn a_pools_free_places_are_counted_from_the_live_placement_indexes() -> Re
             && !step.contains("workload_placements_unsettled_idx")
             && !step.contains("capacity_allocations_held_idx")),
         "a table is scanned: {steps:#?}"
+    );
+    // An index bound by the pool alone holds all its runners ever.
+    assert!(
+        !steps
+            .iter()
+            .any(|step| step.starts_with("SEARCH held ") && step.ends_with("(pool_id=?)")),
+        "the pool's history is walked: {steps:#?}"
     );
     pool.close().await;
     drop(directory);

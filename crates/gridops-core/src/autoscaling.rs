@@ -3105,3 +3105,7 @@ mod tests {
 #[cfg(test)]
 #[path = "autoscaling_gitlab_tests.rs"]
 mod gitlab_tests;
+
+#[cfg(test)]
+#[path = "autoscaling_per_run_plan_tests.rs"]
+mod per_run_plan_tests;

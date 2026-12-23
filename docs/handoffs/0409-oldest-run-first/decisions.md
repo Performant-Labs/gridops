@@ -89,3 +89,9 @@
 - **Assumed:** A recovered machine either has no work authority yet or has delivered its inventory; the state in between, which the earlier-epoch test sets, does not occur.
 - **Hedged:** R1 and R2 are real and make a run wait without limit, so this round is not ready to merge. The change to the room read came after the reviewer's reading. S1, S5, the `lost` scenario, the web job and the OpenAPI lint are not done.
 - **Evidence:** Core, reconciler and API: 1371 passed, 3 failed, 8 ignored; the three pass, or behave as the rule says, with their setup corrected in a scratch copy. fmt and workspace clippy clean; `local-run.py` five scenarios, 22 runners, 0 problems. See `handoff-F.md`.
+
+## T (Phase 7, verify, round 6) — 2026-12-23T11:05:06-07:00
+- **Decided:** BLOCK. Round 6 holds, but the separate review's R1, R2 and small items are open. Their tests are written first. F's three wrong tests were wrong and are repaired. The only edit in a production file is a `#[cfg(test)]` module declaration for the plan test of `pool_room!`.
+- **Assumed:** A plain request queued before a run arrives may take a freed place when nothing is stuck, as the review says.
+- **Hedged:** The throwaway fix that showed the new tests can be met was not run against the whole suite. The `lost` scenario, the web job and the OpenAPI lint were not run. My round 5 claim that the places plan test failed on the plan was wrong.
+- **Evidence:** Core, reconciler and API: 1375 passed, 8 failed (the intended ones), 8 ignored; fmt, clippy and the OpenAPI parse clean; `local-run.py` five scenarios, 22 runners, 0 problems; the plan tests and the one-warm-runner test fail under their mutations. No test log was kept. See `handoff-T-green.md`.

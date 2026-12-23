@@ -214,7 +214,7 @@ Facts in unchanged code that the change relies on.
   >     for runner in &failed {
   >         delete_runner(app, view, pool, runner).await?;
   >     }
-- **Fact:** Recovering a machine gives it a new epoch and leaves it paused. The earlier-epoch tests change the epoch alone.
+- **Fact:** Recovering a machine gives it a new epoch and leaves it paused. The earlier-epoch test of a silent machine changes the epoch and clears the authority, then either leaves it so or delivers the inventory.
   **Source:** `crates/gridops-core/src/fleet/registry/mod.rs:601-602`
   **Verbatim excerpt:**
   >                 "UPDATE fleet_hosts SET epoch=?,revision=revision+1,enrollment_state='pending',
@@ -232,7 +232,7 @@ Facts in unchanged code that the change relies on.
   >     inventory_epoch=NULL,inventory_session_id=NULL,inventory_boot_id=NULL
   >   WHERE id=NEW.id;
   > END;
-- **Fact:** The server gives a machine work authority only with a complete inventory of its current session, so an active machine with authority and no inventory does not occur. The earlier-epoch test's machine is in that state.
+- **Fact:** The server gives a machine work authority only with a complete inventory of its current session, so an active machine with authority and no inventory does not occur. The earlier-epoch test covers the two states that do.
   **Source:** `crates/gridops-core/src/fleet/registry/inventory.rs:1148-1151`
   **Verbatim excerpt:**
   >             "UPDATE fleet_hosts SET authority_expires_at=CASE WHEN ? THEN ? ELSE NULL END
@@ -243,3 +243,10 @@ Facts in unchanged code that the change relies on.
   **Source:** `crates/gridops-core/src/fleet/admission.rs:789-789`
   **Verbatim excerpt:**
   >             AND h.inventory_epoch=h.epoch
+- **Fact:** Pausing a machine clears its work authority and leaves its heartbeat alone. The paused-machine test sets the same two columns.
+  **Source:** `crates/gridops-core/src/fleet/registry/mod.rs:935-938`
+  **Verbatim excerpt:**
+  >         sqlx::query(
+  >             "UPDATE fleet_hosts SET lifecycle_state=?,revision=revision+1,updated_at=?,
+  >                authority_expires_at=CASE WHEN ? IN ('active','draining') THEN authority_expires_at ELSE NULL END
+  >              WHERE id=? AND revision=?",
