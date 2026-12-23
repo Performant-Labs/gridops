@@ -542,6 +542,9 @@ async fn main() -> Result<()> {
     // A prepared runner's start can't wait for the next pass: by then newer
     // prepares are ahead of it on its machine's queue (#318).
     tokio::spawn(fleet::start_worker(reconciler.clone()));
+    // A finished runner's slot is refilled within seconds, not after one to
+    // three passes (#410).
+    tokio::spawn(fleet::end_worker(reconciler.clone()));
     // Once a day, jittered: reads every recent repository's workflows from
     // GitHub, so it never runs in a pass (#344).
     tokio::spawn(cache_gate_scan::worker(reconciler.clone()));
