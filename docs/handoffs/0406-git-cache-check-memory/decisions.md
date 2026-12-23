@@ -17,3 +17,9 @@
 - **Assumed:** The 14 `gridops-manager` failures (`path must be shorter than SUN_LEN`) come from the run's long `TMPDIR`: that crate is unchanged and all 117 of its tests pass with a short one.
 - **Hedged:** The workspace suite ran in parts rather than a second time whole. The agent binary was not started against a server. Disk writes per check on a CI host are still to be measured.
 - **Evidence:** 66 unit and 79 Git cache tests pass on a real tmpfs, clippy and fmt clean. Five faults put into the production code each failed a test and were restored.
+
+## R (combined review) — 2026-12-23T01:22:00-07:00
+- **Decided:** PASS. `check` and `check_pack` were extended and there is no parallel path. Four warnings: a stale time bound in `maintenance.rs`, an overclaim in the docs about leftovers with the cache off, no test of the sweep with the amount at 0, and one test that returns silently on cgroup v1.
+- **Assumed:** Running every failure in memory that names no missing object again on disk is within the brief, since the disk result is the check as it was before.
+- **Hedged:** Tests were not run again; T-green's results are relied on. The macOS build of the new module was read, not compiled. Disk writes per check on a CI host are still to be measured.
+- **Evidence:** `git diff b155bdb..22eca3f`; the changed test file removes only one import, the recording `git` script line and one line of `Fixture::restart`.
