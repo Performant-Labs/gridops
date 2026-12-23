@@ -29,3 +29,9 @@
 - **Assumed:** The open jobs stay few enough that walking them once per idle per-run runner costs nothing that matters; the round 2 predicate no longer searches by the run's index.
 - **Hedged:** The web job and the OpenAPI lint were not run (no `node_modules`). The 14 manager tests that failed under the leak check, on a socket path too long, were rerun without it. The manual-pool case was not fault-checked.
 - **Evidence:** Workspace: 1764 passed under the leak check, the other 14 in the manager's 117 without it. Core, reconciler and API with this round's test changes: 1326 passed, 0 failed. fmt and clippy clean; `local-run.py` 23 runners, 0 problems; the documented switch-on commands ran against a local API. See `handoff-T-green.md`.
+
+## R (Phase 8, combined review) — 2026-12-23T03:28:56-07:00
+- **Decided:** REWORK (production). No parallel path. Two blocking findings: a pool can exceed its maximum (`max_count = 0` included) through `make_room` and the start cap, and a full pool with a plain job waiting writes an autoscale audit on every pass. Six warnings.
+- **Assumed:** More runners in service than the maximum happens when an operator lowers it; that case is in the brief's "keeps each maximum".
+- **Hedged:** The suites were not rerun. The warnings on mixed system labels and on recorded machine starts come from reading the code.
+- **Evidence:** Throwaway probes on a copy of the tree, removed afterwards: three per-run runners in service with `max_count` 0 and 1; one more autoscale audit on each of six passes. See `handoff-R.md`.
