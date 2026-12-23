@@ -346,6 +346,7 @@ sudo systemctl enable --now gridops-host-agent
 | `GRIDOPS_AGENT_HELPER_SOCKET` | Use a separate privileged helper (`gridops-host-agent helper <socket>`) instead of running runtimes in-process. The Git cache, the package cache, the runner cache and the Playwright browser cache do not run with it. |
 | `GRIDOPS_AGENT_GIT_CACHE_LISTEN` | Turns on the [Git cache](#git-cache): the address and port it listens on, one the runner containers reach, such as the docker0 gateway `172.17.0.1:7878`. Never `0.0.0.0`. Unset: no cache. |
 | `GRIDOPS_AGENT_GIT_CACHE_MAX_GB` | The Git cache's size limit in GB (default 20). Above it, the least recently used mirrors are removed. |
+| `GRIDOPS_AGENT_GIT_CACHE_CHECK_MEMORY_MB` | The memory, in whole MB, that the Git cache's checks of its mirrors may hold together, for the copies they otherwise write to disk (default 0: off, every copy on disk). Leave this amount out of the machine's runner budget. See [Check mirrors in memory](#check-mirrors-in-memory). |
 | `GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS` | The longest, in whole seconds, a job's fetch waits for the Git cache to fetch what it lacks from GitHub (default 60, at most 3600). Past it the job's fetch goes to GitHub and the cache's fetch carries on in the background. `0`: a fetch the mirror can't answer at once goes to GitHub at once. See [Git cache](#git-cache). |
 | `GRIDOPS_AGENT_GIT_CACHE_WARM_INTERVAL_SECS` | How often, in whole seconds, the Git cache warms each mirror a job used recently (default 180, plus up to a quarter more at random). `0` turns the warm-up off. |
 | `GRIDOPS_AGENT_GIT_CACHE_WARM_WINDOW_SECS` | How long, in whole seconds, after a job last used a mirror the Git cache keeps warming it (default 3600). `0` turns the warm-up off. |
@@ -780,6 +781,13 @@ limit, warm-ups, checks and rebuilds are logged too:
 
 - `Git cache: verified the history in the mirror of acme/widgets in 2.4s`
   (info), once a check passes;
+- with [memory for checks](#check-mirrors-in-memory) set, `Git cache: checks
+  of the mirrors' history use up to 1024 MB of memory, in /dev/shm` (info)
+  when the cache starts, or `Git cache: checks of the mirrors' history run on
+  disk, not in the 1024 MB of memory set: <why>` (warning). A check that does
+  not use the memory is `Git cache: checking the mirror <path> on disk, not in
+  memory: <why>` (info), or `Git cache: checking the mirror <path> in memory
+  did not finish, so it is checked on disk: <why>` (info) when it began there;
 - `Git cache: the mirror <path> is unchanged since its last check, so its
   history is served` (info), for the first history fetch of a mirror after
   the agent restarts, when its fingerprint still matches, or `Git cache: the
@@ -944,12 +952,59 @@ on a whole mirror it repacks the whole history, which takes longer than on
 a shallow one.
 
 A check of a whole mirror writes a copy of its pack beside it, in
-`<owner>/.verifying-<id>`, and deletes it when it ends; a rebuild makes the new
+`<owner>/.verifying-<id>`, and deletes it when it ends (or, with
+[memory set for it](#check-mirrors-in-memory), keeps the copy off the disk);
+a rebuild makes the new
 mirror in `<owner>/.creating-<id>` and moves the old one to
 `<owner>/.replaced-<id>` before deleting it. While a rebuild runs, the
 repository takes about twice its mirror's size on disk. None of these counts
 toward `GRIDOPS_AGENT_GIT_CACHE_MAX_GB`. The hourly upkeep deletes any of them
 a crash left, once it is 6 hours old.
+
+### Check mirrors in memory
+
+Each check writes a full copy of the mirror's history, and one follows every
+fetch that changes a whole mirror: for a large, busy repository that is
+hundreds of MB written to the disk every few minutes. To keep those copies in
+memory, set aside an amount for them (Linux only):
+
+```sh
+sudo systemctl edit gridops-host-agent
+# [Service]
+# Environment=GRIDOPS_AGENT_GIT_CACHE_CHECK_MEMORY_MB=1024
+sudo systemctl daemon-reload && sudo systemctl restart gridops-host-agent
+```
+
+- **Leave the amount out of the machine's runner budget.** The agent does not
+  know how much memory GridOps has promised to runners, so nothing else keeps
+  the two apart: lower the memory in the machine's
+  [budget](#capacity-each-machines-budget) by this amount.
+- **How much.** A check needs about the size of its mirror's `objects` folder
+  and an eighth more. The amount is for all checks together: with room for one
+  copy, a second check at the same time runs on disk. 1024 is enough for a
+  mirror of about 900 MB.
+- **Where.** The copy goes in `/dev/shm`, the host's memory file system, in a
+  new directory with a random name that only the agent's user can enter. The
+  agent checks that it is a tmpfs before each use. It mounts nothing from
+  `/dev/shm` into a runner or job container, and a container's own `/dev/shm`
+  is not the host's. The systemd unit needs no change.
+- **When the disk is used instead.** The check is the same either way, and
+  goes to disk at once, without waiting for room, when the copy does not fit
+  in what is left of the amount or in `/dev/shm`, or when the machine's
+  available memory (`MemAvailable`) is less than the copies need plus 1 GiB. A
+  copy that outgrows its room part way is removed, and the check runs again on
+  disk. Running out of memory never marks a mirror as broken, rebuilds it or
+  fails a job.
+- **A memory limit on the agent's service.** The shipped unit sets none. The
+  kernel counts the copy as the agent's own memory, so with a `MemoryMax=` or
+  `MemoryHigh=` on the unit, or on a slice above it, the agent also keeps
+  1 GiB free under that limit and otherwise uses the disk. Set the limit at
+  least the amount plus 1 GiB above what the agent uses without it. On a host
+  with cgroup v1 the agent does not read the limits and always uses the disk.
+- **Turn it off** by removing the setting or setting it to `0`, then
+  restarting the agent. A copy that a killed agent left in memory is removed
+  when the agent next starts with the Git cache on, whatever this setting is
+  then. While the Git cache is off, the copy stays until the machine reboots.
 
 ## Package cache
 

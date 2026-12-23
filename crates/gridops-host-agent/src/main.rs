@@ -22,7 +22,9 @@
 //! machine's runner containers reach, such as the docker0 gateway: turns on
 //! the Git cache, which `run` serves there from `git-cache` in the state
 //! directory), `GRIDOPS_AGENT_GIT_CACHE_MAX_GB` (its size limit, default
-//! 20), `GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS` (the longest a job's
+//! 20), `GRIDOPS_AGENT_GIT_CACHE_CHECK_MEMORY_MB` (the memory the checks of
+//! its mirrors' history may put their copies in instead of on disk, default
+//! 0, off), `GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS` (the longest a job's
 //! fetch waits for its mirror's refresh before it goes to GitHub, default
 //! 60), `GRIDOPS_AGENT_GIT_CACHE_WARM_INTERVAL_SECS` and
 //! `GRIDOPS_AGENT_GIT_CACHE_WARM_WINDOW_SECS` (how often the mirrors jobs
@@ -408,8 +410,13 @@ async fn start_git_cache() -> Option<git_cache::Handle> {
     let seconds = |name: &str, default| {
         git_cache::seconds_setting(name, env::var(name).ok().as_deref(), default)
     };
+    let check_memory = "GRIDOPS_AGENT_GIT_CACHE_CHECK_MEMORY_MB";
     let mut config = git_cache::Config::new(root, listen)
         .with_max_bytes(max_bytes)
+        .with_check_memory(git_cache::memory_setting(
+            check_memory,
+            env::var(check_memory).ok().as_deref(),
+        ))
         .with_request_refresh_limit(seconds(
             "GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS",
             git_cache::DEFAULT_REQUEST_REFRESH_LIMIT,

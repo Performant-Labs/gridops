@@ -75,6 +75,14 @@ Known problems in the current release are in the README's
   migration. (#394)
 
 ### Added
+- **The Git cache can check its mirrors in memory.** Each check of a mirror's
+  history writes a full copy of it to the machine's disk. Set
+  `GRIDOPS_AGENT_GIT_CACHE_CHECK_MEMORY_MB` and the copies go in memory
+  instead, up to that amount for all checks together, and to disk as before
+  when one does not fit or the machine is short of memory. Leave the amount
+  out of the machine's runner budget. Off by default. See
+  [Check mirrors in memory](docs/fleet-agent.md#check-mirrors-in-memory).
+  (#406)
 - **A pool can keep its runners' `/tmp` in memory.** With `inMemoryTmp` on the
   pool's fleet profile (API only, off by default), its Docker runners on fleet
   machines get a `/tmp` of at most 1 GiB in memory, so throwaway test files

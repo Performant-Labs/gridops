@@ -39,6 +39,7 @@ rand = "0.10.0"
 rcgen = { version = "0.14.9", default-features = false, features = ["aws_lc_rs", "crypto", "pem", "x509-parser"] }
 regex = "1.13.1"
 reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls", "stream"] }
+rustix = { version = "1.1.5", features = ["fs"] }
 secrecy = "0.10.3"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
