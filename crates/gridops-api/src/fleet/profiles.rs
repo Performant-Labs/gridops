@@ -114,7 +114,14 @@ pub(super) async fn save_profile(
     }
     let item = targets::save_pool_fleet(&state.database, &path.pool_id, &body)
         .await
-        .map_err(|error| fleet_error(context, &error))?;
+        .map_err(|error| match error {
+            // The setting may be a stored one the body leaves out (#394), so
+            // the answer names it.
+            FleetError::InvalidRequest(targets::NO_ROOM_FOR_IN_MEMORY_TMP) => {
+                invalid_field(context, "inMemoryTmp")
+            }
+            error => fleet_error(context, &error),
+        })?;
     record_profile_saved(&state, context, user.principal(), &path.pool_id, &body).await?;
     Ok(Json(ProfileResponse { item: Some(item) }))
 }
@@ -314,6 +321,7 @@ async fn record_profile_saved(
             "platformCount": body.platforms.len(),
             "hostIds": body.host_ids,
             "exclusiveLabels": body.exclusive_labels,
+            "inMemoryTmp": body.in_memory_tmp,
         })
         .to_string(),
     )

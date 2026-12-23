@@ -87,18 +87,29 @@ pub async fn delete_runner_pool(
 }
 
 async fn delete_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> ApiResult<()> {
-    let still_running = || {
-        ApiError::Conflict(
-            "This pool still has runners on fleet machines. Scale it to zero, wait for them to stop, then delete it."
-                .into(),
-        )
-    };
     match targets::mark_pool_deleting(&state.database, pool_id)
         .await
         .map_err(|error| ApiError::Internal(error.into()))?
     {
         PoolDeletion::Marked => {}
-        PoolDeletion::StillRunning => return Err(still_running()),
+        PoolDeletion::StillRunning => {
+            // A pool in `deleting` can't be scaled, so it gets other advice.
+            let deleting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM runner_pools WHERE id=? AND state='deleting')",
+            )
+            .bind(pool_id)
+            .fetch_one(&state.database)
+            .await
+            .map_err(|error| ApiError::Internal(error.into()))?;
+            return Err(if deleting {
+                still_running_while_deleting()
+            } else {
+                ApiError::Conflict(
+                    "This pool still has runners on fleet machines. Scale it to zero, wait for them to stop, then delete it."
+                        .into(),
+                )
+            });
+        }
         PoolDeletion::Gone => {
             return Err(ApiError::NotFound("Runner pool does not exist.".into()));
         }
@@ -111,7 +122,7 @@ async fn delete_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> ApiRes
         .await
         .map_err(|error| ApiError::Internal(error.into()))?
     {
-        return Err(still_running());
+        return Err(still_running_while_deleting());
     }
     audit(
         state,
@@ -122,4 +133,13 @@ async fn delete_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> ApiRes
         json!({ "runners": runners.len() }),
     )
     .await
+}
+
+/// The refusal for a pool already in `deleting`: what was deleted stays
+/// deleted, and the same request goes on once the workload has ended.
+fn still_running_while_deleting() -> ApiError {
+    ApiError::Conflict(
+        "A workload is still running on this pool, which is being deleted. Send the same delete again once it has ended; the deletion goes on from where it stopped."
+            .into(),
+    )
 }

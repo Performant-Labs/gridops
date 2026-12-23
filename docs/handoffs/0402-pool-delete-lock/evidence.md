@@ -87,3 +87,66 @@ Facts in unchanged code that the change relies on.
   >         }
   >     }
   > }
+- **Fact:** The placement states the schema allows; the live-workload test walks this list.
+  **Source:** `migrations/0022_fleet_foundation.sql:251`
+  **Verbatim excerpt:**
+  > state TEXT NOT NULL CHECK (state IN ('reserved','preparing','registering','starting','running','draining','stopping','stopped','cleaned','retryable','failed','uncertain')),
+- **Fact:** Capacity can only be released once the placement's absence is proven, so tests record the proof first.
+  **Source:** `migrations/0022_fleet_foundation.sql:444-450`
+  **Verbatim excerpt:**
+  > CREATE TRIGGER capacity_allocations_release_requires_proof
+  > BEFORE UPDATE OF state ON capacity_allocations
+  > WHEN NEW.state = 'released' AND NOT EXISTS (
+  >   SELECT 1 FROM workload_placements p WHERE p.id = NEW.placement_id
+  >   AND p.local_absence_proven_at IS NOT NULL AND p.delayed_starts_excluded_at IS NOT NULL
+  > )
+  > BEGIN SELECT RAISE(ABORT,'local absence and delayed start exclusion are required'); END;
+- **Fact:** A machines-only pool with no queued work starts a fleet runner only below its minimum, so the stale-pass test's fleet pool has a minimum of 1.
+  **Source:** `crates/gridops-reconciler/src/main.rs:2568-2578`
+  **Verbatim excerpt:**
+  > if !behind && placement == Placement::Machines {
+  >     let active: i64 = sqlx::query_scalar(
+  >         "SELECT COUNT(*) FROM runners WHERE pool_id=? AND deleted_at IS NULL
+  >            AND status IN ('starting','online','idle','busy','paused','stopped')",
+  >     )
+  >     .bind(&pool.id)
+  >     .fetch_one(&app.database)
+  >     .await?;
+  >     if active >= pool.min_count {
+  >         return Ok(ProvisionAttempt::NoDemand);
+  >     }
+- **Fact:** The `reconcile` pool action starts runners itself, through the API's own start, for a pool below its desired count whose starts are not the reconciler's. The test of that start's guard goes this way.
+  **Source:** `crates/gridops-api/src/resources.rs:4816-4818`
+  **Verbatim excerpt:**
+  > } else if host_on {
+  >     for _ in active.len()..pool.desired_count as usize {
+  >         provision(state, user, pool_id, None).await?;
+- **Fact:** The built-in runner host is off unless its setting says otherwise, so tests of runner starts turn it on.
+  **Source:** `crates/gridops-core/src/builtin_host.rs:55`
+  **Verbatim excerpt:**
+  > .unwrap_or(false)
+
+## After the review: master merged in, review warnings fixed (2026-12-23, MST)
+
+- **Merge:** `origin/master` at `b155bdb` (#403, #407) merged into the branch as `f3c7ab0`, a merge, no rebase. Only
+  `CHANGELOG.md` conflicted (two hunks); both sides' entries are kept. Master adds no migration, so `0063` to `0067`
+  are still the next numbers.
+- **#407 overlap:** read the merged `crates/gridops-api/src/fleet/profiles.rs` and `crates/gridops-core/src/fleet/targets.rs`.
+  `save_pool_fleet` checks `state='deleting'` inside its `BEGIN IMMEDIATE` before #407's `inMemoryTmp` check, so a
+  profile save for a pool in `deleting` is refused with `revision_conflict` whatever `inMemoryTmp` says. The test
+  `a_pool_being_deleted_refuses_new_fleet_settings` now also saves with `inMemoryTmp: true`, with and without room for it.
+- **Review warnings fixed:** 1 (admission reports `pool_deleting` before `pool_paused`; the test writes `paused=1` and
+  `state='deleting'` and asserts the reason), 3 (the `409` for a pool already `deleting` says to repeat the delete once
+  the workload has ended; `docs/fleet-api.md` row narrowed; new API test), 4 (`pool_has_live_workloads` removed; its
+  tests go through `mark_pool_deleting`). Warning 2 is #412.
+- **Checks on the merged tree**, `CARGO_BUILD_JOBS=2`, `RUST_TEST_THREADS=2`, machine GREEN throughout:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl` | pass |
+| `cargo test --locked -p gridops-core` | 652 passed, 0 failed, 3 ignored (none new) |
+| `cargo test --locked -p gridops-reconciler` | 198 passed, 0 failed |
+| `cargo test --locked -p gridops-api --test fleet_http` | 199 passed, 0 failed, 1 ignored (not new) |
+| `cargo test --locked -p gridops-api --test control_plane_contracts` | 42 passed, 0 failed |
+| `npm run validate:openapi` | valid (72 warnings, as on master) |

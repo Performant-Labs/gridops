@@ -2786,7 +2786,7 @@
       "put": {
         "tags": ["fleet-operate"],
         "summary": "Save the pool's fleet execution profile",
-        "description": "Saves the pool's fleet execution profile. An optional `hostIds` (a list of machine ids, at most 64) pins the pool to those machines; `[]` clears the pin, and leaving it out keeps the current pin. An optional `exclusiveLabels` (boolean) makes the pool's runners skip the catch-all `self-hosted-linux` / `self-hosted-macos` label; leaving it out keeps the current setting. See docs/fleet-api.md, Pinning a pool to machines and Exclusive pools.",
+        "description": "Saves the pool's fleet execution profile. An optional `hostIds` (a list of machine ids, at most 64) pins the pool to those machines; `[]` clears the pin, and leaving it out keeps the current pin. An optional `exclusiveLabels` (boolean) makes the pool's runners skip the catch-all `self-hosted-linux` / `self-hosted-macos` label; leaving it out keeps the current setting. An optional `inMemoryTmp` (boolean, off by default) keeps `/tmp` of the pool's Docker runners in memory, at most 1 GiB of the runner's own memory limit; leaving it out keeps the current setting, and a save that leaves it on with `memoryMib` below 2048 is refused. See docs/fleet-api.md, Pinning a pool to machines, Exclusive pools and In-memory `/tmp`.",
         "security": [{ "bearerAuth": ["fleet:operate"] }, { "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/PoolId" }],
         "requestBody": {

@@ -7,6 +7,7 @@
 //! still running.
 
 use super::{placement::eventually, *};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 #[path = "../../../gridops-core/tests/support/pool_history.rs"]
 #[allow(dead_code)] // Some of it is for `gridops-core`'s own tests only.
@@ -177,7 +178,10 @@ async fn a_pool_with_a_live_workload_is_refused_and_can_be_deleted_once_it_ends(
     seed_live_workload(&f.database, POOL).await?;
     let before = pool_rows(&f.database, POOL).await?;
 
-    assert_eq!(delete(&f).send().await?.status(), StatusCode::CONFLICT);
+    let answer = delete(&f).send().await?;
+    assert_eq!(answer.status(), StatusCode::CONFLICT);
+    let body = answer.text().await?;
+    assert!(body.contains("Scale it to zero"), "{body}");
     assert_eq!(pool_rows(&f.database, POOL).await?, before);
     assert_eq!(pool_state(&f).await?, ("active".to_owned(), false));
 
@@ -199,6 +203,30 @@ async fn a_pool_with_a_live_workload_is_refused_and_can_be_deleted_once_it_ends(
     assert!(!pool_exists(&f).await?);
     assert_eq!(total_rows(&f).await?, 0, "history left without its pool");
     assert_eq!(audited_deletions(&f).await?, 1);
+    Ok(())
+}
+
+/// A pool already `deleting` (an earlier deletion stopped at a workload)
+/// can't be scaled, so its refusal says to repeat the delete once the
+/// workload has ended, and the pool stays `deleting` with its workload's rows.
+#[tokio::test]
+async fn a_pool_being_deleted_with_a_live_workload_is_told_to_repeat_the_delete() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_administered_pool(&f, SMALL, true).await?;
+    seed_live_workload(&f.database, POOL).await?;
+    let before = pool_rows(&f.database, POOL).await?;
+
+    let answer = delete(&f).send().await?;
+    assert_eq!(answer.status(), StatusCode::CONFLICT);
+    let body = answer.text().await?;
+    assert!(
+        body.contains("A workload is still running")
+            && body.contains("Send the same delete again")
+            && !body.contains("Scale it to zero"),
+        "{body}"
+    );
+    assert_eq!(pool_rows(&f.database, POOL).await?, before);
+    assert_eq!(pool_state(&f).await?, ("deleting".to_owned(), true));
     Ok(())
 }
 
@@ -336,6 +364,199 @@ async fn a_pool_being_deleted_cannot_be_put_back_to_work() -> Result<()> {
             refused("edit"),
         ],
         "(action, answer, the pool's state after it, paused)"
+    );
+    Ok(())
+}
+
+async fn enable_builtin_host(f: &Fixture) -> Result<()> {
+    sqlx::query("INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES (?,'true',1)")
+        .bind(gridops_core::builtin_host::SETTING_KEY)
+        .execute(&f.database)
+        .await?;
+    Ok(())
+}
+
+/// A runner an interrupted deletion has not reached yet stays as it is: no
+/// action that starts it is taken.
+#[tokio::test]
+async fn a_pool_being_deleted_starts_none_of_its_runners() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_administered_pool(&f, SMALL, true).await?;
+    enable_builtin_host(&f).await?;
+    sqlx::query(
+        "INSERT INTO runners (id,pool_id,name,status,container_id,ephemeral,created_at,updated_at)
+         VALUES ('kept-runner',?,'kept-runner','stopped','ctr-kept',0,1,1)",
+    )
+    .bind(POOL)
+    .execute(&f.database)
+    .await?;
+    for action in ["start", "resume", "restart"] {
+        let answer = f
+            .client
+            .post(format!("{}/api/v1/runners/kept-runner/action", f.origin))
+            .header(header::COOKIE, &f.cookie)
+            .header(header::ORIGIN, &f.origin)
+            .json(&json!({"action": action}))
+            .send()
+            .await?;
+        let status = answer.status();
+        let body = answer.text().await?;
+        assert!(
+            status == StatusCode::CONFLICT && body.contains("being deleted"),
+            "{action} was answered {status} {body}"
+        );
+    }
+    Ok(())
+}
+
+/// Neither fleet save changes a pool that is being deleted: its platforms and
+/// its runner counts are what would put it back to work.
+#[tokio::test]
+async fn a_pool_being_deleted_refuses_new_fleet_settings() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_administered_pool(&f, SMALL, true).await?;
+    let saved = "SELECT min_count,desired_count,max_count,
+                        (SELECT group_concat(id || ':' || revision || ':' || (archived_at IS NULL))
+                           FROM pool_execution_profiles WHERE pool_id=runner_pools.id)
+                   FROM runner_pools WHERE id=?";
+    let before: (i64, i64, i64, String) = sqlx::query_as(saved)
+        .bind(POOL)
+        .fetch_one(&f.database)
+        .await?;
+    let profile = |memory_mib: u32, in_memory_tmp: Option<bool>| {
+        let mut body = json!({
+            "enabled": true, "placement": "machines", "mode": "ephemeral",
+            "cpuMillis": 2000, "memoryMib": memory_mib, "diskBytes": 0,
+            "platforms": [{"runtimeKind": "docker", "executionOs": "linux",
+                           "architecture": "x64", "image": "runner:other"}],
+        });
+        if let Some(in_memory_tmp) = in_memory_tmp {
+            body["inMemoryTmp"] = json!(in_memory_tmp);
+        }
+        body
+    };
+    // With `inMemoryTmp` (#394) too, and also when the memory has no room for
+    // it: the pool being deleted is the answer, before the setting is judged.
+    let saves = [
+        ("profile", "profile", profile(2048, None)),
+        (
+            "profile with inMemoryTmp",
+            "profile",
+            profile(2048, Some(true)),
+        ),
+        (
+            "profile with no room for inMemoryTmp",
+            "profile",
+            profile(1024, Some(true)),
+        ),
+        (
+            "capacity",
+            "capacity",
+            json!({"minCount": 1, "desiredCount": 2, "maxCount": 3}),
+        ),
+    ];
+    for (what, path, body) in saves {
+        let answer = f
+            .client
+            .put(f.url(&format!("/pools/{POOL}/{path}")))
+            .header(header::COOKIE, &f.cookie)
+            .header(header::ORIGIN, &f.origin)
+            .json(&body)
+            .send()
+            .await?;
+        let status = answer.status();
+        let answer = answer.json::<Value>().await?;
+        assert_eq!(
+            (status, &answer["code"]),
+            (StatusCode::CONFLICT, &json!("revision_conflict")),
+            "the {what} save was answered {answer}"
+        );
+    }
+    let after: (i64, i64, i64, String) = sqlx::query_as(saved)
+        .bind(POOL)
+        .fetch_one(&f.database)
+        .await?;
+    assert_eq!(after, before);
+    Ok(())
+}
+
+/// The API's own runner start reads the pool, asks the manager for capacity
+/// and only then records the runner. A delete request can land in between:
+/// no runner is recorded or started, and the capacity is given back.
+#[tokio::test]
+async fn a_start_whose_pool_is_marked_for_deletion_meanwhile_records_no_runner() -> Result<()> {
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let database = Arc::new(OnceLock::<SqlitePool>::new());
+    let (seen, marking) = (Arc::clone(&calls), Arc::clone(&database));
+    // A manager that marks the pool as its delete request would, while the
+    // API waits for the admission.
+    let manager =
+        axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri| {
+            let (seen, marking) = (Arc::clone(&seen), Arc::clone(&marking));
+            async move {
+                let call = format!("{method} {}", uri.path());
+                seen.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(call.clone());
+                let answer = match call.as_str() {
+                    "GET /v1/runners" => json!({"runners": []}),
+                    "POST /v1/admissions" => {
+                        if let Some(database) = marking.get() {
+                            let marked = sqlx::query(
+                                "UPDATE runner_pools SET paused=1,state='deleting' WHERE id=?",
+                            )
+                            .bind(POOL)
+                            .execute(database)
+                            .await;
+                            assert!(marked.is_ok(), "the pool was not marked: {marked:?}");
+                        }
+                        json!({"leaseId": "lease-1"})
+                    }
+                    _ => json!({}),
+                };
+                axum::Json(answer)
+            }
+        });
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, manager).await });
+
+    let f = Fixture::with_manager(&url).await?;
+    seed_administered_pool(&f, SMALL, false).await?;
+    enable_builtin_host(&f).await?;
+    sqlx::query("UPDATE runner_pools SET desired_count=1,max_count=2 WHERE id=?")
+        .bind(POOL)
+        .execute(&f.database)
+        .await?;
+    assert!(database.set(f.database.clone()).is_ok());
+
+    let answer = f
+        .client
+        .post(format!("{}/api/v1/runner-pools/{POOL}/action", f.origin))
+        .header(header::COOKIE, &f.cookie)
+        .header(header::ORIGIN, &f.origin)
+        .json(&json!({"action": "reconcile"}))
+        .send()
+        .await?;
+    let status = answer.status();
+    let body = answer.text().await?;
+    assert!(
+        status == StatusCode::CONFLICT && body.contains("being deleted"),
+        "the reconcile was answered {status} {body}"
+    );
+    let recorded: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM runners WHERE pool_id=? AND deleted_at IS NULL")
+            .bind(POOL)
+            .fetch_one(&f.database)
+            .await?;
+    assert_eq!(recorded, 0, "a runner was recorded");
+    let calls = calls.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == "DELETE /v1/admissions/lease-1")
+            && !calls.iter().any(|call| call == "POST /v1/runners"),
+        "the manager was asked {calls:?}"
     );
     Ok(())
 }

@@ -60,6 +60,27 @@ pub struct ExecutionConfiguration {
     pub requires_interactive: bool,
     #[serde(default)]
     pub requires_docker_socket: bool,
+    /// Keep the runner container's `/tmp` in memory, up to this many MiB
+    /// (#394). Its pages count toward the runner's own memory limit, so it
+    /// must fit ([`in_memory_tmp_fits`]). Left out, never `null`, when the
+    /// pool has it off, so such a command keeps its bytes and hash. An agent
+    /// from before #394 refuses a command that carries it, so the server sends
+    /// it only to a backend that declared
+    /// [`in_memory_tmp`](crate::fleet::capabilities::CapabilityReport::in_memory_tmp).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_memory_tmp_mib: Option<u64>,
+}
+
+/// The size of the in-memory `/tmp` a pool can turn on (#394).
+pub const IN_MEMORY_TMP_MIB: u64 = 1024;
+
+/// Whether a runner limited to `memory_mib` has room for an in-memory `/tmp`
+/// of `tmp_mib`: at most half the limit, so a job that fills `/tmp` runs out
+/// of space there while its processes still have the other half. Zero never
+/// fits, since a tmpfs of `size=0` has no limit.
+#[must_use]
+pub const fn in_memory_tmp_fits(tmp_mib: u64, memory_mib: u64) -> bool {
+    tmp_mib > 0 && tmp_mib <= memory_mib / 2
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,6 +316,12 @@ impl AgentOperation {
                     || (prepare.target.is_bitbucket()
                         && prepare.execution_os == ExecutionOs::Windows
                         && prepare.architecture == Architecture::Arm64)
+                    || prepare
+                        .configuration
+                        .in_memory_tmp_mib
+                        .is_some_and(|tmp_mib| {
+                            !in_memory_tmp_fits(tmp_mib, prepare.resource_request.memory_mib())
+                        })
                 {
                     return Err(CommandError::Configuration);
                 }

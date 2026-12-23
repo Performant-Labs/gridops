@@ -22,8 +22,9 @@ use gridops_core::fleet::{
     protocol::{
         agent::ExpectedAgentSession,
         inventory::{
-            HandshakeRequest, HeartbeatRequest, InventoryReport, InventoryRequest, ObservedSample,
-            PROTOCOL_CURRENT, PROTOCOL_V1, PendingRotation, ProtocolNegotiation, ProtocolRange,
+            HandshakeRequest, HeartbeatRequest, InventoryReport, InventoryRequest, ObservedBackend,
+            ObservedSample, PROTOCOL_CURRENT, PROTOCOL_V1, PendingRotation, ProtocolNegotiation,
+            ProtocolRange,
         },
         primitives::{BrowserCounter, WireTimestamp},
     },
@@ -184,6 +185,17 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
         Ok(sample.for_protocol(version))
     }
 
+    /// The runtime's backends, on a session of protocol `version` without the
+    /// capabilities that version lacks (#394).
+    async fn backends(&self, version: u16) -> Vec<ObservedBackend> {
+        self.probe
+            .backends()
+            .await
+            .into_iter()
+            .map(|backend| backend.for_protocol(version))
+            .collect()
+    }
+
     /// Heartbeats more often than the server's lease requires (tests, or a
     /// host that wants faster command pickup). Never slower than the lease.
     #[must_use]
@@ -284,8 +296,8 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
                 .with_cleans_by_placement(),
             )
             .await?;
-        // The version the server settled on decides what a sample may carry
-        // (#381). An answer outside the range this agent offered is as
+        // The version the server settled on decides what a sample and a backend
+        // may carry (#381, #394). An answer outside the range this agent offered is as
         // incompatible as none.
         let protocol = match handshake.negotiated_protocol {
             ProtocolNegotiation::Supported { version } => u16::try_from(version.get())
@@ -297,7 +309,7 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
             return Ok(Stop::Incompatible);
         };
         let observed_at = now()?;
-        let backends = self.probe.backends().await;
+        let backends = self.backends(protocol).await;
         let offered = backends
             .iter()
             .map(|backend| {
@@ -378,7 +390,7 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
                         BrowserCounter::new(inventory_sequence).map_err(internal)?,
                         observed_at,
                         vec![probe::root_domain(&self.name, (self.measure)()).map_err(internal)?],
-                        self.probe.backends().await,
+                        self.backends(protocol).await,
                         Vec::new(),
                         vec![self.root_sample(observed_at, protocol)?],
                     )
