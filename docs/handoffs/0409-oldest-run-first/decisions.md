@@ -131,3 +131,15 @@
 - **Assumed:** An older plain job that can't start now may be passed by a run that can, since it keeps its turn.
 - **Hedged:** The change has no committed test yet. A warm runner on the full machine itself and the guard against giving up a second one were not tried. That R's finding 3 ends at the next pass comes from reading. `local-run.py`, the web job and the OpenAPI lint were not run.
 - **Evidence:** Core, reconciler and API: 1396 passed, 0 failed, 8 ignored, after cleaning a stale test binary; fmt and workspace clippy clean. A throwaway test with whole passes gives the place to the run on the committed code and to the older plain job with this change, in the four cases where that job can start. See `handoff-F.md`.
+
+## T (Phase 7, fresh run, round 2) — 2026-12-23T16:14:28-07:00
+- **Decided:** PASS. One table-driven whole-pass test added for R's finding 1 and the cases F listed. No production code changed.
+- **Assumed:** A plain job whose machines can't take it, with no Docker on the built-in host, may be passed by a run that can start, as the document says.
+- **Hedged:** The guard against a second warm runner and a warm runner on the full machine have no test. What is said on R's finding 3 comes from reading. The web job, `redocly lint` and the `lost` scenario were not run.
+- **Evidence:** Workspace under the leak check: 1849 passed, 0 failed, 11 ignored; fmt and clippy clean; real run 22 runners, 0 problems. The new test fails with the production files of 359523a, and with any warm runner given up for a machine start. See `handoff-T-green.md`.
+
+## R (Phase 8, combined review, fresh run, round 2) — 2026-12-23T16:20:00-07:00
+- **Decided:** PASS. The blocking fault of round 1 is fixed on every machine route, with no parallel path. Two warnings: M1 where a Mac machine and the built-in Mac are both full, and two branches of the fix without a test. Round 1's finding 3 is withdrawn.
+- **Assumed:** T's test results stand for the head reviewed.
+- **Hedged:** Nothing was rerun or probed (machine sentinel YELLOW). That the run still gets the place when an older plain request waits, and that finding 3 ends at the next pass, come from reading. Code unchanged since earlier rounds was not re-audited line by line.
+- **Evidence:** Read of 293d217..87ac965 and the routes of `provision`; migration 0068 sha256 matches; a trial merge with `origin/master` conflicts. See `handoff-R.md`.
