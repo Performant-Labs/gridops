@@ -53,3 +53,9 @@
 - **Assumed:** A Tart agent out of reach on a pool with both providers is a case the pool has to serve through, as the pass code says.
 - **Hedged:** The same fault for a pool with a machines platform comes from reading the code. The whole suite was not rerun.
 - **Evidence:** Probes on a scratch copy: no Linux runner behind an older macOS per-run job (one with a plain macOS job); a warm pool left at 0 for four passes; the prepared four-pool autoscale tests pass; the prepared plan test fails with `SCAN taken` under contrived statistics. A prototype fix passed the 230 reconciler tests. See `handoff-R.md`.
+
+## F (Phase 6, rework after R, round 2) — 2026-12-23T05:37:34-07:00
+- **Decided:** The pass counts places down as runners start instead of cutting the start list. A full pool gives up a warm runner only for a run whose runner can start now, one place at a time. A run whose only host provider is out of reach no longer defers its pool. The index fix of `issue-409-prep` is taken word for word. The six requirements added to the brief during this round are left for the next one, since T writes their failing tests first.
+- **Assumed:** A machine that is online but full can still be worth a warm runner's place, because that runner may be on it.
+- **Hedged:** The new behaviour has no committed test yet. A refused or held-back start still ends the pass for the whole pool. The local run was not repeated.
+- **Evidence:** 1332 passed, 0 failed in the core, reconciler and API suites; fmt and workspace clippy clean. Four throwaway probes pass on the new code and fail on the old; the prepared tests pass. See `handoff-F.md`.

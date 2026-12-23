@@ -62,7 +62,9 @@ A run never gets more runners than it has waiting jobs, over all pools and
 machines. A pool's minimum stays plain runners, and no runner is kept warm for
 a run. When a pool is at its maximum, an idle plain runner that no job needs
 makes room for a waiting run, even one of the minimum; the minimum comes back
-when there is room. A pool with more runners than its maximum, because that was
+when there is room. It stays when the pool can't start the run's runner now,
+for example because the Mac its jobs need is out of reach. Such a run keeps its
+turn but holds no place, so the jobs behind it are served meanwhile. A pool with more runners than its maximum, because that was
 lowered, starts none until enough of them are gone.
 
 The pool's desired count covers all its runners, those for one run too. So does
@@ -158,6 +160,7 @@ wait. An older version starts nothing for them, and GitHub fails them after
 | Every pool with the label is paused, or its provisioning circuit is open | "… no available pool" on the Overview | Resuming the pool. A pool with an open circuit tries again every 15 minutes; meanwhile the job goes to another pool that has the label and room |
 | Only pools with autoscaling off (manual mode) have the label | `manual_pool` in Queued jobs, "Manual pool, no runner started". The run's page says why. The hint in Queued jobs says the job waits for one of the pool's runners to be free; **that is not true for a per-run job:** those runners have the plain label | Turning autoscaling on for one of them. A higher desired count does not help. Otherwise GitHub fails the job after 24 hours |
 | The pool is full, or its maximum is 0 | `pool_at_capacity` in Queued jobs | A finished job, or a higher maximum |
+| The Mac its jobs need is out of reach | As any waiting job. The pool's other jobs go on | The first pass that reaches the Mac |
 | No room on the machine or the built-in host | The pool is `waiting`, with the reason | Room on it. A start no machine took is given up after 10 minutes and asked for again |
 | The label's pool part is wrong, or the number is another run's | "… no pool has it", with the label | A corrected workflow. GridOps never starts a runner for it |
 | A webhook got lost | Nothing until the next sync | The periodic GitHub sync finds the job, and the end of its run. A runner may be started for a job that is over but not yet known to be; it goes after about 2 minutes |

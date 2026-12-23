@@ -194,6 +194,10 @@ pub(super) async fn run_profile<'a>(
     profiles: &'a [Profile],
     run: &RunTarget,
 ) -> Result<Option<&'a Profile>> {
+    // A pass may ask for every waiting run, and the answer reads the queue.
+    if profiles.is_empty() {
+        return Ok(None);
+    }
     let configured = serde_json::from_str::<Vec<String>>(&pool.labels).unwrap_or_default();
     Ok(targets::run_platform(&app.database, &pool.id, &configured, profiles, run).await?)
 }

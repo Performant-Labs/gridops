@@ -11,7 +11,7 @@ Facts in unchanged code that the change relies on.
   >                 Ok(false)
   >             }
 - **Fact:** A runner GitHub refuses to remove is kept and marked busy, unless its container is already known to be gone: the last line behind the clean-up's own test.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3380`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3477`
   **Verbatim excerpt:**
   >                     Ok(false) if runner.status != "failed" => {
 - **Fact:** A run known only from a job event has the event `unknown`, so it is an ordinary run until GitHub's own run event arrives.
@@ -35,11 +35,11 @@ Facts in unchanged code that the change relies on.
   **Verbatim excerpt:**
   >                 r#"UPDATE runners SET busy=1,status='busy',current_job_id=?,last_job_id=?,
 - **Fact:** A machine's runner gets `registered_at` when its start is confirmed, not when it was asked for.
-  **Source:** `crates/gridops-reconciler/src/fleet.rs:860`
+  **Source:** `crates/gridops-reconciler/src/fleet.rs:864`
   **Verbatim excerpt:**
   >             "UPDATE runners SET status='online',container_name=?,registered_at=?,last_heartbeat_at=?,updated_at=? WHERE id=? AND status='starting'",
 - **Fact:** A start request no machine takes within 10 minutes is given up, for a per-run runner too.
-  **Source:** `crates/gridops-reconciler/src/fleet.rs:552`
+  **Source:** `crates/gridops-reconciler/src/fleet.rs:556`
   **Verbatim excerpt:**
   >           WHERE i.status='queued' AND i.created_at<? AND r.status='starting'",
 - **Fact:** The built-in host's status sync only looks at runners with a container, so a `starting` row without one is never ended by it. This is why the clean-up ends a lost start.
@@ -48,7 +48,7 @@ Facts in unchanged code that the change relies on.
   >         if let Some(container_id) = &runner.container_id {
   >             let docker_state = view
 - **Fact:** Only stopped containers without a runner row are swept as orphans, so a lost start's container has to be looked for by the runner's id.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3601`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3698`
   **Verbatim excerpt:**
   >             matches!(runner.state.as_str(), "created" | "exited" | "dead")
 - **Fact:** A run's jobs are read by an index that starts with the run id.
@@ -111,7 +111,7 @@ Facts in unchanged code that the change relies on.
   >             continue;
   >         }
 - **Fact:** A pass removes the idle plain runners above the pool's desired count, which the maximum caps, so a pool above its maximum comes down without `make_room`.
-  **Source:** `crates/gridops-reconciler/src/main.rs:1295`
+  **Source:** `crates/gridops-reconciler/src/main.rs:1308`
   **Verbatim excerpt:**
   >     if active.len() > desired as usize {
 - **Fact:** The web app scales a pool from the stored desired count it shows, so `scale` takes a count of all the pool's runners.
@@ -130,3 +130,9 @@ Facts in unchanged code that the change relies on.
   **Source:** `crates/gridops-api/src/resources.rs:4747`
   **Verbatim excerpt:**
   >                 "exited" | "dead" | "missing" => "failed",
+- **Fact:** A pool that runs on machines only offers no built-in host platform, so it never owns a job that none of its machine platforms runs.
+  **Source:** `crates/gridops-core/src/autoscaling.rs:78-80`
+  **Verbatim excerpt:**
+  >                   AND NOT EXISTS (SELECT 1 FROM pool_execution_profiles machines_only
+  >                     WHERE machines_only.pool_id=candidate.id AND machines_only.enabled=1
+  >                       AND machines_only.archived_at IS NULL AND machines_only.placement='machines')
