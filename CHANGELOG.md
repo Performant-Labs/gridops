@@ -234,8 +234,11 @@ Known problems in the current release are in the README's
   GridOps now issues no cleanup, with the runtime object or by placement, while
   an open job names the placement's runner. The placement keeps its place and
   its machine's budget until the job has ended. A cleanup held back this way
-  is neither logged as a warning nor counted as refused. No migration, no agent
-  change. (#421)
+  is neither logged as a warning nor counted as refused. Its machine takes no
+  new work meanwhile, since the placement is still uncertain. It applies to
+  every pool: a runner that exited while its job still shows as open waits
+  until GridOps hears the job ended (about five minutes at most when GitHub can
+  be asked). No migration, no agent change. (#421)
 
 - **Deleting a runner pool with a long history no longer locks the database.**
   The whole history went in one transaction whose foreign-key checks read every

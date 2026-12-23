@@ -2071,12 +2071,20 @@ was never confirmed may still have started and taken a job, and cleaning it
 up would kill that job. The placement keeps its place in the pool and its
 share of the machine's budget until the job has ended, then the next pass
 issues the cleanup as usual. This is neither logged as a warning nor counted
-on the machine: nothing was asked of it. It applies to every pool. A job that
-GridOps still shows as open after its end (a lost webhook) is asked about
-at GitHub after five minutes, at most ten jobs a minute, and that answer ends
-the wait; a runner that died mid-job waits for the same. What this does not
-cover is a job GridOps has not heard of yet, for example when `delete_runner`
-could not reach GitHub to ask whether the runner is busy.
+on the machine: nothing was asked of it. It applies to every pool.
+
+While the placement waits it is still uncertain, so its machine takes no new
+work for as long as the job runs; before, the cleanup killed the job and freed
+the machine at once. A runner that exited while GridOps still shows its job as
+open (the `completed` webhook is late or lost) is held the same way. GridOps
+asks GitHub about an open job it has heard nothing of for five minutes, at
+most ten jobs a minute, open jobs of unfinished runs first and waiting ones
+before running ones, so the wait is about five minutes, longer behind a
+backlog of such jobs. GitHub's answer (completed, or the job is gone) ends the
+wait. It does not end while GitHub can't be asked: no token, or a suspended
+installation.
+What this does not cover is a job GridOps has not heard of yet, for example
+when `delete_runner` could not reach GitHub to ask whether the runner is busy.
 
 Each command GridOps could not send to a machine (because the machine was
 offline, the placement belonged to an earlier epoch, the command was new work

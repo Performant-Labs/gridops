@@ -737,6 +737,65 @@ mod uncertain {
         Ok(())
     }
 
+    /// The command itself, called as a worker other than the pass would
+    /// call it: withheld while a job names the runner, whatever the
+    /// machine's authority (nothing is asked of it, so nothing is refused or
+    /// counted), and issued, with the key it was withheld under, once the job
+    /// has ended.
+    #[tokio::test]
+    async fn issue_command_withholds_a_cleanup_while_a_job_names_the_runner() -> Result<()> {
+        use gridops_core::fleet::{
+            placement::{self, IssueRefusal, IssuedCommand},
+            protocol::agent::AgentOperation,
+        };
+        let fleet = Fleet::github().await?;
+        let (runner, placement) = fleet.registered().await?;
+        set_state(&fleet, placement, "uncertain").await?;
+        cleans_by_placement(&fleet, true).await?;
+        job_of(&fleet, &runner, "in_progress", Names::Name).await?;
+        let database = &fleet.setup.app.database;
+        let key = "cleanup:direct";
+
+        for expires in [Some(now_millis() + 90_000), None] {
+            authority(&fleet, expires).await?;
+            let answer = placement::issue_command(
+                database,
+                placement,
+                AgentOperation::CleanupPlacement,
+                key,
+                55_000,
+            )
+            .await?;
+            assert_eq!(answer, IssuedCommand::Withheld, "authority {expires:?}");
+        }
+        assert_eq!(refused(&fleet).await?, 0);
+        assert_eq!(fleet.commands(placement, "cleanup").await?, 0);
+
+        // Without the job, the same call is refused for want of authority as
+        // before, and issued once the machine has it.
+        end_job(&fleet).await?;
+        let answer = placement::issue_command(
+            database,
+            placement,
+            AgentOperation::CleanupPlacement,
+            key,
+            55_000,
+        )
+        .await?;
+        assert_eq!(answer, IssuedCommand::Refused(IssueRefusal::NoAuthority));
+        authority(&fleet, Some(now_millis() + 90_000)).await?;
+        let answer = placement::issue_command(
+            database,
+            placement,
+            AgentOperation::CleanupPlacement,
+            key,
+            55_000,
+        )
+        .await?;
+        assert!(answer.issued().is_some(), "{answer:?}");
+        fleet.finish().await
+    }
+
     /// Unchanged: an unconfirmed runner with no job is cleaned up, with the
     /// runtime object or by placement, as today.
     #[tokio::test]

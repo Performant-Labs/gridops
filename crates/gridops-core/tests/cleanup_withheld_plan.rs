@@ -37,8 +37,9 @@ async fn check_plan(pool: &SqlitePool, when: &str) -> Result<()> {
     assert!(
         steps
             .iter()
-            .all(|step| !step.starts_with("SCAN workload_placements")
-                && !step.starts_with("SCAN runner")),
+            // The statement aliases its tables `p` and `runner`, and a plan
+            // names the alias.
+            .all(|step| !step.starts_with("SCAN p") && !step.starts_with("SCAN runner")),
         "the placement and runner are searched, not scanned ({when}): {steps:#?}"
     );
     Ok(())
