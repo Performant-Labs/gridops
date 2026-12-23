@@ -1233,6 +1233,7 @@ pub(super) async fn follow(app: &Reconciler, placement: &Placement) -> Result<()
         }
         if end_and_clean(app, placement, identity.clone(), deleted, exited).await?
             == placement::IssuedCommand::Withheld
+            && placement::machine_can_be_asked(&app.database, placement.id).await?
         {
             inspect(app, placement, identity).await?;
         }
@@ -1373,7 +1374,9 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
                 55_000,
             )
             .await?;
-            if let (placement::IssuedCommand::Withheld, Some(identity)) = (answer, known) {
+            if let (placement::IssuedCommand::Withheld, Some(identity)) = (answer, known)
+                && placement::machine_can_be_asked(&app.database, placement.id).await?
+            {
                 inspect(app, placement, identity).await?;
             }
         }

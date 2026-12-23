@@ -501,6 +501,24 @@ pub async fn host_cleans_by_placement(
     .unwrap_or(false))
 }
 
+/// Whether the placement's machine can be asked about it now: it has live work
+/// authority, and the placement is of its current epoch. A command it can't take
+/// would be refused, logged and counted.
+pub async fn machine_can_be_asked(
+    pool: &SqlitePool,
+    placement: PlacementId,
+) -> Result<bool, FleetError> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM workload_placements p WHERE p.id=?2 AND ",
+        machine_takes_commands!(),
+        ")"
+    ))
+    .bind(crate::now_millis())
+    .bind(placement.to_string())
+    .fetch_one(pool)
+    .await?)
+}
+
 /// Evidence from the latest applied, successful command of `kind`.
 pub async fn succeeded_evidence(
     pool: &SqlitePool,
@@ -868,14 +886,16 @@ pub async fn issue_command(
 /// the statement names so that a different plan can't scan the finished ones
 /// (`workflow_jobs` is about 10 GB in production).
 ///
-/// Not for a runner somebody deleted in the console or through the API, or
-/// with its pool: that is an order to stop it, job or no job. The API records
-/// each as the runner's `Runner deleted` event; the reconciler's own removals
-/// never write one. Found by `runner_events_runner_idx (runner_id,event,…)`.
+/// Not for a runner somebody deleted or rebuilt in the console or through the
+/// API, or whose pool somebody deleted: that is an order to stop it, job or no
+/// job. The API marks the runner's `Runner deleted` event `ordered` for these,
+/// and only these; pausing, scaling or reconciling a pool removes runners too,
+/// without the mark. Found by `runner_events_runner_idx (runner_id,event,…)`.
 pub const OPEN_JOB_NAMES_PLACEMENT_RUNNER: &str = concat!(
     "SELECT EXISTS (SELECT 1 FROM workload_placements p JOIN runners runner ON runner.id=p.workload_id
       WHERE p.id=?1 AND NOT EXISTS (SELECT 1 FROM runner_events told
-                                     WHERE told.runner_id=runner.id AND told.event='Runner deleted') AND ",
+                                     WHERE told.runner_id=runner.id AND told.event='Runner deleted'
+                                       AND json_extract(told.metadata,'$.ordered')=1) AND ",
     crate::open_job_names_runner!(" INDEXED BY workflow_jobs_open_created_idx", "", "runner"),
     ")"
 );

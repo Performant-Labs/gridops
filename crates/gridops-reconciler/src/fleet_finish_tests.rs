@@ -817,12 +817,49 @@ mod uncertain {
         Ok(())
     }
 
-    /// Somebody who deletes a busy runner (or its pool) wants it stopped: the
-    /// API's `Runner deleted` event lets its cleanup through. A row deleted by
-    /// the reconciler has no such event, and its runner keeps its job.
+    /// Nothing is asked of a machine that is away or has a new epoch while a
+    /// cleanup is withheld, so nothing is refused, logged or counted.
     #[tokio::test]
-    async fn an_operators_delete_stops_a_runner_that_has_a_job() -> Result<()> {
-        for by_operator in [true, false] {
+    async fn a_withheld_runner_on_a_machine_that_cant_be_asked_is_left_alone() -> Result<()> {
+        for away in [
+            "UPDATE fleet_hosts SET authority_expires_at=1",
+            "UPDATE fleet_hosts SET epoch=epoch+1",
+        ] {
+            for state in ["running", "uncertain"] {
+                let fleet = Fleet::github().await?;
+                let (runner, placement) = fleet.running().await?;
+                job_of(&fleet, &runner, "in_progress", Names::Name).await?;
+                let database = &fleet.setup.app.database;
+                sqlx::query("UPDATE runners SET status='failed' WHERE id=?")
+                    .bind(&runner)
+                    .execute(database)
+                    .await?;
+                set_state(&fleet, placement, state).await?;
+                sqlx::query(away).execute(database).await?;
+                let (logs, _guard) = Logs::capture();
+                let before = fleet.commands(placement, "inspect").await?;
+                fleet::tick(&fleet.setup.app).await?;
+                nothing_released(&fleet, &logs, placement, state).await?;
+                assert_eq!(fleet.commands(placement, "inspect").await?, before);
+                fleet.finish().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Somebody who deletes a busy runner wants it stopped: the
+    /// API's `Runner deleted` event, marked `ordered`, lets its cleanup
+    /// through. A runner the API removed while pausing or scaling its pool has
+    /// the event without the mark, one the reconciler removed has none, and
+    /// both keep their job.
+    #[tokio::test]
+    async fn only_an_ordered_delete_stops_a_runner_that_has_a_job() -> Result<()> {
+        for (event, metadata, stops) in [
+            ("Runner deleted", r#"{"ordered":true}"#, true),
+            ("Runner deleted", r#"{"ordered":false}"#, false),
+            ("Runner deleted", r#"{"githubCleanup":"complete"}"#, false),
+            ("Runner started", r#"{"ordered":true}"#, false),
+        ] {
             let fleet = Fleet::github().await?;
             let (runner, placement) = fleet.running().await?;
             job_of(&fleet, &runner, "in_progress", Names::Name).await?;
@@ -832,22 +869,19 @@ mod uncertain {
                 .execute(database)
                 .await?;
             sqlx::query(
-                "INSERT INTO runner_events (id,runner_id,pool_id,level,event,message,created_at)
-                 SELECT 'told',id,pool_id,'info',?,'x',1 FROM runners WHERE id=?",
+                "INSERT INTO runner_events (id,runner_id,pool_id,level,event,message,metadata,created_at)
+                 SELECT 'told',id,pool_id,'info',?,'x',?,1 FROM runners WHERE id=?",
             )
-            .bind(if by_operator {
-                "Runner deleted"
-            } else {
-                "Runner started"
-            })
+            .bind(event)
+            .bind(metadata)
             .bind(&runner)
             .execute(database)
             .await?;
             fleet::tick(&fleet.setup.app).await?;
             assert_eq!(
                 fleet.commands(placement, "cleanup").await?,
-                i64::from(by_operator),
-                "by an operator: {by_operator}"
+                i64::from(stops),
+                "{event} {metadata}"
             );
             fleet.finish().await?;
         }
