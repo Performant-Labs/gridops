@@ -1071,3 +1071,197 @@ async fn a_finish_that_keeps_failing_is_tried_three_times_and_then_left_to_the_p
     );
     fleet.finish().await
 }
+
+// ---------------------------------------------------------------------------
+// #410's end worker and #421's check that withholds a cleanup while an open
+// job names the runner.
+// ---------------------------------------------------------------------------
+
+/// A second job, open, that GitHub has given to the runner by name: the one
+/// `issue_command` looks for before it cleans (#421).
+async fn open_job_names(fleet: &Fleet, runner: &str, job: i64) -> Result<()> {
+    let database = database(fleet);
+    let name: String = sqlx::query_scalar("SELECT name FROM runners WHERE id=?")
+        .bind(runner)
+        .fetch_one(database)
+        .await?;
+    let now = now_millis();
+    sqlx::query(
+        "INSERT OR IGNORE INTO workflow_runs (id,repository_id,workflow_name,run_number,event,status,head_branch,head_sha,html_url,github_created_at,github_updated_at,created_at,updated_at)
+           VALUES (900,10,'CI',1,'push','in_progress','main','abc','https://github.com/octo-org/app/actions/runs/900',?1,?1,?1,?1)",
+    )
+    .bind(now)
+    .execute(database)
+    .await?;
+    sqlx::query(
+        "INSERT INTO workflow_jobs (id,run_id,name,status,runner_name,labels,html_url,created_at,updated_at)
+         VALUES (?1,900,'next','in_progress',?2,'[]','https://github.com/octo-org/app/actions/runs/900/job/2',?3,?3)",
+    )
+    .bind(job)
+    .bind(name)
+    .bind(now)
+    .execute(database)
+    .await?;
+    Ok(())
+}
+
+/// The machine's agent keeps its work authority current, as it does, at the
+/// modelled time `now`.
+async fn renew(fleet: &Fleet, now: i64) -> Result<()> {
+    sqlx::query("UPDATE fleet_hosts SET authority_expires_at=?")
+        .bind(now + 90_000)
+        .execute(database(fleet))
+        .await?;
+    Ok(())
+}
+
+async fn close_job(fleet: &Fleet, job: i64) -> Result<()> {
+    sqlx::query("UPDATE workflow_jobs SET status='completed',conclusion='success' WHERE id=?")
+        .bind(job)
+        .execute(database(fleet))
+        .await?;
+    Ok(())
+}
+
+async fn refused(fleet: &Fleet) -> Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT SUM(refused_command_count) FROM fleet_hosts")
+            .fetch_one(database(fleet))
+            .await?,
+    )
+}
+
+async fn running_placement(fleet: &Fleet, id: PlacementId) -> Result<placement::Placement> {
+    placement::placements(database(fleet), &["running"])
+        .await?
+        .into_iter()
+        .find(|candidate| candidate.id == id)
+        .context("the running placement")
+}
+
+/// The end worker is about to clean a runner on the agent's word that it is
+/// gone, and in that moment the agent's newest word is that it is still there,
+/// with a job that names it open: `issue_command` withholds the cleanup. Then
+/// the worker issues none, releases nothing, reports no fault (no refusal
+/// counted, nothing logged at warning), does not spend its tries on it and does
+/// not ask again until the agent says "gone" again; when the job ends it
+/// cleans the runner.
+#[tokio::test]
+async fn the_worker_issues_no_cleanup_while_a_job_names_the_runner_and_cleans_once_it_ends()
+-> Result<()> {
+    let (fleet, runner, placement_id) = full_machine().await?;
+    open_job_names(&fleet, &runner, 2).await?;
+    let record = running_placement(&fleet, placement_id).await?;
+    let identity = Fleet::container()?;
+    let (logs, _guard) = gitlab_lifecycle_tests::Logs::capture();
+    let before = refused(&fleet).await?;
+
+    // The cleanup branch itself, as the worker calls it, withheld.
+    let answer = fleet::end_and_clean(&fleet.setup.app, &record, identity, false, true).await?;
+    assert_eq!(answer, placement::IssuedCommand::Withheld);
+    assert_eq!(fleet.commands(placement_id, "cleanup").await?, 0);
+    assert_eq!(capacity(&fleet, placement_id).await?, "committed");
+    assert_eq!(refused(&fleet).await?, before, "no refusal is counted");
+    assert!(!logs.text().contains("WARN"), "{}", logs.text());
+
+    // The worker itself, for minutes: the newest word is "still there", so the
+    // placement is not read, and nothing is asked of the machine in a loop.
+    let commands: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM host_commands")
+        .fetch_one(database(&fleet))
+        .await?;
+    let start = now_millis();
+    for second in 1..=300 {
+        renew(&fleet, start + second * 1_000).await?;
+        tick(&fleet, start + second * 1_000).await?;
+    }
+    assert_eq!(fleet.commands(placement_id, "cleanup").await?, 0);
+    assert_eq!(capacity(&fleet, placement_id).await?, "committed");
+    let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM host_commands")
+        .fetch_one(database(&fleet))
+        .await?;
+    assert!(
+        after - commands <= i64::from(fleet::QUICK_RECHECKS),
+        "{} commands in 300 s with nothing to do",
+        after - commands
+    );
+    assert!(!logs.text().contains("WARN"), "{}", logs.text());
+
+    // The job ends: the webhook says so, the next look finds the runner gone,
+    // and the worker cleans it at once.
+    close_job(&fleet, 2).await?;
+    job_ended(&fleet, &runner, 3).await?;
+    let later = start + 400_000;
+    renew(&fleet, later).await?;
+    tick(&fleet, later).await?;
+    sqlx::query("UPDATE host_commands SET state='cancelled' WHERE placement_id=? AND kind='inspect' AND state='pending' AND cursor<(SELECT MAX(cursor) FROM host_commands WHERE placement_id=? AND kind='inspect')")
+        .bind(placement_id.to_string())
+        .bind(placement_id.to_string())
+        .execute(database(&fleet))
+        .await?;
+    gone(&fleet, placement_id).await?;
+    tick(&fleet, later + 1_000).await?;
+    assert_eq!(
+        fleet.commands(placement_id, "cleanup").await?,
+        1,
+        "cleaned once the job has ended"
+    );
+    fleet.finish().await
+}
+
+/// A runner whose last inspect reported it gone is cleaned at once although an
+/// open job names it (its `completed` event may be late or lost): nothing is
+/// left to kill, so #421 does not withhold it (and a plain pool's place is not
+/// held for it).
+#[tokio::test]
+async fn a_runner_the_agent_reported_gone_is_cleaned_at_once_although_a_job_names_it() -> Result<()>
+{
+    let (fleet, runner, placement_id) = full_machine().await?;
+    job_ended(&fleet, &runner, 1).await?;
+    open_job_names(&fleet, &runner, 2).await?;
+    let start = now_millis();
+    tick(&fleet, start + 1_000).await?;
+    gone(&fleet, placement_id).await?;
+    tick(&fleet, start + 2_000).await?;
+    let seen: Vec<(String, String)> =
+        sqlx::query_as("SELECT kind,state FROM host_commands WHERE placement_id=? ORDER BY cursor")
+            .bind(placement_id.to_string())
+            .fetch_all(database(&fleet))
+            .await?;
+    assert_eq!(
+        fleet.commands(placement_id, "cleanup").await?,
+        1,
+        "cleaned at once, the open job notwithstanding: {seen:?}"
+    );
+    fleet.cleaned(placement_id).await?;
+    tick(&fleet, start + 3_000).await?;
+    assert_eq!(
+        intents(&fleet).await?,
+        ["admitted", "admitted"],
+        "and the waiting request is placed"
+    );
+    fleet.finish().await
+}
+
+/// A withheld cleanup is not a try: three of them in a row do not leave the
+/// placement to the pass once the agent does say "gone".
+#[tokio::test]
+async fn a_withheld_cleanup_does_not_use_up_the_workers_tries() -> Result<()> {
+    let (fleet, runner, placement_id) = full_machine().await?;
+    open_job_names(&fleet, &runner, 2).await?;
+    let record = running_placement(&fleet, placement_id).await?;
+    for _ in 0..5 {
+        let answer =
+            fleet::end_and_clean(&fleet.setup.app, &record, Fleet::container()?, false, true)
+                .await?;
+        assert_eq!(answer, placement::IssuedCommand::Withheld);
+    }
+    // The worker's own use of it: the row was failed by the branch above, and
+    // the agent now reports the runner gone.
+    job_ended(&fleet, &runner, 1).await?;
+    let start = now_millis();
+    tick(&fleet, start + 1_000).await?;
+    gone(&fleet, placement_id).await?;
+    tick(&fleet, start + 2_000).await?;
+    assert_eq!(fleet.commands(placement_id, "cleanup").await?, 1);
+    fleet.finish().await
+}
