@@ -174,6 +174,9 @@ macro_rules! pool_runs_job_on_runners_system {
 /// Binds nothing.
 macro_rules! pool_room {
     ($pool:literal, $for_a_run:literal) => {
+        pool_room!(@without "runner.busy=1", $pool, $for_a_run)
+    };
+    (@without $busy:literal, $pool:literal, $for_a_run:literal) => {
         concat!(
             "(",
             $pool,
@@ -181,13 +184,15 @@ macro_rules! pool_room {
             $pool,
             ".id AND ",
             crate::runner_in_service!("runner"),
-            " AND (runner.busy=1 OR ((",
+            " AND (",
+            $busy,
+            " OR ((",
             $for_a_run,
             " OR runner.target_run_id IS NOT NULL) AND ",
             crate::runner_out_of_sight!("runner"),
             ") OR (",
             $for_a_run,
-            " AND runner.target_run_id IS NULL AND ",
+            " AND runner.target_run_id IS NULL AND runner.busy=0 AND ",
             crate::on_a_machine_that_only_answers!("runner"),
             ")))-CASE WHEN ",
             $for_a_run,
@@ -203,6 +208,15 @@ macro_rules! pool_room {
             ),
             " ELSE 0 END)"
         )
+    };
+}
+
+/// SQL: how many places of `runner_pools` row `$pool` are free for a run or can
+/// still come free: [`pool_room!`] for a run, but with the places of busy runners,
+/// which end. At zero a run that waits here waits for nothing. Binds nothing.
+macro_rules! pool_places_to_come {
+    ($pool:literal) => {
+        pool_room!(@without "0", $pool, "1")
     };
 }
 
@@ -273,6 +287,10 @@ pub struct PoolPlaces {
     pub coming_back: i64,
     /// Held by runners that have left and are [`stuck!`](crate::stuck).
     pub stuck: i64,
+    /// Free for a run now or once their runners leave: the maximum less what
+    /// holds a place that nothing gives back, stuck, out of sight or idle on a
+    /// machine that can't clean up.
+    pub to_come: i64,
     /// Start requests for plain runners that wait for a machine.
     pub plain_requests: i64,
 }
@@ -280,10 +298,11 @@ pub struct PoolPlaces {
 impl PoolPlaces {
     /// Whether the pool has no free place for a run and is not above its maximum
     /// but for its stuck runners: then a warm runner that leaves brings a place
-    /// closer. In a pool above its maximum the runners in excess leave first.
+    /// closer. In a pool above its maximum the runners in excess leave first, and
+    /// where no place can come free none leaves for a run.
     #[must_use]
     pub fn full_for_a_run(&self) -> bool {
-        self.for_a_run <= 0 && self.for_a_run + self.stuck >= 0
+        self.for_a_run <= 0 && self.for_a_run + self.stuck >= 0 && self.to_come > 0
     }
 
     /// The places, free or on their way back, that are left for plain runners
@@ -300,7 +319,7 @@ impl PoolPlaces {
 /// # Errors
 /// The read failed.
 pub async fn pool_places(database: &SqlitePool, pool_id: &str) -> Result<PoolPlaces, sqlx::Error> {
-    let places: Option<(i64, i64, i64, i64, i64)> = sqlx::query_as(concat!(
+    let places: Option<(i64, i64, i64, i64, i64, i64)> = sqlx::query_as(concat!(
         "SELECT ",
         crate::pool_places!("pool", "0"),
         ",",
@@ -309,6 +328,8 @@ pub async fn pool_places(database: &SqlitePool, pool_id: &str) -> Result<PoolPla
         crate::unsettled_without_row!("pool.id", concat!("NOT ", crate::stuck!())),
         ",",
         crate::unsettled_without_row!("pool.id", crate::stuck!()),
+        ",",
+        pool_places_to_come!("pool"),
         ",(SELECT COUNT(*) FROM workload_intents request
              JOIN runners asking ON asking.id=request.workload_id
             WHERE request.status='queued' AND request.pool_id=pool.id
@@ -321,11 +342,12 @@ pub async fn pool_places(database: &SqlitePool, pool_id: &str) -> Result<PoolPla
     .await?;
     Ok(places
         .map(
-            |(plain, for_a_run, coming_back, stuck, plain_requests)| PoolPlaces {
+            |(plain, for_a_run, coming_back, stuck, to_come, plain_requests)| PoolPlaces {
                 plain,
                 for_a_run,
                 coming_back,
                 stuck,
+                to_come,
                 plain_requests,
             },
         )

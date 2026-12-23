@@ -225,6 +225,197 @@ async fn a_pool_below_zero_still_gives_up_warm_runners_for_a_run_one_at_a_time()
     fleet.finish().await
 }
 
+/// `pool-gh` with room for `max` runners, all of it held by plain runners whose
+/// machine is dead and will never prove them gone: no place can come free. The
+/// pool also runs on the built-in host, and keeps `kept` plain runners.
+async fn no_place_left(max: i64, kept: i64) -> Result<Fleet> {
+    let (fleet, runners) = warm_fleet(max, max, usize::try_from(max)?).await?;
+    let database = &fleet.setup.app.database;
+    switch(database, true).await?;
+    for runner in &runners {
+        stuck(database, runner).await?;
+    }
+    sql(
+        database,
+        &format!(
+            "UPDATE pool_execution_profiles SET placement='machines_first' WHERE pool_id='pool-gh';
+             UPDATE runner_pools SET min_count={kept},desired_count={kept} WHERE id='pool-gh'"
+        ),
+    )
+    .await?;
+    Ok(fleet)
+}
+
+/// A pass while the first machine has said nothing for eleven minutes.
+async fn dead_machine_pass(fleet: &Fleet) -> Result<()> {
+    last_heard(&fleet.setup.app.database, HOST, 11).await?;
+    pass(&fleet.setup).await
+}
+
+/// Where no place can ever come free, an older run waits for nothing: the
+/// younger plain job gets its runner on the built-in host, as it does when no
+/// run waits.
+#[tokio::test]
+async fn a_run_that_can_never_get_a_place_holds_back_no_plain_job() -> Result<()> {
+    let mut wrong = Vec::new();
+    for max in [1, 2] {
+        for run_waits in [false, true] {
+            let fleet = no_place_left(max, 0).await?;
+            let database = &fleet.setup.app.database;
+            if run_waits {
+                another_run(database, 100, 5).await?;
+            }
+            sql(
+                database,
+                &format!(
+                    "{}{}",
+                    run(200, "pull_request", "topic"),
+                    job(2000, 200, 1, LABEL)
+                ),
+            )
+            .await?;
+            for _ in 0..3 {
+                dead_machine_pass(&fleet).await?;
+            }
+            let started = fleet.setup.manager.starts("docker").len();
+            if started != 1 {
+                wrong.push(format!(
+                    "maximum {max}, all stuck, a run waits: {run_waits}: {started} plain runners started"
+                ));
+            }
+            fleet.finish().await?;
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The same where the pool's two places are held by a stuck runner and an idle
+/// one that can't make way: its machine is silent, or paused.
+#[tokio::test]
+async fn a_place_behind_a_machine_that_cannot_clean_up_holds_back_no_plain_job() -> Result<()> {
+    let mut wrong = Vec::new();
+    for paused in [false, true] {
+        for run_waits in [false, true] {
+            let (fleet, runners) = warm_fleet(2, 2, 2).await?;
+            let database = &fleet.setup.app.database;
+            switch(database, true).await?;
+            stuck(database, &runners[0]).await?;
+            sql(
+                database,
+                &format!(
+                    "UPDATE pool_execution_profiles SET placement='machines_first' WHERE pool_id='pool-gh';
+                     UPDATE runner_pools SET min_count=0,desired_count=0 WHERE id='pool-gh';
+                     {}{}{}",
+                    run(200, "pull_request", "topic"),
+                    job(2000, 200, 1, LABEL),
+                    job(2001, 200, 1, LABEL),
+                ),
+            )
+            .await?;
+            if run_waits {
+                another_run(database, 100, 5).await?;
+            }
+            for _ in 0..3 {
+                last_heard(database, HOST, if paused { 0 } else { 11 }).await?;
+                if paused {
+                    sql(
+                        database,
+                        &format!(
+                            "UPDATE fleet_hosts SET lifecycle_state='paused',authority_expires_at=NULL WHERE id='{HOST}'"
+                        ),
+                    )
+                    .await?;
+                }
+                pass(&fleet.setup).await?;
+            }
+            let started = fleet.setup.manager.starts("docker").len();
+            if started != 1 {
+                wrong.push(format!(
+                    "the machine paused: {paused}, a run waits: {run_waits}: {started} plain runners started"
+                ));
+            }
+            fleet.finish().await?;
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// Runs come here only because the other pool for their label is full. No place
+/// can come free for them, so they cost the pool its warm runner on the built-in
+/// host not once, however often that happens, and the other pool still serves
+/// the run when it can.
+#[tokio::test]
+async fn a_run_that_can_never_get_a_place_costs_no_warm_runner() -> Result<()> {
+    let mut wrong = Vec::new();
+    for max in [1, 2] {
+        let fleet = no_place_left(max, 1).await?;
+        let database = &fleet.setup.app.database;
+        for _ in 0..2 {
+            dead_machine_pass(&fleet).await?;
+        }
+        let warm_runner: String = sqlx::query_scalar(
+            "SELECT id FROM runners WHERE pool_id='pool-gh' AND deleted_at IS NULL AND status='online'",
+        )
+        .fetch_one(database)
+        .await
+        .context("the setup: a warm runner on the built-in host")?;
+        sql(
+            database,
+            &format!(
+                "{} INSERT INTO runners (id,pool_id,name,status,busy,created_at,updated_at)
+                      VALUES ('taken','ci','taken','busy',1,unixepoch()*1000,unixepoch()*1000)",
+                pool("ci", 1, 99)
+            ),
+        )
+        .await?;
+        switch(database, true).await?;
+        for run_id in 100..103 {
+            later(database, 5).await?;
+            if run_id > 100 {
+                cancel(database, (run_id - 1) * 10).await?;
+            }
+            another_run(database, run_id, 1).await?;
+            for _ in 0..2 {
+                dead_machine_pass(&fleet).await?;
+            }
+            assert_eq!(
+                gridops_core::queued_job_ownership(database)
+                    .await?
+                    .into_iter()
+                    .map(|owner| owner.pool_id)
+                    .collect::<Vec<_>>(),
+                ["pool-gh"],
+                "maximum {max}, run {run_id}: the setup, the run falls to the pool without a place"
+            );
+        }
+        let starts = fleet.setup.manager.starts("docker").len();
+        if removed(database, &warm_runner).await? || starts != 1 {
+            wrong.push(format!(
+                "maximum {max}, all stuck: the warm runner went, and {starts} runners were started to keep one"
+            ));
+        }
+        sql(
+            database,
+            "UPDATE runners SET status='deleted',busy=0,deleted_at=unixepoch()*1000 WHERE id='taken'",
+        )
+        .await?;
+        for _ in 0..2 {
+            dead_machine_pass(&fleet).await?;
+        }
+        let served = rows_in_service(database, "ci", Some(102)).await?;
+        if served != 1 {
+            wrong.push(format!(
+                "maximum {max}: the other pool has room again and {served} runners for the run"
+            ));
+        }
+        fleet.finish().await?;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
 /// A paused machine still sends heartbeats but has no work authority, so it
 /// refuses the cleanup: giving up its warm runner would free nothing.
 #[tokio::test]

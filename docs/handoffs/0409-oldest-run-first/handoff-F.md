@@ -4,108 +4,119 @@
 **Branch:** issue-409-oldest-run-first
 **Issue:** #409
 
-**Round 7, after T's BLOCK.** All 8 failing tests pass, unedited, and nothing else broke. R1, R2, the paused machine, S1
-and S5 are closed. The paused-machine fix alone would have made a run wait without limit, so I added a rule for it that
-**has no test yet** (see "Design decisions").
+**Fresh run, first round.** T's four failing tests pass, unedited, and nothing else broke. B1 and M1 are closed. Five
+behaviours have **no committed test**; they are listed for T below.
 
-| T's finding | What changed |
+| Finding | What changed |
 |---|---|
-| R1. The kept place goes to a plain runner | While a run waits for a place, a plain runner behind it starts only where another place is left. Plain requests behind the run that would take its place are withdrawn as soon as it waits |
-| R2. Below zero, no warm runner goes | A pool that is above its maximum only because of stuck runners gives up warm runners for the run, one at a time |
-| Paused machine | A runner is given up only if its machine also has live work authority |
-| S1. Three plain requests wait | While a run waits, for a place or with its request queued, a platform has at most one new plain request waiting |
-| S5. A deferral is lost | An error in a later start ends the loop, and the deferral is recorded before the error is returned |
-| Documentation | `docs/per-run-runners.md` says all of this |
+| B1. A run that can never get a place holds back plain jobs and costs warm runners | A run waits, or costs a warm runner, only where a place can still come free. Otherwise the pass is done with it in that pool |
+| M1. A full Mac makes the warm Docker runner come and go | The built-in host is asked first. A warm runner goes only once the host has admitted the run's runner |
+| Documentation | Both passages of `docs/per-run-runners.md` (lines 66 and 82 before this round) are corrected |
 
 ## What was done
 
-- `crates/gridops-core/src/per_run.rs`: two macros for a machine without work authority; `on_a_machine_out_of_reach!` asks for it too.
-- `crates/gridops-core/src/autoscaling.rs`: `PoolPlaces` also counts stuck runners and plain requests, with two small methods; `pool_room!` has the paused-machine rule.
-- `crates/gridops-reconciler/src/per_run.rs`: `has_place` rewritten; `wait_for_place` and `platforms_asked` are new.
-- `crates/gridops-reconciler/src/main.rs`: `start_next` (one start of the pass, moved out of the loop), the S1 choice of platform in `provision`, the S5 recording, and `platform_placement` for code that was there twice.
-- `docs/per-run-runners.md`.
+- `crates/gridops-core/src/autoscaling.rs`: `PoolPlaces::to_come`, the places that can serve a run now or later. It is
+  `pool_room!` for a run without its busy runners, so the two can't disagree. `full_for_a_run` asks for it.
+- `crates/gridops-reconciler/src/per_run.rs`: `has_place` drops a run where `to_come` is 0. `make_place` leaves a start on
+  the built-in host to be admitted first, and `make_way` then gives up the warm runner.
+- `crates/gridops-reconciler/src/main.rs`: `provision_on_host` calls `make_way` between admission and the runner's row.
+  `run_start` has the new answer `PossibleOnHost`. New: `host_may_admit`, and `vm_slots`, which the slot watcher uses too.
+- `crates/gridops-reconciler/src/tart_lane.rs`: `SlotView::any_free`.
+- `docs/per-run-runners.md`, and `evidence.md` (line numbers renewed, six new facts).
 
 ## Design decisions
 
-**A paused machine's idle plain runner leaves no room for a run (new, not in the review).** Once such a runner is no
-longer given up, a pool of one place on a paused machine keeps the run's job and never has a place for it. A paused
-machine sends heartbeats, so the ten-minute clock never starts. `pool_room!` therefore leaves out plain runners without a
-job on a machine that is heard from but has no work authority, at once. In a throwaway test the other pool served the
-job in the first pass; with the clause switched off, no pool did in four passes.
+**M1: ask for admission, not only for the free slots.** A look at the free slots says nothing about the Mac's line or
+GridOps's own budget there. The warm runner could go while another pool is ahead, and a pool that stops asking leaves the
+line. **So the pool now keeps its place in the line** (T's question): it asks on every pass while it has a warm runner to
+give up. If no warm runner can go, it does not ask, as before.
 
-**How many places are left behind a run** is counted in one place, `PoolPlaces::left_behind_runs`: free places, plus those
-coming back, less those kept for runs, less the plain requests that already wait. This is the review's rule. It also
-covers a case the review accepted: a plain request queued just before a run arrives no longer takes its place.
-Only as many requests are withdrawn as would take a place from the run, so other plain requests stay.
+**It holds for Docker too.** The same fault exists the other way round: a full Docker host and a warm macOS runner. One
+rule for the whole built-in host was simpler than one for the Mac.
 
-**S1 moves on to another platform.** Just refusing the second request would stop plain starts for the whole pass, and a
-full machine would hold back the plain jobs of another platform. `provision` therefore looks for another platform that is
-behind, and starts nothing if there is none.
+**If the host is full, a warm runner of the same kind can still make way,** since it may be what fills the host. This
+keeps today's behaviour for a pool whose own warm VM holds the slot.
 
-**S5: a failure keeps its own pause.** If the failed start was counted, the pool stays in `backoff` or `blocked`, and only
-the "waiting" event is written. Otherwise the wait is recorded in full.
+**A run that waits in a full pool while the Mac is full holds no place.** Without this, a stuck place and a full Mac held
+back plain Linux jobs for as long as the Mac was full, which the document says can't happen. Here the free slots are
+enough to know, and asking for admission would show the pool as waiting for the Mac when it waits for a place.
+
+**A warm runner on a machine:** its place is not free at once. The admission is given back, and the place is kept for the
+run.
 
 ## Reuse / extend-vs-new
 
-Extended: `PoolPlaces`, `pool_room!`, `on_a_machine_out_of_reach!`, `has_place`, `give_way`, `record_pool_wait`. The new
-functions split existing ones or read what no function read before.
+Extended: `pool_room!`, `PoolPlaces`, `has_place`, `make_place`, `run_start`, `provision_on_host`, `SlotView`. `make_way`
+is new because the eviction now has a second moment; it uses `make_room`. `keep_place` and `settled_spares` are parts
+of existing functions, split off.
 
 ## Architecture notes for A
 
-- `PoolPlaces` (public in `gridops-core`) has two more fields and two methods. Three new exported macros.
-- No migration, and no change in the host agent, its protocol, admission, the retry or the API.
-- Pools without per-run runners: no new rule applies. A plain start costs one or two more reads.
+- `PoolPlaces` (public in `gridops-core`) has one more field.
+- In a full pool the order is now admission, eviction, runner row. It was eviction, admission, row. The manager holds
+  the admission while the warm runner is removed; it is released if the start doesn't go on.
+- No migration (`0068` has the sha256 the brief gives), and no change in the host agent, its protocol, the manager or the
+  API. Pools without per-run runners: a place count reads one more number, and no new rule applies.
 
 ## Deviations from spec / wireframe
 
-The paused-machine rule is stricter than the table in `silent-rule.md`, which lets an idle runner leave room for ten
-minutes. Those ten minutes are counted from the last heartbeat, which a paused machine keeps sending.
+None. The Docker half of M1 goes beyond the brief's wording.
 
 ## Tier 1 self-check (incl. tests now GREEN)
 
 ```
 cargo test -p gridops-core -p gridops-reconciler -p gridops-api --locked --no-fail-fast
-    exit 0: 1383 passed, 0 failed, 8 ignored
+    exit 0: 1387 passed, 0 failed (reconciler: 277 passed, T's four among them)
 cargo fmt --all -- --check        clean
 cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl   clean
 local-run.py order cancelled restart missed off   exit 0: 22 runners, 0 problems
 ```
 
-Throwaway tests in a scratch copy, since removed, all pass: the paused machine; a second platform under S1; and 12 passes
-with a run waiting in a full pool, which from the second pass on write no new event, audit entry, runner or request. The
-query plans of the new reads use the index on status and pool.
-
 **Not run:** the `lost` scenario, the other crates' tests, the web job, `redocly lint`.
 
 ## Evidence appendix
 
-`docs/handoffs/0409-oldest-run-first/evidence.md`: line numbers are current, four facts are new.
+`docs/handoffs/0409-oldest-run-first/evidence.md`
 
 ## Tests that look wrong (for T)
 
-None. Behaviour of this round that has **no committed test**:
+None. Behaviour of this round with **no committed test**. Each passed a throwaway test in a scratch copy, since removed:
 
-1. A run whose pool has its only place on a paused machine goes to another pool.
-2. While a run waits, a platform that has its plain request does not stop a plain job of another platform.
-3. A run that waits in a full pool writes nothing new, pass after pass, also with younger plain jobs waiting.
-4. S5 where the later error is not a counted failure.
+1. One place stuck, the other busy, a macOS run waits and every VM slot is taken: a younger plain Linux job starts. With
+   a slot free it does not.
+2. The pool's own warm macOS runner holds the slot: it goes, and the run starts in the same pass. The stand-in manager
+   refuses whatever has been removed, so this needs a small change there.
+3. The Docker host is full and the warm runner is a macOS one: it stays over five passes, which write no new event.
+4. The warm runner is on a machine and the run's runner is for the built-in host: the admission is given back, no plain
+   runner takes the place, and the run starts once the machine has proved the runner gone.
+5. A plain job older than the run goes first when a place is made. If its own start is refused, the run gets the place.
+
+The four cases of the last round are still open as well; the brief requires the paused-machine room rule.
 
 ## Known issues
 
-- While a run's request waits for a full machine, plain starts that would replace a stuck plain runner on the built-in host also wait. Without a waiting run they start as on master.
-- From earlier rounds, still true: the built-in Mac has no ten-minute limit; a plain start that is refused stops the pool's other plain starts for that pass; the Queued jobs hint is wrong for a job only a manual pool matches; mixed system labels under one run label can strand a job; `PUT` refuses the empty `repositoryIds` that `GET` returns; the web app has no switch for the setting.
+- **A full machine still counts as able to start a runner** when the platform runs on machines and on the built-in host
+  (`targets::machine_ready` doesn't look at room). A warm runner can then go for a run that only gets a waiting request.
+  This is older than this round, found by reading, and now stated in the document. A platform on machines only is fine.
+- If the pool's own warm VM gives up its slot while another pool is ahead in the Mac's line, that pool gets the slot.
+- A Mac with a free slot but no room in GridOps's own budget still counts as free for a run that only waits for a place.
+- From the last round, still true: while a run's request waits for a full machine, plain starts that would replace a stuck
+  plain runner on the built-in host also wait.
+- From earlier rounds, still true: the built-in Mac has no ten-minute limit; a plain start that is refused stops the
+  pool's other plain starts for that pass; the Queued jobs hint is wrong for a job only a manual pool matches; mixed system
+  labels under one run label can strand a job; `PUT` refuses the empty `repositoryIds` that `GET` returns; the web app has
+  no switch for the setting.
 
-**For the PR body:** as in T's advisory notes. Copy the text and tables from `docs/per-run-runners.md` again, since they
-changed.
+**For the PR body:** copy the text from `docs/per-run-runners.md` again, since it changed.
 
 ## Files changed
 
 In this round:
 
 - `crates/gridops-core/src/autoscaling.rs`
-- `crates/gridops-core/src/per_run.rs`
 - `crates/gridops-reconciler/src/main.rs`
 - `crates/gridops-reconciler/src/per_run.rs`
+- `crates/gridops-reconciler/src/tart_lane.rs`
 - `docs/per-run-runners.md`
 
 In earlier rounds of #409 only:
@@ -120,9 +131,9 @@ In earlier rounds of #409 only:
 - `crates/gridops-core/src/fleet/targets.rs`
 - `crates/gridops-core/src/lib.rs`
 - `crates/gridops-core/src/models.rs`
+- `crates/gridops-core/src/per_run.rs`
 - `crates/gridops-reconciler/src/builtin_host.rs`
 - `crates/gridops-reconciler/src/fleet.rs`
-- `crates/gridops-reconciler/src/tart_lane.rs`
 - `docs/disaster-recovery.md`
 - `docs/fleet-api.md`
 - `docs/fleet-automation.md`

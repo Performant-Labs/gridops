@@ -28,7 +28,8 @@ pub(crate) struct ManagerLog {
     pub(crate) tart_gate: Semaphore,
     /// A Tart start that ends fails.
     tart_fails: AtomicBool,
-    /// The slots in use and free, as `GET /v1/vm-slots` reports them.
+    /// The slots in use and free, as `GET /v1/vm-slots` reports them. While
+    /// `refuse_tart` is set it reports all of them taken, as admission does.
     slots_in_use: AtomicU64,
     slots_free: AtomicU64,
     /// The Tart agent is out of reach, as the real manager reports it: the
@@ -75,7 +76,7 @@ impl Default for ManagerLog {
             tart_gate: Semaphore::new(0),
             tart_fails: AtomicBool::default(),
             slots_in_use: AtomicU64::default(),
-            slots_free: AtomicU64::default(),
+            slots_free: AtomicU64::new(2),
             tart_down: AtomicBool::default(),
             removed: Mutex::default(),
             list_queries: Mutex::default(),
@@ -368,11 +369,15 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
             get(move || {
                 let log = Arc::clone(&slots);
                 async move {
-                    Json(json!({ "vmSlots": {
-                        "limit": 2,
-                        "inUse": log.slots_in_use.load(Ordering::SeqCst),
-                        "free": log.slots_free.load(Ordering::SeqCst),
-                    }}))
+                    let (in_use, free) = if log.refuse_tart.load(Ordering::SeqCst) {
+                        (2, 0)
+                    } else {
+                        (
+                            log.slots_in_use.load(Ordering::SeqCst),
+                            log.slots_free.load(Ordering::SeqCst),
+                        )
+                    };
+                    Json(json!({ "vmSlots": { "limit": 2, "inUse": in_use, "free": free } }))
                 }
             }),
         )

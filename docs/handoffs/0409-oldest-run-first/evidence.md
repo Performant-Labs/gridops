@@ -11,7 +11,7 @@ Facts in unchanged code that the change relies on.
   >                 Ok(false)
   >             }
 - **Fact:** A runner GitHub refuses to remove is kept and marked busy, unless its container is already known to be gone: the last line behind the clean-up's own test.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3581`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3633`
   **Verbatim excerpt:**
   >                     Ok(false) if runner.status != "failed" => {
 - **Fact:** A run known only from a job event has the event `unknown`, so it is an ordinary run until GitHub's own run event arrives.
@@ -43,12 +43,12 @@ Facts in unchanged code that the change relies on.
   **Verbatim excerpt:**
   >           WHERE i.status='queued' AND i.created_at<? AND r.status='starting'",
 - **Fact:** The built-in host's status sync only looks at runners with a container, so a `starting` row without one is never ended by it. This is why the clean-up ends a lost start.
-  **Source:** `crates/gridops-reconciler/src/main.rs:997-998`
+  **Source:** `crates/gridops-reconciler/src/main.rs:994-995`
   **Verbatim excerpt:**
   >         if let Some(container_id) = &runner.container_id {
   >             let docker_state = view
 - **Fact:** Only stopped containers without a runner row are swept as orphans, so a lost start's container has to be looked for by the runner's id.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3802`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3854`
   **Verbatim excerpt:**
   >             matches!(runner.state.as_str(), "created" | "exited" | "dead")
 - **Fact:** A run's jobs are read by an index that starts with the run id.
@@ -65,7 +65,7 @@ Facts in unchanged code that the change relies on.
   **Verbatim excerpt:**
   >                     format!("GRIDOPS_RUNNER_LABELS={}", input.labels.join(",")),
 - **Fact:** A pool being deleted is not loaded by a pass that starts later.
-  **Source:** `crates/gridops-reconciler/src/main.rs:950`
+  **Source:** `crates/gridops-reconciler/src/main.rs:947`
   **Verbatim excerpt:**
   >           WHERE p.state != 'deleting'"#
 - **Fact:** `PUT` refuses an empty `repositoryIds`, which `GET` returns for an organization pool; the documented steps leave it out.
@@ -77,7 +77,7 @@ Facts in unchanged code that the change relies on.
   **Verbatim excerpt:**
   >         WHERE p.autoscaling_enabled=1 AND p.paused=0 AND (
 - **Fact:** The scaler counts a job for an autoscaling pool only, so nothing is started for a job that only a manual-mode pool matches.
-  **Source:** `crates/gridops-core/src/autoscaling.rs:709-711`
+  **Source:** `crates/gridops-core/src/autoscaling.rs:731-733`
   **Verbatim excerpt:**
   >     fn scaler_counts(self) -> bool {
   >         matches!(self, Self::Scales | Self::CircuitOpen)
@@ -111,7 +111,7 @@ Facts in unchanged code that the change relies on.
   >             continue;
   >         }
 - **Fact:** A pass removes the idle plain runners above the pool's desired count, which the maximum caps, so a pool above its maximum comes down without `make_room`.
-  **Source:** `crates/gridops-reconciler/src/main.rs:1293`
+  **Source:** `crates/gridops-reconciler/src/main.rs:1290`
   **Verbatim excerpt:**
   >     if active.len() > desired as usize {
 - **Fact:** The web app scales a pool from the stored desired count it shows, so `scale` takes a number with the same meaning as that count (plain runners only, by the brief's decision 1).
@@ -155,14 +155,14 @@ Facts in unchanged code that the change relies on.
   **Verbatim excerpt:**
   > pub const DEFAULT_MAX_PENDING_PREPARES: i64 = 1;
 - **Fact:** A refused admission names the full provider only for `host_capacity_exhausted`, so a `vm_slot_busy` refusal of Tart has no `full_provider`; the pass blocks by the new `provider` instead.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3101-3104`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3144-3147`
   **Verbatim excerpt:**
   >             full_provider: host_capacity_exhausted(admission.reason.as_deref())
   >                 .then(|| provider.clone()),
   >             reason: admission.reason,
   >             provider: Some(provider),
 - **Fact:** An unreachable Tart agent defers a start and is not a failure; the background-start test uses it.
-  **Source:** `crates/gridops-reconciler/src/main.rs:4318-4321`
+  **Source:** `crates/gridops-reconciler/src/main.rs:4370-4373`
   **Verbatim excerpt:**
   >         // The Mac went to sleep, or its agent stopped, during the admission
   >         // or the start: the Mac is away, the pool's start is not broken
@@ -175,7 +175,7 @@ Facts in unchanged code that the change relies on.
   >         < max_count)
   > }
 - **Fact:** A start that waits for one of the Mac's slots leaves no time to ask again, also while the circuit is open: such a pool is `waiting` and asks on every pass.
-  **Source:** `crates/gridops-reconciler/src/main.rs:4366-4370`
+  **Source:** `crates/gridops-reconciler/src/main.rs:4418-4422`
   **Verbatim excerpt:**
   >     let retry_after_ms = if in_tart_line(reason, full_provider) {
   >         None
@@ -207,7 +207,7 @@ Facts in unchanged code that the change relies on.
   >             placement::set_state(&app.database, placement.id, "starting", "uncertain").await?;
   >         }
 - **Fact:** The pass removes a pool's failed runner rows, so a failed row may read as deleted a pass later.
-  **Source:** `crates/gridops-reconciler/src/main.rs:1046-1051`
+  **Source:** `crates/gridops-reconciler/src/main.rs:1043-1048`
   **Verbatim excerpt:**
   >         .filter(|runner| runner.status == "failed")
   >         .collect::<Vec<_>>();
@@ -265,8 +265,43 @@ Facts in unchanged code that the change relies on.
   **Verbatim excerpt:**
   > CREATE INDEX workload_intents_queue_idx ON workload_intents(status,pool_id,profile_id,created_at,id);
 - **Fact:** A start that failed sets the pool's own pause and ends the wait shown before it, so a deferral of the same pass is only told of beside it.
-  **Source:** `crates/gridops-reconciler/src/main.rs:4521-4523`
+  **Source:** `crates/gridops-reconciler/src/main.rs:4573-4575`
   **Verbatim excerpt:**
   >     // A start that failed ends any wait before it: the pause now is the
   >     // failure's, and the pool is shown backing off or blocked.
   >     set_pool_wait_reason(database, &pool.id, None).await?;
+- **Fact:** The manager keeps a pool in the Mac's line only while it asks on every pass, so a pool whose macOS run waits has to go on asking for admission, warm runner or not.
+  **Source:** `crates/gridops-manager/src/vm_slots.rs:118-119`
+  **Verbatim excerpt:**
+  >         self.waiters
+  >             .retain(|waiter| round.saturating_sub(waiter.last_round) < 2);
+- **Fact:** An admission the manager grants takes the pool out of that line, so it is used for the start and not asked for twice.
+  **Source:** `crates/gridops-manager/src/vm_slots.rs:135-137`
+  **Verbatim excerpt:**
+  >         if index < free {
+  >             self.waiters.remove(index);
+  >             SlotDecision::Admit
+- **Fact:** The manager gives a granted admission back by itself after five minutes, so one GridOps failed to release holds a slot no longer than that.
+  **Source:** `crates/gridops-manager/src/main.rs:1517-1517`
+  **Verbatim excerpt:**
+  >             expires_at: Instant::now() + Duration::from_mins(5),
+- **Fact:** `GET /v1/vm-slots` reports the free slots from the same count admission uses.
+  **Source:** `crates/gridops-manager/src/vm_slots.rs:340-342`
+  **Verbatim excerpt:**
+  >             "limit": limit,
+  >             "inUse": in_use,
+  >             "free": limit.saturating_sub(in_use),
+- **Fact:** Only a Tart VM takes one of the Mac's slots; a native macOS runner takes none.
+  **Source:** `crates/gridops-manager/src/main.rs:598-600`
+  **Verbatim excerpt:**
+  >     fn needs_vm_slot(&self) -> bool {
+  >         self.provider == "tart" && self.runtime.as_deref() != Some("native")
+  >     }
+- **Fact:** A start that waits in the Mac's line sets no pause, so the pool asks again on the next pass.
+  **Source:** `crates/gridops-reconciler/src/main.rs:4418-4422`
+  **Verbatim excerpt:**
+  >     let retry_after_ms = if in_tart_line(reason, full_provider) {
+  >         None
+  >     } else {
+  >         Some(30_000)
+  >     };
