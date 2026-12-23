@@ -201,13 +201,14 @@ impl Full {
     }
 
     /// Two more runners are wanted than the machine has room for, and their
-    /// requests wait. The pass that makes them finds the runners just started,
+    /// requests wait, with that of another pool's job. The pass that makes them finds the runners just started,
     /// so it takes none.
     async fn let_work_wait(&self) -> Result<()> {
         for runner in &self.runners {
             self.online_for(runner, 0).await?;
         }
         want(self.database(), self.runners.len() + 2).await?;
+        a_job_of_another_pool_waits(self.database()).await?;
         self.fleet.pass().await?;
         let waiting: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM workload_intents WHERE pool_id='pool-gh' AND status='queued'",
@@ -215,6 +216,12 @@ impl Full {
         .fetch_one(self.database())
         .await?;
         anyhow::ensure!(waiting == 2, "{waiting} start requests wait, not 2");
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM workload_intents WHERE pool_id='pool-two' AND status='queued'",
+        )
+        .fetch_one(self.database())
+        .await?;
+        anyhow::ensure!(waiting >= 1, "no request of the other pool waits");
         self.age().await
     }
 
@@ -242,6 +249,52 @@ impl Full {
     async fn finish(self) -> Result<()> {
         self.fleet.finish().await
     }
+}
+
+/// A second pool on the machine, `pool-two`, for `other-label`.
+pub(crate) async fn add_a_pool(database: &SqlitePool) -> Result<()> {
+    sql(
+        database,
+        r#"INSERT INTO runner_pools (id,installation_id,name,scope,image,provider,providers,labels,docker_image,tart_image,desired_count,min_count,max_count,idle_timeout_minutes,autoscaling_enabled,created_at,updated_at)
+             VALUES ('pool-two',1,'pool-two','organization','runner:latest','docker','["docker"]','["other-label"]','runner:latest','',0,0,5,1440,1,20,20)"#,
+    )
+    .await?;
+    let target = gridops_core::fleet::targets::pool_targets(database, "pool-two")
+        .await?
+        .into_iter()
+        .next()
+        .context("pool-two has an organization fleet target")?;
+    sql(
+        database,
+        &format!(
+            "INSERT INTO pool_execution_profiles (id,pool_id,name,revision,enabled,runtime_kind,execution_os,architecture,mode,
+                 requires_docker_socket,all_authorized_hosts,image,labels_json,cpu_millis,memory_mib,disk_bytes,placement,created_at,updated_at)
+               SELECT 'c1000000-0000-4000-8000-000000000002','pool-two',name,revision,enabled,runtime_kind,execution_os,architecture,mode,
+                 requires_docker_socket,all_authorized_hosts,image,labels_json,cpu_millis,memory_mib,disk_bytes,placement,2,2
+                 FROM pool_execution_profiles WHERE pool_id='pool-gh';
+             INSERT INTO profile_ci_targets (profile_id,target_id,enabled)
+               VALUES ('c1000000-0000-4000-8000-000000000002','{target}',1);"
+        ),
+    )
+    .await
+}
+
+/// Another pool of the machine, `pool-two`, with a job that waits for it: a job
+/// the pool's own runners cannot take, so a start request has a job behind it
+/// and an idle runner of `pool-gh` may give its place (#405).
+pub(crate) async fn a_job_of_another_pool_waits(database: &SqlitePool) -> Result<()> {
+    add_a_pool(database).await?;
+    let queued = now_millis() - MINUTE;
+    sql(
+        database,
+        &format!(
+            r#"INSERT INTO workflow_runs (id,repository_id,workflow_name,run_number,event,status,head_branch,head_sha,html_url,github_created_at,github_updated_at,created_at,updated_at)
+                 VALUES (900,10,'CI',1,'pull_request','in_progress','topic','abc','https://github.com/octo-org/app/actions/runs/900',{queued},{queued},{queued},{queued});
+               INSERT INTO workflow_jobs (id,run_id,name,status,labels,html_url,created_at,updated_at)
+                 VALUES (9000,900,'job-9000','queued','["other-label"]','https://github.com/octo-org/app/actions/runs/900/job/9000',{queued},{queued});"#
+        ),
+    )
+    .await
 }
 
 async fn want(database: &SqlitePool, runners: usize) -> Result<()> {
@@ -460,6 +513,7 @@ async fn a_pass_asks_github_about_eight_runners_at_most_and_stops_at_an_idle_one
     assert_eq!(asked(), paths[..8], "all busy");
 
     shows(full.github(), &full.runners[0], "online", false);
+    seconds_pass(30).await;
     full.fleet.pass().await?;
     assert_eq!(asked(), paths[..8], "the first not yet idle for long");
     wait(full.database(), 3).await?;
@@ -972,5 +1026,86 @@ async fn a_github_that_does_not_answer_holds_a_pass_for_ten_seconds_at_most() ->
 
     *locked(&full.github().lookups_hang) = false;
     assert_eq!(full.after_a_pass().await?, [1], "GitHub answers again");
+    full.finish().await
+}
+
+// ---------------------------------------------------------------------------
+// What it costs
+// ---------------------------------------------------------------------------
+
+/// Lets `seconds` pass on `tokio`'s clock only.
+async fn seconds_pass(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+/// A pass reads the demand of each pool once, however many idle runners there
+/// are: a job waiting behind another pool's start request is looked for in that
+/// pool's demand, which takes tens of milliseconds on a large database (#405).
+#[tokio::test]
+async fn a_pass_reads_each_pools_demand_once_however_many_runners_are_idle() -> Result<()> {
+    let full = Full::new(6).await?;
+    for runner in &full.runners {
+        shows(full.github(), runner, "online", false);
+    }
+    full.let_work_wait().await?;
+    let app = &full.fleet.setup.app;
+    let before = ["pool-gh", "pool-two"].map(|pool| app.demands.reads_of(pool));
+    wait(full.database(), 3).await?;
+    locked(&full.github().runners_asked).clear();
+    full.after_a_pass().await?;
+    let asked = locked(&full.github().runners_asked).len();
+    assert!(asked > 0, "the runners were idle and were looked at");
+    for (pool, before) in ["pool-gh", "pool-two"].into_iter().zip(before) {
+        assert_eq!(
+            app.demands.reads_of(pool) - before,
+            1,
+            "the demand of {pool} in one pass, with {asked} runners looked at"
+        );
+    }
+    full.finish().await
+}
+
+/// A pass that finds no idle runner reads no demand besides the pools' own.
+#[tokio::test]
+async fn a_pass_with_no_idle_runner_reads_no_other_demand() -> Result<()> {
+    let full = Full::new(2).await?;
+    full.let_work_wait().await?;
+    let app = &full.fleet.setup.app;
+    let before = app.demands.reads_of("pool-two");
+    // The runners connected a moment ago: none may be taken.
+    for runner in &full.runners {
+        full.online_for(runner, 0).await?;
+    }
+    full.after_a_pass().await?;
+    assert_eq!(
+        app.demands.reads_of("pool-two") - before,
+        1,
+        "its own, once"
+    );
+    assert_eq!(locked(&full.github().runners_asked).len(), 0);
+    full.finish().await
+}
+
+/// GitHub is asked about the same runner at most every twenty seconds, however
+/// close the passes are.
+#[tokio::test]
+async fn a_runner_is_not_asked_about_again_within_twenty_seconds() -> Result<()> {
+    let full = Full::new(1).await?;
+    shows(full.github(), &full.runners[0], "online", true);
+    full.let_work_wait().await?;
+    locked(&full.github().runners_asked).clear();
+    for _ in 0..5 {
+        full.fleet.pass().await?;
+    }
+    assert_eq!(locked(&full.github().runners_asked).len(), 1, "five passes");
+    seconds_pass(21).await;
+    full.fleet.pass().await?;
+    assert_eq!(
+        locked(&full.github().runners_asked).len(),
+        2,
+        "a while later"
+    );
     full.finish().await
 }

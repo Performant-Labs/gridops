@@ -73,6 +73,13 @@ impl Sightings {
         Some(i64::try_from(elapsed).unwrap_or(i64::MAX))
     }
 
+    /// Whether GitHub was asked about the runner within the last `within`.
+    pub(super) fn asked_within(&self, runner_id: &str, within: Duration) -> bool {
+        self.seen()
+            .get(runner_id)
+            .is_some_and(|sighting| Instant::now().duration_since(sighting.last) < within)
+    }
+
     /// The runner is being removed.
     pub(super) fn forget(&self, runner_id: &str) {
         self.seen().remove(runner_id);

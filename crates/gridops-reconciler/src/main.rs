@@ -4,6 +4,7 @@ mod builtin_host;
 mod cache_gate_scan;
 mod fleet;
 // #197: the fleet health passes (#190, #191, #200, #204).
+mod demands;
 mod fleet_health_backfill;
 mod fleet_health_passes;
 mod fleet_health_rollup;
@@ -68,6 +69,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use futures_util::StreamExt as _;
+use gridops_core::fleet::warm_runner;
 use gridops_core::fleet_health::classifier_cache::{JobOrigin, NewJob, category_for_insert};
 use gridops_core::gitlab::{GitLabApi, GitLabCredentials};
 use gridops_core::per_run::RUNNERS_WITH_AN_OPEN_JOB;
@@ -78,8 +80,8 @@ use gridops_core::{
     RunnerTarget, Vault, WorkflowJobPage, WorkflowRunPage, assigned_queued_jobs,
     associate_runner_with_job, compatible_runner_provider, connect_database,
     effective_runner_labels, next_runner_provider, next_runner_repository, now_millis,
-    plain_queued_jobs, pool_demand, provider_capacities, provider_capacity_deficit,
-    repository_capacities, repository_capacity_deficit, scale_up_target,
+    plain_queued_jobs, provider_capacities, provider_capacity_deficit, repository_capacities,
+    repository_capacity_deficit, scale_up_target,
 };
 use reqwest::{Method, StatusCode};
 use secrecy::ExposeSecret as _;
@@ -114,6 +116,8 @@ struct Reconciler {
     /// How GitHub showed the fleet runners it was asked about, and since when
     /// ([`evict_idle_fleet_runner`]).
     sightings: Arc<sightings::Sightings>,
+    /// What each pool's demand was when this pass first asked (#405).
+    demands: Arc<demands::PassDemands>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -531,6 +535,7 @@ async fn main() -> Result<()> {
             tart_lane::SLOT_WATCH_INTERVAL,
         )),
         sightings: Arc::default(),
+        demands: Arc::default(),
     };
 
     tracing::info!("GridOps Rust reconciler started");
@@ -580,6 +585,7 @@ async fn run_pass(reconciler: &Reconciler) -> Duration {
         reconciler.pass.store(started_at, Ordering::Relaxed);
     }
     let started = std::time::Instant::now();
+    reconciler.demands.begin_pass().await;
     if let Err(error) = reconcile(reconciler).await {
         tracing::error!(error = ?error, "reconciliation pass failed");
     }
@@ -1114,7 +1120,10 @@ async fn reconcile_pool(
     // The pool's desired count is of its plain runners. Those for one run share
     // the pool's maximum and are started and removed besides (#409).
     let current = per_run::plain(&runners(app, &pool.id).await?);
-    let demand = pool_demand(&app.database, &pool.id, pool.queue_scale_factor).await?;
+    let demand = app
+        .demands
+        .of(&app.database, &pool.id, pool.queue_scale_factor)
+        .await?;
     if !provisioning_blocked {
         maybe_scale_up(app, pool, &current).await?;
     }
@@ -1593,6 +1602,11 @@ const FLEET_IDLE_EVICTION_GRACE_MS: i64 = 2 * 60 * 1_000;
 /// it may take. The first in the order may all be connecting still.
 const FLEET_EVICTION_LOOKUPS: usize = 8;
 
+/// How soon GitHub is asked about the same runner again. Passes can be as close
+/// as a few seconds, and a runner that stays is asked about again at every one:
+/// at that pace a pool would use up its installation's rate limit.
+const FLEET_EVICTION_LOOKUP_GAP: Duration = Duration::from_secs(20);
+
 /// How long those lookups may take together, so that a GitHub that does not
 /// answer cannot hold up the pass.
 const FLEET_EVICTION_LOOKUP_LIMIT: Duration = Duration::from_secs(10);
@@ -1602,30 +1616,65 @@ const FLEET_EVICTION_LOOKUP_LIMIT: Duration = Duration::from_secs(10);
 /// queues rather than reporting a full host, so without this idle runners hold
 /// a machine indefinitely.
 ///
-/// The database says which runners may be idle ([`idle_fleet_runners`]) and
-/// GitHub whether one is ([`gives_up_its_place`]). Asking takes time, so the
+/// A GitHub runner is only given up for a job that waits behind a start
+/// request, and that it cannot take itself (#405). A request with no job behind
+/// it is the pool's own replacement of a runner that finished: giving up a warm
+/// runner for it only gets a cold one of the same kind. A job the runner could
+/// take keeps it ([`fleet_runner_may_be_idle!`]).
+///
+/// The database says which runners may be idle ([`idle_fleet_runners`]), and
+/// which of them a waiting job wants the place of ([`a_waiting_job_wants_its_place`]).
+/// GitHub says whether one is ([`gives_up_its_place`]). Asking takes time, so the
 /// database is asked again in the statement that claims the runner: a job that
 /// arrived meanwhile keeps it, and of two passes or processes that chose the same
 /// runner one removes it. The claim renews `updated_at`, so a runner that is kept
 /// after all is not looked at again before another grace period.
+///
+/// A runner of another CI platform (GitLab, Bitbucket) is only known to the
+/// database, which is all that is asked, as it always was ([`idle_other_fleet_runner`]).
 async fn evict_idle_fleet_runner(
     app: &Reconciler,
     view: &ManagerView,
     pool: &Pool,
 ) -> Result<bool> {
+    if let Some(idle) = idle_other_fleet_runner(&app.database, &pool.id, now_millis()).await? {
+        let current = runners(app, &pool.id).await?;
+        let Some(runner) = current.iter().find(|runner| runner.id == idle) else {
+            return Ok(false);
+        };
+        tracing::info!(pool = %pool.id, runner = %runner.name, "evicting an idle fleet runner for queued work");
+        return delete_runner(app, view, pool, runner).await;
+    }
     let candidates = idle_fleet_runners(&app.database, &pool.id, now_millis()).await?;
     if candidates.is_empty() {
         return Ok(false);
     }
     let current = runners(app, &pool.id).await?;
-    let lookups = candidates
-        .iter()
-        .filter_map(|(id, running_since)| {
-            let runner = current.iter().find(|runner| runner.id == *id)?;
-            // Without its GitHub id nobody can say what it does, so it stays.
-            Some((runner, runner.github_runner_id?, *running_since))
-        })
-        .take(FLEET_EVICTION_LOOKUPS);
+    // The cheap questions first, so that GitHub is asked about nothing that
+    // stays anyway, and no pool's demand is read for nothing.
+    let mut requests = std::collections::HashMap::new();
+    let mut lookups = Vec::new();
+    for (id, running_since) in &candidates {
+        let Some(runner) = current.iter().find(|runner| runner.id == *id) else {
+            continue;
+        };
+        // Without its GitHub id nobody can say what it does, so it stays.
+        let Some(github_runner_id) = runner.github_runner_id else {
+            continue;
+        };
+        if lookups.len() == FLEET_EVICTION_LOOKUPS {
+            break;
+        }
+        if app
+            .sightings
+            .asked_within(&runner.id, FLEET_EVICTION_LOOKUP_GAP)
+        {
+            continue;
+        }
+        if a_waiting_job_wants_its_place(app, &runner.id, &mut requests).await? {
+            lookups.push((runner, github_runner_id, *running_since));
+        }
+    }
     let deadline = tokio::time::Instant::now() + FLEET_EVICTION_LOOKUP_LIMIT;
     for (runner, github_runner_id, running_since) in lookups {
         let answer = gives_up_its_place(app, pool, runner, github_runner_id, running_since);
@@ -1660,6 +1709,46 @@ async fn evict_idle_fleet_runner(
         app.sightings.forget(&runner.id);
         tracing::info!(pool = %pool.id, runner = %runner.name, "evicting an idle fleet runner for queued work");
         return delete_runner(app, view, pool, runner).await;
+    }
+    Ok(false)
+}
+
+/// Whether a job waits that the idle runner `runner_id` cannot take itself and
+/// that a queued start request would serve on its place: some request, of any
+/// pool, could be placed on the runner's machine, and has a job behind it. What
+/// is in `requests` (by machine) is read once per pass of the eviction, and each
+/// pool's demand once per pass of the reconciler ([`demands::PassDemands`]).
+async fn a_waiting_job_wants_its_place(
+    app: &Reconciler,
+    runner_id: &str,
+    requests: &mut std::collections::HashMap<String, Vec<warm_runner::QueuedRequest>>,
+) -> Result<bool> {
+    let Some(machine) = warm_runner::machine_of(&app.database, runner_id).await? else {
+        return Ok(false);
+    };
+    if !requests.contains_key(&machine) {
+        let queued = warm_runner::queued_requests_on(&app.database, &machine).await?;
+        requests.insert(machine.clone(), queued);
+    }
+    let on_machine = &requests[&machine];
+    let mut asked = std::collections::HashSet::new();
+    for request in on_machine {
+        if !asked.insert(&request.pool_id) {
+            continue;
+        }
+        let demand = app
+            .demands
+            .of(&app.database, &request.pool_id, request.queue_scale_factor)
+            .await?;
+        let has_a_job = |start: &gridops_core::QueuedStart| {
+            start.for_a_job
+                && on_machine.iter().any(|queued| {
+                    queued.pool_id == request.pool_id && queued.runner == start.runner
+                })
+        };
+        if demand.queued_starts.iter().any(has_a_job) {
+            return Ok(true);
+        }
     }
     Ok(false)
 }
@@ -1747,6 +1836,38 @@ async fn idle_fleet_runner_to_evict(
         .map(|(id, _)| id))
 }
 
+/// The idle fleet runner of `pool_id` of another CI platform than GitHub that
+/// [`evict_idle_fleet_runner`] gives up for queued work, as it always did:
+/// idle for the grace period, with start requests of its pool waiting and no
+/// queued job for its OS in its repository. GitLab and Bitbucket have nothing
+/// like the GitHub runner list to ask whether a runner is busy, and a GitLab
+/// runner serves only its own connection, so what the database says stands.
+async fn idle_other_fleet_runner(
+    database: &SqlitePool,
+    pool_id: &str,
+    now: i64,
+) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        r#"SELECT r.id FROM runners r
+          WHERE r.pool_id=? AND r.status IN ('online','idle') AND r.busy=0 AND r.updated_at<?
+            AND r.ci_platform<>'github' AND r.target_run_id IS NULL
+            AND EXISTS (SELECT 1 FROM workload_intents own WHERE own.workload_id=r.id)
+            AND EXISTS (SELECT 1 FROM workload_intents waiting
+                         WHERE waiting.pool_id=r.pool_id AND waiting.status='queued')
+            AND NOT EXISTS (SELECT 1 FROM workflow_jobs job JOIN workflow_runs run ON run.id=job.run_id
+                             WHERE run.repository_id=r.target_repository_id AND job.status IN ('queued','waiting')
+                               AND run.status!='completed'
+                               AND (instr(lower(job.labels),'"'||lower(r.os)||'"')>0
+                                    OR (instr(lower(job.labels),'"linux"')=0 AND instr(lower(job.labels),'"windows"')=0
+                                        AND instr(lower(job.labels),'"macos"')=0)))
+          ORDER BY r.updated_at LIMIT 1"#,
+    )
+    .bind(pool_id)
+    .bind(now - FLEET_IDLE_EVICTION_GRACE_MS)
+    .fetch_optional(database)
+    .await?)
+}
+
 /// SQL: fleet runner `r` may be idle, and fleet work of its pool waits. `?2` is
 /// the end of the grace period. The anonymous `?` that follow the numbered ones
 /// are those of [`gridops_core::pool_runs_job_on_runners_system!`]: bind
@@ -1769,7 +1890,7 @@ macro_rules! fleet_runner_may_be_idle {
     () => {
         concat!(
             gridops_core::runner_is_settled_idle!(plain "r", "?2"),
-            r#" AND r.updated_at<=?2 AND r.target_run_id IS NULL
+            r#" AND r.updated_at<=?2 AND r.target_run_id IS NULL AND r.ci_platform='github'
             AND EXISTS (SELECT 1 FROM workload_intents own WHERE own.workload_id=r.id)
             AND EXISTS (SELECT 1 FROM workload_intents waiting
                          WHERE waiting.pool_id=r.pool_id AND waiting.status='queued')
@@ -6080,6 +6201,7 @@ mod tests {
                 tart_lane::SLOT_WATCH_INTERVAL,
             )),
             sightings: Arc::default(),
+            demands: Arc::default(),
         })
     }
 

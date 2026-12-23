@@ -6,9 +6,11 @@
 //! clock moves between passes, as the rule for a runner that has only just
 //! connected needs (see `idle_eviction_tests`).
 
-use super::blocked_starts::{add_a_pool, removed, waiting_for, warm_fleet};
+use super::blocked_starts::{removed, waiting_for, warm_fleet};
 use super::*;
-use crate::idle_eviction_tests::{github_shows_it_idle, the_clock_moves};
+use crate::idle_eviction_tests::{
+    a_job_of_another_pool_waits, github_shows_it_idle, the_clock_moves,
+};
 
 /// A pass after `minutes` have gone by, in the database and on the clock a
 /// first sighting is counted on.
@@ -89,16 +91,7 @@ async fn an_idle_runner_on_a_full_machine_still_leaves_when_another_pool_there_w
     let database = &fleet.setup.app.database;
     sql(database, "UPDATE host_resource_domains SET cpu_millis=1000").await?;
     let (idle, _) = fleet.running().await?;
-    add_a_pool(database).await?;
-    sql(
-        database,
-        &format!(
-            "{}{}",
-            run(101, "pull_request", "topic"),
-            job(1010, 101, 1, "other-label")
-        ),
-    )
-    .await?;
+    a_job_of_another_pool_waits(database).await?;
     fleet.pass().await?;
     assert_eq!(waiting_for(database, "pool-gh").await?.len(), 1);
     assert_eq!(waiting_for(database, "pool-two").await?.len(), 1);

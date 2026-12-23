@@ -1377,27 +1377,9 @@ pub struct QueuedStart {
     /// How many of [`PoolDemand::wanted`] the pool serves before the job this
     /// request is for: all of them when it is for none.
     pub after: usize,
-    /// The job it is for. `None` when no job waits for this runner.
-    pub job: Option<RequestedJob>,
-}
-
-/// What a queued job asks of a runner.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RequestedJob {
-    Github {
-        repository_id: i64,
-        labels: crate::per_run::RequestedLabels,
-    },
-    Gitlab,
-}
-
-impl RequestedJob {
-    fn of(job: Option<&GithubCandidate>) -> Self {
-        job.map_or(Self::Gitlab, |job| Self::Github {
-            repository_id: job.repository_id,
-            labels: job.labels.clone(),
-        })
-    }
+    /// A job waits for this runner. `false` for a pool's own replacement of a
+    /// runner that finished, or one that no job wants (#405).
+    pub for_a_job: bool,
 }
 
 /// What the jobs pool `pool_id` owns still need, in the order the pool serves
@@ -1496,7 +1478,7 @@ pub async fn pool_demand(
                     demand.queued_starts.push(QueuedStart {
                         runner,
                         after: demand.wanted.len(),
-                        job: Some(RequestedJob::of(Some(github))),
+                        for_a_job: true,
                     });
                 }
                 *covered -= 1;
@@ -1517,7 +1499,7 @@ pub async fn pool_demand(
                     demand.queued_starts.push(QueuedStart {
                         runner: runner.id,
                         after: demand.wanted.len(),
-                        job: Some(RequestedJob::of(github)),
+                        for_a_job: true,
                     });
                 }
             } else {
@@ -1536,7 +1518,7 @@ pub async fn pool_demand(
         .extend(for_nothing.map(|runner| QueuedStart {
             runner,
             after,
-            job: None,
+            for_a_job: false,
         }));
     demand.spare_plain = spare.into_iter().map(|runner| runner.id).collect();
     Ok(demand)

@@ -1193,34 +1193,6 @@ pub(super) async fn waiting_for(database: &SqlitePool, pool: &str) -> Result<Vec
     .await?)
 }
 
-/// A second pool on the machine, `pool-two`, for `other-label`.
-pub(super) async fn add_a_pool(database: &SqlitePool) -> Result<()> {
-    sql(
-        database,
-        r#"INSERT INTO runner_pools (id,installation_id,name,scope,image,provider,providers,labels,docker_image,tart_image,desired_count,min_count,max_count,idle_timeout_minutes,autoscaling_enabled,created_at,updated_at)
-             VALUES ('pool-two',1,'pool-two','organization','runner:latest','docker','["docker"]','["other-label"]','runner:latest','',0,0,5,1440,1,20,20)"#,
-    )
-    .await?;
-    let target = gridops_core::fleet::targets::pool_targets(database, "pool-two")
-        .await?
-        .into_iter()
-        .next()
-        .context("pool-two has an organization fleet target")?;
-    sql(
-        database,
-        &format!(
-            "INSERT INTO pool_execution_profiles (id,pool_id,name,revision,enabled,runtime_kind,execution_os,architecture,mode,
-                 requires_docker_socket,all_authorized_hosts,image,labels_json,cpu_millis,memory_mib,disk_bytes,placement,created_at,updated_at)
-               SELECT 'c1000000-0000-4000-8000-000000000002','pool-two',name,revision,enabled,runtime_kind,execution_os,architecture,mode,
-                 requires_docker_socket,all_authorized_hosts,image,labels_json,cpu_millis,memory_mib,disk_bytes,placement,2,2
-                 FROM pool_execution_profiles WHERE pool_id='pool-gh';
-             INSERT INTO profile_ci_targets (profile_id,target_id,enabled)
-               VALUES ('c1000000-0000-4000-8000-000000000002','{target}',1);"
-        ),
-    )
-    .await
-}
-
 /// Runners idle past the pool's idle timeout still go, down to its minimum.
 #[tokio::test]
 async fn the_idle_timeout_still_lowers_a_pool_to_its_minimum() -> Result<()> {

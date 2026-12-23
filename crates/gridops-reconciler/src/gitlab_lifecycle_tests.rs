@@ -2923,7 +2923,8 @@ async fn the_fleet_probe_of_an_open_circuit_is_one_start() -> Result<()> {
 /// an idle runner of one connection gives its place to a job of another
 /// connection of the same pool when the machine is full. It is not held for
 /// ever because it is "a GitLab runner", nor kept for a job of another
-/// connection that it could not take.
+/// connection that it could not take. (Which connection the freed place then
+/// serves is the pool's own choice, the one with the fewest runners.)
 #[tokio::test]
 async fn an_idle_gitlab_runner_gives_way_to_a_job_of_another_connection_of_its_pool() -> Result<()>
 {
@@ -2946,7 +2947,7 @@ async fn an_idle_gitlab_runner_gives_way_to_a_job_of_another_connection_of_its_p
     .execute(database)
     .await?;
     fleet.gitlab_jobs(&["pending"]).await?;
-    let (first, _) = fleet.running().await?;
+    let (first, first_placement) = fleet.running().await?;
     assert_eq!(fleet.row(&first).await?.status, "online");
     assert_eq!(
         fleet.row(&first).await?.gitlab_connection_id.as_deref(),
@@ -2992,17 +2993,18 @@ async fn an_idle_gitlab_runner_gives_way_to_a_job_of_another_connection_of_its_p
         fleet.row(&first).await?.deleted,
         "the idle runner held the machine"
     );
+    // The machine cleans the runner up, and its place goes to a waiting start.
     fleet.pass().await?;
-    assert_eq!(
-        queued().await?,
-        0,
-        "the freed place went to the waiting start"
-    );
-    let connections: Vec<Option<String>> = sqlx::query_scalar(
-        "SELECT gitlab_connection_id FROM runners WHERE pool_id='pool-gl' AND deleted_at IS NULL",
+    fleet.cleaned(first_placement).await?;
+    fleet.pass().await?;
+    assert_eq!(queued().await?, 1, "one of the two starts has the place");
+    let placed: Vec<String> = sqlx::query_scalar(
+        "SELECT r.id FROM runners r JOIN workload_intents i ON i.workload_id=r.id
+          WHERE r.pool_id='pool-gl' AND r.deleted_at IS NULL AND i.status!='queued'",
     )
     .fetch_all(database)
     .await?;
-    assert_eq!(connections, [Some(SECOND.id.to_owned())]);
+    assert_eq!(placed.len(), 1);
+    assert_ne!(placed[0], first, "a new runner has the place");
     fleet.finish().await
 }
