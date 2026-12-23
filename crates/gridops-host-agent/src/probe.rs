@@ -232,6 +232,20 @@ pub fn measure() -> Measurement {
     }
 }
 
+/// The memory the kernel says new work can have without swapping, in MiB
+/// (#414). Unknown elsewhere than on Linux, where Docker runs in a virtual
+/// machine with a memory of its own.
+pub(crate) fn memory_available_mib() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return meminfo_kib(
+        &std::fs::read_to_string("/proc/meminfo").ok()?,
+        "MemAvailable:",
+    )
+    .map(|kib| kib / 1024);
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 /// Runs one PowerShell expression and returns its trimmed output.
 #[cfg(target_os = "windows")]
 fn powershell(script: &str) -> Option<String> {

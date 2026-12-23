@@ -43,10 +43,12 @@
 //! hash) and `GRIDOPS_AGENT_RUNNER_CACHE_MAX_GB` (its size limit; default 10),
 //! `GRIDOPS_AGENT_PLAYWRIGHT_CACHE` (`on` caches the Playwright browsers this
 //! machine's GitHub runner containers install, verified by hash) and
-//! `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB` (its size limit; default 10), and
+//! `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB` (its size limit; default 10),
 //! `GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH` (`on`, with the Playwright cache on,
 //! installs the browsers of each new Playwright release into that cache
-//! before a job downloads them).
+//! before a job downloads them), and `GRIDOPS_AGENT_WORK_IN_MEMORY`
+//! (`<pool>=<cap MiB>[,<pool>=<cap MiB>…]`: keeps the work folders of those
+//! pools' GitHub runners that share the Docker socket in memory).
 
 use std::{
     env,
@@ -64,7 +66,7 @@ use gridops_host_agent::{
     client::Client,
     container_job::{self, ContainerJob},
     dispatch::Trust,
-    docker::DockerRuntime,
+    docker::{DockerRuntime, WORK_IN_MEMORY_SETTING},
     git_cache,
     journal::Journal,
     logs::LogBuffer,
@@ -248,7 +250,7 @@ async fn serve(journal: Journal) -> Result<ExitCode> {
                 .await?
         }
         _ => {
-            let mut docker = docker_runtime();
+            let mut docker = with_work_in_memory(docker_runtime()).await;
             let git_cache = start_git_cache().await;
             publish_to_container_jobs(package_cache.as_ref(), git_cache.as_ref());
             if let Some(cache) = package_cache {
@@ -347,10 +349,11 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(unix)]
 async fn helper(socket: String) -> Result<ExitCode> {
     use std::{os::unix::fs::PermissionsExt as _, sync::Arc};
+    let runtime = host_runtime_with(with_work_in_memory(docker_runtime()).await)?;
     let _ = std::fs::remove_file(&socket);
     let listener = tokio::net::UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-    gridops_host_agent::helper::serve(listener, Arc::new(host_runtime()?)).await?;
+    gridops_host_agent::helper::serve(listener, Arc::new(runtime)).await?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -495,6 +498,19 @@ fn docker_runtime() -> DockerRuntime {
         env::var("GRIDOPS_AGENT_DOCKER_NETWORK").ok(),
         env::var("GRIDOPS_AGENT_DOCKER_SOCKET").ok(),
     )
+}
+
+/// `docker` with the pools of `GRIDOPS_AGENT_WORK_IN_MEMORY` (#414), once the
+/// work folders in memory a crash left are gone. They are looked for without
+/// the setting too: it may have been removed since. The process that runs the
+/// runtime reads it: `run`, or the separate helper.
+async fn with_work_in_memory(docker: DockerRuntime) -> DockerRuntime {
+    let docker = match env::var(WORK_IN_MEMORY_SETTING) {
+        Ok(setting) => docker.with_work_in_memory(&setting),
+        Err(_) => docker,
+    };
+    docker.sweep_work_in_memory().await;
+    docker
 }
 
 /// The host package cache (#298) for `serve`'s in-process runtime, when

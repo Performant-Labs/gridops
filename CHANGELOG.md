@@ -91,6 +91,15 @@ Known problems in the current release are in the README's
   "No space left on device". An agent without the feature starts the pool's
   runners as before. See [In-memory `/tmp`](docs/fleet-agent.md#in-memory-tmp).
   (#394)
+- **A pool can keep its jobs' work folder in memory.** With
+  `GRIDOPS_AGENT_WORK_IN_MEMORY=<pool>=<cap MiB>[,…]` on a machine's agent (off
+  by default), the checkout and build output of those pools' GitHub runners that
+  share the Docker socket stay off the disk. What the runner writes there counts
+  toward its memory limit, without swap, and a job that outgrows the cap gets "No
+  space left on device". Where the memory or Docker does not allow it, the folder
+  is on disk as before and the agent logs why. Turn it off before rolling the
+  agent back. See
+  [Work folder in memory](docs/fleet-agent.md#work-folder-in-memory). (#414)
 - **Host caches for container jobs (#391).** A `container:` job can opt in to the machine's package
   cache and Git cache. The agent publishes `<state dir>/container-job/env.sh` and the variables it
   prints; a workflow mounts the package cache and that folder, and runs the script before
@@ -207,6 +216,11 @@ Known problems in the current release are in the README's
   token; a transfer that is moving is never cut, and no request GitHub may have
   received is sent again. The log says how many connections a fetch into a
   mirror needed. (#401)
+- **A repeated Start no longer empties a live runner's folders.** When the
+  agent's first look for a runner's container got no answer from Docker, a
+  Start sent again for a runner that was running went on as for a new one, and
+  on the name conflict that followed it emptied that runner's work folder and
+  runner root. A Start now removes only the folders it created itself. (#414)
 - **`npm ci` no longer waits 5 minutes on a stalled request in a runner with the package cache.** On
   a lossy link, a request that stalled held the job for npm's default 5 minutes before npm asked
   again, and `npm ci` took 2 to 23 minutes where a warm cache needs seconds. Runners with the package
