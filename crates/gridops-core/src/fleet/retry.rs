@@ -52,6 +52,22 @@ pub const RETRY_WINDOW_MILLIS: i64 = 5 * 60_000;
 pub(super) const LAST_FAILURE: &str = "SELECT created_at,detail_json FROM fleet_events
   WHERE host_id=? AND placement_id=? AND kind=? ORDER BY cursor DESC LIMIT 1";
 
+/// Records the replacement of a runner, unless that was for one workflow run
+/// that needs no other runner ([`crate::run_needs_runner!`]). Binds the new id
+/// and name, the pool's configuration version, now twice, and the runner
+/// replaced.
+pub(super) const INSERT_REPLACEMENT: &str = concat!(
+    "INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,os,architecture,
+       status,ephemeral,configuration_version,runtime,gitlab_connection_id,target_run_id,target_run_label,
+       created_at,updated_at)
+     SELECT ?,pool_id,target_repository_id,?,provider,ci_platform,os,architecture,
+            'starting',ephemeral,?,runtime,gitlab_connection_id,target_run_id,target_run_label,?,?
+       FROM runners replaced
+      WHERE id=? AND (target_run_id IS NULL OR ",
+    crate::run_needs_runner!("replaced.target_run_id", "replaced.target_run_label"),
+    ")"
+);
+
 /// The replacement made for a failed start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Retry {
@@ -87,6 +103,9 @@ pub enum NotRetried {
     PoolNotProvisioning,
     /// The platform was switched off or changed since the runner was placed.
     ProfileChanged,
+    /// The runner was for one workflow run (#409), which has no job waiting for
+    /// it any more, or as many other runners on the way as it has.
+    RunNeedsNoRunner,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,24 +248,30 @@ pub async fn retry_failed_start(
     let runner_id = Uuid::new_v4();
     let suffix = Uuid::new_v4().simple().to_string()[..8].to_owned();
     let name = format!("{}-{suffix}", row.get::<String, _>("pool_name"));
-    // The replacement is the same kind of runner for the same repository (or
+    // The runner that failed is done; the pool counts its replacement instead.
+    // First, so that it does not count as on the way for its run below.
+    sqlx::query("UPDATE runners SET status='failed',updated_at=? WHERE id=? AND status='starting'")
+        .bind(now)
+        .bind(&old_runner)
+        .execute(&mut *tx)
+        .await?;
+    // The replacement is the same kind of runner for the same run, if it was
+    // for one, and the same repository (or
     // GitLab connection), on the pool's current configuration. A GitLab
     // runner registers afresh, so its `gitlab_runner_id` is not copied.
-    sqlx::query(
-        "INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,os,architecture,
-           status,ephemeral,configuration_version,runtime,gitlab_connection_id,created_at,updated_at)
-         SELECT ?,pool_id,target_repository_id,?,provider,ci_platform,os,architecture,
-                'starting',ephemeral,?,runtime,gitlab_connection_id,?,?
-           FROM runners WHERE id=?",
-    )
-    .bind(runner_id.to_string())
-    .bind(&name)
-    .bind(row.get::<i64, _>("configuration_version"))
-    .bind(now)
-    .bind(now)
-    .bind(&old_runner)
-    .execute(&mut *tx)
-    .await?;
+    let replaced = sqlx::query(INSERT_REPLACEMENT)
+        .bind(runner_id.to_string())
+        .bind(&name)
+        .bind(row.get::<i64, _>("configuration_version"))
+        .bind(now)
+        .bind(now)
+        .bind(&old_runner)
+        .execute(&mut *tx)
+        .await?;
+    if replaced.rows_affected() == 0 {
+        // Nothing is kept: the caller retires the failed runner.
+        return Ok(RetryOutcome::NotRetried(NotRetried::RunNeedsNoRunner));
+    }
     let submission = submit_intent_in(
         &mut tx,
         &Principal::Reconciler,
@@ -275,12 +300,6 @@ pub async fn retry_failed_start(
     .bind(submission.operation_id.to_string())
     .execute(&mut *tx)
     .await?;
-    // The runner that failed is done; the pool counts its replacement instead.
-    sqlx::query("UPDATE runners SET status='failed',updated_at=? WHERE id=? AND status='starting'")
-        .bind(now)
-        .bind(&old_runner)
-        .execute(&mut *tx)
-        .await?;
     let message = format!(
         "Started the runner again as {name} (attempt {next_attempt} of {MAX_START_ATTEMPTS}), trying other machines first."
     );

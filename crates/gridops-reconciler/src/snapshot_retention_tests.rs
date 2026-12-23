@@ -92,6 +92,8 @@ impl Harness {
                 Arc::default(),
                 tart_lane::SLOT_WATCH_INTERVAL,
             )),
+            sightings: Arc::default(),
+            demands: Arc::default(),
         };
         let harness = Self {
             app,

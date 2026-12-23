@@ -69,12 +69,29 @@ Known problems in the current release are in the README's
   first; it also says how to roll back. (#402)
 - A pool that an older version left in `deleting` stays as it is after the
   upgrade: delete it again to finish it. (#402)
+- Migration `0068` adds the per-run setting to runner pools and, to runners, the
+  run and label each was registered for, with an index. No table is rewritten;
+  the index reads `runners` once (0.03 s for 200,000 rows). **Never roll back
+  while workflows ask for per-run labels:** an older version starts no runner
+  for them. See [Runners for one workflow
+  run](docs/per-run-runners.md#switch-it-off). (#409)
 - **Before rolling back** GridOps or an agent to a build from before #394,
   turn `inMemoryTmp` off on every pool that has it on and let the runners
   placed with it finish: the older build cannot read the setting. No
   migration. (#394)
 
 ### Added
+- **Runs are served in order, with runners registered for one run.** A job can
+  ask for `<pool label>--run-<run id>`. GridOps gives it a runner with that label
+  only, so GitHub can't hand the runner to a newer run. With the new pool setting
+  `perRunRunners` on, a pool serves merge queue runs and long waits first, then
+  the run that has waited longest, and removes a cancelled run's idle runners
+  after about 2 minutes. A run never gets more runners than it has waiting jobs,
+  over all pools. A run that can't be served now, because its Mac is full or
+  away for example, holds up no other job. Off by default. See [Runners for one
+  workflow run](docs/per-run-runners.md) for how to switch it on, and
+  [Changes for every pool](docs/per-run-runners.md#changes-for-every-pool) for
+  what changes without it. (#409)
 - **The Git cache can check its mirrors in memory.** Each check of a mirror's
   history writes a full copy of it to the machine's disk. Set
   `GRIDOPS_AGENT_GIT_CACHE_CHECK_MEMORY_MB` and the copies go in memory
@@ -193,8 +210,46 @@ Known problems in the current release are in the README's
   concern naming the machine and its busiest disk. See
   [Fleet machines](docs/fleet-agent.md#io-pressure). (#352, #363)
 
+### Changed
+
+- **A warm runner on a machine gives way only to a job it can't take.** GridOps
+  removes a runner idle for two minutes when a start request waits for its
+  machine. That request now has to have a waiting job behind it which this runner
+  can't take itself. A pool's own replacement for a runner that just finished no
+  longer costs it a warm one. This is for every pool, also without per-run
+  labels. (#409)
+- **A pool's maximum also holds when two passes run at once.** The statement that
+  records a runner checks it. A pool action that finds the last place just taken
+  answers `409`. (#409)
+- **A pool's desired count means its plain runners.** Runners for one run come on
+  top, within the pool's maximum, so a pool that serves such runs can show more
+  runners than its desired count. Nothing changes for other pools. (#409)
+
 ### Fixed
 
+- **A fleet runner that is still connecting, or has accepted a job, is no longer
+  removed to make room for waiting work (#405).** The wait before a runner may
+  give up its place now starts when GitHub first shows it online, not when its
+  container started, so a runner that needs minutes to connect keeps its place.
+  A runner a job names, or that a queued job it could take (in any repository of
+  its organization, for an organization's runner) is waiting for, is kept. A job
+  held for an approval, or one that asks only for a GitHub-hosted label, does
+  not keep it. A runner that never shows online is still removed after 10
+  minutes. As a result an idle runner now frees its place about 2 minutes later
+  than before. GridOps asks GitHub about at most 8 runners per pool and pass
+  (and waits at most 10 seconds for the answers), and about the same runner at
+  most once a minute. Rebalancing takes only `online` or `idle` runners. A
+  restart of the reconciler restarts the wait. GitLab and Bitbucket fleet
+  runners are removed as before. No migration and no agent change.
+- **An idle runner is no longer swapped for a replacement that serves no
+  waiting job (#405).** A pool at its target on a full machine, whose runner has
+  just finished, queues a replacement for it. Until now any queued request
+  removed a runner that had been idle for 2 minutes, though no job waited: a
+  warm runner went for a cold one, again and again. Now an idle runner gives up
+  its place only when a job waits that this runner cannot take itself, and a
+  queued start request on its machine would serve. A request that waits only
+  because the machine already prepares as many runners as it may does not
+  count. Removals only become rarer. No migration and no agent change.
 - **Deleting a runner pool with a long history no longer locks the database.**
   The whole history went in one transaction whose foreign-key checks read every
   event and command of the pool's machines once per placement, so every other

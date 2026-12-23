@@ -60,6 +60,10 @@ pub struct CreateRunnerPool {
     /// compatible pool above it, and sheds idle runners beyond its own demand.
     #[serde(default)]
     pub choose_last: bool,
+    /// Per-run runners (#409): the pool serves runs in order, and removes a
+    /// run's idle runners once the run needs none.
+    #[serde(default)]
+    pub per_run_runners: bool,
     pub name: String,
     pub scope: String,
     pub mode: String,
@@ -264,6 +268,9 @@ pub struct UpdateRunnerPool {
     /// "Choose last" (#310). Left out, the pool keeps its setting.
     #[serde(default)]
     pub choose_last: Option<bool>,
+    /// Per-run runners (#409). Left out, the pool keeps its setting.
+    #[serde(default)]
+    pub per_run_runners: Option<bool>,
     pub name: String,
     pub mode: String,
     pub provider: String,
@@ -699,6 +706,7 @@ mod tests {
             run_untagged: false,
             choose_first: false,
             choose_last: false,
+            per_run_runners: false,
             name: "linux-general".into(),
             scope: "repository".into(),
             mode: "ephemeral".into(),
@@ -807,6 +815,7 @@ mod tests {
             run_untagged: None,
             choose_first: None,
             choose_last: None,
+            per_run_runners: None,
             name: original.name,
             mode: original.mode,
             provider: original.provider,
@@ -852,6 +861,7 @@ mod tests {
             run_untagged: None,
             choose_first: None,
             choose_last: None,
+            per_run_runners: None,
             name: original.name,
             mode: original.mode,
             provider: original.provider,

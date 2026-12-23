@@ -1653,7 +1653,7 @@ fn parse_runtime_kind(value: &str) -> Result<RuntimeKind, FleetError> {
     }
 }
 
-fn parse_execution_os(value: &str) -> Result<ExecutionOs, FleetError> {
+pub(super) fn parse_execution_os(value: &str) -> Result<ExecutionOs, FleetError> {
     match value {
         "linux" => Ok(ExecutionOs::Linux),
         "macos" => Ok(ExecutionOs::Macos),
@@ -1662,7 +1662,7 @@ fn parse_execution_os(value: &str) -> Result<ExecutionOs, FleetError> {
     }
 }
 
-fn parse_architecture(value: &str) -> Result<Architecture, FleetError> {
+pub(super) fn parse_architecture(value: &str) -> Result<Architecture, FleetError> {
     match value {
         "x64" => Ok(Architecture::X64),
         "arm64" => Ok(Architecture::Arm64),

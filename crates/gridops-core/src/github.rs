@@ -391,6 +391,25 @@ impl GitHubClient {
         self.post(&path, token, json!({})).await
     }
 
+    /// One self-hosted runner, by its GitHub id. Any answer but the runner,
+    /// "not found" included, is an error.
+    pub async fn runner(
+        &self,
+        target: RunnerTarget<'_>,
+        token: &str,
+        runner_id: i64,
+    ) -> Result<JitRunner> {
+        let path = match target {
+            RunnerTarget::Repository { owner, repository } => {
+                format!("/repos/{owner}/{repository}/actions/runners/{runner_id}")
+            }
+            RunnerTarget::Organization { organization } => {
+                format!("/orgs/{organization}/actions/runners/{runner_id}")
+            }
+        };
+        self.get(&path, token).await
+    }
+
     pub async fn runner_by_name(
         &self,
         target: RunnerTarget<'_>,

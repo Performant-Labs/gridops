@@ -15,10 +15,10 @@ use crate::{
     state::AppState,
 };
 use gridops_core::{
-    assigned_queued_jobs, associate_runner_with_job, compatible_runner_provider,
-    finish_earlier_attempts,
+    associate_runner_with_job, compatible_runner_provider, finish_earlier_attempts,
     fleet_health::classifier_cache::{JobOrigin, NewJob, category_for_insert},
-    now_millis, provider_capacities, provider_capacity_deficit, record_job_report, scale_up_target,
+    now_millis, plain_queued_jobs, provider_capacities, provider_capacity_deficit,
+    record_job_report, scale_up_target,
 };
 
 mod gitlab;
@@ -927,11 +927,16 @@ async fn scale_for_queued_job(
         .filter_map(Value::as_str)
         .map(ToOwned::to_owned)
         .collect::<Vec<_>>();
+    // A label of the job's own run stands for the pool label in it (#409).
+    let pool_labels = i64_value(job, "run_id").map_or_else(
+        || requested_labels.clone(),
+        |run_id| gridops_core::per_run::requested_labels(&requested_labels, run_id).pool_labels,
+    );
     // Choose-first pools, then unmarked, then choose-last (#310); within a
     // tier, repository pools before organization pools, then age.
     let candidates = sqlx::query(concat!(
         r#"SELECT p.id,p.providers,p.labels,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.desired_count,p.max_count,p.queue_scale_factor,
-          COUNT(CASE WHEN r.deleted_at IS NULL AND r.busy=1
+          COUNT(CASE WHEN r.deleted_at IS NULL AND r.busy=1 AND r.target_run_id IS NULL
             AND r.status IN ('online','idle','busy') THEN 1 END) AS busy_count
         FROM runner_pools p JOIN repositories event_repo ON event_repo.id=?
         LEFT JOIN runners r ON r.pool_id=p.id
@@ -955,7 +960,7 @@ async fn scale_for_queued_job(
             serde_json::from_str(candidate.get::<&str, _>("labels")).unwrap_or_default();
         if compatible_runner_provider(
             &providers,
-            &requested_labels,
+            &pool_labels,
             &labels,
             candidate.get::<bool, _>("exclusive_labels"),
         )
@@ -967,8 +972,8 @@ async fn scale_for_queued_job(
         let desired = candidate.get::<i64, _>("desired_count");
         let maximum = candidate.get::<i64, _>("max_count");
         let busy = candidate.get::<i64, _>("busy_count");
-        let queued = assigned_queued_jobs(database, &pool_id).await?;
         let factor = candidate.get::<i64, _>("queue_scale_factor");
+        let queued = plain_queued_jobs(database, &pool_id).await?;
         let provider_capacity =
             provider_capacities(database, &pool_id, &providers, &labels).await?;
         let active = provider_capacity
@@ -979,6 +984,8 @@ async fn scale_for_queued_job(
             .iter()
             .map(|capacity| provider_capacity_deficit(capacity, factor).max(0))
             .sum::<i64>();
+        // The desired count is of plain runners. A job for its run's own runner
+        // raises nothing: the reconciler's next pass starts it (#409).
         let target = scale_up_target(desired, busy, queued, factor, maximum)
             .max(active.saturating_add(placement_needed))
             .min(maximum);
@@ -1111,6 +1118,10 @@ mod sweep_tests;
 // #190's contract test (#197-owned mount, D-3(e)).
 #[cfg(test)]
 mod category_contract_tests;
+
+// #409: per-run labels (T-owned mount).
+#[cfg(test)]
+mod per_run_tests;
 
 #[cfg(test)]
 mod tests {
