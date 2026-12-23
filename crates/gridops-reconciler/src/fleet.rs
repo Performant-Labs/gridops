@@ -471,12 +471,12 @@ const HINT_BATCH: i64 = 100;
 /// The same for [`clean_gone`], which reads placements that may wait out a
 /// cleanup that was not issued.
 const GONE_BATCH: i64 = 50;
-/// How many times the end worker issues the cleanup of one placement, and how
-/// far apart: a cleanup that was not issued (the machine refused it, or the
-/// open job of the runner withholds it) is asked for again by the pass, once a
-/// minute, as before; the worker does not retry it every second.
-const CLEANUP_ATTEMPTS: u32 = 3;
-const CLEANUP_RETRY_MILLIS: i64 = 30_000;
+/// How many times the end worker tries one thing on one placement (a cleanup,
+/// a finish), and how far apart: what did not work (the machine refused the
+/// cleanup, the open job of the runner withholds it, a finish fails) is tried
+/// again by the pass, as before; the worker does not retry it every second.
+pub(super) const WORKER_ATTEMPTS: u32 = 3;
+const WORKER_RETRY_MILLIS: i64 = 30_000;
 /// How often the end worker forgets the placements that are no longer running.
 const FORGET_EVERY_MILLIS: i64 = 60_000;
 static LAST_FORGOTTEN: std::sync::Mutex<i64> = std::sync::Mutex::new(0);
@@ -610,28 +610,31 @@ impl Drop for EndClaim {
     }
 }
 
-/// How often and when the end worker last issued each placement's cleanup.
-static CLEANUPS: std::sync::Mutex<std::collections::BTreeMap<String, (u32, i64)>> =
+/// How often, and when last, the end worker tried each placement's cleanup and
+/// finish (keyed by what it tried and the placement).
+static ATTEMPTS: std::sync::Mutex<std::collections::BTreeMap<String, (u32, i64)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Whether the worker may issue the placement's cleanup now: it has not
-/// used its [`CLEANUP_ATTEMPTS`], and the last was [`CLEANUP_RETRY_MILLIS`] ago.
-fn cleanup_waiting(placement: &Placement, now: i64) -> bool {
-    let mut tried = CLEANUPS
+/// Whether the worker has to leave the placement's `what` for now: it has used
+/// its [`WORKER_ATTEMPTS`], or the last was under [`WORKER_RETRY_MILLIS`] ago.
+fn worker_waiting(what: &str, placement: &Placement, now: i64) -> bool {
+    let mut tried = ATTEMPTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     tried.retain(|_, (_, at)| now - *at < QUICK_MEMORY_MILLIS);
     tried
-        .get(&placement.id.to_string())
-        .is_some_and(|(count, at)| *count >= CLEANUP_ATTEMPTS || now - at < CLEANUP_RETRY_MILLIS)
+        .get(&format!("{what}:{}", placement.id))
+        .is_some_and(|(count, at)| *count >= WORKER_ATTEMPTS || now - at < WORKER_RETRY_MILLIS)
 }
 
-/// Notes that the worker issued the placement's cleanup now.
-fn cleanup_tried(placement: &Placement, now: i64) {
-    let mut tried = CLEANUPS
+/// Notes that the worker tried the placement's `what` now.
+fn worker_tried(what: &str, placement: &Placement, now: i64) {
+    let mut tried = ATTEMPTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = tried.entry(placement.id.to_string()).or_insert((0, 0));
+    let entry = tried
+        .entry(format!("{what}:{}", placement.id))
+        .or_insert((0, 0));
     *entry = (entry.0 + 1, now);
 }
 
@@ -658,7 +661,7 @@ pub(super) async fn end_tick(app: &Reconciler, now: i64) -> Result<()> {
         // hide the answer of the one before it from this tick.
         ("clean", clean_gone(app, now).await),
         ("inspect", inspect_finished(app, now).await),
-        ("refill", refill(app).await),
+        ("refill", refill(app, now).await),
     ] {
         if let Err(error) = outcome {
             tracing::warn!(step, error = ?error, "an end worker step failed");
@@ -717,7 +720,7 @@ async fn clean_gone(app: &Reconciler, now: i64) -> Result<()> {
     for placement in placement::gone_without_cleanup(&app.database, now, GONE_BATCH).await? {
         // The cheapest test first: one the worker has tried (or is waiting out)
         // costs nothing more, however long it stays in the read.
-        if cleanup_waiting(&placement, now) {
+        if worker_waiting("cleanup", &placement, now) {
             continue;
         }
         let Some(_claim) = EndClaim::take(&placement) else {
@@ -735,7 +738,7 @@ async fn clean_gone(app: &Reconciler, now: i64) -> Result<()> {
         let Some(identity) = runtime_identity(app, &placement).await? else {
             continue;
         };
-        cleanup_tried(&placement, now);
+        worker_tried("cleanup", &placement, now);
         end_and_clean(app, &placement, identity, false, true).await?;
     }
     Ok(())
@@ -744,17 +747,27 @@ async fn clean_gone(app: &Reconciler, now: i64) -> Result<()> {
 /// Step C (#410): a placement the agent has cleaned (its capacity was
 /// released by that result, nothing here releases any) is finished, and then
 /// the requests that waited for its room are placed, once for the tick.
-async fn refill(app: &Reconciler) -> Result<()> {
+async fn refill(app: &Reconciler, now: i64) -> Result<()> {
     let mut finished = false;
     for placement in placement::cleaned_to_finish(&app.database, END_BATCH).await? {
+        // Like every retry of the worker, a placement that is not finished is
+        // tried [`WORKER_ATTEMPTS`] times, [`WORKER_RETRY_MILLIS`] apart, and
+        // then left to the pass: a finish that keeps failing (GitHub refusing
+        // the deregistration, a database error) must not be repeated every
+        // second on a slow database.
+        if worker_waiting("finish", &placement, now) {
+            continue;
+        }
         let Some(_claim) = EndClaim::take(&placement) else {
             continue;
         };
         // One that cannot be finished stays queued for the pass; it does not
         // stop the others, nor the placing of what the others freed.
         match finish_cleaned(app, &placement).await {
-            Ok(done) => finished |= done,
+            Ok(true) => finished = true,
+            Ok(false) => worker_tried("finish", &placement, now),
             Err(error) => {
+                worker_tried("finish", &placement, now);
                 tracing::warn!(placement = %placement.id, error = ?error, "could not finish fleet runner");
             }
         }
