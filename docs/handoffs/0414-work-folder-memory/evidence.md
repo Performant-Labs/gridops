@@ -90,3 +90,8 @@
   >         if let Ok(id) = docker(&["inspect", "-f", "{{.Id}}", &name]).await {
   >             return started(start, id);
   >         }
+
+- **Fact:** The agent binary takes no other shared work root than this one, which is why its test (`the_agent_reads_...`) must not run beside a host agent's folder.
+  **Source:** `crates/gridops-core/src/fleet/work_folder.rs:34`
+  **Verbatim excerpt:**
+  > pub const SHARED_WORK_ROOT: &str = "/var/lib/gridops-agent/work";

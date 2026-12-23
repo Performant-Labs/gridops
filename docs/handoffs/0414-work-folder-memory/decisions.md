@@ -69,3 +69,15 @@
   - Finding 5 is T's; whether CI skips that test was not checked.
 - **Evidence:**
   - All 16 tests of `work_in_memory.rs` and the crate's suite pass; a second Start was run in a scratch copy (handoff-F.md, evidence.md).
+
+## T (Phase 7, GREEN, round 2) - 2026-12-23
+- **Decided:**
+  - PASS: no production code must change.
+  - The binary test skips on a host with a readable agent folder, and in a container only when `work/` holds a link; a skip is now visible.
+  - Added one stand-in test: a second Start of a live runner leaves its folder in memory alone.
+- **Assumed:**
+  - A `/.dockerenv` file means no host agent writes to the agent folder the test can see.
+- **Hedged:**
+  - CI's run of the binary test was not observed. Rootless daemon only.
+- **Evidence:**
+  - 17 of 17 in `work_in_memory.rs`; the crate's suite under the temp-leak check after a clean rebuild; three breaks each caught; the binary test run and skipped in throwaway containers (handoff-T-green.md).

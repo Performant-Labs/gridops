@@ -1563,14 +1563,64 @@ async fn a_volume_still_in_use_does_not_fail_cleanup_and_goes_at_the_next_start(
     stand_in.nothing_left(&runner, "after the next start's sweep")
 }
 
+/// A Start sent again for a runner that is live answers with its container, and leaves its folder
+/// in memory, its holder and its link as they are.
+#[tokio::test]
+async fn a_second_start_of_a_live_runner_leaves_its_folder_in_memory_alone() -> Result<()> {
+    let Some(directory) = rerun(
+        "a_second_start_of_a_live_runner_leaves_its_folder_in_memory_alone",
+        STAND_IN,
+    )?
+    else {
+        return Ok(());
+    };
+    let stand_in = StandIn::fresh(&directory)?;
+    let runtime = stand_in.runtime(Some("merge-queue=2560"));
+    let runner = Runner::named("merge-queue-1a2b3c4d")?;
+    runner.started(&runtime).await?;
+    ensure!(stand_in.in_memory(&runner)?, "not in memory\n{}", log());
+    // The containers by id, so one that was removed and made again shows.
+    let containers = || entries(&directory.join("containers"));
+    let before = (containers()?, stand_in.left(&runner)?);
+    runner.started(&runtime).await?;
+    let after = (containers()?, stand_in.left(&runner)?);
+    ensure!(
+        after == before,
+        "the second Start changed {before:?} into {after:?}\n{}",
+        log()
+    );
+    ensure!(stand_in.in_memory(&runner)?, "not in memory\n{}", log());
+    Ok(())
+}
+
+/// Why the agent binary must not run here, if it must not. It takes no other shared work root than
+/// the host's, and its sweep would take a link there for a leftover of its own and remove it. In a
+/// container, as a CI job on a socket-sharing runner is, that folder holds the runner's own mounts
+/// and no host agent writes to it.
+fn a_host_agent_may_be_here() -> Option<&'static str> {
+    let state = Path::new("/var/lib/gridops-agent");
+    fs::read_dir(state).ok()?;
+    if !Path::new("/.dockerenv").exists() {
+        return Some("this user can read a host agent's state folder, /var/lib/gridops-agent");
+    }
+    fs::read_dir(state.join("work"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+        .then_some("/var/lib/gridops-agent/work holds a link, which the sweep could remove")
+}
+
 /// `gridops-host-agent run` reads the setting, names each refused entry once, goes on, and sweeps
 /// the volumes a crash left, with the setting or without it.
 #[test]
 fn the_agent_reads_the_setting_names_each_refused_entry_once_and_sweeps_at_start() -> Result<()> {
-    if fs::read_dir("/var/lib/gridops-agent").is_ok() {
-        eprintln!(
-            "skipped: this user can read /var/lib/gridops-agent, a host agent's state folder, whose links the sweep under test could take for leftovers"
-        );
+    if let Some(why) = a_host_agent_may_be_here() {
+        // Written past libtest's capture, so that a skip is seen.
+        writeln!(
+            std::io::stderr(),
+            "SKIPPED the_agent_reads_the_setting_names_each_refused_entry_once_and_sweeps_at_start: {why}"
+        )?;
         return Ok(());
     }
     let directory = tempfile::Builder::new()
@@ -1582,9 +1632,8 @@ fn the_agent_reads_the_setting_names_each_refused_entry_once_and_sweeps_at_start
         let mut agent = Command::new(env!("CARGO_BIN_EXE_gridops-host-agent"));
         agent
             .arg("run")
-            .env_remove("GRIDOPS_AGENT_HELPER_SOCKET")
-            .env_remove("RUST_LOG")
-            .env_remove(SETTING)
+            // Nothing of the caller's own agent settings or log filter.
+            .env_clear()
             .env("PATH", first_on_path(directory.path())?)
             .env("GRIDOPS_FLEET_URL", "http://127.0.0.1:9")
             .env("GRIDOPS_AGENT_STATE_DIR", directory.path().join("agent"))
