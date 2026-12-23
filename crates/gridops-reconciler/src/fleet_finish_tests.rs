@@ -864,7 +864,9 @@ mod uncertain {
             .bind(&runner)
             .execute(&fleet.setup.app.database)
             .await?;
-        let listed = placement::placements(&fleet.setup.app.database, &["running"]).await?;
+        let listed =
+            gridops_core::fleet::placement::placements(&fleet.setup.app.database, &["running"])
+                .await?;
         assert_eq!(listed.len(), 1);
         set_state(&fleet, placement, "cleaned").await?;
         fleet::follow(&fleet.setup.app, &listed[0]).await?;
