@@ -793,14 +793,15 @@ mod uncertain {
                 .execute(&fleet.setup.app.database)
                 .await?;
             set_state(&fleet, placement, state).await?;
-            let before = fleet.commands(placement, "inspect").await?;
+            // The start's own pass has asked already; asked again within the
+            // same 30 seconds, it is a duplicate.
+            sqlx::query("DELETE FROM host_commands WHERE placement_id=? AND kind='inspect'")
+                .bind(placement.to_string())
+                .execute(&fleet.setup.app.database)
+                .await?;
             fleet::tick(&fleet.setup.app).await?;
             assert_eq!(fleet.commands(placement, "cleanup").await?, 0, "{state}");
-            assert_eq!(
-                fleet.commands(placement, "inspect").await?,
-                before + 1,
-                "{state}"
-            );
+            assert_eq!(fleet.commands(placement, "inspect").await?, 1, "{state}");
             assert_eq!(placement_state(&fleet, placement).await?, state);
             sqlx::query("DELETE FROM host_commands WHERE placement_id=? AND kind='inspect'")
                 .bind(placement.to_string())
