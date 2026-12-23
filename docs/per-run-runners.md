@@ -125,11 +125,22 @@ run waits:
   it stays. The 2 minutes count from when GridOps learned that the job is
   queued: from a late webhook or sync, or from the end of a wait for an
   approval, whatever GitHub's own times say.
-- After that one such runner stays for each waiting plain job. It is one that is
-  idle for certain, so not one GitHub shows busy or offline. The others may make
-  room for the run.
+- After that one such runner stays for each waiting plain job, and the others may
+  make room for the run. A machine's runner counts as the one that stays only
+  once GitHub was last seen showing it online and without a job. Until GitHub has
+  shown enough of them so, they all stay.
+- A runner that GitHub shows offline stays only for a job in its first 2 minutes.
+  An older job doesn't keep it. It goes once it has been offline for long enough
+  that it can't be connecting any more, by the same limits as for [any other
+  waiting work](fleet-api.md#domain-relationships).
 
-This holds when the pool is full and when the machine is. One risk is left: if
+This holds when the pool is full and when the machine is. GridOps asks GitHub
+about the runners that stay too, within the limits of those questions, so a run
+may wait a few passes longer. If GitHub gives no answer about a runner, the
+runner stays. A job that nobody takes keeps its runner for as long as it is
+queued.
+
+One risk is left: if
 GitHub hands out a job that has been queued for longer than 2 minutes at just
 the moment its runner makes room, the job can lose that runner. When GitHub
 already shows the runner busy, or a job in GridOps names it, it stays however

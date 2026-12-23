@@ -36,21 +36,32 @@ macro_rules! open_job_names_runner {
 /// or deletes its pool, orders it to stop, job or no job. The API marks the
 /// runner's `Runner deleted` event `ordered` for these, and only these; pausing,
 /// scaling or reconciling a pool removes runners too, without the mark. Found by
-/// `runner_events_runner_idx (runner_id,event,…)`. Binds nothing.
+/// `runner_events_runner_idx (runner_id,event,…)`. With `one_of_many` for a
+/// statement that asks it of many runners
+/// ([`open_jobs_name_runner!`](crate::open_jobs_name_runner)). Binds nothing.
 #[macro_export]
 macro_rules! open_job_keeps_runner {
     ($runner:literal) => {
+        $crate::open_job_keeps_runner!(
+            @if $crate::open_job_names_runner!(
+                " INDEXED BY workflow_jobs_open_created_idx",
+                "",
+                $runner
+            ),
+            $runner
+        )
+    };
+    (one_of_many $runner:literal) => {
+        $crate::open_job_keeps_runner!(@if $crate::open_jobs_name_runner!($runner), $runner)
+    };
+    (@if $named:expr, $runner:literal) => {
         concat!(
             "(NOT EXISTS (SELECT 1 FROM runner_events told
                 WHERE told.runner_id=",
             $runner,
             ".id AND told.event='Runner deleted'
                   AND json_extract(told.metadata,'$.ordered')=1) AND ",
-            $crate::open_job_names_runner!(
-                " INDEXED BY workflow_jobs_open_created_idx",
-                "",
-                $runner
-            ),
+            $named,
             ")"
         )
     };
@@ -94,48 +105,110 @@ macro_rules! job_newly_queued {
     };
 }
 
-/// SQL, to go after `FROM` or `CROSS JOIN`: the queued jobs `wj` that the plain
-/// GitHub runner `r` could take, up to and with the conditions of `WHERE`. GitHub
-/// may have given it any of them already, and show the job as queued still
-/// (#405). A job is one of them when it waits in a repository the runner serves
-/// (its own or, for an organization's runner, any of the pool's installation)
-/// and the runner's pool runs it on the runner's system, by the labels the pool
-/// is given jobs by ([`pool_runs_job_on_runners_system!`](crate::pool_runs_job_on_runners_system)).
+/// SQL: an open job names the `runners` row `$runner`, as
+/// [`open_job_names_runner!`](crate::open_job_names_runner) says it, for a
+/// statement that asks it of many runners. The names the open jobs give are read
+/// once for all of them, not once for each. Never NULL. Binds nothing.
+#[macro_export]
+macro_rules! open_jobs_name_runner {
+    ($runner:literal) => {
+        concat!(
+            "(COALESCE(",
+            $runner,
+            ".name IN (SELECT taken.runner_name FROM workflow_jobs taken INDEXED BY workflow_jobs_open_created_idx
+                        WHERE taken.status<>'completed' AND taken.runner_name IS NOT NULL),0)
+              OR COALESCE(",
+            $runner,
+            ".github_runner_id IN (SELECT taken.runner_id FROM workflow_jobs taken INDEXED BY workflow_jobs_open_created_idx
+                        WHERE taken.status<>'completed' AND taken.runner_id IS NOT NULL),0)
+              OR EXISTS (SELECT 1 FROM workflow_jobs held WHERE held.id=",
+            $runner,
+            ".current_job_id AND held.status<>'completed'))"
+        )
+    };
+}
+
+/// SQL, to go after `FROM` or `CROSS JOIN`: the queued jobs `wj`, each with its
+/// `run` and `repo`, that a plain GitHub runner may be given, up to and with the
+/// conditions of `WHERE`, and with `$which` (empty, or ` AND …`).
 ///
-/// Not among them are a job held for an approval (`waiting`), one that asks only
-/// for a label the pool doesn't carry (a GitHub-hosted one), one that asks for
-/// an architecture other than the runner's own (`x64`, `arm64`), which another
-/// platform of the pool runs, and one that asks for its own run's label, which
-/// only a runner registered for that run can take (#409).
+/// Not among them are a job held for an approval (`waiting`), and one that asks
+/// for its own run's label, which only a runner registered for that run can take
+/// (#409).
 ///
 /// The open jobs lead (`CROSS JOIN` keeps that order), through their partial
-/// index: they are few, while an organization's runs are not. Binds what
-/// `pool_runs_job_on_runners_system!` does.
+/// index: they are few, while an organization's runs are not. Binds nothing.
 #[macro_export]
-macro_rules! queued_jobs_runner_could_take {
+macro_rules! queued_plain_jobs {
     () => {
+        $crate::queued_plain_jobs!("")
+    };
+    ($which:expr) => {
         concat!(
             "workflow_jobs wj INDEXED BY workflow_jobs_open_created_idx
                CROSS JOIN workflow_runs run ON run.id=wj.run_id
                CROSS JOIN repositories repo ON repo.id=run.repository_id
-              WHERE wj.status<>'completed' AND wj.status='queued' AND run.status!='completed'
+              WHERE wj.status<>'completed' AND wj.status='queued' AND run.status!='completed'",
+            $which,
+            "
+                AND NOT EXISTS (SELECT 1 FROM json_each(wj.labels) asked WHERE ",
+            $crate::own_run_label!("wj", "CAST(asked.value AS TEXT)"),
+            ")"
+        )
+    };
+}
+
+/// SQL: a plain runner `r`, whose architecture is `$architecture` in lower case,
+/// takes jobs with the labels of `wj`. Its pool runs them on the runner's system,
+/// by the labels the pool is given jobs by
+/// ([`pool_runs_job_on_runners_system!`](crate::pool_runs_job_on_runners_system)),
+/// so not one that asks only for a label the pool doesn't carry (a GitHub-hosted
+/// one). And none is an architecture other than the runner's own (`x64`,
+/// `arm64`), which another platform of the pool runs. Binds what
+/// `pool_runs_job_on_runners_system!` does.
+#[macro_export]
+macro_rules! runner_takes_the_labels {
+    ($architecture:literal) => {
+        concat!(
+            "(",
+            $crate::pool_runs_job_on_runners_system!("r"),
+            " AND NOT EXISTS (SELECT 1 FROM json_each(wj.labels) asked
+                     WHERE lower(CAST(asked.value AS TEXT)) IN ('x64','arm64','arm','x86')
+                       AND lower(CAST(asked.value AS TEXT))<>",
+            $architecture,
+            "))"
+        )
+    };
+}
+
+/// SQL, to go after `FROM` or `CROSS JOIN`: the queued jobs `wj` that the plain
+/// GitHub runner `r` of a machine could take, up to and with the conditions of
+/// `WHERE`. GitHub may have given it any of them already, and show the job as
+/// queued still (#405). A job is one of them
+/// ([`queued_plain_jobs!`](crate::queued_plain_jobs)) when it waits in a
+/// repository the runner serves (its own or, for an organization's runner, any of
+/// the pool's installation) and the runner takes its labels
+/// ([`runner_takes_the_labels!`](crate::runner_takes_the_labels)). Binds what
+/// `runner_takes_the_labels!` does.
+///
+/// For one runner: it looks at each open job. What many runners could take is
+/// read by [`runners_jobs_need`](crate::idle_runner::runners_jobs_need).
+#[macro_export]
+macro_rules! queued_jobs_runner_could_take {
+    () => {
+        $crate::queued_plain_jobs!(concat!(
+            "
                 AND CASE WHEN r.target_repository_id IS NULL
                       THEN repo.installation_id=(SELECT pool.installation_id FROM runner_pools pool WHERE pool.id=r.pool_id)
                       ELSE repo.id=r.target_repository_id END
                 AND ",
-            $crate::pool_runs_job_on_runners_system!("r"),
-            "
-                AND NOT EXISTS (SELECT 1 FROM json_each(wj.labels) asked WHERE ",
-            $crate::own_run_label!("wj", "CAST(asked.value AS TEXT)"),
-            ")
-                AND NOT EXISTS (SELECT 1 FROM json_each(wj.labels) asked
-                     WHERE lower(CAST(asked.value AS TEXT)) IN ('x64','arm64','arm','x86')
-                       AND lower(CAST(asked.value AS TEXT))<>COALESCE((
-                           SELECT lower(profile.architecture)
+            $crate::runner_takes_the_labels!(
+                "COALESCE((SELECT lower(profile.architecture)
                              FROM workload_intents mine
                              JOIN pool_execution_profiles profile ON profile.id=mine.profile_id
-                            WHERE mine.workload_id=r.id),lower(r.architecture),lower(CAST(asked.value AS TEXT))))"
-        )
+                            WHERE mine.workload_id=r.id),lower(r.architecture))"
+            )
+        ))
     };
 }
 

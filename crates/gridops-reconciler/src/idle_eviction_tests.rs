@@ -861,26 +861,37 @@ async fn a_smaller_pool_loses_an_idle_runner_at_once_and_none_with_a_job() -> Re
 #[tokio::test]
 async fn the_pick_and_the_claim_read_runners_and_jobs_through_indexes() -> Result<()> {
     const OPEN: &str = "workflow_jobs_open_created_idx";
+    const RUNNERS: [&str; 2] = ["r", "taken"];
+    const JOBS: [&str; 2] = ["wj", "run"];
     let directory = tempfile::Builder::new()
         .prefix("gridops-eviction-plan-")
         .tempdir()?;
     let database = gridops_core::connect_database_path(&directory.path().join("db.sqlite")).await?;
     let mut wrong = Vec::new();
-    for (name, statement, runner_index) in [
+    for (name, statement, runner_index, reads) in [
         (
             "IDLE_FLEET_RUNNERS",
             IDLE_FLEET_RUNNERS,
             "runners_pool_status_idx",
+            [RUNNERS, JOBS].concat(),
         ),
         (
             "CLAIM_IDLE_FLEET_RUNNER",
             CLAIM_IDLE_FLEET_RUNNER,
             "sqlite_autoindex_runners_1",
+            [RUNNERS, JOBS].concat(),
         ),
         (
-            "JOBS_OF_IDLE_RUNNERS",
-            gridops_core::idle_runner::JOBS_OF_IDLE_RUNNERS,
+            "IDLE_PLAIN_RUNNERS",
+            gridops_core::idle_runner::IDLE_PLAIN_RUNNERS,
             "runners_pool_status_idx",
+            RUNNERS.to_vec(),
+        ),
+        (
+            "WAITING_PLAIN_JOBS",
+            gridops_core::idle_runner::WAITING_PLAIN_JOBS,
+            "none of them",
+            JOBS.to_vec(),
         ),
     ] {
         let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -914,9 +925,10 @@ async fn the_pick_and_the_claim_read_runners_and_jobs_through_indexes() -> Resul
                 (step.starts_with("SEARCH ") || step.contains(OPEN))
                     && indexes.iter().any(|index| step.contains(index))
             });
-            let used = indexes
-                .iter()
-                .all(|index| steps.iter().any(|step| step.contains(index)));
+            let used = !reads.contains(&table)
+                || indexes
+                    .iter()
+                    .all(|index| steps.iter().any(|step| step.contains(index)));
             if !(bounded && used) {
                 wrong.push(format!("{name}, {table}: {plan:#?}"));
             }

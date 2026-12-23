@@ -1557,6 +1557,10 @@ pub struct PoolDemand {
     /// needs them ([`runners_jobs_need`](crate::idle_runner::runners_jobs_need)).
     /// Read only when a run is wanted.
     pub spare_plain: Vec<String>,
+    /// Those that stay for a job that is no longer new, as far as is known: `GitHub`
+    /// may show one of them offline, or another one listening, and then one may
+    /// go. Read only when a run is wanted.
+    pub kept_for_older_jobs: Vec<String>,
     /// The pool's start requests that still wait for a machine.
     pub queued_starts: Vec<QueuedStart>,
 }
@@ -1577,12 +1581,14 @@ pub struct QueuedStart {
 /// `factor` runners, as for the scaler. A per-run job needs one, and a run's
 /// runners on the way count in whichever pool they are: the pool starts no
 /// more than the run is short of over all of them. `settled_before` is the end
-/// of the grace period of idle runners and newly queued jobs.
+/// of the grace period of idle runners and newly queued jobs, and `shown` what
+/// `GitHub` last showed of the machines' runners.
 pub async fn pool_demand(
     database: &SqlitePool,
     pool_id: &str,
     factor: i64,
     settled_before: i64,
+    shown: &crate::idle_runner::LastShown,
 ) -> Result<PoolDemand, sqlx::Error> {
     let candidates = queued_job_candidates(database, false).await?;
     let mut owned = assign_queued_jobs(offers(
@@ -1717,10 +1723,13 @@ pub async fn pool_demand(
             .iter()
             .any(|purpose| matches!(purpose, RunnerPurpose::Run(_)))
     {
+        let mut connection = database.acquire().await?;
         let needed =
-            crate::idle_runner::runners_jobs_need(database, pool_id, settled_before, &[]).await?;
+            crate::idle_runner::runners_jobs_need(&mut connection, pool_id, settled_before, shown)
+                .await?;
         demand.spare_plain = idle;
         demand.spare_plain.retain(|runner| !needed.contains(runner));
+        demand.kept_for_older_jobs = needed.by_older_jobs.into_iter().collect();
     }
     Ok(demand)
 }

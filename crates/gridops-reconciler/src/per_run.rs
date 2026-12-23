@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result};
 use gridops_core::{
     PoolDemand, PoolPlaces, RepositoryCapacity, RunTarget, RunnerPurpose,
     fleet::{FleetService, targets},
-    idle_runner::runners_jobs_need,
+    idle_runner::{LastShown, jobs_need_runner},
     now_millis,
     per_run::{
         ANOTHER_RUNNER_IS_CLAIMED, CLAIM_SETTLED_RUNNER, QUEUED_RUN_STARTS, SETTLED_RUN_RUNNERS,
@@ -23,6 +23,7 @@ use gridops_core::{
     pool_places, pool_room_for_runs,
 };
 use serde_json::json;
+use sqlx::SqliteConnection;
 
 use super::{
     Lookups, ManagerView, Pool, ProvisionAttempt, Reconciler, RunStart, Runner, active_status,
@@ -582,6 +583,9 @@ enum Made {
 /// only to be given up again. Whether the built-in host has room, or its Mac a VM
 /// slot, only shows when it is asked, so there the runner goes after that. The
 /// runs that can't start are what this pass starts no more of.
+///
+/// Where one can and no runner went, GitHub is asked about those that stay for
+/// queued jobs ([`Lookups::look_at`]): one that is offline doesn't.
 async fn make_place(
     app: &Reconciler,
     view: &ManagerView,
@@ -590,9 +594,10 @@ async fn make_place(
     starts: &[RunnerPurpose],
     starting: &mut Starting<'_>,
 ) -> Result<Made> {
-    if starting.demand.spare_plain.is_empty() {
+    if starting.demand.spare_plain.is_empty() && starting.demand.kept_for_older_jobs.is_empty() {
         return Ok(Made::Nothing);
     }
+    let mut one_can_start = false;
     for (at, purpose) in starts.iter().enumerate() {
         let RunnerPurpose::Run(run) = purpose else {
             continue;
@@ -604,15 +609,19 @@ async fn make_place(
         let (demand, lookups) = (starting.demand, &mut starting.lookups);
         let first = Some(&starts[0]);
         let freed = match &start {
+            RunStart::Impossible => {
+                starting.done.push(purpose.clone());
+                continue;
+            }
+            // Jobs need every idle runner, as far as is known.
+            _ if demand.spare_plain.is_empty() => Freed::Soon,
             // No runner can go at all, so no other run has a place either.
             RunStart::Possible => {
                 let room = Room::Anywhere;
-                let freed = make_room(app, view, pool, demand, room, first, lookups).await?;
-                return Ok(if freed == Freed::One {
-                    Made::Place
-                } else {
-                    Made::Nothing
-                });
+                match make_room(app, view, pool, demand, room, first, lookups).await? {
+                    Freed::None => Freed::Soon,
+                    freed => freed,
+                }
             }
             RunStart::PossibleOnHost(provider) => {
                 // A plain start with an earlier turn takes the place. After a run
@@ -623,26 +632,28 @@ async fn make_place(
                 if !asks_now {
                     continue;
                 }
-                let can_go = !settled_spares(app, demand).await?.is_empty();
-                return Ok(if can_go {
-                    Made::OnceAdmitted
-                } else {
-                    Made::Nothing
-                });
+                if !settled_spares(app, demand).await?.is_empty() {
+                    return Ok(Made::OnceAdmitted);
+                }
+                Freed::Soon
             }
             RunStart::PossibleOn(machines) => {
                 let room = Room::Machines(machines);
                 make_room(app, view, pool, demand, room, first, lookups).await?
             }
-            RunStart::Impossible => Freed::None,
         };
+        one_can_start = true;
         match freed {
             Freed::One => return Ok(Made::Place),
-            // The run gets its place soon, so it waits for it like any other,
-            // and no plain runner behind it takes the place meanwhile.
-            Freed::Soon => return Ok(Made::Nothing),
+            // The run gets its place soon or as soon as any run, so it waits for
+            // it, and no plain runner behind it takes the place meanwhile.
+            Freed::Soon => break,
             Freed::None => starting.done.push(purpose.clone()),
         }
+    }
+    if one_can_start {
+        let kept = &starting.demand.kept_for_older_jobs;
+        starting.lookups.look_at(app, pool, kept).await?;
     }
     Ok(Made::Nothing)
 }
@@ -785,7 +796,8 @@ pub(super) async fn make_room(
     Ok(freed)
 }
 
-enum Claim {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Claim {
     Taken,
     /// A queued job needs the runner.
     Needed,
@@ -795,7 +807,7 @@ enum Claim {
 
 /// Claims an idle runner, so that it is removed once and not with a job it got
 /// meanwhile ([`CLAIM_SETTLED_RUNNER`]), nor while a queued job needs it
-/// ([`runners_jobs_need`]), nor for a place that has come free or is on its way
+/// ([`jobs_need_runner`]), nor for a place that has come free or is on its way
 /// back since the pass counted: another runner left, or another pass has claimed
 /// one ([`ANOTHER_RUNNER_IS_CLAIMED`]). All read under the same write lock, so
 /// that two passes never give up the last runner a job needs, nor two runners
@@ -806,41 +818,56 @@ async fn claim(
     runner: &Runner,
     for_place: Option<&RunnerPurpose>,
 ) -> Result<Claim> {
+    let shown = app.sightings.last_shown();
+    let mut transaction = app.database.begin_with("BEGIN IMMEDIATE").await?;
+    let claim =
+        claim_for_a_place(&mut transaction, &pool.id, &runner.id, for_place, &shown).await?;
+    transaction.commit().await?;
+    if claim == Claim::Taken {
+        app.sightings.forget(&runner.id);
+    }
+    Ok(claim)
+}
+
+/// The part of [`claim`] under the write lock, for which every webhook waits.
+pub(super) async fn claim_for_a_place(
+    connection: &mut SqliteConnection,
+    pool_id: &str,
+    runner: &str,
+    for_place: Option<&RunnerPurpose>,
+    shown: &LastShown,
+) -> Result<Claim> {
     let now = now_millis();
     let grace = now - GRACE_MILLIS;
-    let not_listening = app.sightings.not_listening();
-    let mut transaction = app.database.begin_with("BEGIN IMMEDIATE").await?;
     let another_goes: bool = sqlx::query_scalar(ANOTHER_RUNNER_IS_CLAIMED)
-        .bind(&pool.id)
-        .bind(&runner.id)
+        .bind(pool_id)
+        .bind(runner)
         .bind(grace)
-        .fetch_one(&mut *transaction)
+        .fetch_one(&mut *connection)
         .await?;
     if another_goes {
         return Ok(Claim::Refused);
     }
     if let Some(purpose) = for_place {
-        let places = pool_places(&mut *transaction, &pool.id).await?;
+        let places = pool_places(&mut *connection, pool_id).await?;
         if !places.cost_a_warm_runner(*purpose != RunnerPurpose::Plain) {
             return Ok(Claim::Refused);
         }
     }
-    let needed = runners_jobs_need(&mut *transaction, &pool.id, grace, &not_listening).await?;
-    if needed.contains(&runner.id) {
+    if jobs_need_runner(connection, pool_id, runner, grace, shown).await? {
         return Ok(Claim::Needed);
     }
     let claimed = sqlx::query(CLAIM_SETTLED_RUNNER)
-        .bind(&runner.id)
+        .bind(runner)
         .bind(grace)
         .bind(now)
-        .execute(&mut *transaction)
+        .execute(connection)
         .await?
         .rows_affected()
         == 1;
-    transaction.commit().await?;
-    if !claimed {
-        return Ok(Claim::Refused);
-    }
-    app.sightings.forget(&runner.id);
-    Ok(Claim::Taken)
+    Ok(if claimed {
+        Claim::Taken
+    } else {
+        Claim::Refused
+    })
 }

@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use gridops_core::idle_runner::runners_jobs_need;
+use gridops_core::idle_runner::{LastShown, runners_jobs_need};
 
 use super::blocked_starts::{job_on, removed, two_provider_pool};
 use super::queued_jobs::{BOTH, full, left, plain_job};
@@ -205,12 +205,10 @@ async fn a_built_in_runner_takes_jobs_for_the_system_it_really_runs_on() -> Resu
 
 async fn needed(database: &SqlitePool, pool: &str) -> Result<BTreeSet<String>> {
     let mut connection = database.acquire().await?;
-    Ok(
-        runners_jobs_need(&mut *connection, pool, now_millis() - 2 * MINUTE, &[])
-            .await?
-            .into_iter()
-            .collect(),
-    )
+    let new_since = now_millis() - 2 * MINUTE;
+    let shown = LastShown::default();
+    let needed = runners_jobs_need(&mut connection, pool, new_since, &shown);
+    Ok(needed.await?.iter().cloned().collect())
 }
 
 /// The runners of a machine that a new job keeps from a run are those that the

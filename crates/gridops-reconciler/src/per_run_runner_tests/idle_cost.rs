@@ -9,7 +9,7 @@
 
 use std::sync::atomic::AtomicU64;
 
-use gridops_core::idle_runner::runners_jobs_need;
+use gridops_core::idle_runner::{LastShown, runners_jobs_need};
 
 use super::blocked_starts::warm_fleet;
 use super::silent_machines::another_run;
@@ -83,6 +83,10 @@ async fn idle_runners(count: usize) -> Result<Fleet> {
     }
     run("DROP TABLE one_runners; DROP TABLE one_workload_intents; DROP TABLE one_workload_placements; PRAGMA foreign_keys=ON".into())
         .await?;
+    run(format!(
+        "UPDATE runner_pools SET max_count={count} WHERE id='pool-gh'"
+    ))
+    .await?;
     drop(connection);
     assert_eq!(
         idle_ids(database).await?.len(),
@@ -132,60 +136,162 @@ async fn open_jobs(
     .await
 }
 
-/// How many instructions `SQLite` runs to find the runners jobs need.
-async fn instructions(database: &SqlitePool) -> Result<u64> {
-    let mut connection = database.acquire().await?;
-    let steps = Arc::new(AtomicU64::new(0));
-    {
-        let counter = Arc::clone(&steps);
-        connection
-            .lock_handle()
-            .await?
-            .set_progress_handler(1, move || {
-                counter.fetch_add(1, Ordering::Relaxed);
-                true
-            });
-    }
-    let needed = runners_jobs_need(&mut *connection, "pool-gh", past_grace(), &[]).await;
-    connection.lock_handle().await?.remove_progress_handler();
-    assert!(!needed?.is_empty(), "the setup: jobs need runners");
-    Ok(steps.load(Ordering::Relaxed))
+/// What is counted and timed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Read {
+    /// [`runners_jobs_need`], outside the lock.
+    Needed,
+    /// [`IDLE_FLEET_RUNNERS`], outside the lock.
+    Pick,
+    /// All that a claim does under the write lock, for a run without a place in
+    /// a full pool, and for work that waits for a full machine.
+    ClaimForAPlace,
+    ClaimForWaitingWork,
 }
 
-fn past_grace() -> i64 {
-    now_millis() - 2 * MINUTE
+impl Read {
+    async fn run(self, connection: &mut SqliteConnection, runner: &str) -> Result<String> {
+        let every: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM runners WHERE pool_id='pool-gh'")
+                .fetch_all(&mut *connection)
+                .await?;
+        let shown = LastShown {
+            listening: every.into_iter().collect(),
+            ..LastShown::default()
+        };
+        let grace = now_millis() - 2 * MINUTE;
+        Ok(match self {
+            Self::Needed => runners_jobs_need(connection, "pool-gh", grace, &shown)
+                .await?
+                .iter()
+                .count()
+                .to_string(),
+            Self::Pick => {
+                let (arch, cutoff, now) = label_binds();
+                sqlx::query(IDLE_FLEET_RUNNERS)
+                    .bind("pool-gh")
+                    .bind(grace)
+                    .bind(grace)
+                    .bind(cutoff)
+                    .bind(now)
+                    .bind(arch)
+                    .bind(cutoff)
+                    .bind(now)
+                    .bind(cutoff)
+                    .bind(now)
+                    .bind("[]")
+                    .fetch_all(connection)
+                    .await?
+                    .len()
+                    .to_string()
+            }
+            Self::ClaimForAPlace => {
+                let run = RunnerPurpose::Run(RunTarget {
+                    run_id: 100,
+                    label: String::new(),
+                    repository_id: 10,
+                    labels: Vec::new(),
+                });
+                let claim =
+                    per_run::claim_for_a_place(connection, "pool-gh", runner, Some(&run), &shown);
+                format!("{:?}", claim.await?)
+            }
+            Self::ClaimForWaitingWork => {
+                let claim = claim_for_waiting_work(connection, "pool-gh", runner, &shown);
+                format!("{:?}", claim.await?)
+            }
+        })
+    }
+}
+
+/// How many instructions `SQLite` runs for `read`, which is rolled back.
+async fn instructions(database: &SqlitePool, read: Read) -> Result<(u64, String)> {
+    let runner = idle_ids(database).await?.swap_remove(0);
+    let mut transaction = database.begin_with("BEGIN IMMEDIATE").await?;
+    let steps = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&steps);
+    transaction
+        .lock_handle()
+        .await?
+        .set_progress_handler(1, move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+    let answer = read.run(&mut transaction, &runner).await;
+    transaction.lock_handle().await?.remove_progress_handler();
+    transaction.rollback().await?;
+    Ok((steps.load(Ordering::Relaxed), answer?))
 }
 
 /// A runner more costs less than a look at each open job, and a job more costs
-/// the same whether ten runners could take it or sixty.
+/// the same whether ten runners could take it or sixty: for the read, and for
+/// all that either claim does under the write lock.
 #[tokio::test]
 async fn the_open_jobs_are_not_read_again_for_every_runner() -> Result<()> {
     const JOBS: usize = 300;
+    const READS: [Read; 3] = [
+        Read::Needed,
+        Read::ClaimForAPlace,
+        Read::ClaimForWaitingWork,
+    ];
     let mut costs = Vec::new();
     for runners in [10, 60] {
         let fleet = idle_runners(runners).await?;
         let database = &fleet.setup.app.database;
         open_jobs(database, 0, JOBS, JOBS).await?;
-        let some = instructions(database).await?;
+        let mut some = Vec::new();
+        for read in READS {
+            some.push(instructions(database, read).await?.0);
+        }
         open_jobs(database, JOBS, JOBS, JOBS).await?;
-        costs.push((some, instructions(database).await?));
+        for (read, some) in READS.into_iter().zip(some) {
+            let (many, answer) = instructions(database, read).await?;
+            let expected = if read == Read::Needed {
+                runners.to_string()
+            } else {
+                "Needed".to_owned()
+            };
+            assert_eq!(answer, expected, "the setup, {read:?}");
+            costs.push((some, many));
+        }
         fleet.finish().await?;
     }
-    let [(few_some, few_many), (more_some, more_many)] = costs[..] else {
-        unreachable!("two sizes");
-    };
     let jobs = JOBS as u64;
-    let per_runner = more_many.saturating_sub(few_many) / 50;
-    let per_job = (
-        few_many.saturating_sub(few_some) / jobs,
-        more_many.saturating_sub(more_some) / jobs,
-    );
+    let mut wrong = Vec::new();
+    let (few, more) = costs.split_at(READS.len());
+    for ((read, few), more) in READS.iter().zip(few).zip(more) {
+        let per_runner = more.1.saturating_sub(few.1) / 50;
+        let per_job = [few, more].map(|(some, many)| many.saturating_sub(*some) / jobs);
+        if per_runner >= 2 * jobs || per_job[1] > per_job[0] + per_job[0] / 10 + 1 {
+            wrong.push(format!(
+                "{read:?}: {per_runner} instructions for a runner more beside {} jobs, and for a job more {} with 10 runners, {} with 60",
+                2 * JOBS,
+                per_job[0],
+                per_job[1]
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A claim of a runner that no waiting job fits doesn't read the pool's other
+/// runners.
+#[tokio::test]
+async fn a_claim_looks_at_the_other_runners_only_for_a_runner_with_jobs() -> Result<()> {
+    let mut costs = Vec::new();
+    for runners in [10, 60] {
+        let fleet = idle_runners(runners).await?;
+        let database = &fleet.setup.app.database;
+        open_jobs(database, 0, 100, 0).await?;
+        let (cost, answer) = instructions(database, Read::ClaimForWaitingWork).await?;
+        assert_eq!(answer, "Taken", "the setup");
+        costs.push(cost);
+        fleet.finish().await?;
+    }
     assert!(
-        per_runner < 2 * jobs && per_job.1 <= per_job.0 + per_job.0 / 10 + 1,
-        "instructions: {per_runner} for a runner more beside {} jobs, and for a job more {} with 10 runners, {} with 60",
-        2 * JOBS,
-        per_job.0,
-        per_job.1
+        costs[1] < costs[0] + 50 * 100,
+        "instructions with 10 and with 60 runners: {costs:?}"
     );
     Ok(())
 }
@@ -198,8 +304,8 @@ async fn how_long_the_reads_take() -> Result<()> {
     let version: String = sqlx::query_scalar("SELECT sqlite_version()")
         .fetch_one(&SqlitePool::connect("sqlite::memory:").await?)
         .await?;
-    println!("SQLite {version}; milliseconds, the best of three (of one from a second on)");
-    println!("| runners | open jobs | takeable | what | ms |\n|---|---|---|---|---|");
+    println!("SQLite {version}; milliseconds, the best of three");
+    println!("| runners | open jobs | takeable | what | ms | answer |\n|---|---|---|---|---|---|");
     for (runners, jobs, takeable) in [
         (20, 1_000, 1_000),
         (100, 1_000, 1_000),
@@ -211,68 +317,29 @@ async fn how_long_the_reads_take() -> Result<()> {
         let database = &fleet.setup.app.database;
         open_jobs(database, 0, jobs, takeable).await?;
         let first = idle_ids(database).await?.swap_remove(0);
-        for what in ["needed", "pick", "claim"] {
-            let mut best = f64::INFINITY;
+        for read in [
+            Read::Needed,
+            Read::Pick,
+            Read::ClaimForAPlace,
+            Read::ClaimForWaitingWork,
+        ] {
+            let mut best = (f64::INFINITY, String::new());
             for _ in 0..3 {
-                let millis = timed(database, what, &first).await?;
-                best = best.min(millis);
-                if millis > 1_000.0 {
-                    break;
+                let mut transaction = database.begin_with("BEGIN IMMEDIATE").await?;
+                let started = std::time::Instant::now();
+                let answer = read.run(&mut transaction, &first).await?;
+                let millis = started.elapsed().as_secs_f64() * 1_000.0;
+                transaction.rollback().await?;
+                if millis < best.0 {
+                    best = (millis, answer);
                 }
             }
-            println!("| {runners} | {jobs} | {takeable} | {what} | {best:.1} |");
+            println!(
+                "| {runners} | {jobs} | {takeable} | {read:?} | {:.1} | {} |",
+                best.0, best.1
+            );
         }
         fleet.finish().await?;
     }
     Ok(())
-}
-
-/// The milliseconds of one read, or of one claim in a transaction that is rolled
-/// back.
-async fn timed(database: &SqlitePool, what: &str, runner: &str) -> Result<f64> {
-    let (arch, cutoff, now) = label_binds();
-    let mut transaction = database.begin_with("BEGIN IMMEDIATE").await?;
-    let started = std::time::Instant::now();
-    match what {
-        "needed" => {
-            runners_jobs_need(&mut *transaction, "pool-gh", past_grace(), &[]).await?;
-        }
-        "pick" => {
-            sqlx::query(IDLE_FLEET_RUNNERS)
-                .bind("pool-gh")
-                .bind(past_grace())
-                .bind(past_grace())
-                .bind(cutoff)
-                .bind(now)
-                .bind(arch)
-                .bind(cutoff)
-                .bind(now)
-                .bind(cutoff)
-                .bind(now)
-                .bind("[]")
-                .fetch_all(&mut *transaction)
-                .await?;
-        }
-        "claim" => {
-            sqlx::query(CLAIM_IDLE_FLEET_RUNNER)
-                .bind(now_millis())
-                .bind(runner)
-                .bind(past_grace())
-                .bind(past_grace())
-                .bind(cutoff)
-                .bind(now)
-                .bind(arch)
-                .bind(cutoff)
-                .bind(now)
-                .bind(cutoff)
-                .bind(now)
-                .bind("[]")
-                .execute(&mut *transaction)
-                .await?;
-        }
-        what => bail!("no measurement {what}"),
-    }
-    let millis = started.elapsed().as_secs_f64() * 1_000.0;
-    transaction.rollback().await?;
-    Ok(millis)
 }

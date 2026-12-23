@@ -349,7 +349,7 @@ macro_rules! not_coming_back {
             $crate::stuck!(),
             " OR (NOT EXISTS (SELECT 1 FROM host_commands asked_for
                     WHERE asked_for.placement_id=left_over.id AND asked_for.kind='cleanup') AND ",
-            $crate::open_job_keeps_runner!("gone"),
+            $crate::open_job_keeps_runner!(one_of_many "gone"),
             "))"
         )
     };

@@ -220,7 +220,8 @@ Known problems in the current release are in the README's
   runners than its desired count. Nothing changes for other pools. (#409)
 - **An idle runner makes room for a waiting run although a plain job is queued,
   once that job has waited 2 minutes.** Until then every idle runner that could
-  take the job stays; after that one stays for each such job. The time counts
+  take the job stays; after that one stays for each such job, one that GitHub
+  shows online, and a runner that is offline stays for none. The time counts
   from when GridOps learned that the job is queued. A job queued for longer that
   GitHub hands out at just that moment can lose its runner. While no run waits, a
   queued job keeps every machine runner that could take it, as before. No

@@ -66,19 +66,24 @@ async fn a_pools_room_is_counted_without_walking_its_history() -> Result<()> {
         .iter()
         .all(|index| steps.iter().any(|step| step.contains(index)));
         // The partial indexes hold only the few rows concerned; an index
-        // bound by the pool alone holds all its runners ever.
+        // bound by the pool alone holds all its runners ever. The open jobs are
+        // read at most once for all the placements, not once for each.
+        let jobs_read_again = steps.windows(2).any(|steps| {
+            steps[1].starts_with("SCAN taken ") && !steps[0].starts_with("LIST SUBQUERY ")
+        });
         let walks = steps.iter().any(|step| {
             (step.starts_with("SCAN")
                 && ![
                     "workload_placements_unsettled_idx",
                     "capacity_allocations_held_idx",
                     "runners_target_run_idx",
+                    "workflow_jobs_open_created_idx",
                 ]
                 .iter()
                 .any(|index| step.contains(index)))
                 || (step.starts_with("SEARCH runner ") && step.ends_with("(pool_id=?)"))
         });
-        if !through_live || walks {
+        if !through_live || walks || jobs_read_again {
             wrong.push(format!("room for {purpose}: {steps:#?}"));
         }
     }
