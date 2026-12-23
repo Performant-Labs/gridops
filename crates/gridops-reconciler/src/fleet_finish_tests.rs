@@ -540,3 +540,185 @@ mod uncertain {
         fleet.finish().await
     }
 }
+
+// ---------------------------------------------------------------------------
+// #422: a `running` placement lost with its machine. Only an administrator's
+// repair settles it; a pass never does, and after the repair a pass retires
+// the runner row and starts nothing in its place.
+// ---------------------------------------------------------------------------
+
+mod lost_running {
+    use super::*;
+    use gridops_core::fleet::{
+        Principal,
+        ids::{HostId, PlacementId},
+        registry::RegistryService,
+    };
+
+    const ADMIN: &str = "lost-running-admin";
+
+    impl Harness {
+        /// A started, `running` placement on the seeded machine, charged
+        /// against its budget, with `runner` as its runner row's status.
+        /// Answers the runner id and the placement id.
+        async fn lost_placement(&self, runner: &str) -> Result<(String, PlacementId)> {
+            let workload = self.placement("running", runner).await?;
+            let (placement, domain): (String, String) = sqlx::query_as(
+                "SELECT p.id,d.id FROM workload_placements p
+                   JOIN host_resource_domains d ON d.host_id=p.host_id AND d.parent_domain_id IS NULL
+                  WHERE p.workload_id=?",
+            )
+            .bind(&workload)
+            .fetch_one(&self.app.database)
+            .await?;
+            let host = &self.fleet.hosts[0];
+            sqlx::query(
+                "INSERT INTO capacity_allocations (id,placement_id,host_id,backend_id,host_epoch,domain_id,policy_revision,state,cpu_millis,memory_mib,disk_bytes,created_at,updated_at)
+                 VALUES (?,?,?,?,1,?,1,'committed',2000,4096,0,1,1)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&placement)
+            .bind(&host.id)
+            .bind(&host.backend_id)
+            .bind(&domain)
+            .execute(&self.app.database)
+            .await?;
+            sqlx::query(
+                "INSERT INTO users (id,github_id,login,role,access_token,last_login_at,created_at,updated_at)
+                 VALUES (?,4220,'lost-running-admin','admin','',1,1,1) ON CONFLICT DO NOTHING",
+            )
+            .bind(ADMIN)
+            .execute(&self.app.database)
+            .await?;
+            Ok((workload, PlacementId::try_new(placement.parse()?)?))
+        }
+
+        async fn host_silent_for(&self, millis: i64) -> Result<()> {
+            sqlx::query("UPDATE fleet_hosts SET last_heartbeat_at=? WHERE id=?")
+                .bind(now_millis() - millis)
+                .bind(&self.fleet.hosts[0].id)
+                .execute(&self.app.database)
+                .await?;
+            Ok(())
+        }
+
+        async fn scalar(&self, sql: &str) -> Result<i64> {
+            Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned()))
+                .fetch_one(&self.app.database)
+                .await?)
+        }
+
+        async fn placement_state(&self, placement: PlacementId) -> Result<String> {
+            Ok(
+                sqlx::query_scalar("SELECT state FROM workload_placements WHERE id=?")
+                    .bind(placement.to_string())
+                    .fetch_one(&self.app.database)
+                    .await?,
+            )
+        }
+
+        async fn repair(&self, placement: PlacementId) -> Result<Vec<PlacementId>> {
+            let host: HostId = self.fleet.hosts[0].id.parse()?;
+            Ok(
+                RegistryService::new(self.app.database.clone(), self.app.vault.clone())
+                    .repair_unconfirmed(
+                        &Principal::AuthenticatedUser {
+                            user_id: ADMIN.to_owned(),
+                        },
+                        host,
+                        &[placement],
+                    )
+                    .await?,
+            )
+        }
+    }
+
+    const HELD: &str = "SELECT COUNT(*) FROM capacity_allocations WHERE state!='released'";
+    const CLEANUPS: &str =
+        "SELECT COUNT(*) FROM host_commands WHERE kind IN ('cleanup','cleanup_placement')";
+
+    /// Nothing but an administrator settles it: passes over a machine that
+    /// has been silent for an hour, and over one recovered into a new epoch,
+    /// release nothing and send no cleanup, addressed by the placement or
+    /// otherwise.
+    #[tokio::test]
+    async fn passes_over_a_lost_machine_release_nothing_and_send_no_cleanup() -> Result<()> {
+        for recovered in [false, true] {
+            let h = Harness::new().await?;
+            let (workload, placement) = h.lost_placement("online").await?;
+            if recovered {
+                h.host_silent_for(1_000).await?;
+                sqlx::query("UPDATE fleet_hosts SET epoch=2 WHERE id=?")
+                    .bind(&h.fleet.hosts[0].id)
+                    .execute(&h.app.database)
+                    .await?;
+            } else {
+                h.host_silent_for(3_600_000).await?;
+            }
+            for _ in 0..3 {
+                fleet::tick(&h.app).await?;
+            }
+            assert_eq!(h.placement_state(placement).await?, "running");
+            assert_eq!(h.scalar(HELD).await?, 1, "the budget stays held");
+            assert_eq!(h.scalar(CLEANUPS).await?, 0, "no cleanup of any kind");
+            assert_eq!(
+                h.scalar(
+                    "SELECT COUNT(*) FROM workload_placements WHERE local_absence_proven_at IS NOT NULL"
+                )
+                .await?,
+                0
+            );
+            assert_eq!(h.runner(&workload).await?.0, "online");
+            assert_eq!(
+                h.scalar("SELECT COUNT(*) FROM fleet_events WHERE kind='placement_failed'")
+                    .await?,
+                0
+            );
+            h.finish().await?;
+        }
+        Ok(())
+    }
+
+    /// After the repair the next pass retires the runner row, which removes
+    /// its GitHub registration through the row's usual cleanup, and starts no
+    /// replacement: the failure is an administrator's release, not a start
+    /// that failed. Whether the runner row was `online` or still `starting`
+    /// (its start succeeded, but no pass had marked it online yet).
+    #[tokio::test]
+    async fn a_repaired_lost_runner_is_retired_and_no_replacement_is_started() -> Result<()> {
+        for status in ["online", "starting", "busy"] {
+            let h = Harness::new().await?;
+            let (workload, placement) = h.lost_placement(status).await?;
+            h.host_silent_for(3_600_000).await?;
+            let intents = h.scalar("SELECT COUNT(*) FROM workload_intents").await?;
+            let runners = h.scalar("SELECT COUNT(*) FROM runners").await?;
+
+            assert_eq!(h.repair(placement).await?, [placement]);
+            assert_eq!(h.placement_state(placement).await?, "failed");
+            assert_eq!(h.scalar(HELD).await?, 0, "{status}: the budget is free");
+
+            fleet::tick(&h.app).await?;
+            fleet::tick(&h.app).await?;
+
+            assert_eq!(h.runner(&workload).await?.0, "failed", "{status}");
+            assert_eq!(
+                h.scalar("SELECT COUNT(*) FROM workload_intents").await?,
+                intents,
+                "{status}: no replacement was placed"
+            );
+            assert_eq!(h.scalar("SELECT COUNT(*) FROM runners").await?, runners);
+            assert_eq!(
+                h.scalar("SELECT COUNT(*) FROM fleet_events WHERE kind='placement_retried'")
+                    .await?,
+                0
+            );
+            assert_eq!(h.scalar(CLEANUPS).await?, 0, "{status}: and no cleanup");
+            assert!(
+                h.queued_states().await?.is_empty(),
+                "{status}: the failed placement has left the finish queue"
+            );
+            h.finish().await?;
+        }
+        Ok(())
+    }
+}
