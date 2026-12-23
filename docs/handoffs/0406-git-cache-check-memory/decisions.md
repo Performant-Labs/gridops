@@ -11,3 +11,9 @@
 - **Assumed:** Mirrors use SHA-1 ids, as GitHub's repositories do. An operator lowers the machine's budget by the amount, as the docs say.
 - **Hedged:** The reservation is an estimate; one that is too small costs a second check on disk, never a wrong result. On cgroup v1 the disk is always used. Writes per check on a CI host are still to be measured.
 - **Evidence:** 78 Git cache tests and 58 unit tests pass. For a mirror of this repository the copy held 68,087,808 bytes against a computed limit of 68,102,919.
+
+## T (Phase 6, GREEN) — 2026-12-23T01:17:45-07:00
+- **Decided:** PASS. No production change. Nine tests added: one integration test for a copy that cannot be written in memory, seven unit tests in `memory.rs` and one for the setting. The Phase 4 stand-in trait is removed.
+- **Assumed:** The 14 `gridops-manager` failures (`path must be shorter than SUN_LEN`) come from the run's long `TMPDIR`: that crate is unchanged and all 117 of its tests pass with a short one.
+- **Hedged:** The workspace suite ran in parts rather than a second time whole. The agent binary was not started against a server. Disk writes per check on a CI host are still to be measured.
+- **Evidence:** 66 unit and 79 Git cache tests pass on a real tmpfs, clippy and fmt clean. Five faults put into the production code each failed a test and were restored.

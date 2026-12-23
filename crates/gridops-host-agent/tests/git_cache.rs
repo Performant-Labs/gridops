@@ -196,6 +196,10 @@ const TMPFS: &str = "/dev/shm";
 /// pack-objects` the cache runs is given its lines as more revisions, once
 /// ([`Fixture::cut_the_next_pack`]).
 const CUT: &str = "cut-next-pack";
+/// #406: while this file is in the test's directory, the next `git
+/// index-pack` the cache runs cannot write a file past a few hundred bytes,
+/// once ([`Fixture::fail_the_next_copys_writes`]).
+const UNWRITABLE: &str = "fail-next-copy";
 const MIB: u64 = 1 << 20;
 /// #406: an available memory no check could be short of.
 const PLENTY: u64 = 64 << 30;
@@ -251,10 +255,11 @@ fn rerun_with(test: &str, variables: &[(&str, String)]) -> Result<Option<Run>> {
     fs::write(
         &recording,
         format!(
-            "#!/bin/sh\ncase \" $* \" in *\" fetch \"*\" --stdin \"*) input=$(cat) ;; *) input= ;; esac\nprintf '%s\\n' \"$* $(printf '%s' \"$input\" | tr '\\n' ' ')\" >> '{calls}'\ncase \" $* \" in {held}) while [ -e '{hold}' ]; do sleep 0.1; done ;; esac\ncase \" $* \" in *\" pack-objects \"*) if mv '{cut}' '{cut}-used' 2>/dev/null; then cat - '{cut}-used' | '{git}' \"$@\"; exit $?; fi ;; esac\ncase \" $* \" in *\" fetch \"*\" --stdin \"*) printf '%s\\n' \"$input\" | '{git}' \"$@\"; exit $? ;; esac\nexec '{git}' \"$@\"\n",
+            "#!/bin/sh\ncase \" $* \" in *\" fetch \"*\" --stdin \"*) input=$(cat) ;; *) input= ;; esac\nprintf '%s\\n' \"$* $(printf '%s' \"$input\" | tr '\\n' ' ')\" >> '{calls}'\ncase \" $* \" in {held}) while [ -e '{hold}' ]; do sleep 0.1; done ;; esac\ncase \" $* \" in *\" pack-objects \"*) if mv '{cut}' '{cut}-used' 2>/dev/null; then cat - '{cut}-used' | '{git}' \"$@\"; exit $?; fi ;; esac\ncase \" $* \" in *\" index-pack \"*) if mv '{unwritable}' '{unwritable}-used' 2>/dev/null; then trap '' XFSZ; ulimit -f 1; fi ;; esac\ncase \" $* \" in *\" fetch \"*\" --stdin \"*) printf '%s\\n' \"$input\" | '{git}' \"$@\"; exit $? ;; esac\nexec '{git}' \"$@\"\n",
             calls = dir.join("git-calls").display(),
             hold = dir.join(HOLD).display(),
             cut = dir.join(CUT).display(),
+            unwritable = dir.join(UNWRITABLE).display(),
             git = git.display()
         ),
     )?;
@@ -6682,46 +6687,6 @@ async fn a_hosts_proxy_variable_still_applies_and_a_hung_connection_through_it_i
     served_after_one_fetch(&fixture, &job, &sha, passed).await
 }
 
-/// #406: the configuration the check's copy in memory needs, doing nothing,
-/// so this file compiles before `git_cache::Config` has it and each test
-/// fails on what it asserts. Once `Config` has methods of its own with these
-/// names, Rust calls those; the Tester removes this trait then.
-#[allow(dead_code)]
-trait CheckMemory: Sized {
-    /// The memory all checks together may hold, in bytes; 0, the default,
-    /// is off.
-    #[must_use]
-    fn with_check_memory(self, _bytes: u64) -> Self {
-        self
-    }
-
-    /// The directory the copies go under, in place of the agent's own; it
-    /// may hold files that are not the cache's. For tests.
-    #[must_use]
-    fn with_check_memory_dir(self, _dir: PathBuf) -> Self {
-        self
-    }
-
-    /// What reads the machine's available memory in bytes (`None`: it could
-    /// not be read), in place of `MemAvailable`. For tests.
-    #[must_use]
-    fn with_available_memory(
-        self,
-        _read: impl Fn() -> Option<u64> + Send + Sync + 'static,
-    ) -> Self {
-        self
-    }
-
-    /// What every check takes its copy to need, in bytes, in place of its
-    /// own estimate from the mirror. For tests.
-    #[must_use]
-    fn with_check_memory_estimate(self, _bytes: u64) -> Self {
-        self
-    }
-}
-
-impl CheckMemory for git_cache::Config {}
-
 /// `config` with `amount` bytes for the checks' copies, under `memory`, on a
 /// machine with plenty available.
 fn in_memory(config: git_cache::Config, memory: &Path, amount: u64) -> git_cache::Config {
@@ -6917,6 +6882,14 @@ impl Fixture {
     /// bitmap of #315. Only that one pack.
     fn cut_the_next_pack(&self, commit: &str) -> Result<()> {
         fs::write(self.run.dir.join(CUT), format!("^{commit}\n"))?;
+        Ok(())
+    }
+
+    /// The next `git index-pack` the cache runs to check a mirror fails part
+    /// way through writing the pack, as in a full file system: real git, its
+    /// writes refused by the kernel past a file size limit. Only that one.
+    fn fail_the_next_copys_writes(&self) -> Result<()> {
+        fs::write(self.run.dir.join(UNWRITABLE), "")?;
         Ok(())
     }
 }
@@ -7121,6 +7094,39 @@ async fn a_check_that_runs_out_of_memory_part_way_runs_again_on_disk() -> Result
     ensure!(
         troubles.is_empty(),
         "running out of memory was taken for a broken mirror: {troubles:?}"
+    );
+    fixture
+        .same_result(&dir, &fixture.direct(&FULL).await?)
+        .await?;
+    fixture.until_verified_recorded().await?;
+    until_freed(&memory).await
+}
+
+/// #406: memory can run out with room left of the amount, as when other
+/// programs fill the tmpfs. Then `git` fails to write the copy. That says
+/// nothing of the mirror: the check runs again on disk and passes, the job is
+/// served, and nothing is rebuilt.
+#[tokio::test]
+async fn a_check_whose_copy_cannot_be_written_in_memory_runs_again_on_disk() -> Result<()> {
+    let Some((run, memory)) =
+        rerun_with_tmpfs("a_check_whose_copy_cannot_be_written_in_memory_runs_again_on_disk")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture_with(run, |config| in_memory(config, &memory, 8 * MIB)).await?;
+    grow(&fixture.run, &fixture.widgets, 1, MIB / 4).await?;
+
+    fixture.fail_the_next_copys_writes()?;
+    let (dir, copied) = fixture.checked(WIDGETS, &memory).await?;
+    ensure!(
+        copied == [Copied::Memory, Copied::Disk],
+        "a check that could not write its copy in memory did not run again on disk: {copied:?}"
+    );
+    let troubles = troubles(&captured);
+    ensure!(
+        troubles.is_empty(),
+        "a copy that could not be written was taken for a broken mirror: {troubles:?}"
     );
     fixture
         .same_result(&dir, &fixture.direct(&FULL).await?)

@@ -50,3 +50,35 @@ Source facts in unchanged code that the change relies on.
   > ```
   > pub const SHARED_WORK_ROOT: &str = "/var/lib/gridops-agent/work";
   > ```
+
+## T (Phase 6)
+
+- **Fact:** A rebuild logs `rebuilding the mirror`; the tests' `troubles` reads that line to prove none began.
+  **Source:** `crates/gridops-host-agent/src/git_cache/store.rs:1117-1121`
+  **Verbatim excerpt:**
+  > ```
+  >         tracing::info!(
+  >             "Git cache: rebuilding the mirror of {} with the whole history of {} wanted object(s)",
+  >             mirror.name(),
+  >             wants.len()
+  >         );
+  > ```
+
+- **Fact:** A fetch sent to GitHub in place of the mirror logs `passed a fetch`; `troubles` reads that too.
+  **Source:** `crates/gridops-host-agent/src/git_cache/proxy.rs:610-614`
+  **Verbatim excerpt:**
+  > ```
+  >                     tracing::warn!(
+  >                         "Git cache: passed a fetch of {} to GitHub ({why}): {}{tried}",
+  >                         parts.uri.path(),
+  >                         response.status()
+  >                     );
+  > ```
+
+- **Fact:** The cache's root exists before the check's memory takes its canonical path for the copies' name prefix, so a restarted agent finds the same prefix.
+  **Source:** `crates/gridops-host-agent/src/git_cache/mod.rs:490-491`
+  **Verbatim excerpt:**
+  > ```
+  >     private_dir(&config.root)?;
+  >     let acceptor = tls::acceptor(&config.root)?;
+  > ```

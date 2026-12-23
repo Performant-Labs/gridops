@@ -801,7 +801,27 @@ async fn tunnel(
 mod tests {
     use std::time::Duration;
 
-    use super::backoff;
+    use super::{backoff, memory_setting};
+
+    #[test]
+    fn memory_for_checks_is_off_unless_the_setting_is_a_whole_number_of_mb() {
+        let read = |value| memory_setting("NAME", value);
+        assert_eq!(read(Some("1024")), 1 << 30);
+        assert_eq!(read(Some(" 1 ")), 1 << 20);
+        // Unset, blank, off, not a whole number, and more than fits in bytes.
+        for value in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some("-1"),
+            Some("1.5"),
+            Some("1GB"),
+            Some("18446744073709551615"),
+        ] {
+            assert_eq!(read(value), 0, "{value:?}");
+        }
+    }
 
     /// #303 AC2: the wait after each failed bind, `attempt` counting from 0
     /// for the first: from 1 s, doubling, then 60 s for as long as the agent

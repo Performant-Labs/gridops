@@ -417,3 +417,218 @@ fn cgroup_use(group: &Path) -> Option<u64> {
         .unwrap_or(0);
     Some(current.saturating_sub(cache))
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::{io::Write as _, os::unix::fs::PermissionsExt as _};
+
+    use anyhow::ensure;
+
+    use super::*;
+    use crate::git_cache::Config;
+
+    /// The cache over `root` with 8 MiB for copies under `dir`, on a machine
+    /// with any amount of memory available, each copy taken to need `needs`.
+    fn memory(root: &Path, dir: PathBuf, needs: u64) -> Arc<CheckMemory> {
+        let plenty: Available = Arc::new(|| Some(u64::MAX));
+        Arc::new(CheckMemory::new(root, 8 * MIB, dir, plenty, Some(needs)))
+    }
+
+    /// The directory an agent configured with nothing else puts copies in,
+    /// when it is a tmpfs; `None`, said past the harness's capture, when
+    /// this machine has none and none is required.
+    fn default_dir(root: &Path) -> Result<Option<PathBuf>> {
+        let dir = Config::new(root.to_path_buf(), "127.0.0.1:0".parse()?).check_memory_dir;
+        ensure!(
+            dir == Path::new("/dev/shm"),
+            "the copies go in {}",
+            dir.display()
+        );
+        if tmpfs(&dir).is_ok() {
+            return Ok(Some(dir));
+        }
+        ensure!(
+            std::env::var_os("GRIDOPS_TEST_REQUIRE_TMPFS").is_none(),
+            "GRIDOPS_TEST_REQUIRE_TMPFS is set, and /dev/shm is not a tmpfs"
+        );
+        writeln!(
+            std::io::stderr(),
+            "SKIPPED: /dev/shm is not a tmpfs on this machine"
+        )?;
+        Ok(None)
+    }
+
+    #[tokio::test]
+    async fn by_default_each_copy_gets_a_new_private_directory_in_dev_shm() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let Some(dir) = default_dir(root.path())? else {
+            return Ok(());
+        };
+        let memory = memory(root.path(), dir.clone(), MIB);
+        let first = memory.copy(root.path()).await?;
+        let second = memory.copy(root.path()).await?;
+        let paths = [first.path().to_path_buf(), second.path().to_path_buf()];
+        ensure!(paths[0] != paths[1], "two copies share {:?}", paths[0]);
+        for path in &paths {
+            ensure!(path.parent() == Some(&dir), "a copy is at {path:?}");
+            let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+            ensure!(mode == 0o700, "a copy's directory has mode {mode:o}");
+        }
+        drop((first, second));
+        ensure!(!paths.iter().any(|path| path.exists()), "a copy was left");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_copy_larger_than_what_the_tmpfs_has_free_is_refused() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let Some(dir) = default_dir(root.path())? else {
+            return Ok(());
+        };
+        let plenty: Available = Arc::new(|| Some(u64::MAX));
+        let huge = Some(u64::MAX / 2);
+        let memory = Arc::new(CheckMemory::new(root.path(), u64::MAX, dir, plenty, huge));
+        let refused = match memory.copy(root.path()).await {
+            Ok(_) => String::new(),
+            Err(why) => why.to_string(),
+        };
+        ensure!(
+            refused.ends_with("free"),
+            "not refused as too big: {refused:?}"
+        );
+        Ok(())
+    }
+
+    /// Every test injects the reading, so only this one would notice a real
+    /// one that never answers, which would leave every check on disk.
+    #[test]
+    fn the_machines_available_memory_can_be_read() -> Result<()> {
+        let own = std::fs::read_to_string("/proc/self/cgroup")?;
+        if cgroup_room(&own, Path::new("/sys/fs/cgroup")).is_none() {
+            // cgroup v1 limits memory here: unread, by design.
+            return Ok(());
+        }
+        let meminfo = std::fs::read_to_string("/proc/meminfo")?;
+        let total = crate::probe::meminfo_kib(&meminfo, "MemTotal:").map(|kib| kib * 1024);
+        let read = available();
+        ensure!(
+            read.is_some() && read <= total,
+            "read {read:?} available of {total:?}"
+        );
+        Ok(())
+    }
+
+    /// A cgroup v2 tree under `root`: each group's path and its files.
+    fn cgroups(root: &Path, groups: &[(&str, &[(&str, &str)])]) -> Result<()> {
+        for (group, files) in groups {
+            std::fs::create_dir_all(root.join(group))?;
+            for (name, text) in *files {
+                std::fs::write(root.join(group).join(name), text)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_tightest_memory_limit_on_or_above_the_agent_is_what_is_left() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let own = "0::/system.slice/agent.service\n";
+        cgroups(root.path(), &[("system.slice/agent.service", &[])])?;
+        ensure!(cgroup_room(own, root.path()) == Some(u64::MAX), "no limit");
+
+        // The slice's limit leaves 5000 - (4000 - 1000 of file cache).
+        cgroups(
+            root.path(),
+            &[(
+                "system.slice",
+                &[
+                    ("memory.max", "5000\n"),
+                    ("memory.current", "4000\n"),
+                    ("memory.stat", "anon 3000\ninactive_file 1000\n"),
+                ],
+            )],
+        )?;
+        let room = cgroup_room(own, root.path());
+        ensure!(room == Some(2000), "under the slice's limit: {room:?}");
+
+        // The agent's own `memory.high` is tighter.
+        cgroups(
+            root.path(),
+            &[(
+                "system.slice/agent.service",
+                &[
+                    ("memory.max", "max\n"),
+                    ("memory.high", "1500\n"),
+                    ("memory.current", "900\n"),
+                ],
+            )],
+        )?;
+        let room = cgroup_room(own, root.path());
+        ensure!(room == Some(600), "under the unit's limit: {room:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_memory_limit_that_cannot_be_read_leaves_no_answer() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        // A limit whose use is unknown.
+        cgroups(root.path(), &[("agent", &[("memory.max", "5000\n")])])?;
+        ensure!(cgroup_room("0::/agent\n", root.path()).is_none(), "no use");
+        // cgroup v1 limits memory.
+        let v1 = "4:memory:/agent\n0::/\n";
+        ensure!(cgroup_room(v1, root.path()).is_none(), "cgroup v1");
+        Ok(())
+    }
+
+    #[test]
+    fn the_start_up_sweep_keeps_the_copies_of_a_cache_with_another_root() -> Result<()> {
+        let (ours, theirs) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        // The sweep reads names only, so any directory serves.
+        let dir = tempfile::tempdir()?;
+        let sweeping = memory(ours.path(), dir.path().to_path_buf(), MIB);
+        let other = memory(theirs.path(), dir.path().to_path_buf(), MIB);
+        let left = dir.path().join(format!("{}left", sweeping.prefix));
+        let live = dir.path().join(format!("{}live", other.prefix));
+        std::fs::create_dir(&left)?;
+        std::fs::create_dir(&live)?;
+        sweeping.remove_leftovers();
+        ensure!(!left.exists(), "its own leftover stayed");
+        ensure!(live.exists(), "another cache's copy was removed");
+        Ok(())
+    }
+
+    /// A pack's header for `objects` objects, then `body` bytes.
+    fn pack(objects: u32, body: usize) -> Vec<u8> {
+        let mut pack = b"PACK\0\0\0\x02".to_vec();
+        pack.extend(objects.to_be_bytes());
+        pack.resize(PACK_HEADER + body, 7);
+        pack
+    }
+
+    #[tokio::test]
+    async fn a_pack_is_passed_on_only_while_it_and_its_index_entries_fit() -> Result<()> {
+        let sent = pack(10, 1000);
+        let entries = 10 * INDEX_ENTRY;
+        let fits = sent.len() as u64 + entries;
+
+        let mut got = Vec::new();
+        ensure!(pass(&sent[..], &mut got, fits).await?, "it fits exactly");
+        ensure!(got == sent, "it was not passed on whole");
+
+        let mut got = Vec::new();
+        ensure!(!pass(&sent[..], &mut got, fits - 1).await?, "a byte over");
+        ensure!(
+            got.len() as u64 + entries < fits,
+            "{} bytes and the entries do not fit",
+            got.len()
+        );
+
+        // Over 2 GiB an entry may be longer, so as many objects as would fit
+        // at the shorter length do not, and nothing is written.
+        let mut got = Vec::new();
+        let room = (1 << 31) + 1;
+        ensure!(!pass(&pack(60_000_000, 0)[..], &mut got, room).await?);
+        ensure!(got.is_empty(), "{} bytes were written", got.len());
+        Ok(())
+    }
+}
