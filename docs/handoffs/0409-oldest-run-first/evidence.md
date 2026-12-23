@@ -72,3 +72,24 @@ Facts in unchanged code that the change relies on.
   **Source:** `crates/gridops-core/src/models.rs:357`
   **Verbatim excerpt:**
   >             return Err("Choose between 1 and 1,000 unique repositories for the pool.".into());
+- **Fact:** Job events only raise pools that autoscale, so a manual-mode pool gets nothing from a job event.
+  **Source:** `crates/gridops-api/src/webhooks.rs:943`
+  **Verbatim excerpt:**
+  >         WHERE p.autoscaling_enabled=1 AND p.paused=0 AND (
+- **Fact:** The scaler counts a job for an autoscaling pool only, so nothing is started for a job that only a manual-mode pool matches.
+  **Source:** `crates/gridops-core/src/autoscaling.rs:502-504`
+  **Verbatim excerpt:**
+  >     fn scaler_counts(self) -> bool {
+  >         matches!(self, Self::Scales | Self::CircuitOpen)
+  >     }
+- **Fact:** A pool's runners are found by an index that starts with the pool, which the plan test of the idle plain runners relies on.
+  **Source:** `migrations/0047_gitlab.sql:161`
+  **Verbatim excerpt:**
+  > CREATE INDEX `runners_pool_status_idx` ON `runners` (`pool_id`,`status`);
+- **Fact:** A pool action goes on without the runner manager when no runner of the pool has a container, which the pool-action test relies on.
+  **Source:** `crates/gridops-api/src/resources.rs:4699-4702`
+  **Verbatim excerpt:**
+  >         Err(error) if known.iter().all(|runner| runner.container_id.is_none()) => {
+  >             tracing::warn!(pool_id, error = ?error, "runner manager unavailable before first provision");
+  >             json!({ "runners": [] })
+  >         }

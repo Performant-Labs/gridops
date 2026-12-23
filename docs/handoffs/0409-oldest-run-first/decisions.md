@@ -11,3 +11,9 @@
 - **Assumed:** `registered_at` is close enough to when a runner began to listen. One pool does not get both kinds of jobs so heavily that dropping its warm plain runners while runs wait matters. The scope cap does not apply: the brief fixes one PR and T's suite covers all of it.
 - **Hedged:** GitHub, the manager and the machines were stubs in the local run. A job raised by a webhook and cancelled before the next pass can still leave one plain runner until the idle timeout. With lost webhooks one runner too many can start; it goes after the grace period.
 - **Evidence:** The core, reconciler and API suites pass with T's 34 tests, fmt and workspace clippy are clean, `EXPLAIN QUERY PLAN` for every new query uses an index, and `local-run.py` took the real binaries through six scenarios. See `handoff-F.md` and `evidence.md`.
+
+## T (Phase 7, verify) — 2026-12-23T02:08:00-07:00
+- **Decided:** BLOCK. `make_room` removes a plain runner that an open job names, because the safety predicate's job check is empty for a runner without a run. The setup document also lacks the manual-mode pool, where a per-run job waits for ever. Added the plan, parser, open-circuit, fleet-insert and pool-action tests; `switch()` now requires the setting.
+- **Assumed:** A plain runner named by a job but not marked busy can occur, as #405 describes for idle runners.
+- **Hedged:** The early drop of warm plain runners by `plain_share` comes from reading the code and has no test. The web job and the OpenAPI lint were not run (no `node_modules`).
+- **Evidence:** F's suite passes as committed. With the new tests the workspace has 1777 passing and 1 failing; fmt and clippy are clean; `local-run.py` shows 0 problems over six scenarios; a two-line prototype made the failing test pass and was removed. See `handoff-T-green.md`.

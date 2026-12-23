@@ -1046,3 +1046,8 @@ fn runner_labels(
 fn external(value: i64) -> Result<ExternalId> {
     Ok(ExternalId::new(u64::try_from(value)?)?)
 }
+
+// #409: the fleet insert's own guard (T-owned mount).
+#[cfg(test)]
+#[path = "per_run_fleet_tests.rs"]
+mod per_run_tests;

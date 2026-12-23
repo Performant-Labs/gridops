@@ -1793,6 +1793,29 @@ mod tests {
         QueuedJobKey::Github(id)
     }
 
+    /// #409: a pass reads a pool's idle plain runners, never every runner.
+    #[tokio::test]
+    async fn the_idle_plain_runners_are_searched_not_scanned() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = connect_database_path(&directory.path().join("db.sqlite")).await?;
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {IDLE_PLAIN_RUNNERS}"
+        )))
+        .fetch_all(&database)
+        .await?
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert!(
+            plan.iter().any(|step| step.starts_with("SEARCH runners "))
+                && !plan.iter().any(|step| step.starts_with("SCAN runners")),
+            "{plan:?}"
+        );
+        database.close().await;
+        directory.close()?;
+        Ok(())
+    }
+
     /// A job no pool has room for stays with its first pool, as
     /// `over_capacity`, and takes none of that pool's room: an ineligible
     /// pool with room to spare keeps it for the jobs it can run (#316).

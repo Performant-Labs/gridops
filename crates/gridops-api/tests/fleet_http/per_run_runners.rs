@@ -256,3 +256,40 @@ async fn a_runner_the_api_starts_is_plain_and_counts_for_no_run() -> Result<()> 
     assert_eq!(rows, 0, "a runner was recorded for a pool being deleted");
     Ok(())
 }
+
+/// The API's own pool actions replace and remove plain runners only: when a
+/// runner for one run may go is the reconciler's to say, since it may have
+/// accepted a job though it is not yet marked busy.
+#[tokio::test]
+async fn a_pool_action_leaves_per_run_runners_to_the_reconciler() -> Result<()> {
+    for paused in [false, true] {
+        let f = Fixture::new().await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
+                 VALUES (1,1,'octo-org','Organization','Organization','all',1,1);
+               INSERT INTO user_installations (user_id,installation_id,permission,created_at) VALUES ('fleet-user',1,'admin',1);
+               INSERT INTO runner_pools (id,installation_id,name,scope,provider,providers,labels,image,desired_count,max_count,paused,configuration_version,created_at,updated_at)
+                 VALUES ('ci',1,'ci','organization','docker','["docker"]','["{LABEL}"]','runner:latest',0,5,{paused},2,1,1);
+               INSERT INTO runners (id,pool_id,name,status,configuration_version,target_run_id,target_run_label,created_at,updated_at)
+                 VALUES ('plain','ci','plain','online',2,NULL,NULL,1,1),
+                        ('for-run','ci','for-run','online',1,100,'{LABEL}--run-100',2,2);"#,
+            paused = i64::from(paused),
+        )))
+        .execute(&f.database)
+        .await?;
+        let (status, answer) = send(
+            &f,
+            reqwest::Method::POST,
+            "/api/v1/runner-pools/ci/action",
+            Some(json!({ "action": "reconcile" })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "paused: {paused}: {answer}");
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM runners WHERE deleted_at IS NULL")
+                .fetch_all(&f.database)
+                .await?;
+        assert_eq!(left, ["for-run"], "paused: {paused}: {answer}");
+    }
+    Ok(())
+}
