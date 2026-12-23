@@ -158,6 +158,15 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **The Git cache gives up a hung connection to GitHub after 10 s and tries a
+  new one.** On a lossy link some connections hang in the TCP connect or the
+  TLS handshake. A fetch into a mirror waited libcurl's 300 s on one, while
+  every job that needed it reached the 60 s limit and fetched from GitHub
+  itself. It now starts again on a new connection at once, as do the
+  authorization check, requests passed through, warm-ups and the GitHub App's
+  token; a transfer that is moving is never cut, and no request GitHub may have
+  received is sent again. The log says how many connections a fetch into a
+  mirror needed. (#401)
 - **`npm ci` no longer waits 5 minutes on a stalled request in a runner with the package cache.** On
   a lossy link, a request that stalled held the job for npm's default 5 minutes before npm asked
   again, and `npm ci` took 2 to 23 minutes where a warm cache needs seconds. Runners with the package

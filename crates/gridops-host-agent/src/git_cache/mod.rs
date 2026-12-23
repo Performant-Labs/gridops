@@ -31,6 +31,9 @@
 //!   token of the App that may only read contents ([`app`]); it passes it
 //!   on the same way, and never to serve a job.
 //!
+//! A connection to GitHub that is not set up within
+//! [`DEFAULT_CONNECT_BOUND`] is given up for a new one ([`connect`], #401).
+//!
 //! Mirrors are configured at start, tidied hourly and evicted, least
 //! recently used first, above the size limit ([`maintenance`]). The mirrors
 //! jobs used recently are warmed every few minutes, so a job's wait finds
@@ -38,6 +41,7 @@
 //! only), or, with the App, with its token.
 
 mod app;
+mod connect;
 mod maintenance;
 mod protocol;
 mod proxy;
@@ -112,6 +116,11 @@ const BIND_WARNING_EVERY: Duration = Duration::from_mins(1);
 /// reset, which took 30 minutes on the lossy host on 2026-12-10.
 pub const DEFAULT_STALL_LIMIT: Duration = Duration::from_secs(60);
 
+/// How long a connection to GitHub may take to be set up, its TCP connect
+/// and its whole TLS handshake, before it is given up and a new one is tried
+/// (#401). libcurl's own limit is 300 s, five times the request limit.
+pub const DEFAULT_CONNECT_BOUND: Duration = Duration::from_secs(10);
+
 /// Where the cache keeps its files, where it listens and what it talks to.
 pub struct Config {
     root: PathBuf,
@@ -124,6 +133,9 @@ pub struct Config {
     /// How long a refresh's transfer from the upstream may make no progress
     /// before `git` gives it up.
     stall_limit: Duration,
+    /// How long a connection to the upstream or the App's API may take to be
+    /// set up (#401).
+    connect_bound: Duration,
     /// The waits before what the cache fetches from GitHub is tried again
     /// (#385).
     retry_waits: Vec<Duration>,
@@ -156,6 +168,7 @@ impl Config {
             upstream_ca: None,
             bind_backoff: (BIND_FIRST_WAIT, BIND_MAX_WAIT),
             stall_limit: DEFAULT_STALL_LIMIT,
+            connect_bound: DEFAULT_CONNECT_BOUND,
             retry_waits: store::RETRY_WAITS.to_vec(),
             pass_through_buffer: proxy::PASS_THROUGH_BUFFER,
             pass_through_held: proxy::PASS_THROUGH_HELD,
@@ -195,6 +208,16 @@ impl Config {
     #[must_use]
     pub fn with_stall_limit(mut self, limit: Duration) -> Self {
         self.stall_limit = limit;
+        self
+    }
+
+    /// Another bound than [`DEFAULT_CONNECT_BOUND`] on setting up a
+    /// connection, TCP connect and TLS handshake together, for a refresh's
+    /// `git fetch`, the proxy's requests and the App's token (#401). For
+    /// tests.
+    #[must_use]
+    pub fn with_connect_bound(mut self, bound: Duration) -> Self {
+        self.connect_bound = bound;
         self
     }
 
@@ -401,6 +424,7 @@ pub async fn start(config: Config) -> Result<Handle> {
         config.stall_limit,
     )
     .with_request_limit(config.request_refresh_limit)
+    .with_connect_bound(config.connect_bound)
     .with_retry_waits(config.retry_waits.clone());
     if warming {
         store = store.with_warm_window(config.warm_window);
@@ -410,6 +434,7 @@ pub async fn start(config: Config) -> Result<Handle> {
         proxy::Proxy::new(
             &config.upstream,
             config.upstream_ca.as_deref(),
+            config.connect_bound,
             Arc::clone(&store),
         )?
         .with_retries(
@@ -424,7 +449,12 @@ pub async fn start(config: Config) -> Result<Handle> {
         // cache is given it (#327).
         let token = match config.app {
             Some(app) => {
-                let token = app::Token::new(app, &config.app_api, config.upstream_ca.as_deref())?;
+                let token = app::Token::new(
+                    app,
+                    &config.app_api,
+                    config.upstream_ca.as_deref(),
+                    config.connect_bound,
+                )?;
                 tracing::info!(
                     "Git cache: warm-ups read private repositories with a token of {}, held in memory",
                     token.describe()

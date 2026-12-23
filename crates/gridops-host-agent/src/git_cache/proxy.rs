@@ -20,6 +20,10 @@
 //! mirror after it started sending is a warning naming the repository. Ref
 //! listings and other traffic are logged at debug.
 //!
+//! A request that got no connection to GitHub within the bound is asked
+//! again on a new one; one GitHub may have got is not ([`connect::retried`],
+//! #401).
+//!
 //! The proxy's client also makes the warm-up's listing of a repository's
 //! refs ([`Proxy::list`], #323), with no credential, or with the GitHub
 //! App's token the warm-up passes it (#327), which the proxy never keeps.
@@ -51,7 +55,7 @@ use tokio::{
 };
 
 use super::{
-    protocol,
+    connect, protocol,
     store::{self, Mirror, Store, lock},
 };
 
@@ -166,12 +170,20 @@ pub(super) struct Proxy {
 }
 
 impl Proxy {
-    pub(super) fn new(upstream: &str, ca_file: Option<&Path>, store: Arc<Store>) -> Result<Self> {
+    /// The proxy to `upstream`, trusting `ca_file`'s roots instead of the
+    /// system's when given, each connection to it set up within
+    /// `connect_bound` or given up (#401).
+    pub(super) fn new(
+        upstream: &str,
+        ca_file: Option<&Path>,
+        connect_bound: Duration,
+        store: Arc<Store>,
+    ) -> Result<Self> {
         // The job's own requests: never follow a redirect for it, never
         // decompress what it gets.
         let mut client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(30));
+            .connect_timeout(connect_bound);
         if let Some(ca_file) = ca_file {
             let pem = std::fs::read(ca_file)
                 .with_context(|| format!("cannot read {}", ca_file.display()))?;
@@ -213,7 +225,10 @@ impl Proxy {
     pub(super) async fn route(self: Arc<Self>, request: Request<Incoming>) -> Response<Body> {
         let (parts, body) = request.into_parts();
         let Some(mirror) = self.upload_pack(&parts) else {
-            return self.pass_through(parts, reqwest::Body::wrap(body)).await;
+            let body = Streamed(Arc::new(Mutex::new(body)));
+            return self
+                .pass_through(parts, || reqwest::Body::wrap(body.clone()))
+                .await;
         };
         let Ok(body) = Limited::new(body, MAX_REQUEST).collect().await else {
             return text(StatusCode::PAYLOAD_TOO_LARGE, "The request is too large.\n");
@@ -221,7 +236,10 @@ impl Proxy {
         let body = body.to_bytes();
         match self.from_mirror(&parts, &mirror, &body).await {
             Ok(response) => response,
-            Err(Declined::NotAFetch) => self.pass_through(parts, reqwest::Body::from(body)).await,
+            Err(Declined::NotAFetch) => {
+                self.pass_through(parts, || reqwest::Body::from(body.clone()))
+                    .await
+            }
             Err(Declined::Fetch(why)) => self.pass_fetch(parts, body, &why).await,
         }
     }
@@ -320,16 +338,19 @@ impl Proxy {
             "{}/{}/{}.git/info/refs?service=git-upload-pack",
             self.upstream, mirror.owner, mirror.repo
         );
-        let mut request = self.client.get(url).header("git-protocol", "version=2");
-        if let Some(agent) = parts.headers.get(header::USER_AGENT) {
-            request = request.header(header::USER_AGENT, agent.clone());
-        }
-        if let Some(credential) = credential {
-            let mut credential = credential.clone();
-            credential.set_sensitive(true);
-            request = request.header(header::AUTHORIZATION, credential);
-        }
-        let response = match tokio::time::timeout(CHECK_TIMEOUT, request.send()).await {
+        let request = || {
+            let mut request = self.client.get(&url).header("git-protocol", "version=2");
+            if let Some(agent) = parts.headers.get(header::USER_AGENT) {
+                request = request.header(header::USER_AGENT, agent.clone());
+            }
+            if let Some(credential) = credential {
+                let mut credential = credential.clone();
+                credential.set_sensitive(true);
+                request = request.header(header::AUTHORIZATION, credential);
+            }
+            request
+        };
+        let response = match tokio::time::timeout(CHECK_TIMEOUT, send(request)).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
                 tracing::debug!(
@@ -405,13 +426,14 @@ impl Proxy {
             None => request,
         };
         let base = format!("{}/{}/{}.git", self.upstream, mirror.owner, mirror.repo);
-        let advertised = credentialed(
-            self.client
-                .get(format!("{base}/info/refs?service=git-upload-pack"))
-                .header("git-protocol", "version=2")
-                .header(header::USER_AGENT, CACHE_AGENT),
-        )
-        .send()
+        let advertised = send(|| {
+            credentialed(
+                self.client
+                    .get(format!("{base}/info/refs?service=git-upload-pack"))
+                    .header("git-protocol", "version=2")
+                    .header(header::USER_AGENT, CACHE_AGENT),
+            )
+        })
         .await
         .map_err(failed)?;
         listable_with(advertised.status(), credential.is_some())?;
@@ -424,16 +446,17 @@ impl Proxy {
                 "GitHub did not answer in protocol v2"
             )));
         }
-        let answer = credentialed(
-            self.client
-                .post(format!("{base}/git-upload-pack"))
-                .header("git-protocol", "version=2")
-                .header(header::USER_AGENT, CACHE_AGENT)
-                .header(header::CONTENT_TYPE, UPLOAD_PACK_REQUEST)
-                .header(header::ACCEPT, UPLOAD_PACK_RESULT)
-                .body(protocol::ls_refs(prefixes)),
-        )
-        .send()
+        let answer = send(|| {
+            credentialed(
+                self.client
+                    .post(format!("{base}/git-upload-pack"))
+                    .header("git-protocol", "version=2")
+                    .header(header::USER_AGENT, CACHE_AGENT)
+                    .header(header::CONTENT_TYPE, UPLOAD_PACK_REQUEST)
+                    .header(header::ACCEPT, UPLOAD_PACK_RESULT)
+                    .body(protocol::ls_refs(prefixes)),
+            )
+        })
         .await
         .map_err(failed)?;
         listable_with(answer.status(), credential.is_some())?;
@@ -458,8 +481,9 @@ impl Proxy {
 
     /// Sends the request to GitHub as it came and its answer back as it
     /// came, logged at debug. A fetch the mirror did not answer goes through
-    /// [`Proxy::pass_fetch`] instead.
-    async fn pass_through(&self, parts: Parts, body: reqwest::Body) -> Response<Body> {
+    /// [`Proxy::pass_fetch`] instead. `body` gives the request's body, once
+    /// per connection tried: nothing of it is read before one is set up.
+    async fn pass_through(&self, parts: Parts, body: impl Fn() -> reqwest::Body) -> Response<Body> {
         let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
         let url = format!("{}{path}", self.upstream);
         // GitHub's answer to git's own `info/refs` call is the authorization
@@ -479,12 +503,13 @@ impl Proxy {
         if let Some(credential) = headers.get_mut(header::AUTHORIZATION) {
             credential.set_sensitive(true);
         }
-        let request = self
-            .client
-            .request(parts.method.clone(), url)
-            .headers(headers)
-            .body(body);
-        match request.send().await {
+        let request = || {
+            self.client
+                .request(parts.method.clone(), &url)
+                .headers(headers.clone())
+                .body(body())
+        };
+        match send(request).await {
             Ok(response) => {
                 if let Some(key) = advertised.filter(|_| response.status().is_success()) {
                     self.remember(key);
@@ -539,17 +564,20 @@ impl Proxy {
                 parts.uri.path(),
                 self.held_limit
             );
-            return self.pass_through(parts, reqwest::Body::from(body)).await;
+            return self
+                .pass_through(parts, || reqwest::Body::from(body.clone()))
+                .await;
         };
         let permit = Arc::new(permit);
         let attempts = self.retry_waits.len() + 1;
         let mut attempt = 1;
         loop {
-            let request = self
-                .client
-                .request(parts.method.clone(), &url)
-                .headers(headers.clone())
-                .body(body.clone());
+            let request = || {
+                self.client
+                    .request(parts.method.clone(), &url)
+                    .headers(headers.clone())
+                    .body(body.clone())
+            };
             let outcome = self.held_answer(request, &permit).await;
             let again = match &outcome {
                 Answer::Whole(response) => {
@@ -615,10 +643,10 @@ impl Proxy {
     /// let go only once the job's copy is gone.
     async fn held_answer(
         &self,
-        request: reqwest::RequestBuilder,
+        request: impl Fn() -> reqwest::RequestBuilder,
         permit: &Arc<OwnedSemaphorePermit>,
     ) -> Answer {
-        let mut response = match request.send().await {
+        let mut response = match send(request).await {
             Ok(response) => response,
             Err(error) => return Answer::Failed(error.without_url().into()),
         };
@@ -677,6 +705,12 @@ impl Proxy {
             }
         }
     }
+}
+
+/// GitHub's answer to `request`, made and sent again on a new connection
+/// while it gets none (#401).
+async fn send(request: impl Fn() -> reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    connect::retried(|| request().send(), reqwest::Error::is_connect).await
 }
 
 /// GitHub's answer to a fetch passed through ([`Proxy::held_answer`]).
@@ -970,6 +1004,32 @@ impl hyper::body::Body for Held {
 
     fn is_end_stream(&self) -> bool {
         self.chunks.is_empty()
+    }
+}
+
+/// A job's request body, passed to GitHub as it comes. Shared, so a request
+/// that got no connection, which has read none of it, leaves it whole for the
+/// next (#401).
+#[derive(Clone)]
+struct Streamed(Arc<Mutex<Incoming>>);
+
+impl hyper::body::Body for Streamed {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        Pin::new(&mut *lock(&self.0)).poll_frame(context)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        lock(&self.0).is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        lock(&self.0).size_hint()
     }
 }
 

@@ -47,7 +47,8 @@
 //! from a shallow or unverified mirror that has them. A refresh's `git fetch`
 //! reads its refspecs from its stdin, so thousands of blobs fit, and one that
 //! fails is tried again twice ([`RETRY_WAITS`]) before the fetch waiting on it
-//! goes to GitHub.
+//! goes to GitHub. One whose connection to GitHub hangs while it is set up is
+//! given a new one at once instead ([`super::connect`], #401).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -65,9 +66,11 @@ use anyhow::{Context as _, Result};
 use secrecy::{ExposeSecret as _, SecretString};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _},
-    process::Command,
+    process::{Child, ChildStdin, Command},
     sync::{OnceCell, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock},
 };
+
+use super::connect::{self, Hung};
 
 /// A refresh's transfer from the upstream that stays below this rate for the
 /// stall limit is given up (`git`'s `http.lowSpeedLimit`): a slow first fetch
@@ -82,6 +85,10 @@ pub(super) const REFRESH_TIMEOUT: Duration = Duration::from_mins(60);
 /// fetches from GitHub, a refresh's `git fetch` and a fetch passed through
 /// (#385): a fetch cut short on a lossy link is tried twice more.
 pub(super) const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(8)];
+/// How long one attempt at a refresh's `git fetch` goes on trying new
+/// connections while each hangs, before it counts as failed (#401): as long
+/// as libcurl let the one hung connection of an attempt hold it before.
+const CONNECT_PATIENCE: Duration = Duration::from_secs(300);
 /// How long a warm-up waits for a mirror's shared lock, which maintenance
 /// may hold for a while, before it gives up until its next run.
 const WARM_ACCESS_WAIT: Duration = Duration::from_secs(5);
@@ -444,6 +451,8 @@ pub(super) struct Store {
     upstream_ca: Option<PathBuf>,
     /// See [`STALL_BYTES_PER_SECOND`].
     stall_limit: Duration,
+    /// How long a `git fetch`'s connection may take to be set up (#401).
+    connect_bound: Duration,
     /// The waits before a failed `git fetch` is tried again
     /// ([`RETRY_WAITS`]).
     retry_waits: Vec<Duration>,
@@ -483,6 +492,7 @@ impl Store {
             upstream,
             upstream_ca,
             stall_limit,
+            connect_bound: super::DEFAULT_CONNECT_BOUND,
             retry_waits: RETRY_WAITS.to_vec(),
             request_limit: super::DEFAULT_REQUEST_REFRESH_LIMIT,
             warm_window: None,
@@ -503,6 +513,14 @@ impl Store {
     #[must_use]
     pub(super) fn with_request_limit(mut self, limit: Duration) -> Self {
         self.request_limit = limit.min(REFRESH_TIMEOUT);
+        self
+    }
+
+    /// Another bound on setting up a `git fetch`'s connection than
+    /// [`super::DEFAULT_CONNECT_BOUND`] (#401).
+    #[must_use]
+    pub(super) fn with_connect_bound(mut self, bound: Duration) -> Self {
+        self.connect_bound = bound;
         self
     }
 
@@ -1112,7 +1130,7 @@ impl Store {
     ) -> Result<()> {
         let staging = staging(&mirror.path).await?;
         let result = async {
-            self.fetch(&staging, mirror, wants, None, credential)
+            self.fetch(&staging, mirror, wants, None, credential, &mut 0)
                 .await?;
             check(&staging).await.map_err(|failure| {
                 anyhow::anyhow!("the new mirror failed its check too ({failure})")
@@ -1293,8 +1311,16 @@ impl Store {
                 }
             }
         }
+        let mut connections = 0;
         let mut result = self
-            .fetch(&mirror.path, mirror, &fetched, depth, credential)
+            .fetch(
+                &mirror.path,
+                mirror,
+                &fetched,
+                depth,
+                credential,
+                &mut connections,
+            )
             .await;
         if let Err(error) = &result
             && fetched.len() > objects.len()
@@ -1308,10 +1334,17 @@ impl Store {
             );
             objects.clone_into(&mut fetched);
             result = self
-                .fetch(&mirror.path, mirror, &fetched, depth, credential)
+                .fetch(
+                    &mirror.path,
+                    mirror,
+                    &fetched,
+                    depth,
+                    credential,
+                    &mut connections,
+                )
                 .await;
         }
-        result?;
+        result.with_context(|| tried(connections))?;
         // What a job asked for, or a warm-up fetched, counts as served now,
         // so tidy keeps it; the shallow commits fetched again with it keep
         // their own clocks. Only a job's refresh counts as a use of the
@@ -1331,10 +1364,11 @@ impl Store {
             By::Warm => " for a warm-up",
         };
         tracing::info!(
-            "Git cache: fetched {} wanted object(s) of {} into its mirror {how}{whose} in {:.1}s",
+            "Git cache: fetched {} wanted object(s) of {} into its mirror {how}{whose} in {:.1}s ({})",
             fetched.len(),
             mirror.name(),
-            began.elapsed().as_secs_f64()
+            began.elapsed().as_secs_f64(),
+            tried(connections)
         );
         Ok(())
     }
@@ -1351,6 +1385,9 @@ impl Store {
     /// again after each of the retry waits ([`RETRY_WAITS`]), each attempt
     /// under the stall limit, all of them within [`REFRESH_TIMEOUT`]: no
     /// attempt starts with less than the stall limit left.
+    ///
+    /// Each connection made to GitHub for it is counted in `connections`
+    /// (#401).
     async fn fetch(
         &self,
         git_dir: &Path,
@@ -1358,6 +1395,7 @@ impl Store {
         objects: &[String],
         depth: Option<&str>,
         credential: Option<&SecretString>,
+        connections: &mut usize,
     ) -> Result<()> {
         let url = format!("{}/{}/{}.git", self.upstream, mirror.owner, mirror.repo);
         let refspecs = objects.iter().fold(String::new(), |mut lines, sha| {
@@ -1395,8 +1433,10 @@ impl Store {
         let mut attempt = 1;
         loop {
             let left = REFRESH_TIMEOUT.saturating_sub(began.elapsed());
-            let input = refspecs.clone().into_bytes();
-            let Err(error) = git(&args, &config, Some(input), left).await else {
+            let Err(error) = self
+                .fetch_connected(mirror, &args, &config, &refspecs, left, connections)
+                .await
+            else {
                 return Ok(());
             };
             let Some(wait) = retry_wait(
@@ -1415,6 +1455,43 @@ impl Store {
             );
             tokio::time::sleep(wait).await;
             attempt += 1;
+        }
+    }
+
+    /// One attempt at the `git fetch` of `mirror`'s repository that `args`
+    /// and `config` make, its `refspecs` its input, within `timeout`. While
+    /// its connection to GitHub is not set up within the connect bound, it is
+    /// started again at once, on a new one (#401), for up to
+    /// [`CONNECT_PATIENCE`]; once one is set up, only the stall limit and
+    /// `timeout` end it.
+    async fn fetch_connected(
+        &self,
+        mirror: &Mirror,
+        args: &[&OsStr],
+        config: &[(&str, String)],
+        refspecs: &str,
+        timeout: Duration,
+        connections: &mut usize,
+    ) -> Result<()> {
+        let began = Instant::now();
+        loop {
+            *connections += 1;
+            let left = timeout.saturating_sub(began.elapsed());
+            let input = refspecs.as_bytes().to_vec();
+            let Err(Hung) = git_fetch(args, config, input, self.connect_bound, left).await? else {
+                return Ok(());
+            };
+            anyhow::ensure!(
+                began.elapsed() + self.connect_bound <= CONNECT_PATIENCE,
+                "no connection to GitHub was set up within {:?}, each given {:?}",
+                began.elapsed(),
+                self.connect_bound
+            );
+            tracing::info!(
+                "Git cache: a connection to GitHub for a fetch of {} was not set up within {:?}; trying a new one",
+                mirror.name(),
+                self.connect_bound
+            );
         }
     }
 
@@ -1512,6 +1589,12 @@ pub(super) fn retry_wait(
 ) -> Option<Duration> {
     let wait = *waits.get(failed.checked_sub(1)?)?;
     (elapsed.saturating_add(wait).saturating_add(least) <= budget).then_some(wait)
+}
+
+/// How many `connections` to GitHub a refresh tried, for the log (#401).
+fn tried(connections: usize) -> String {
+    let s = if connections == 1 { "" } else { "s" };
+    format!("{connections} connection attempt{s}")
 }
 
 /// Whether the mirror at `path` is shallow: git keeps the commits whose
@@ -2009,6 +2092,9 @@ fn stall_config(limit: Duration) -> [(&'static str, String); 2] {
     ]
 }
 
+/// Why no `git` started.
+const CANNOT_RUN_GIT: &str = "couldn't run `git`; is it installed and on the agent user's PATH?";
+
 /// Runs `git args`, as `docker()` runs `docker`: bounded by `timeout`, killed
 /// if dropped, its stdout on success. The runner cache's archive builder
 /// (#299) uses it too.
@@ -2027,21 +2113,13 @@ pub(crate) async fn git(
         command.stdin(Stdio::piped());
     }
     let run = async {
-        let mut child = command
-            .spawn()
-            .context("couldn't run `git`; is it installed and on the agent user's PATH?")?;
+        let mut child = command.spawn().context(CANNOT_RUN_GIT)?;
         // The input is written while the output is read (#385): `git`
         // answers as it reads (`cat-file --batch-check`), so once its answer
         // fills the pipe it stops reading, and a writer that waits for all
         // of its input to be taken first waits for ever. Closing stdin once
         // it is written ends the input.
-        let stdin = child.stdin.take();
-        let feeding = async move {
-            match (stdin, input) {
-                (Some(mut stdin), Some(input)) => stdin.write_all(&input).await,
-                _ => Ok(()),
-            }
-        };
+        let feeding = feed(child.stdin.take(), input);
         let (written, output) = tokio::join!(feeding, child.wait_with_output());
         Ok::<_, anyhow::Error>((written, output?))
     };
@@ -2062,6 +2140,84 @@ pub(crate) async fn git(
     );
     written.with_context(|| format!("cannot write the input of `git {what}`"))?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Runs the `git fetch` of `args`, its refspecs its `input`, bounded by
+/// `timeout`, as [`git`] runs a command; [`Hung`] when a connection it makes
+/// is not set up within `connect_bound` (#401). Given up for either, it is
+/// killed with the helpers it started, which would otherwise hold on to the
+/// connection.
+async fn git_fetch(
+    args: &[&OsStr],
+    config: &[(&str, String)],
+    input: Vec<u8>,
+    connect_bound: Duration,
+    timeout: Duration,
+) -> Result<Result<(), Hung>> {
+    let mut command = command(config);
+    command
+        .args(args)
+        .envs(connect::TRACE)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    // Its own process group, so its helpers can be killed with it.
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn().context(CANNOT_RUN_GIT)?;
+    let stderr = child.stderr.take().context("git's pipes were not set up")?;
+    let feeding = feed(child.stdin.take(), Some(input));
+    let following = connect::SetUp::new(connect_bound).follow(stderr);
+    let run = async {
+        // git reads all of its input before it connects, so a connection that
+        // hangs finds the input written.
+        let (written, said) = tokio::join!(feeding, following);
+        let Ok(said) = said else {
+            return Ok(Err(Hung));
+        };
+        Ok::<_, std::io::Error>(Ok((written, said, child.wait().await?)))
+    };
+    let ended = tokio::time::timeout(timeout, run).await;
+    let (written, said, status) = match ended {
+        Ok(Ok(Ok(ended))) => ended,
+        Ok(Ok(Err(Hung))) => {
+            kill_group(&mut child).await;
+            return Ok(Err(Hung));
+        }
+        Ok(Err(error)) => return Err(error.into()),
+        Err(_) => {
+            kill_group(&mut child).await;
+            anyhow::bail!("`git` took over {timeout:?}");
+        }
+    };
+    anyhow::ensure!(status.success(), "`git fetch` failed: {}", said.trim());
+    written.context("cannot write the input of `git fetch`")?;
+    Ok(Ok(()))
+}
+
+/// Kills `child`, started in a process group of its own, and every process in
+/// that group, and reaps it.
+async fn kill_group(child: &mut Child) {
+    // Not reaped yet, so the id is still its own.
+    #[cfg(unix)]
+    if let Some(id) = child.id() {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{id}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    let _ = child.kill().await;
+}
+
+/// Writes `input` to a command's `stdin`, which ends with it.
+async fn feed(stdin: Option<ChildStdin>, input: Option<Vec<u8>>) -> std::io::Result<()> {
+    match (stdin, input) {
+        (Some(mut stdin), Some(input)) => stdin.write_all(&input).await,
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
