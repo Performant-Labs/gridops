@@ -54,7 +54,7 @@ Facts in unchanged code that the change relies on.
 - **Fact:** A run's jobs are read by an index that starts with the run id.
   **Source:** `migrations/0001_initial.sql:238`
   **Verbatim excerpt:**
-  > CREATE INDEX `workflow_jobs_run_status_idx` ON `workflow_jobs` (`run_id`,`status`);
+  > CREATE INDEX `workflow_jobs_run_status_idx` ON `workflow_jobs` (`run_id`,`status`);--> statement-breakpoint
 - **Fact:** The open jobs have a partial index of their own, which the ownership query now uses.
   **Source:** `migrations/0043_workflow_job_attempts.sql:31-32`
   **Verbatim excerpt:**
@@ -102,3 +102,11 @@ Facts in unchanged code that the change relies on.
   **Verbatim excerpt:**
   >     // Jobs no pool can run are named by their own alerts; this one is for jobs
   >     // a pool serves that are waiting for it to have capacity.
+- **Fact:** The Overview counts a job only a manual-mode pool can run as manual, under that pool, not as waiting.
+  **Source:** `crates/gridops-api/src/resources/overview_queue.rs:235-239`
+  **Verbatim excerpt:**
+  >         if let Some(pool) = manual.get(&job.id) {
+  >             breakdown.manual += 1;
+  >             *breakdown.by_pool.entry(pool.clone()).or_default() += 1;
+  >             continue;
+  >         }

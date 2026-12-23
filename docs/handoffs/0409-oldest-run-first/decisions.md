@@ -23,3 +23,9 @@
 - **Assumed:** The open jobs stay few enough to walk once per idle runner considered; they have a partial index.
 - **Hedged:** A job of another organization's runner with the same GitHub id can keep an idle plain runner while that job is open. The local run was not repeated.
 - **Evidence:** Core, reconciler and API suites: 1326 passed, 0 failed, with T's failing test now passing and the plan tests unchanged. fmt and workspace clippy are clean. See `handoff-F.md`.
+
+## T (Phase 7, verify, round 2) — 2026-12-23T03:19:26-07:00
+- **Decided:** PASS. Both findings of the first round are fixed. Added a case to the eviction test (F's second condition had none) and a manual-pool case to the Overview test. No production code changed.
+- **Assumed:** The open jobs stay few enough that walking them once per idle per-run runner costs nothing that matters; the round 2 predicate no longer searches by the run's index.
+- **Hedged:** The web job and the OpenAPI lint were not run (no `node_modules`). The 14 manager tests that failed under the leak check, on a socket path too long, were rerun without it. The manual-pool case was not fault-checked.
+- **Evidence:** Workspace: 1764 passed under the leak check, the other 14 in the manager's 117 without it. Core, reconciler and API with this round's test changes: 1326 passed, 0 failed. fmt and clippy clean; `local-run.py` 23 runners, 0 problems; the documented switch-on commands ran against a local API. See `handoff-T-green.md`.

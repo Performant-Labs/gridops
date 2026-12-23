@@ -119,8 +119,8 @@ async fn the_fleet_wide_queue_is_the_overviews_split_over_every_installation() -
 }
 
 /// A job that asks for its run's label (#409) is shown as any job of the pool
-/// is: under the pool that serves it, or, while that pool is paused, as having
-/// no available pool. A label whose number is another run's is served by
+/// is: under the pool that serves it, while that pool is paused as having no
+/// available pool, and under a manual pool as that pool's manual job. A label whose number is another run's is served by
 /// nobody, and is shown as a label no pool has: the warning an operator gets
 /// for a job that would otherwise wait unseen.
 #[tokio::test]
@@ -170,6 +170,18 @@ async fn a_per_run_job_is_shown_under_its_pool_and_a_wrong_run_id_as_a_missing_l
         (0, 1, &missing),
         "with the pool paused"
     );
+
+    // A manual pool starts nothing for it, and says so rather than "waiting".
+    sqlx::query("UPDATE runner_pools SET paused=0,autoscaling_enabled=0")
+        .execute(&database)
+        .await?;
+    let manual = fleet_queue_breakdown(&database, 2).await?.queue;
+    assert_eq!(
+        (manual.waiting, manual.manual, &manual.missing_labels),
+        (0, 1, &missing),
+        "with the pool in manual mode"
+    );
+    assert_eq!(manual.by_pool.get("pool-a"), Some(&1));
     database.close().await;
     directory.close()?;
     Ok(())

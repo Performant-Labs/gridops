@@ -1221,7 +1221,26 @@ async fn an_idle_per_run_runner_is_not_evicted_for_other_work() -> Result<()> {
         .bind(&runner)
         .execute(database)
         .await?;
-    assert_eq!(evicted().await?, Some(runner), "the same runner, plain");
+    assert_eq!(
+        evicted().await?,
+        Some(runner.clone()),
+        "the same runner, plain"
+    );
+
+    // In its repository, a job only a run's own runner can take keeps no plain
+    // one; a job it can take does.
+    sql(
+        database,
+        "UPDATE runners SET target_repository_id=(SELECT repository_id FROM workflow_runs WHERE id=101)",
+    )
+    .await?;
+    assert_eq!(evicted().await?, Some(runner), "only per-run jobs wait");
+    sql(
+        database,
+        r#"UPDATE workflow_jobs SET labels='["self-hosted","linux"]' WHERE run_id=101"#,
+    )
+    .await?;
+    assert_eq!(evicted().await?, None, "a job it can take waits");
     fleet.finish().await
 }
 
