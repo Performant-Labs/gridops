@@ -236,11 +236,20 @@ Known problems in the current release are in the README's
   held for an approval, or one that asks only for a GitHub-hosted label, does
   not keep it. A runner that never shows online is still removed after 10
   minutes. As a result an idle runner now frees its place about 2 minutes later
-  than before, GridOps asks GitHub about at most 8 runners per pass (and waits at
-  most 10 seconds for the answers), and a GitLab fleet runner is no longer
-  removed this way; it leaves by its pool's wait timeout. Rebalancing takes only
-  `online` or `idle` runners. A restart of the reconciler restarts the wait. No
-  migration and no agent change.
+  than before. GridOps asks GitHub about at most 8 runners per pool and pass
+  (and waits at most 10 seconds for the answers), and about the same runner at
+  most once a minute. Rebalancing takes only `online` or `idle` runners. A
+  restart of the reconciler restarts the wait. GitLab and Bitbucket fleet
+  runners are removed as before. No migration and no agent change.
+- **An idle runner is no longer swapped for a replacement that serves no
+  waiting job (#405).** A pool at its target on a full machine, whose runner has
+  just finished, queues a replacement for it. Until now any queued request
+  removed a runner that had been idle for 2 minutes, though no job waited: a
+  warm runner went for a cold one, again and again. Now an idle runner gives up
+  its place only when a job waits that this runner cannot take itself, and a
+  queued start request on its machine would serve. A request that waits only
+  because the machine already prepares as many runners as it may does not
+  count. Removals only become rarer. No migration and no agent change.
 - **Deleting a runner pool with a long history no longer locks the database.**
   The whole history went in one transaction whose foreign-key checks read every
   event and command of the pool's machines once per placement, so every other

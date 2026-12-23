@@ -41,11 +41,15 @@ struct Sighting {
 
 /// By runner id. Shared by every pass of this process.
 #[derive(Debug, Default)]
-pub(super) struct Sightings(Mutex<HashMap<String, Sighting>>);
+pub(super) struct Sightings {
+    seen: Mutex<HashMap<String, Sighting>>,
+    /// When GitHub was last asked about a runner, answered or not.
+    asked: Mutex<HashMap<String, Instant>>,
+}
 
 impl Sightings {
     fn seen(&self) -> MutexGuard<'_, HashMap<String, Sighting>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Notes that GitHub shows the runner as `shown` now, and answers for how
@@ -73,15 +77,30 @@ impl Sightings {
         Some(i64::try_from(elapsed).unwrap_or(i64::MAX))
     }
 
+    fn attempts(&self) -> MutexGuard<'_, HashMap<String, Instant>> {
+        self.asked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// GitHub is being asked about the runner now, and will be asked again no
+    /// sooner than the caller's gap says ([`Sightings::asked_within`]), whether
+    /// or not it answers.
+    pub(super) fn asking(&self, runner_id: &str) {
+        let now = Instant::now();
+        let mut asked = self.attempts();
+        asked.retain(|_, at| now.duration_since(*at) < LIFETIME);
+        asked.insert(runner_id.to_owned(), now);
+    }
+
     /// Whether GitHub was asked about the runner within the last `within`.
     pub(super) fn asked_within(&self, runner_id: &str, within: Duration) -> bool {
-        self.seen()
+        self.attempts()
             .get(runner_id)
-            .is_some_and(|sighting| Instant::now().duration_since(sighting.last) < within)
+            .is_some_and(|at| Instant::now().duration_since(*at) < within)
     }
 
     /// The runner is being removed.
     pub(super) fn forget(&self, runner_id: &str) {
         self.seen().remove(runner_id);
+        self.attempts().remove(runner_id);
     }
 }

@@ -585,7 +585,6 @@ async fn run_pass(reconciler: &Reconciler) -> Duration {
         reconciler.pass.store(started_at, Ordering::Relaxed);
     }
     let started = std::time::Instant::now();
-    reconciler.demands.begin_pass().await;
     if let Err(error) = reconcile(reconciler).await {
         tracing::error!(error = ?error, "reconciliation pass failed");
     }
@@ -693,6 +692,7 @@ async fn fleet_health_passes(database: &SqlitePool) {
 }
 
 async fn reconcile(app: &Reconciler) -> Result<()> {
+    app.demands.begin_pass().await;
     if let Err(error) = retry_github_runner_cleanup(app).await {
         tracing::warn!(error = ?error, "deferred GitHub runner cleanup pass failed");
     }
@@ -1122,7 +1122,7 @@ async fn reconcile_pool(
     let current = per_run::plain(&runners(app, &pool.id).await?);
     let demand = app
         .demands
-        .of(&app.database, &pool.id, pool.queue_scale_factor)
+        .fresh(&app.database, &pool.id, pool.queue_scale_factor)
         .await?;
     if !provisioning_blocked {
         maybe_scale_up(app, pool, &current).await?;
@@ -1602,10 +1602,11 @@ const FLEET_IDLE_EVICTION_GRACE_MS: i64 = 2 * 60 * 1_000;
 /// it may take. The first in the order may all be connecting still.
 const FLEET_EVICTION_LOOKUPS: usize = 8;
 
-/// How soon GitHub is asked about the same runner again. Passes can be as close
-/// as a few seconds, and a runner that stays is asked about again at every one:
-/// at that pace a pool would use up its installation's rate limit.
-const FLEET_EVICTION_LOOKUP_GAP: Duration = Duration::from_secs(20);
+/// How soon GitHub is asked about the same runner again, whatever the answer was
+/// or whether there was one. A runner that stays is asked about again at every
+/// pass, up to eight per pool: at the default pace that is about a thousand
+/// calls an hour per pool, against the installation's rate limit.
+const FLEET_EVICTION_LOOKUP_GAP: Duration = Duration::from_secs(60);
 
 /// How long those lookups may take together, so that a GitHub that does not
 /// answer cannot hold up the pass.
@@ -1677,6 +1678,7 @@ async fn evict_idle_fleet_runner(
     }
     let deadline = tokio::time::Instant::now() + FLEET_EVICTION_LOOKUP_LIMIT;
     for (runner, github_runner_id, running_since) in lookups {
+        app.sightings.asking(&runner.id);
         let answer = gives_up_its_place(app, pool, runner, github_runner_id, running_since);
         match tokio::time::timeout_at(deadline, answer).await {
             Ok(Ok(true)) => {}

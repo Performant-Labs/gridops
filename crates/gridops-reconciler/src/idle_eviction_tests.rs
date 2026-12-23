@@ -12,7 +12,7 @@
 
 use super::*;
 use gitlab_lifecycle_tests::Fleet;
-use gridops_core::fleet::PlacementId;
+use gridops_core::{fleet::PlacementId, pool_demand};
 use per_run_runner_tests::{later, sql};
 use start_tests::{GitHubRegistrations, PASS_LIMIT, Setup};
 use std::sync::{MutexGuard, PoisonError};
@@ -405,6 +405,7 @@ async fn a_runner_that_never_connects_is_taken_only_past_the_registration_limit(
     full.let_work_wait().await?;
     assert_eq!(full.after_a_pass().await?, [0], "before the limit");
     full.online_for(lost, 11).await?;
+    seconds_pass(61).await;
     assert_eq!(
         full.after_a_pass().await?,
         Vec::<usize>::new(),
@@ -513,7 +514,7 @@ async fn a_pass_asks_github_about_eight_runners_at_most_and_stops_at_an_idle_one
     assert_eq!(asked(), paths[..8], "all busy");
 
     shows(full.github(), &full.runners[0], "online", false);
-    seconds_pass(30).await;
+    seconds_pass(61).await;
     full.fleet.pass().await?;
     assert_eq!(asked(), paths[..8], "the first not yet idle for long");
     wait(full.database(), 3).await?;
@@ -1025,6 +1026,7 @@ async fn a_github_that_does_not_answer_holds_a_pass_for_ten_seconds_at_most() ->
     assert_eq!(full.removals(), Vec::<String>::new());
 
     *locked(&full.github().lookups_hang) = false;
+    seconds_pass(61).await;
     assert_eq!(full.after_a_pass().await?, [1], "GitHub answers again");
     full.finish().await
 }
@@ -1045,26 +1047,33 @@ async fn seconds_pass(seconds: u64) {
 /// pool's demand, which takes tens of milliseconds on a large database (#405).
 #[tokio::test]
 async fn a_pass_reads_each_pools_demand_once_however_many_runners_are_idle() -> Result<()> {
-    let full = Full::new(6).await?;
-    for runner in &full.runners {
-        shows(full.github(), runner, "online", false);
-    }
-    full.let_work_wait().await?;
-    let app = &full.fleet.setup.app;
-    let before = ["pool-gh", "pool-two"].map(|pool| app.demands.reads_of(pool));
-    wait(full.database(), 3).await?;
-    locked(&full.github().runners_asked).clear();
-    full.after_a_pass().await?;
-    let asked = locked(&full.github().runners_asked).len();
-    assert!(asked > 0, "the runners were idle and were looked at");
-    for (pool, before) in ["pool-gh", "pool-two"].into_iter().zip(before) {
-        assert_eq!(
-            app.demands.reads_of(pool) - before,
-            1,
-            "the demand of {pool} in one pass, with {asked} runners looked at"
+    let mut reads = Vec::new();
+    for runners in [2, 6] {
+        let full = Full::new(runners).await?;
+        for runner in &full.runners {
+            shows(full.github(), runner, "online", false);
+        }
+        full.let_work_wait().await?;
+        let app = &full.fleet.setup.app;
+        let before = ["pool-gh", "pool-two"].map(|pool| app.demands.reads_of(pool));
+        wait(full.database(), 3).await?;
+        locked(&full.github().runners_asked).clear();
+        full.after_a_pass().await?;
+        let asked = locked(&full.github().runners_asked).len();
+        assert!(asked > 0, "the runners were idle and were looked at");
+        reads.push(
+            ["pool-gh", "pool-two"]
+                .into_iter()
+                .zip(before)
+                .map(|(pool, before)| app.demands.reads_of(pool) - before)
+                .collect::<Vec<_>>(),
         );
+        full.finish().await?;
     }
-    full.finish().await
+    // Each pool's own pass reads its demand, and pool-two's is also read for the
+    // eviction in pool-gh, once, whatever the number of idle runners.
+    assert_eq!(reads, [[1, 2], [1, 2]], "reads of pool-gh and pool-two");
+    Ok(())
 }
 
 /// A pass that finds no idle runner reads no demand besides the pools' own.
@@ -1088,24 +1097,162 @@ async fn a_pass_with_no_idle_runner_reads_no_other_demand() -> Result<()> {
     full.finish().await
 }
 
-/// GitHub is asked about the same runner at most every twenty seconds, however
-/// close the passes are.
+/// GitHub is asked about the same runner at most once a minute, however close
+/// the passes are, and also when it does not answer.
 #[tokio::test]
-async fn a_runner_is_not_asked_about_again_within_twenty_seconds() -> Result<()> {
-    let full = Full::new(1).await?;
+async fn a_runner_is_not_asked_about_again_within_a_minute() -> Result<()> {
+    let full = Full::new(2).await?;
+    // The first answers busy; GitHub knows nothing of the second (404).
     shows(full.github(), &full.runners[0], "online", true);
     full.let_work_wait().await?;
     locked(&full.github().runners_asked).clear();
     for _ in 0..5 {
         full.fleet.pass().await?;
     }
-    assert_eq!(locked(&full.github().runners_asked).len(), 1, "five passes");
-    seconds_pass(21).await;
-    full.fleet.pass().await?;
     assert_eq!(
         locked(&full.github().runners_asked).len(),
         2,
-        "a while later"
+        "five passes, one question about each, answered or not"
+    );
+    seconds_pass(61).await;
+    full.fleet.pass().await?;
+    assert_eq!(
+        locked(&full.github().runners_asked).len(),
+        4,
+        "a minute later"
+    );
+    full.finish().await
+}
+
+/// What the eviction adds to a pass on a database of production's size: 140,000
+/// jobs, 150 of them waiting, 12 idle runners. Not part of the suite; run with
+/// `cargo test -p gridops-reconciler --locked [--release] -- --ignored
+/// --nocapture the_eviction_adds`.
+#[tokio::test]
+#[ignore = "a measurement, not a test"]
+async fn the_eviction_adds_little_to_a_pass_on_a_large_database() -> Result<()> {
+    let full = Full::new(12).await?;
+    let database = full.database();
+    let old = now_millis() - 3 * 24 * 60 * MINUTE;
+    sql(
+        database,
+        &format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<35000)
+             INSERT INTO workflow_runs (id,repository_id,workflow_name,run_number,event,status,conclusion,head_sha,html_url,github_created_at,github_updated_at,created_at,updated_at)
+               SELECT 100000+i,10+(i%2),'CI',i,'push','completed','success','abc','https://github.com/octo-org/app/actions/runs/'||i,{old},{old},{old},{old} FROM n;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<140000)
+             INSERT INTO workflow_jobs (id,run_id,name,status,conclusion,labels,html_url,created_at,started_at,completed_at,updated_at)
+               SELECT 1000000+i,100000+1+(i%35000),'job-'||i,'completed','success','[\"self-hosted\",\"linux-large\"]','https://github.com/octo-org/app/actions/runs/1/job/'||i,{old},{old},{old},{old} FROM n;"
+        ),
+    )
+    .await?;
+    let queued = now_millis() - MINUTE;
+    sql(
+        database,
+        &format!(
+            "INSERT INTO workflow_runs (id,repository_id,workflow_name,run_number,event,status,head_branch,head_sha,html_url,github_created_at,github_updated_at,created_at,updated_at)
+               VALUES (900,10,'CI',1,'pull_request','in_progress','topic','abc','https://github.com/octo-org/app/actions/runs/900',{queued},{queued},{queued},{queued});
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<150)
+             INSERT INTO workflow_jobs (id,run_id,name,status,labels,html_url,created_at,updated_at)
+               SELECT 9000+i,900,'job-'||i,'queued','[\"other-label\"]','https://github.com/octo-org/app/actions/runs/900/job/'||i,{queued},{queued} FROM n;"
+        ),
+    )
+    .await?;
+    add_a_pool(database).await?;
+    sql(database, "ANALYZE").await?;
+    for runner in &full.runners {
+        shows(full.github(), runner, "online", false);
+    }
+    want(database, full.runners.len() + 2).await?;
+    full.fleet.pass().await?;
+    full.age().await?;
+    wait(database, 3).await?;
+
+    let app = &full.fleet.setup.app;
+    let timed = async |what: &str| -> Result<()> {
+        app.demands.begin_pass().await;
+        let started = std::time::Instant::now();
+        let candidates = idle_fleet_runners(&app.database, "pool-gh", now_millis()).await?;
+        let found = started.elapsed();
+        let mut requests = std::collections::HashMap::new();
+        let mut wanted = 0;
+        for (id, _) in &candidates {
+            wanted += i32::from(a_waiting_job_wants_its_place(app, id, &mut requests).await?);
+        }
+        eprintln!(
+            "MEASURE {what}: {} candidates in {found:?}; {wanted} wanted; all in {:?}; pool-two demand read {} time(s)",
+            candidates.len(),
+            started.elapsed(),
+            app.demands.reads_of("pool-two"),
+        );
+        Ok(())
+    };
+    timed("12 idle runners, 3 pools, 140,000 jobs").await?;
+    timed("again, a new pass").await?;
+    // No candidate: the runners connected a moment ago.
+    for runner in &full.runners {
+        full.online_for(runner, 0).await?;
+    }
+    timed("no idle runner").await?;
+    let started = std::time::Instant::now();
+    pool_demand(&app.database, "pool-two", 2).await?;
+    eprintln!("MEASURE one pool_demand call: {:?}", started.elapsed());
+    full.finish().await
+}
+
+/// Only the start requests that a machine could take count for the runners on
+/// it: a request for another machine's platform gives no runner here a reason
+/// to go.
+#[tokio::test]
+async fn only_the_requests_a_runners_machine_could_take_count() -> Result<()> {
+    let full = Full::new(1).await?;
+    full.let_work_wait().await?;
+    let database = full.database();
+    let machine = gridops_core::fleet::warm_runner::machine_of(database, &full.runners[0].id)
+        .await?
+        .context("the runner is placed on a machine")?;
+    let here = gridops_core::fleet::warm_runner::queued_requests_on(database, &machine).await?;
+    let pools: std::collections::BTreeSet<_> = here.iter().map(|r| r.pool_id.as_str()).collect();
+    assert_eq!(pools, ["pool-gh", "pool-two"].into(), "{here:?}");
+    let elsewhere = gridops_core::fleet::warm_runner::queued_requests_on(
+        database,
+        "b1000000-0000-4000-8000-0000000000ff",
+    )
+    .await?;
+    assert_eq!(elsewhere, [], "a machine none of them could run on");
+    full.finish().await
+}
+
+/// What a pool plans its own pass from is read at the start of that pass, not
+/// taken from what another pool's eviction read before it.
+#[tokio::test]
+async fn a_pool_plans_from_a_demand_read_in_its_own_pass() -> Result<()> {
+    let full = Full::new(1).await?;
+    full.let_work_wait().await?;
+    let app = &full.fleet.setup.app;
+    app.demands.begin_pass().await;
+    let reads_before = app.demands.reads_of("pool-two");
+    let early = app.demands.of(&app.database, "pool-two", 1).await?;
+    assert!(
+        early.queued_starts.iter().any(|start| start.for_a_job),
+        "a job waits behind a request of pool-two: {early:?}"
+    );
+    sql(
+        full.database(),
+        "UPDATE workflow_jobs SET status='completed' WHERE id=9000",
+    )
+    .await?;
+    let cached = app.demands.of(&app.database, "pool-two", 1).await?;
+    assert_eq!(cached, early, "another pool's eviction takes what was read");
+    let own = app.demands.fresh(&app.database, "pool-two", 1).await?;
+    assert!(
+        own.queued_starts.iter().all(|start| !start.for_a_job),
+        "the pool's own pass sees the job gone: {own:?}"
+    );
+    assert_eq!(
+        app.demands.reads_of("pool-two") - reads_before,
+        2,
+        "one cached, one fresh"
     );
     full.finish().await
 }

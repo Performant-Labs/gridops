@@ -4,8 +4,9 @@
 //! them waiting, one call takes some 80 ms in a debug build. The eviction of an
 //! idle fleet runner has to know whether a job waits behind another pool's start
 //! request, so it asks for that pool's demand; the pool's own pass asks for it
-//! too. Both get the same answer within one pass, which is the state of the
-//! database when it was first asked for.
+//! too, and reads its own fresh ([`PassDemands::fresh`]): what it plans from is
+//! never older than its own pass. Another pool's eviction takes whatever was
+//! read in this pass, which is all that it needs to know whether a job waits.
 //!
 //! A pass that evicts nothing asks for no other pool's demand, so it costs
 //! nothing more than before.
@@ -59,6 +60,25 @@ impl PassDemands {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(pool_id.to_owned())
             .or_default() += 1;
+    }
+
+    /// The demand of pool `pool_id` read now, for the pool's own pass: it plans
+    /// starts and removals from it, so it must not be older than the pass of
+    /// that pool. It replaces what another pool's eviction read earlier.
+    pub(super) async fn fresh(
+        &self,
+        database: &SqlitePool,
+        pool_id: &str,
+        queue_scale_factor: i64,
+    ) -> Result<PoolDemand> {
+        let demand = pool_demand(database, pool_id, queue_scale_factor).await?;
+        #[cfg(test)]
+        self.count_read(pool_id);
+        self.read
+            .lock()
+            .await
+            .insert(pool_id.to_owned(), demand.clone());
+        Ok(demand)
     }
 
     /// How many times the demand of `pool_id` was read from the database, for
