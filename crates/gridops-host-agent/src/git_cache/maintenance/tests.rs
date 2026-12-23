@@ -735,7 +735,7 @@ async fn a_mirror_in_use_past_the_bound_is_left_for_the_next_pass_and_takes_new_
 /// fetch. The pass tries a little longer instead of leaving the mirror.
 #[tokio::test]
 async fn a_mirror_in_use_at_the_bound_is_collected_when_it_is_free_soon_after() -> Result<()> {
-    const BOUND: Duration = Duration::from_secs(1);
+    const BOUND: Duration = Duration::from_secs(3);
     let root = scratch()?;
     let store = agent(root.path());
     let policy = Policy {

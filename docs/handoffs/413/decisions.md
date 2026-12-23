@@ -88,3 +88,8 @@ No blocker. What it found beyond R's four:
 - **Docs, fixed:** only GitHub runners' pickups are seen.
 - **The warning at 80% of the memory peak may be frequent, not changed:** the brief asks for it, and the docs say what it counts.
 - **A `gc` that always fails is tried every hour, and its `repack` child outlives a timeout, not changed:** as before #413.
+
+### Second look, at 62e2e3c
+
+All of the above confirmed as solved. Three small fixes followed: the docs named the wrong log level for a mirror left for the
+next pass, `open_regular`'s comment promised for every system what holds on Linux, and the new test's bound was tight (now 3 s).

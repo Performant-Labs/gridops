@@ -68,21 +68,3 @@
   >     let used = fields.next()?.parse().ok()?;
   >     Some((used, size))
   > }
-- **Fact:** the script test's "before #418" text copies the shared runner's setup part, which this change does not edit.
-  **Source:** `crates/gridops-host-agent/src/docker.rs:2481-2495`
-  **Verbatim excerpt:**
-  > const SHARED_RUNNER_ROOT_SETUP: &str = r#"gridops_image_dir=$PWD
-  > for gridops_entry in "$gridops_image_dir"/* "$gridops_image_dir"/.[!.]* "$gridops_image_dir"/..?*; do
-  >   [ -e "$gridops_entry" ] || [ -L "$gridops_entry" ] || continue
-  >   [ "${gridops_entry##*/}" = externals ] && continue
-  >   cp -a "$gridops_entry" "$GRIDOPS_RUNNER_ROOT/"
-  > done
-  > ln -sfn "$GRIDOPS_RUNNER_EXTERNALS" "$GRIDOPS_RUNNER_ROOT/externals"
-  > gridops_env=$GRIDOPS_RUNNER_ROOT/.env
-  > if [ -f "$gridops_env" ]; then
-  >   grep -v -e '^RUNNER_TOOL_CACHE=' -e '^AGENT_TOOLSDIRECTORY=' "$gridops_env" > "$gridops_env.gridops" || true
-  >   mv "$gridops_env.gridops" "$gridops_env"
-  > fi
-  > printf 'RUNNER_TOOL_CACHE=%s\nAGENT_TOOLSDIRECTORY=%s\n' "$RUNNER_TOOL_CACHE" "$RUNNER_TOOL_CACHE" >> "$gridops_env"
-  > cd "$GRIDOPS_RUNNER_ROOT"
-  > "#;

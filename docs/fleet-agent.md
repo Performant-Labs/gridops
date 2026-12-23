@@ -928,7 +928,7 @@ limit, warm-ups, checks and rebuilds are logged too:
   [`git gc`](#disk-use-and-upkeep), where `<why>` is `it had <n> loose objects
   and <n> packs` or `its last was <n> h ago`. It ends `without a quiet moment,
   since the pass's 30 min for waiting had passed` when that is so. A mirror left
-  for the next pass is logged at debug;
+  for the next pass is logged too (info);
 - `Git cache: warmed acme/widgets, <n> commit(s) fetched, in 1.3s (warm-up
   <n> since the agent started)` (info; a warm-up that found the mirror
   current is logged at debug), `Git cache: warming acme/widgets failed after

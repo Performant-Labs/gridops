@@ -16,9 +16,9 @@ pub(crate) fn is_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
-/// Opens `path` for reading without following a link and without ever blocking (a FIFO swapped in
-/// opens at once), and answers it only when the open file is a regular file and, given `checked`,
-/// the very file it described.
+/// Opens `path` for reading, and answers it only when the open file is a regular file and, given
+/// `checked`, the very file it described. On Linux, where the agent serves runners, it follows no
+/// link and never blocks (a FIFO swapped in opens at once).
 pub(crate) fn open_regular(path: &Path, checked: Option<&fs::Metadata>) -> Option<File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
