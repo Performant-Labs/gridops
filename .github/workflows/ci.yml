@@ -206,7 +206,11 @@ jobs:
       # #370: the tests run with TMPDIR set to a fresh, empty directory, and
       # the step fails if they leave anything in it (a test temporary folder
       # that is never removed fills the runner host over time).
+      # The Git cache's check in memory (#406) is tested on a real tmpfs: a
+      # runner without one must fail those tests, not skip them.
       - name: Run Rust tests
+        env:
+          GRIDOPS_TEST_REQUIRE_TMPFS: "1"
         run: sh scripts/check-temp-leaks.sh cargo test --workspace --locked
 
       # The Rust tests build without a number. This checks the path a numbered build takes: the environment reaches the binary.

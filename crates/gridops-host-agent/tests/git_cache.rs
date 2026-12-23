@@ -46,12 +46,17 @@
 //! For #401 it can also leave connections hanging while they are set up
 //! ([`Door`]): accept one and never answer its TLS handshake, or, on Linux,
 //! never complete its TCP connect. It counts the connections it is opened.
+//!
+//! For #406 the cache is given an amount of memory for the copy its history
+//! check makes, and a directory of the test's own on a real tmpfs to put it
+//! in ([`rerun_with_tmpfs`]). Where a check put its copy is read from the
+//! `git index-pack` calls the cache made ([`Fixture::copies_since`]).
 
 use std::{
     collections::{HashMap, HashSet},
     fs,
     io::{self, Write as _},
-    os::unix::fs::PermissionsExt as _,
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     pin::Pin,
     process::Output,
@@ -180,6 +185,21 @@ const SLOW_TRANSFER: Duration = Duration::from_secs(4);
 /// ([`Door::shut`]), and far more than any test connects at once.
 const BACKLOG: u32 = 64;
 
+/// #406: set in the rerun: the test's directory on a memory file system.
+const MEMORY_VAR: &str = "GRIDOPS_GIT_CACHE_TEST_MEMORY";
+/// #406: set in CI, where a machine with no memory file system must fail
+/// these tests, not skip them.
+const REQUIRE_TMPFS_VAR: &str = "GRIDOPS_TEST_REQUIRE_TMPFS";
+/// #406: where the tests look for a memory file system.
+const TMPFS: &str = "/dev/shm";
+/// #406: while this file is in the test's directory, the next `git
+/// pack-objects` the cache runs is given its lines as more revisions, once
+/// ([`Fixture::cut_the_next_pack`]).
+const CUT: &str = "cut-next-pack";
+const MIB: u64 = 1 << 20;
+/// #406: an available memory no check could be short of.
+const PLENTY: u64 = 64 << 30;
+
 /// `actions/checkout`'s fetch for `fetch-depth: 0`, after `fetch`.
 const FULL: [&str; 5] = [
     "--prune",
@@ -231,9 +251,10 @@ fn rerun_with(test: &str, variables: &[(&str, String)]) -> Result<Option<Run>> {
     fs::write(
         &recording,
         format!(
-            "#!/bin/sh\ncase \" $* \" in *\" fetch \"*\" --stdin \"*) input=$(cat) ;; *) input= ;; esac\nprintf '%s\\n' \"$* $(printf '%s' \"$input\" | tr '\\n' ' ')\" >> '{calls}'\ncase \" $* \" in {held}) while [ -e '{hold}' ]; do sleep 0.1; done ;; esac\ncase \" $* \" in *\" fetch \"*\" --stdin \"*) printf '%s\\n' \"$input\" | '{git}' \"$@\"; exit $? ;; esac\nexec '{git}' \"$@\"\n",
+            "#!/bin/sh\ncase \" $* \" in *\" fetch \"*\" --stdin \"*) input=$(cat) ;; *) input= ;; esac\nprintf '%s\\n' \"$* $(printf '%s' \"$input\" | tr '\\n' ' ')\" >> '{calls}'\ncase \" $* \" in {held}) while [ -e '{hold}' ]; do sleep 0.1; done ;; esac\ncase \" $* \" in *\" pack-objects \"*) if mv '{cut}' '{cut}-used' 2>/dev/null; then cat - '{cut}-used' | '{git}' \"$@\"; exit $?; fi ;; esac\ncase \" $* \" in *\" fetch \"*\" --stdin \"*) printf '%s\\n' \"$input\" | '{git}' \"$@\"; exit $? ;; esac\nexec '{git}' \"$@\"\n",
             calls = dir.join("git-calls").display(),
             hold = dir.join(HOLD).display(),
+            cut = dir.join(CUT).display(),
             git = git.display()
         ),
     )?;
@@ -274,6 +295,47 @@ fn rerun_with(test: &str, variables: &[(&str, String)]) -> Result<Option<Run>> {
         String::from_utf8_lossy(&output.stderr),
     );
     Ok(None)
+}
+
+/// #406: [`rerun`], with a directory of the test's own on a real tmpfs, removed
+/// when the test ends. Where there is none the test is skipped, saying so
+/// past the test harness's capture, unless [`REQUIRE_TMPFS_VAR`] is set.
+fn rerun_with_tmpfs(test: &str) -> Result<Option<(Run, PathBuf)>> {
+    if let Some(memory) = std::env::var_os(MEMORY_VAR) {
+        return Ok(rerun(test)?.map(|run| (run, PathBuf::from(memory))));
+    }
+    if !on_tmpfs(Path::new(TMPFS)) {
+        ensure!(
+            std::env::var_os(REQUIRE_TMPFS_VAR).is_none(),
+            "{REQUIRE_TMPFS_VAR} is set, and {TMPFS} is not a tmpfs: {test} cannot run"
+        );
+        writeln!(
+            io::stderr(),
+            "SKIPPED {test}: {TMPFS} is not a tmpfs on this machine, and the test needs a real memory file system"
+        )?;
+        return Ok(None);
+    }
+    let memory = tempfile::Builder::new()
+        .prefix("gridops-git-cache-memory-")
+        .tempdir_in(TMPFS)?;
+    // Open to others, so what keeps the copy private is the cache's doing.
+    fs::set_permissions(memory.path(), fs::Permissions::from_mode(0o755))?;
+    let variable = (MEMORY_VAR, memory.path().to_string_lossy().into_owned());
+    ensure!(
+        rerun_with(test, &[variable])?.is_none(),
+        "{DIR_VAR} is set without {MEMORY_VAR}"
+    );
+    memory.close()?;
+    Ok(None)
+}
+
+/// Whether `path` is on a tmpfs, as `stat` reads it from the kernel.
+fn on_tmpfs(path: &Path) -> bool {
+    std::process::Command::new("stat")
+        .args(["-f", "-c", "%T"])
+        .arg(path)
+        .output()
+        .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"tmpfs")
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -2081,9 +2143,17 @@ impl Fixture {
     /// The agent restarted (#385): a new cache over the same state, which
     /// knows nothing the old one knew; jobs reach the new one from now on.
     async fn restart(&mut self) -> Result<()> {
+        self.restart_with(|config| config).await
+    }
+
+    /// [`Fixture::restart`], the new cache configured by `configure` as well.
+    async fn restart_with(
+        &mut self,
+        configure: impl FnOnce(git_cache::Config) -> git_cache::Config,
+    ) -> Result<()> {
         let config = git_cache::Config::new(self.root.clone(), "127.0.0.1:0".parse()?)
             .with_upstream(&self.upstream, Some(self.run.dir.join("github-ca.pem")));
-        self.cache = git_cache::start(config).await?;
+        self.cache = git_cache::start(configure(config)).await?;
         self.environment = runner_environment(&self.cache.runner_args())?;
         Ok(())
     }
@@ -6610,4 +6680,704 @@ async fn a_hosts_proxy_variable_still_applies_and_a_hung_connection_through_it_i
         *lock(&tunnels) - mark
     );
     served_after_one_fetch(&fixture, &job, &sha, passed).await
+}
+
+/// #406: the configuration the check's copy in memory needs, doing nothing,
+/// so this file compiles before `git_cache::Config` has it and each test
+/// fails on what it asserts. Once `Config` has methods of its own with these
+/// names, Rust calls those; the Tester removes this trait then.
+#[allow(dead_code)]
+trait CheckMemory: Sized {
+    /// The memory all checks together may hold, in bytes; 0, the default,
+    /// is off.
+    #[must_use]
+    fn with_check_memory(self, _bytes: u64) -> Self {
+        self
+    }
+
+    /// The directory the copies go under, in place of the agent's own; it
+    /// may hold files that are not the cache's. For tests.
+    #[must_use]
+    fn with_check_memory_dir(self, _dir: PathBuf) -> Self {
+        self
+    }
+
+    /// What reads the machine's available memory in bytes (`None`: it could
+    /// not be read), in place of `MemAvailable`. For tests.
+    #[must_use]
+    fn with_available_memory(
+        self,
+        _read: impl Fn() -> Option<u64> + Send + Sync + 'static,
+    ) -> Self {
+        self
+    }
+
+    /// What every check takes its copy to need, in bytes, in place of its
+    /// own estimate from the mirror. For tests.
+    #[must_use]
+    fn with_check_memory_estimate(self, _bytes: u64) -> Self {
+        self
+    }
+}
+
+impl CheckMemory for git_cache::Config {}
+
+/// `config` with `amount` bytes for the checks' copies, under `memory`, on a
+/// machine with plenty available.
+fn in_memory(config: git_cache::Config, memory: &Path, amount: u64) -> git_cache::Config {
+    config
+        .with_check_memory(amount)
+        .with_check_memory_dir(memory.to_path_buf())
+        .with_available_memory(|| Some(PLENTY))
+}
+
+/// Where a check read its pack into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Copied {
+    Memory,
+    /// Beside the mirror.
+    Disk,
+}
+
+/// Commits `bytes` that no compression shrinks to `repository` and pushes
+/// them; answers the commit. `seed`: other bytes for another repository.
+async fn grow(run: &Run, repository: &Repository, seed: u64, bytes: u64) -> Result<String> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let noise: Vec<u8> = (0..bytes / 8)
+        .flat_map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()
+        })
+        .collect();
+    fs::write(repository.work.join("noise.bin"), noise)?;
+    commit(run, repository, "noise").await
+}
+
+/// The memory the files under `memory` take, in whole pages as the kernel
+/// counts it.
+fn held(memory: &Path) -> Result<u64> {
+    Ok(walk(memory)?
+        .0
+        .iter()
+        .filter_map(|file| fs::metadata(file).ok())
+        .map(|metadata| metadata.blocks() * 512)
+        .sum())
+}
+
+/// The repositories under `memory`: the copies the cache keeps there.
+fn copies(memory: &Path) -> Result<Vec<PathBuf>> {
+    Ok(walk(memory)?
+        .1
+        .iter()
+        .filter(|directory| directory.file_name().is_some_and(|name| name == "objects"))
+        .filter_map(|objects| objects.parent().map(Path::to_path_buf))
+        .collect())
+}
+
+/// Watches the memory the cache holds, every millisecond, from a thread of
+/// its own, until it is asked what it saw.
+struct Watch {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<Result<Watched>>,
+}
+
+/// What a [`Watch`] saw.
+#[derive(Debug, Default)]
+struct Watched {
+    /// The most memory held at once.
+    most: u64,
+    /// A copy was in memory while one was beside a mirror.
+    both: bool,
+}
+
+impl Watch {
+    fn start(memory: &Path, root: &Path) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stopped, memory, owner) = (
+            Arc::clone(&stop),
+            memory.to_path_buf(),
+            root.join("mirrors").join("github.com").join(OWNER),
+        );
+        let thread = std::thread::spawn(move || {
+            let mut watched = Watched::default();
+            while !stopped.load(Ordering::Acquire) {
+                // The disk first: a copy there means the memory was freed
+                // before this moment.
+                let on_disk = !beside(&owner)?.is_empty();
+                watched.both |= on_disk && !copies(&memory)?.is_empty();
+                watched.most = watched.most.max(held(&memory)?);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(watched)
+        });
+        Self { stop, thread }
+    }
+
+    fn saw(self) -> Result<Watched> {
+        self.stop.store(true, Ordering::Release);
+        self.thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("the thread watching the memory panicked"))?
+    }
+}
+
+/// The checks' scratch repositories beside the mirrors of `owner`, a folder
+/// that may not be there yet.
+fn beside(owner: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(owner) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".verifying-")
+        })
+        .map(|entry| entry.path())
+        .collect())
+}
+
+impl Fixture {
+    /// Where each check the cache began after its first `mark` git calls
+    /// put its copy, in order.
+    fn copies_since(&self, mark: usize, memory: &Path) -> Result<Vec<Copied>> {
+        let mirrors = self.root.join("mirrors");
+        self.calls()
+            .into_iter()
+            .skip(mark)
+            .filter(|call| call.split_whitespace().any(|word| word == "index-pack"))
+            .map(|call| {
+                if call.contains(&*memory.to_string_lossy()) {
+                    Ok(Copied::Memory)
+                } else if call.contains(&*mirrors.to_string_lossy()) {
+                    Ok(Copied::Disk)
+                } else {
+                    Err(anyhow::anyhow!(
+                        "a check's copy is neither under {} nor beside its mirror: `git {call}`",
+                        memory.display()
+                    ))
+                }
+            })
+            .collect()
+    }
+
+    /// A job's full fetch of `acme/<repo>`, started; it runs on its own.
+    async fn start_full(&self, repo: &str) -> Result<(PathBuf, tokio::process::Child)> {
+        let dir = self.client(ADMIN, repo).await?;
+        let mut args = vec!["-c", "protocol.version=2", "fetch"];
+        args.extend(FULL);
+        let child = self
+            .runner_git(&dir, &args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        Ok((dir, child))
+    }
+
+    /// A job's full fetch of `acme/<repo>`, whose mirror has to be checked
+    /// for it: it must succeed within [`SOON`]. Answers the checkout and
+    /// where the checks run for it put their copies.
+    async fn checked(&self, repo: &str, memory: &Path) -> Result<(PathBuf, Vec<Copied>)> {
+        let mark = self.calls().len();
+        let (dir, job) = self.start_full(repo).await?;
+        finished(job).await?;
+        Ok((dir, self.copies_since(mark, memory)?))
+    }
+
+    /// Waits, at most [`SOON`], for `count` checks' `pack-objects` among the
+    /// calls the cache made after its first `mark`, which [`HOLD`] keeps
+    /// from making a pack: each check has its scratch repository by then.
+    async fn until_checking(&self, mark: usize, count: usize) -> Result<()> {
+        let deadline = Instant::now() + SOON;
+        while self
+            .pack_making_since(mark)
+            .iter()
+            .filter(|call| call.contains(" pack-objects "))
+            .count()
+            < count
+        {
+            ensure!(
+                Instant::now() < deadline,
+                "{count} check(s) of a mirror did not start within {SOON:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
+    /// The next pack the cache makes to check a mirror leaves out `commit`
+    /// and all it reaches, though the mirror holds it: real `git
+    /// pack-objects`, successful, its pack incomplete, as with the stale
+    /// bitmap of #315. Only that one pack.
+    fn cut_the_next_pack(&self, commit: &str) -> Result<()> {
+        fs::write(self.run.dir.join(CUT), format!("^{commit}\n"))?;
+        Ok(())
+    }
+}
+
+/// Waits, at most [`SOON`], for a job's `git`, which must succeed.
+async fn finished(job: tokio::process::Child) -> Result<()> {
+    let output = tokio::time::timeout(SOON, job.wait_with_output())
+        .await
+        .context(format!("a job's full fetch got no answer within {SOON:?}"))??;
+    ensure!(
+        output.status.success(),
+        "a job's full fetch failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+/// Waits, at most [`SOON`], until no copy is left under `memory`.
+async fn until_freed(memory: &Path) -> Result<()> {
+    let deadline = Instant::now() + SOON;
+    loop {
+        let left = copies(memory)?;
+        if left.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "after {SOON:?} the memory still holds {left:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The log lines of a check that failed, of a rebuild, or of a fetch sent to
+/// GitHub: none may come of a check that ran out of memory.
+fn troubles(captured: &Captured) -> Vec<String> {
+    captured.logged(|line| {
+        (line.contains("verifying") && line.contains("failed"))
+            || line.contains("rebuilding the mirror")
+            || line.contains("passed a fetch")
+    })
+}
+
+/// #406 test 1: with an amount set, a whole mirror is checked in memory. While
+/// the check runs, its copy is under the memory directory, behind a
+/// directory only the agent's user can enter, and nothing is beside the
+/// mirror. The job is served from the mirror, and the memory is freed.
+#[tokio::test]
+async fn a_whole_mirror_is_checked_in_memory_with_nothing_beside_it() -> Result<()> {
+    let Some((run, memory)) =
+        rerun_with_tmpfs("a_whole_mirror_is_checked_in_memory_with_nothing_beside_it")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture_with(run, |config| in_memory(config, &memory, 8 * MIB)).await?;
+    history(&fixture).await?;
+    let direct = fixture.direct(&FULL).await?;
+
+    fixture.hold_pack_making()?;
+    let mark = fixture.calls().len();
+    let (dir, job) = fixture.start_full(WIDGETS).await?;
+    fixture.until_checking(mark, 1).await?;
+    let owner = fixture.root.join("mirrors").join("github.com").join(OWNER);
+    let (on_disk, in_memory) = (beside(&owner)?, copies(&memory)?);
+    ensure!(
+        on_disk.is_empty() && in_memory.len() == 1,
+        "a check with 8 MiB of memory set has its copy beside the mirror ({on_disk:?}), not in memory ({in_memory:?})"
+    );
+    let private = in_memory[0]
+        .ancestors()
+        .take_while(|directory| directory.starts_with(&memory))
+        .any(|directory| {
+            fs::metadata(directory).is_ok_and(|found| found.permissions().mode() & 0o777 == 0o700)
+        });
+    ensure!(
+        private,
+        "other users can enter every directory from {} down to the copy {}",
+        memory.display(),
+        in_memory[0].display()
+    );
+    fixture.release_pack_making()?;
+
+    finished(job).await?;
+    fixture.same_result(&dir, &direct).await?;
+    let copied = fixture.copies_since(mark, &memory)?;
+    ensure!(
+        copied == [Copied::Memory],
+        "the mirror's one check put its copies: {copied:?}"
+    );
+    let troubles = troubles(&captured);
+    ensure!(
+        troubles.is_empty(),
+        "the check in memory failed: {troubles:?}"
+    );
+    fixture.until_verified_recorded().await?;
+    until_freed(&memory).await
+}
+
+/// #406 test 2, the failure of #315: the mirror is whole, but the pack `git
+/// pack-objects` makes of it lacks history. The check in memory fails, with
+/// no second try on disk (whose pack would be whole, and pass), so the job
+/// gets GitHub's answer and the mirror is rebuilt.
+#[tokio::test]
+async fn an_incomplete_pack_from_a_whole_mirror_fails_the_check_in_memory() -> Result<()> {
+    let Some((run, memory)) =
+        rerun_with_tmpfs("an_incomplete_pack_from_a_whole_mirror_fails_the_check_in_memory")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture_with(run, |config| in_memory(config, &memory, 8 * MIB)).await?;
+    let history = history(&fixture).await?;
+    let direct = fixture.direct(&FULL).await?;
+    let mirror = fixture.plant_mirror(&fixture.tips().await?).await?;
+    run_git(
+        &fixture.run,
+        &mirror,
+        &["fsck", "--connectivity-only", "--no-dangling"],
+    )
+    .await
+    .context("the premise is wrong: the planted mirror is not whole")?;
+
+    let mark = fixture.calls().len();
+    fixture.cut_the_next_pack(&history.main[1])?;
+    fixture
+        .passed_through_then_rebuilt(&captured, &FULL, &direct, None)
+        .await?;
+    // The mirror's check, then the rebuilt one's.
+    let copied = fixture.copies_since(mark, &memory)?;
+    ensure!(
+        copied == [Copied::Memory, Copied::Memory],
+        "the failed check and the rebuilt mirror's put their copies: {copied:?}"
+    );
+    until_freed(&memory).await
+}
+
+/// #406 test 3: a mirror larger than the amount is checked on disk at once,
+/// with no try in memory, and passes; one that fits is checked in memory by
+/// the same agent.
+#[tokio::test]
+async fn a_mirror_larger_than_the_amount_is_checked_on_disk() -> Result<()> {
+    let Some((run, memory)) =
+        rerun_with_tmpfs("a_mirror_larger_than_the_amount_is_checked_on_disk")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture_with(run, |config| in_memory(config, &memory, MIB)).await?;
+    grow(&fixture.run, &fixture.widgets, 1, 3 * MIB).await?;
+
+    let (_, small) = fixture.checked(SECRET, &memory).await?;
+    let (dir, large) = fixture.checked(WIDGETS, &memory).await?;
+    ensure!(
+        small == [Copied::Memory] && large == [Copied::Disk],
+        "with 1 MiB of memory set, a mirror of a few KiB was checked in {small:?} and one of 3 MiB in {large:?}"
+    );
+    fixture
+        .same_result(&dir, &fixture.direct(&FULL).await?)
+        .await?;
+    let troubles = troubles(&captured);
+    ensure!(troubles.is_empty(), "a check failed: {troubles:?}");
+    Ok(())
+}
+
+/// #406 test 4: the copy outgrows the amount part way, because the check took
+/// it to need less than it does. The check frees the memory, runs again on
+/// disk and passes: the job is served from the mirror, whole, with no
+/// failed check, no rebuild and nothing passed to GitHub. The memory held
+/// never passes the amount.
+#[tokio::test]
+async fn a_check_that_runs_out_of_memory_part_way_runs_again_on_disk() -> Result<()> {
+    let Some((run, memory)) =
+        rerun_with_tmpfs("a_check_that_runs_out_of_memory_part_way_runs_again_on_disk")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture_with(run, |config| {
+        in_memory(config, &memory, MIB).with_check_memory_estimate(MIB / 2)
+    })
+    .await?;
+    grow(&fixture.run, &fixture.widgets, 1, 3 * MIB).await?;
+
+    let watch = Watch::start(&memory, &fixture.root);
+    let (dir, copied) = fixture.checked(WIDGETS, &memory).await?;
+    let watched = watch.saw()?;
+    ensure!(
+        copied == [Copied::Memory, Copied::Disk],
+        "a check whose copy outgrows its memory did not begin in memory and run again on disk: {copied:?}"
+    );
+    ensure!(
+        watched.most <= MIB,
+        "the check held {} bytes of memory, more than the {MIB} set",
+        watched.most
+    );
+    ensure!(
+        !watched.both,
+        "the check on disk began before the copy in memory was gone"
+    );
+    let troubles = troubles(&captured);
+    ensure!(
+        troubles.is_empty(),
+        "running out of memory was taken for a broken mirror: {troubles:?}"
+    );
+    fixture
+        .same_result(&dir, &fixture.direct(&FULL).await?)
+        .await?;
+    fixture.until_verified_recorded().await?;
+    until_freed(&memory).await
+}
+
+/// #406 test 5: the amount set is no proof that the memory is free. While the
+/// machine has barely more available than the copy takes, or its available
+/// memory cannot be read, a check runs on disk; once there is plenty, the
+/// next runs in memory.
+#[tokio::test]
+async fn a_machine_short_of_available_memory_checks_on_disk() -> Result<()> {
+    let Some((run, memory)) =
+        rerun_with_tmpfs("a_machine_short_of_available_memory_checks_on_disk")?
+    else {
+        return Ok(());
+    };
+    let available = Arc::new(Mutex::new(None));
+    let read = Arc::clone(&available);
+    let fixture = fixture_with(run, |config| {
+        in_memory(config, &memory, 8 * MIB).with_available_memory(move || *lock(&read))
+    })
+    .await?;
+    grow(&fixture.run, &fixture.widgets, 1, 2 * MIB).await?;
+
+    for (reading, expected) in [
+        (Some(2 * MIB + MIB / 2), Copied::Disk),
+        (None, Copied::Disk),
+        (Some(PLENTY), Copied::Memory),
+    ] {
+        *lock(&available) = reading;
+        // A new commit, so the mirror has to be checked again.
+        commit(&fixture.run, &fixture.widgets, &format!("{reading:?}")).await?;
+        let (_, copied) = fixture.checked(WIDGETS, &memory).await?;
+        ensure!(
+            copied == [expected],
+            "with {reading:?} bytes available, a check of a 2 MiB mirror put its copy in {copied:?}, not {expected:?}"
+        );
+    }
+    Ok(())
+}
+
+/// #406 test 6: two mirrors checked at once share the one amount. It holds
+/// either's copy but not both, so one check runs in memory and the other
+/// goes to disk at once instead of waiting for room; together they never
+/// hold more than the amount, and both jobs are served.
+#[tokio::test]
+async fn two_checks_at_once_never_hold_more_memory_than_the_amount() -> Result<()> {
+    const AMOUNT: u64 = 7 * MIB / 2;
+    let Some((run, memory)) =
+        rerun_with_tmpfs("two_checks_at_once_never_hold_more_memory_than_the_amount")?
+    else {
+        return Ok(());
+    };
+    let captured = Captured::start()?;
+    let fixture = fixture_with(run, |config| in_memory(config, &memory, AMOUNT)).await?;
+    grow(&fixture.run, &fixture.widgets, 1, 2 * MIB).await?;
+    grow(&fixture.run, &fixture.secret_repository, 2, 2 * MIB).await?;
+
+    let watch = Watch::start(&memory, &fixture.root);
+    fixture.hold_pack_making()?;
+    let mark = fixture.calls().len();
+    let (_, first) = fixture.start_full(WIDGETS).await?;
+    let (_, second) = fixture.start_full(SECRET).await?;
+    // Both are under way at once: neither waits for the other's memory.
+    fixture.until_checking(mark, 2).await?;
+    fixture.release_pack_making()?;
+    finished(first).await?;
+    finished(second).await?;
+    let watched = watch.saw()?;
+    let copied = fixture.copies_since(mark, &memory)?;
+    ensure!(
+        copied.len() == 2 && copied.contains(&Copied::Memory) && copied.contains(&Copied::Disk),
+        "two checks at once, with memory for one, put their copies: {copied:?}"
+    );
+    ensure!(
+        watched.most <= AMOUNT,
+        "together the checks held {} bytes of memory, more than the {AMOUNT} set",
+        watched.most
+    );
+    let troubles = troubles(&captured);
+    ensure!(troubles.is_empty(), "a check failed: {troubles:?}");
+    until_freed(&memory).await
+}
+
+/// #406 test 7: a copy an agent killed during a check left in memory is
+/// removed when the agent starts again, and nothing else in the directory
+/// is. The leftover is a real one: a running check's, put back after it.
+#[tokio::test]
+async fn a_copy_a_killed_agent_left_in_memory_is_removed_at_start() -> Result<()> {
+    let Some((run, memory)) =
+        rerun_with_tmpfs("a_copy_a_killed_agent_left_in_memory_is_removed_at_start")?
+    else {
+        return Ok(());
+    };
+    let mut fixture = fixture_with(run, |config| in_memory(config, &memory, 8 * MIB)).await?;
+    let copy_tree = |from: &Path, to: &Path| {
+        let mut command = Command::new("cp");
+        command.arg("-a").arg(from.join(".")).arg(to);
+        succeed(command)
+    };
+
+    fixture.hold_pack_making()?;
+    let mark = fixture.calls().len();
+    let (_, job) = fixture.start_full(WIDGETS).await?;
+    fixture.until_checking(mark, 1).await?;
+    ensure!(
+        !copies(&memory)?.is_empty(),
+        "the check has no copy in memory, so a killed agent would leave none"
+    );
+    let kept = fixture.run.dir.join("left-in-memory");
+    fs::create_dir(&kept)?;
+    copy_tree(&memory, &kept).await?;
+    fixture.release_pack_making()?;
+    finished(job).await?;
+    until_freed(&memory).await?;
+
+    copy_tree(&kept, &memory).await?;
+    ensure!(
+        !copies(&memory)?.is_empty(),
+        "the premise is wrong: no leftover was put back"
+    );
+    let other = memory.join("not-the-caches");
+    fs::create_dir(&other)?;
+    fs::write(other.join("file"), "another program's\n")?;
+    fixture
+        .restart_with(|config| in_memory(config, &memory, 8 * MIB))
+        .await?;
+    until_freed(&memory)
+        .await
+        .context("the restarted agent kept the copy a killed one left")?;
+    ensure!(
+        other.join("file").is_file(),
+        "the restarted agent removed a file that is not the cache's"
+    );
+    Ok(())
+}
+
+/// #406: a check cancelled while its copy is in memory (its future dropped,
+/// as when the agent stops) frees the memory itself.
+#[test]
+fn a_check_cancelled_part_way_leaves_nothing_in_memory() -> Result<()> {
+    let Some((run, memory)) =
+        rerun_with_tmpfs("a_check_cancelled_part_way_leaves_nothing_in_memory")?
+    else {
+        return Ok(());
+    };
+    let agent = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let began = agent.block_on(async {
+        let fixture = fixture_with(run, |config| in_memory(config, &memory, 8 * MIB)).await?;
+        fixture.hold_pack_making()?;
+        let mark = fixture.calls().len();
+        let (_, job) = fixture.start_full(WIDGETS).await?;
+        fixture.until_checking(mark, 1).await?;
+        drop(job);
+        copies(&memory)
+    })?;
+    ensure!(
+        !began.is_empty(),
+        "the check has no copy in memory, so there is nothing to free"
+    );
+    // Drops every task of the cache, the check among them.
+    drop(agent);
+    let left = copies(&memory)?;
+    ensure!(left.is_empty(), "the cancelled check left {left:?}");
+    Ok(())
+}
+
+/// #406 test 8: with no amount, or 0, the copy goes beside the mirror as
+/// before and the memory directory is not used; the same mirror is checked
+/// in memory while an amount is set.
+#[tokio::test]
+async fn without_an_amount_the_check_runs_on_disk_as_before() -> Result<()> {
+    let Some((run, memory)) =
+        rerun_with_tmpfs("without_an_amount_the_check_runs_on_disk_as_before")?
+    else {
+        return Ok(());
+    };
+    let mut fixture = fixture_with(run, |config| in_memory(config, &memory, 8 * MIB)).await?;
+    let (_, set) = fixture.checked(WIDGETS, &memory).await?;
+    ensure!(
+        set == [Copied::Memory],
+        "with an amount set, a check put its copy in {set:?}"
+    );
+
+    fixture
+        .restart_with(|config| in_memory(config, &memory, 0))
+        .await?;
+    commit(&fixture.run, &fixture.widgets, "zero set").await?;
+    let (_, zero) = fixture.checked(WIDGETS, &memory).await?;
+    fixture
+        .restart_with(|config| {
+            config
+                .with_check_memory_dir(memory.clone())
+                .with_available_memory(|| Some(PLENTY))
+        })
+        .await?;
+    commit(&fixture.run, &fixture.widgets, "none set").await?;
+    let (_, unset) = fixture.checked(WIDGETS, &memory).await?;
+    ensure!(
+        zero == [Copied::Disk] && unset == [Copied::Disk],
+        "with 0 set, a check put its copy in {zero:?}; with no amount, in {unset:?}"
+    );
+    Ok(())
+}
+
+/// #406: a directory that is not on a memory file system is never used for a
+/// copy, whatever the amount: the check runs beside the mirror as before.
+#[tokio::test]
+async fn a_directory_that_is_not_on_a_memory_file_system_is_not_used() -> Result<()> {
+    const TEST: &str = "a_directory_that_is_not_on_a_memory_file_system_is_not_used";
+    let Some((run, memory)) = rerun_with_tmpfs(TEST)? else {
+        return Ok(());
+    };
+    // Not the temporary directory, which may be a tmpfs itself.
+    let disk = tempfile::Builder::new()
+        .prefix("gridops-git-cache-disk-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    ensure!(
+        !on_tmpfs(disk.path()),
+        "{TEST} needs a directory on disk, and cargo's target directory is on a tmpfs"
+    );
+    let mut fixture = fixture_with(run, |config| in_memory(config, &memory, 8 * MIB)).await?;
+    let (_, copied) = fixture.checked(WIDGETS, &memory).await?;
+    ensure!(
+        copied == [Copied::Memory],
+        "with a directory on a tmpfs, a check put its copy in {copied:?}"
+    );
+
+    fixture
+        .restart_with(|config| in_memory(config, disk.path(), 8 * MIB))
+        .await?;
+    commit(&fixture.run, &fixture.widgets, "on disk").await?;
+    let (_, copied) = fixture.checked(WIDGETS, disk.path()).await?;
+    ensure!(
+        copied == [Copied::Disk],
+        "a check put its copy in a directory that is not on a memory file system"
+    );
+    Ok(())
+}
+
+/// #406: `docs/fleet-agent.md`'s settings table has a row for the amount,
+/// with its default, off.
+#[test]
+fn the_check_memory_setting_is_documented_with_its_default() -> Result<()> {
+    const DOC: &str = include_str!("../../../docs/fleet-agent.md");
+    let name = "GRIDOPS_AGENT_GIT_CACHE_CHECK_MEMORY_MB";
+    let row = DOC
+        .lines()
+        .find(|line| line.starts_with(&format!("| `{name}` |")));
+    ensure!(
+        row.is_some_and(|row| row.contains("default 0") || row.contains("default `0`")),
+        "docs/fleet-agent.md's settings table has no row for {name} with \"default 0\": {row:?}"
+    );
+    Ok(())
 }
