@@ -250,7 +250,27 @@ macro_rules! runner_is_settled_idle {
             $runner,
             ".updated_at)<=",
             $before,
-            " AND NOT EXISTS (SELECT 1 FROM workflow_jobs taken",
+            " AND NOT ",
+            $crate::open_job_names_runner!($index, $of_its_run, $runner),
+            ")"
+        )
+    };
+}
+
+/// SQL: an open job (not `completed`) names the `runners` row `$runner`, by
+/// its name, its GitHub id or its `current_job_id`. This is the one place that
+/// says what "a job holds this runner" means: the idle check
+/// ([`runner_is_settled_idle!`](crate::runner_is_settled_idle)) and the
+/// withholding of a placement's cleanup while it runs a job
+/// ([`issue_command`](crate::fleet::placement::issue_command), #421) both use
+/// it. `$index` is the empty string or ` INDEXED BY <index>` for the read of
+/// `workflow_jobs`, and `$of_its_run` is the empty string or a condition that
+/// ends in `AND `, for a runner that can take the jobs of one run only.
+#[macro_export]
+macro_rules! open_job_names_runner {
+    ($index:literal, $of_its_run:expr, $runner:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM workflow_jobs taken",
             $index,
             " WHERE ",
             $of_its_run,
@@ -260,7 +280,7 @@ macro_rules! runner_is_settled_idle {
             $runner,
             ".github_runner_id OR taken.id=",
             $runner,
-            ".current_job_id)))"
+            ".current_job_id))"
         )
     };
 }

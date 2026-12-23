@@ -2064,6 +2064,20 @@ takes no new work.
   the placement and releases it on the administrator's word. Upgrade GridOps
   before its agents: an older GridOps refuses the handshake of a newer agent.
 
+**A running job keeps its runner from cleanup (#421).** GridOps issues no
+cleanup, of either form, for a placement while an open job names its runner
+(by the runner's name, its GitHub id or its current job). A runner whose start
+was never confirmed may still have started and taken a job, and cleaning it
+up would kill that job. The placement keeps its place in the pool and its
+share of the machine's budget until the job has ended, then the next pass
+issues the cleanup as usual. This is neither logged as a warning nor counted
+on the machine: nothing was asked of it. It applies to every pool. A job that
+GridOps still shows as open after its end (a lost webhook) is asked about
+at GitHub after five minutes, at most ten jobs a minute, and that answer ends
+the wait; a runner that died mid-job waits for the same. What this does not
+cover is a job GridOps has not heard of yet, for example when `delete_runner`
+could not reach GitHub to ask whether the runner is busy.
+
 Each command GridOps could not send to a machine (because the machine was
 offline, the placement belonged to an earlier epoch, the command was new work
 for a machine that takes none, or it was a cleanup by placement for an agent

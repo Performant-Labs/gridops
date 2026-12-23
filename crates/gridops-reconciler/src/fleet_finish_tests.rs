@@ -642,7 +642,8 @@ mod uncertain {
     /// An uncertain placement of a confirmed start, whose row `finish`
     /// fails: its cleanup (by the runtime object) waits for the job.
     #[tokio::test]
-    async fn an_uncertain_runner_that_took_a_job_is_not_cleaned_before_the_job_ends() -> Result<()> {
+    async fn an_uncertain_runner_that_took_a_job_is_not_cleaned_before_the_job_ends() -> Result<()>
+    {
         let fleet = Fleet::github().await?;
         let (runner, placement) = fleet.running().await?;
         set_state(&fleet, placement, "uncertain").await?;
@@ -661,7 +662,11 @@ mod uncertain {
 
         end_job(&fleet).await?;
         fleet::tick(&fleet.setup.app).await?;
-        assert_eq!(fleet.commands(placement, "cleanup").await?, 1, "after the job");
+        assert_eq!(
+            fleet.commands(placement, "cleanup").await?,
+            1,
+            "after the job"
+        );
         fleet.finish().await
     }
 
