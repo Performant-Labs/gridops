@@ -596,10 +596,40 @@ async fn a_pass_asks_github_about_eight_runners_at_most_and_stops_at_an_idle_one
     shows(full.github(), &full.runners[0], "online", false);
     seconds_pass(61).await;
     full.fleet.pass().await?;
-    assert_eq!(asked(), paths[..8], "the first not yet idle for long");
+    assert_eq!(
+        asked(),
+        [&paths[8..], &paths[..7]].concat(),
+        "the one not asked about yet, then the others; the first not yet idle for long"
+    );
     wait(full.database(), 3).await?;
     assert_eq!(full.after_a_pass().await?, [1, 2, 3, 4, 5, 6, 7, 8]);
-    assert_eq!(asked(), paths[..1], "the first is idle");
+    assert_eq!(
+        asked(),
+        [&paths[7..], &paths[..1]].concat(),
+        "asked about longest ago first, up to the idle one"
+    );
+    full.finish().await
+}
+
+/// Warm runners that no waiting job wants the place of stay, and are asked about
+/// again and again. They do not use up every pass's questions: a dead runner
+/// behind more of them than a pass may ask about is found too.
+#[tokio::test]
+async fn a_dead_runner_is_found_behind_more_warm_ones_than_a_pass_asks_about() -> Result<()> {
+    let full = Full::new(9).await?;
+    for runner in &full.runners {
+        shows(full.github(), runner, "online", false);
+    }
+    shows(full.github(), &full.runners[8], "offline", false);
+    // A request of the pool's own waits, and no job does.
+    want(full.database(), 10).await?;
+    full.fleet.pass().await?;
+    let mut left = Vec::new();
+    for _ in 0..6 {
+        wait(full.database(), 3).await?;
+        left = full.after_a_pass().await?;
+    }
+    assert_eq!(left, [0, 1, 2, 3, 4, 5, 6, 7]);
     full.finish().await
 }
 

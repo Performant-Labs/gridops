@@ -56,7 +56,7 @@ async fn a_queued_replacement_with_no_waiting_job_removes_no_idle_runner() -> Re
 /// many runners as it may: the place of the idle runner would not help it.
 #[tokio::test]
 async fn a_job_waiting_only_for_the_machines_prepare_limit_removes_no_idle_runner() -> Result<()> {
-    let (fleet, runners) = warm_fleet(2, 5, 1).await?;
+    let (fleet, runners) = warm_fleet(3, 5, 1).await?;
     let database = &fleet.setup.app.database;
     a_job_of_another_pool_waits(database).await?;
     fleet.pass().await?;
@@ -80,7 +80,7 @@ async fn a_job_waiting_for_one_machines_prepare_limit_removes_no_idle_runner_of_
     let database = &fleet.setup.app.database;
     sql(
         database,
-        "UPDATE runner_pools SET min_count=2,desired_count=2 WHERE id='pool-gh'",
+        "UPDATE runner_pools SET min_count=3,desired_count=3 WHERE id='pool-gh'",
     )
     .await?;
     fleet.pass().await?;
@@ -96,6 +96,11 @@ async fn stays_while_the_prepare_limit_holds(fleet: &Fleet, idle: &str) -> Resul
     let database = &fleet.setup.app.database;
     seen_listening(&fleet.setup).await?;
     for round in 1..=3 {
+        assert_eq!(
+            waiting_for(database, "pool-gh").await?.len(),
+            1,
+            "round {round}: a request of the idle runner's own pool waits too, else none is looked at"
+        );
         assert_eq!(
             waiting_for(database, "pool-two").await?,
             [Some("machines_busy_preparing".to_owned())],
@@ -177,6 +182,31 @@ async fn an_idle_runner_leaves_for_a_manual_pools_request_only_with_a_job_behind
         fleet.finish().await?;
     }
     Ok(())
+}
+
+/// Two manual pools could run the waiting job, and only the second has a runner
+/// coming for it: the job counts there.
+#[tokio::test]
+async fn a_job_two_manual_pools_could_run_counts_where_a_request_waits_for_it() -> Result<()> {
+    let (fleet, runners) = warm_fleet(1, 5, 1).await?;
+    let database = &fleet.setup.app.database;
+    sql(database, "UPDATE host_resource_domains SET cpu_millis=1000").await?;
+    a_job_of_another_pool_waits(database).await?;
+    sql(
+        database,
+        r#"UPDATE runner_pools SET autoscaling_enabled=0,min_count=1,desired_count=1 WHERE id='pool-two';
+           UPDATE runner_pools SET min_count=2,desired_count=2 WHERE id='pool-gh';
+           INSERT INTO runner_pools (id,installation_id,name,scope,image,provider,providers,labels,docker_image,tart_image,desired_count,min_count,max_count,idle_timeout_minutes,autoscaling_enabled,created_at,updated_at)
+             VALUES ('pool-first',1,'pool-first','organization','runner:latest','docker','["docker"]','["other-label"]','runner:latest','',0,0,5,1440,0,5,5);"#,
+    )
+    .await?;
+    fleet.pass().await?;
+    assert_eq!(waiting_for(database, "pool-two").await?.len(), 1);
+    github_shows(&fleet.setup, "online", false).await?;
+    pass_after(&fleet, 5).await?;
+    pass_after(&fleet, 5).await?;
+    assert!(removed(database, &runners[0]).await?);
+    fleet.finish().await
 }
 
 /// Two pools on a full machine wait for it, and only the other one has a job.

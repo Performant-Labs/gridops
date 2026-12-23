@@ -1790,35 +1790,44 @@ pub async fn pool_demand(
 /// The start requests of a manual pool `pool_id` that a job waits behind (#405).
 /// Nothing scales such a pool, so its jobs are not in its demand, but `GitHub`
 /// gives them to its runners all the same. A job that a scaling pool counts too
-/// is that pool's, and one that several manual pools could run is the first's.
-/// Empty for any other pool.
+/// is that pool's. One that several manual pools could run is the first's that
+/// has a runner for it, there or on its way. Empty for any other pool.
 async fn manual_starts(
     database: &SqlitePool,
     candidates: &[QueuedJobCandidate],
     pool_id: &str,
 ) -> Result<Vec<QueuedStart>, sqlx::Error> {
+    let is_manual = |candidate: &&QueuedJobCandidate| {
+        candidate.standing == PoolStanding::Manual && !candidate.per_run()
+    };
+    let mut starts = Vec::new();
+    if !candidates
+        .iter()
+        .filter(is_manual)
+        .any(|candidate| candidate.pool == pool_id)
+    {
+        return Ok(starts);
+    }
     let mut taken = candidates
         .iter()
         .filter(|candidate| candidate.standing.scaler_counts())
         .map(|candidate| &candidate.job)
         .collect::<std::collections::HashSet<_>>();
-    let jobs = candidates
-        .iter()
-        .filter(|candidate| candidate.standing == PoolStanding::Manual && !candidate.per_run())
-        .filter(|candidate| taken.insert(&candidate.job) && candidate.pool == pool_id)
-        .collect::<Vec<_>>();
-    if jobs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut spare = idle_plain_runners(database, pool_id).await?;
-    let mut starts = Vec::new();
-    for job in jobs {
-        if let Some(at) = spare
-            .iter()
-            .position(|runner| runner.takes(job.github.as_ref()))
-        {
-            let runner = spare.remove(at);
-            if runner.queued {
+    let mut spare = std::collections::HashMap::<&str, Vec<IdlePlainRunner>>::new();
+    for candidate in candidates.iter().filter(is_manual) {
+        if taken.contains(&candidate.job) {
+            continue;
+        }
+        let pool = candidate.pool.as_str();
+        if !spare.contains_key(pool) {
+            spare.insert(pool, idle_plain_runners(database, pool).await?);
+        }
+        let runners = spare.entry(pool).or_default();
+        let github = candidate.github.as_ref();
+        if let Some(at) = runners.iter().position(|runner| runner.takes(github)) {
+            taken.insert(&candidate.job);
+            let runner = runners.remove(at);
+            if runner.queued && pool == pool_id {
                 starts.push(QueuedStart {
                     runner: runner.id,
                     after: 0,
@@ -1880,11 +1889,14 @@ impl IdlePlainRunner {
 
 /// The pool's plain runners with no job yet: those that still wait for a machine
 /// last, since the first jobs go to runners that exist, then the newest first,
-/// so that those a waiting job doesn't need have been idle longest.
+/// so that those a waiting job doesn't need have been idle longest. A runner on
+/// the built-in host has that host's architecture, whatever its row says, as in
+/// [`idle_runner`](crate::idle_runner). Binds the server's architecture and the pool.
 const IDLE_PLAIN_RUNNERS: &str = "SELECT id,provider,os,target_repository_id,
             COALESCE((SELECT profile.architecture FROM workload_intents mine
                         JOIN pool_execution_profiles profile ON profile.id=mine.profile_id
-                       WHERE mine.workload_id=runners.id),architecture) AS architecture,
+                       WHERE mine.workload_id=runners.id),
+                     CASE provider WHEN 'tart' THEN 'arm64' ELSE ? END) AS architecture,
             EXISTS (SELECT 1 FROM workload_intents request
               WHERE request.workload_id=runners.id AND request.status='queued') AS queued
        FROM runners
@@ -1897,6 +1909,7 @@ async fn idle_plain_runners(
     pool_id: &str,
 ) -> Result<Vec<IdlePlainRunner>, sqlx::Error> {
     sqlx::query_as(IDLE_PLAIN_RUNNERS)
+        .bind(runner_arch_label())
         .bind(pool_id)
         .fetch_all(database)
         .await

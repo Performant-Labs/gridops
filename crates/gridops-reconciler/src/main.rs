@@ -1752,10 +1752,13 @@ async fn evict_idle_fleet_runner(
     }
     let now = now_millis();
     let shown = app.sightings.last_shown();
-    let (candidates, kept) = {
+    let (mut candidates, kept) = {
         let mut connection = app.database.acquire().await?;
         idle_fleet_runners(&mut connection, &pool.id, now, &shown, a_run_waits).await?
     };
+    // Those asked about longest ago first, so that each has its turn: a warm
+    // runner no job wants the place of stays, however often it is asked about.
+    candidates.sort_by_key(|(id, _)| app.sightings.last_asked(id));
     let current = if candidates.is_empty() {
         Vec::new()
     } else {
