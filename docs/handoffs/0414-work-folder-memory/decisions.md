@@ -81,3 +81,15 @@
   - CI's run of the binary test was not observed. Rootless daemon only.
 - **Evidence:**
   - 17 of 17 in `work_in_memory.rs`; the crate's suite under the temp-leak check after a clean rebuild; three breaks each caught; the binary test run and skipped in throwaway containers (handoff-T-green.md).
+
+## R (Phase 7, combined review, round 2) - 2026-12-23
+- **Decided:**
+  - PASS: round 1's blocking finding is fixed, and no new blocking finding.
+  - Round 1's finding 6 is withdrawn: a repeated Start answers with the existing container. The case that remains is a warning.
+  - `pool_name` repeating the core check stays a warning, for the operator to file.
+- **Assumed:**
+  - T's round 2 test results stand; no test was run again.
+- **Hedged:**
+  - The remaining second-Start case was read in the code, not exercised. CI's run of the binary test was not observed. Rootless daemon only.
+- **Evidence:**
+  - handoff-R.md (round 2); a trial merge with origin/master has no conflict.
