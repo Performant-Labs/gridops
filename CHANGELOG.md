@@ -87,9 +87,11 @@ Known problems in the current release are in the README's
   `perRunRunners` on, a pool serves merge queue runs and long waits first, then
   the run that has waited longest, and removes a cancelled run's idle runners
   after about 2 minutes. A run never gets more runners than it has waiting jobs,
-  over all pools. Off by default, and nothing changes for plain labels. See
-  [Runners for one workflow run](docs/per-run-runners.md) for how to switch it
-  on. (#409)
+  over all pools. A run that can't be served now, because its Mac is full or
+  away for example, holds up no other job. Off by default. See [Runners for one
+  workflow run](docs/per-run-runners.md) for how to switch it on, and
+  [Changes for every pool](docs/per-run-runners.md#changes-for-every-pool) for
+  what changes without it. (#409)
 - **A pool can keep its runners' `/tmp` in memory.** With `inMemoryTmp` on the
   pool's fleet profile (API only, off by default), its Docker runners on fleet
   machines get a `/tmp` of at most 1 GiB in memory, so throwaway test files
@@ -190,6 +192,21 @@ Known problems in the current release are in the README's
   I/O pressure stays at 5 % or more for 15 minutes raises an **I/O pressure**
   concern naming the machine and its busiest disk. See
   [Fleet machines](docs/fleet-agent.md#io-pressure). (#352, #363)
+
+### Changed
+
+- **A warm runner on a machine gives way only to a job it can't take.** GridOps
+  removes a runner idle for two minutes when a start request waits for its
+  machine. That request now has to have a waiting job behind it which this runner
+  can't take itself. A pool's own replacement for a runner that just finished no
+  longer costs it a warm one. This is for every pool, also without per-run
+  labels. (#409)
+- **A pool's maximum also holds when two passes run at once.** The statement that
+  records a runner checks it. A pool action that finds the last place just taken
+  answers `409`. (#409)
+- **A pool's desired count means its plain runners.** Runners for one run come on
+  top, within the pool's maximum, so a pool that serves such runs can show more
+  runners than its desired count. Nothing changes for other pools. (#409)
 
 ### Fixed
 
