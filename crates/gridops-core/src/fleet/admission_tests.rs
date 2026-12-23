@@ -1492,6 +1492,34 @@ async fn paused_control_plane_leaves_intent_queued() -> Result<()> {
     database.close().await
 }
 
+/// A pool being deleted gets no new placement, whatever its `paused` flag
+/// says: one would stop the deletion, or lose its rows to it (#402).
+#[tokio::test]
+async fn a_pool_being_deleted_gets_no_new_placement() -> Result<()> {
+    let database = Database::ready().await?;
+    configure_default(&database).await?;
+    let service = FleetService::new(database.pool.clone());
+    service
+        .submit_intent(
+            &principal(),
+            request("deleting-pool", "52000000-0000-4000-8000-000000000402")?,
+        )
+        .await?;
+    sqlx::query("UPDATE runner_pools SET state='deleting' WHERE id='legacy-pool'")
+        .execute(&database.pool)
+        .await?;
+    let report = service
+        .run_scheduling_slice(&Principal::Reconciler, ScanLimit::new(10)?)
+        .await?;
+    let placements: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM workload_placements WHERE workload_id=?")
+            .bind("52000000-0000-4000-8000-000000000402")
+            .fetch_one(&database.pool)
+            .await?;
+    assert_eq!((report.admitted, placements), (0, 0));
+    database.close().await
+}
+
 #[tokio::test]
 async fn missing_legacy_and_restoring_control_plane_states_keep_work_queued() -> Result<()> {
     let database = Database::ready().await?;

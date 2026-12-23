@@ -57,6 +57,8 @@ mod placement;
 mod pool_capacity;
 #[path = "fleet_http/pool_choice.rs"]
 mod pool_choice;
+#[path = "fleet_http/pool_delete.rs"]
+mod pool_delete;
 #[path = "fleet_http/pool_images.rs"]
 mod pool_images;
 #[path = "fleet_http/query.rs"]

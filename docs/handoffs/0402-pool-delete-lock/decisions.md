@@ -1,0 +1,7 @@
+# Decisions: #402 pool deletion lock
+
+## T (Phase 4, RED) — 2026-12-22T20:19:40-07:00
+- **Decided:** 13 tests against today's public API. Cost is measured by SQLite hooks (rows and steps per committed transaction), not time, except the writer's wait. Bounds: 2,000 rows and 50,000 steps per transaction, writer's longest wait 1 s. A pool in `deleting` refuses all five pool actions with 409. The HTTP tests accept a synchronous or a background deletion. Retried starts have their own test, so that failure does not hide the lock failures.
+- **Assumed:** `delete_pool` keeps its signature and runs to the end. 409 is the right refusal (the API's existing conflict answer). One `runner_pool.deleted` audit event is what "the work is done once" means over HTTP.
+- **Hedged:** The writer and two-at-once tests are RED because the old lock is held past 5 s, which depends on the machine. The live-workload re-check's cost, the index build's lock time and the docs are not tested. The five tests outside `pool_delete.rs` in core were not tried against a prototype. That the retried-start failure caused the production rollback is a guess.
+- **Evidence:** `cargo test -p gridops-core -p gridops-reconciler -p gridops-api --locked --no-fail-fast` (13 new failures, no others); the 8 core tests passed on a throwaway prototype, since removed; clippy and fmt clean; query plans from the migrations on an empty database. See `handoff-T-red.md`.

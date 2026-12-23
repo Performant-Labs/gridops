@@ -15,6 +15,9 @@
 //! 90 days. A `received` or `failed` delivery keeps both whatever its age. No
 //! payload is cleared until the API's webhook sweep (#342) has run once, as
 //! its `lastWebhookSweepAt` setting records.
+//!
+//! #402: agent log lines, kept a day, go in the same bounded batches, and no
+//! pass deletes any of the history of a pool left `deleting`.
 
 use super::*;
 use gridops_core::connect_database_path;
@@ -696,4 +699,92 @@ async fn a_failing_webhook_payload_clear_does_not_stop_the_rest_of_the_cleanup()
     );
     assert_eq!(h.deliveries().await?, [kept("processed-20", true)]);
     h.finish().await
+}
+
+/// One pass deletes the agent log lines older than a day in transactions of
+/// at most `BATCH_SIZE` rows, so a machine's backlog never holds the write
+/// lock for one long delete (#402). It leaves a pool that is `deleting` and
+/// its history alone: deleting that takes a request.
+#[tokio::test]
+async fn a_pass_prunes_agent_logs_in_batches_and_deletes_no_pool() -> Result<()> {
+    let setup = start_tests::Setup::new(
+        "INSERT INTO runner_pools (id,installation_id,name,scope,image,paused,state,created_at,updated_at)
+           VALUES ('pool-deleting',1,'deleting','organization','runner:latest',1,'deleting',3,3);
+         INSERT INTO runner_events (id,pool_id,event,message,created_at)
+           VALUES ('pool-deleting-event','pool-deleting','Pool scaled','fixture',1);
+         INSERT INTO fleet_hosts (id,name,host_os,architecture,created_at,updated_at)
+           VALUES ('snapshot-retention-host','snapshot-retention','linux','x64',1,1);",
+        tart_lane::SLOT_WATCH_INTERVAL,
+    )
+    .await?;
+    let database = &setup.app.database;
+    let old = BATCH_SIZE * 3 + 1;
+    let now = now_millis();
+    for (lines, received_at) in [(old, now - 25 * HOUR), (2, now - 23 * HOUR)] {
+        sqlx::query(
+            "INSERT INTO fleet_agent_logs (host_id,logged_at,level,target,message,received_at)
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             SELECT ?2,?3,'info','test','line',?3 FROM n",
+        )
+        .bind(lines)
+        .bind(HOST)
+        .bind(received_at)
+        .execute(database)
+        .await?;
+    }
+    // The log lines each transaction deletes, through any connection.
+    let deleted = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+    let mut connections = Vec::new();
+    for _ in 0..database.options().get_max_connections() {
+        connections.push(database.acquire().await?);
+    }
+    for connection in &mut connections {
+        let open = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let deleting = Arc::clone(&open);
+        let deleted = Arc::clone(&deleted);
+        let mut handle = connection.lock_handle().await?;
+        handle.set_update_hook(move |change| {
+            if change.operation == sqlx::sqlite::SqliteOperation::Delete
+                && change.table == "fleet_agent_logs"
+            {
+                deleting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        handle.set_commit_hook(move || {
+            let lines = open.swap(0, std::sync::atomic::Ordering::SeqCst);
+            if lines > 0 {
+                deleted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(lines);
+            }
+            true
+        });
+    }
+    drop(connections);
+
+    tokio::time::timeout(start_tests::PASS_LIMIT, reconcile(&setup.app)).await??;
+
+    let deleted = deleted
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(deleted.iter().sum::<i64>(), old, "every old line went");
+    assert!(
+        deleted.iter().all(|lines| *lines <= BATCH_SIZE),
+        "log lines deleted by each transaction, {BATCH_SIZE} at most: {deleted:?}"
+    );
+    let left: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM fleet_agent_logs),
+                (SELECT COUNT(*) FROM runner_pools WHERE id='pool-deleting' AND state='deleting' AND paused=1),
+                (SELECT COUNT(*) FROM runner_events WHERE id='pool-deleting-event')",
+    )
+    .fetch_one(database)
+    .await?;
+    assert_eq!(
+        left,
+        (2, 1, 1),
+        "today's log lines, the pool left deleting, and its history"
+    );
+    setup.finish().await
 }
