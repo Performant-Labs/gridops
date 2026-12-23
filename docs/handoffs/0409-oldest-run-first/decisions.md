@@ -119,3 +119,9 @@
 - **Assumed:** M1 means the built-in case the review traced and the brief's required test names.
 - **Hedged:** M1's wording also fits the both-full case, where the warm runner is still replaced about every ten minutes. The `lost` scenario, the web job and the OpenAPI lint were not run. The leak check gave no verdict, since `gridops-manager` fails under the run's long temp path.
 - **Evidence:** Workspace: 1825 passed, 14 failed (`SUN_LEN`), 11 ignored; manager alone 117 passed; reconciler on the final tests 286 passed; fmt, clippy and the OpenAPI parse clean; `local-run.py` five scenarios, 22 runners, 0 problems; each new test fails with its behaviour removed. See `handoff-T-green.md`.
+
+## R (Phase 8, combined review, fresh run) — 2026-12-23T14:55:00-07:00
+- **Decided:** REWORK (production). No parallel path. B1 and M1 hold. One blocking fault, new in this round: with a warm runner in a full pool, an older plain job bound for a fleet machine is passed over by a younger run for the built-in host, because only the built-in route honours `makes_way`. Two warnings, both already noted by T.
+- **Assumed:** A pool with Linux on machines and macOS on the built-in host is a configuration to serve, as the committed tests use it.
+- **Hedged:** The `HostFirst` fallback to a machine comes from reading the code. The suite was not rerun, and code unchanged in this run was not re-audited line by line.
+- **Evidence:** A probe with whole passes on a scratch copy, since removed: on the head, no runner for the older plain job and one for the run over 3 passes; with the production files of 434c07a, the reverse. See `handoff-R.md`.
