@@ -38,6 +38,8 @@ mod jit_conflict_tests;
 #[cfg(test)]
 mod log_filter_tests;
 #[cfg(test)]
+mod per_run_autoscale_tests;
+#[cfg(test)]
 mod per_run_hosts_tests;
 #[cfg(test)]
 mod per_run_runner_tests;
