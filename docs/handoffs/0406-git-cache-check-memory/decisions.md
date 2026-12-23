@@ -5,3 +5,9 @@
 - **Assumed:** No plan or `handoff-A.md` exists at this rigor; the brief is the only source. The setting's name and its MB unit are acceptable to the operator. A CI container's `/dev/shm` is a tmpfs of at least 64 MB.
 - **Hedged:** The memory held is sampled every millisecond, so a very short overshoot could be missed; it can never fail a correct design. Parsing, the real `MemAvailable` reading, the default directory, the systemd unit and the docs' text are left to Phase 6. The host measurement needs an installation.
 - **Evidence:** `cargo test -p gridops-host-agent --test git_cache`: 67 passed, 11 failed, each on its own assertion. The 11 passed on a throwaway scratch prototype, and five faults put into it each failed their test.
+
+## F (implementation) — 2026-12-23T00:55:00-07:00
+- **Decided:** Copies go in `/dev/shm`, each in a new 0700 directory; the systemd unit is unchanged. One shared reservation, applied to the pack before each byte is written. 1 GiB must stay available beyond the copies, under the agent's cgroup limits too. In memory only a pass, or a failure naming a missing object, counts; anything else runs again on disk.
+- **Assumed:** Mirrors use SHA-1 ids, as GitHub's repositories do. An operator lowers the machine's budget by the amount, as the docs say.
+- **Hedged:** The reservation is an estimate; one that is too small costs a second check on disk, never a wrong result. On cgroup v1 the disk is always used. Writes per check on a CI host are still to be measured.
+- **Evidence:** 78 Git cache tests and 58 unit tests pass. For a mirror of this repository the copy held 68,087,808 bytes against a computed limit of 68,102,919.

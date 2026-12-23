@@ -291,7 +291,7 @@ fn last_used(mirror: &Path) -> SystemTime {
 }
 
 /// The bytes of every file under `path`.
-fn size(path: &Path) -> u64 {
+pub(super) fn size(path: &Path) -> u64 {
     let mut total = 0;
     let mut pending = vec![path.to_path_buf()];
     while let Some(directory) = pending.pop() {

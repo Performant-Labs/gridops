@@ -21,7 +21,8 @@
 //!   fetch that needs more than depth 1 is served only from a mirror whose
 //!   history a background check has verified since it last changed; one
 //!   that fails the check is rebuilt (#315). No mirror writes or reads a
-//!   reachability bitmap.
+//!   reachability bitmap. The check's copy of the mirror goes on disk, or
+//!   in memory up to an amount set for that ([`memory`], #406).
 //! - Everything else, and anything the cache can't answer, goes to GitHub
 //!   unchanged, so a stale or empty cache gives the same result as none.
 //! - The agent stores no GitHub credential: a job's header lives in memory
@@ -43,6 +44,7 @@
 mod app;
 mod connect;
 mod maintenance;
+mod memory;
 mod protocol;
 mod proxy;
 mod store;
@@ -88,6 +90,8 @@ const GITHUB_API: &str = "https://api.github.com";
 const GITHUB_HOST: &str = "github.com";
 /// A GiB, the unit of `GRIDOPS_AGENT_GIT_CACHE_MAX_GB`.
 pub const GIB: u64 = 1 << 30;
+/// A MiB, the unit of `GRIDOPS_AGENT_GIT_CACHE_CHECK_MEMORY_MB`.
+const MIB: u64 = 1 << 20;
 /// The size limit without `GRIDOPS_AGENT_GIT_CACHE_MAX_GB`.
 pub const DEFAULT_MAX_BYTES: u64 = 20 * GIB;
 /// The longest a job's fetch waits on its mirror's refresh without
@@ -151,6 +155,14 @@ pub struct Config {
     app: Option<App>,
     /// Where the App's token is minted.
     app_api: String,
+    /// The memory all checks' copies may hold together, in bytes (#406).
+    check_memory: u64,
+    /// The directory those copies go under.
+    check_memory_dir: PathBuf,
+    /// Reads the memory the machine has available.
+    available_memory: memory::Available,
+    /// What every check takes its copy to need, in place of its estimate.
+    check_memory_estimate: Option<u64>,
 }
 
 impl Config {
@@ -177,6 +189,10 @@ impl Config {
             warm_window: DEFAULT_WARM_WINDOW,
             app: None,
             app_api: GITHUB_API.to_owned(),
+            check_memory: 0,
+            check_memory_dir: PathBuf::from(memory::DIR),
+            available_memory: Arc::new(memory::available),
+            check_memory_estimate: None,
         }
     }
 
@@ -300,6 +316,44 @@ impl Config {
         self.app_api = base_url.into();
         self
     }
+
+    /// The memory, in bytes, that the copies the checks of the mirrors'
+    /// history make may hold, all together (#406). A copy goes on disk
+    /// instead when it does not fit, or the machine is short of available
+    /// memory. 0, the default, puts every copy on disk.
+    #[must_use]
+    pub fn with_check_memory(mut self, bytes: u64) -> Self {
+        self.check_memory = bytes;
+        self
+    }
+
+    /// Another directory than `/dev/shm` for the copies in memory; it must
+    /// be on a tmpfs, or they go on disk (#406). For tests.
+    #[must_use]
+    pub fn with_check_memory_dir(mut self, dir: PathBuf) -> Self {
+        self.check_memory_dir = dir;
+        self
+    }
+
+    /// Another reading of the available memory, in bytes, than the
+    /// machine's `MemAvailable` and the agent's cgroup limits; `None`: it
+    /// cannot be read (#406). For tests.
+    #[must_use]
+    pub fn with_available_memory(
+        mut self,
+        read: impl Fn() -> Option<u64> + Send + Sync + 'static,
+    ) -> Self {
+        self.available_memory = Arc::new(read);
+        self
+    }
+
+    /// What every check takes its copy to need, in bytes, in place of an
+    /// estimate from its mirror's size (#406). For tests.
+    #[must_use]
+    pub fn with_check_memory_estimate(mut self, bytes: u64) -> Self {
+        self.check_memory_estimate = Some(bytes);
+        self
+    }
 }
 
 /// A setting of the Git cache in whole seconds (#323), `name` its name and
@@ -320,6 +374,25 @@ pub fn seconds_setting(name: &str, value: Option<&str>, default: Duration) -> Du
                 default.as_secs()
             );
             default
+        })
+}
+
+/// The Git cache's setting `name` of an amount of memory in whole MB, in
+/// bytes (#406), given its `value`, if it is set: 0, which is off, when it is
+/// unset or blank, and when it is not such a number, which is logged naming
+/// the setting. It never stops the agent.
+pub fn memory_setting(name: &str, value: Option<&str>) -> u64 {
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return 0;
+    };
+    value
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .and_then(|mb| mb.checked_mul(MIB))
+        .unwrap_or_else(|| {
+            tracing::warn!("{name}={value:?} is not a whole number of MB; using 0 (off)");
+            0
         })
 }
 
@@ -428,6 +501,19 @@ pub async fn start(config: Config) -> Result<Handle> {
     .with_retry_waits(config.retry_waits.clone());
     if warming {
         store = store.with_warm_window(config.warm_window);
+    }
+    let check_memory = memory::CheckMemory::new(
+        &config.root,
+        config.check_memory,
+        config.check_memory_dir,
+        config.available_memory,
+        config.check_memory_estimate,
+    );
+    // Whatever the amount is now: a killed agent may have had one.
+    check_memory.remove_leftovers();
+    if config.check_memory > 0 {
+        check_memory.announce();
+        store = store.with_check_memory(Arc::new(check_memory));
     }
     let store = Arc::new(store);
     let proxy = Arc::new(

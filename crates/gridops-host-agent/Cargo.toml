@@ -29,6 +29,10 @@ tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 
+# #406: proves that a directory is on a tmpfs (`statfs`).
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 # #327: the stand-in GitHub App's `expires_at`, and the RSA key generated for
 # each test, whose public half checks the JWTs the cache signs.
