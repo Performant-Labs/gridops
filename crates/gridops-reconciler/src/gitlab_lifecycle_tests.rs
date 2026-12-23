@@ -1717,12 +1717,14 @@ pub(crate) struct Fleet {
     pub(crate) setup: Setup,
     registry: RegistryService,
     host: AuthenticatedHost,
+    /// Machines added by [`Fleet::add_machine`] (#410), beside the first.
+    others: Vec<AuthenticatedHost>,
     /// The pool the machine serves.
     pool: &'static str,
 }
 
 impl Fleet {
-    async fn new(requires_docker_socket: bool) -> Result<Self> {
+    pub(crate) async fn new(requires_docker_socket: bool) -> Result<Self> {
         Self::with_pool(
             requires_docker_socket,
             &format!(
@@ -1904,8 +1906,92 @@ impl Fleet {
             setup,
             registry,
             host,
+            others: Vec::new(),
             pool,
         })
+    }
+
+    /// #410: another approved Docker machine with work authority, serving the
+    /// same pool, with `cpu_millis` of budget; `index` names it (unique per fleet).
+    /// Answers its id. [`Fleet::answer`] answers for it by the command's host.
+    pub(crate) async fn add_machine(&mut self, index: u32, cpu_millis: i64) -> Result<HostId> {
+        let database = &self.setup.app.database;
+        let now = now_millis();
+        let id = |kind: u32| format!("b{kind}000000-0000-4000-8000-{:012}", 100 + index);
+        let (host, domain, backend, session) = (id(1), id(2), id(3), id(4));
+        let boot = format!("{BOOT}-{index}");
+        let target: String =
+            sqlx::query_scalar("SELECT target_id FROM host_target_grants WHERE host_id=?")
+                .bind(HOST)
+                .fetch_one(database)
+                .await?;
+        let capabilities: String =
+            sqlx::query_scalar("SELECT capabilities_json FROM host_backends WHERE id=?")
+                .bind(BACKEND)
+                .fetch_one(database)
+                .await?;
+        sqlx::query(
+            "INSERT INTO fleet_hosts (id,name,host_os,architecture,enrollment_state,lifecycle_state,integrity_state,epoch,
+               boot_id,agent_session_id,authority_incarnation,last_heartbeat_at,last_inventory_at,authority_expires_at,
+               inventory_complete,inventory_epoch,inventory_session_id,inventory_boot_id,pressure_state,created_at,updated_at)
+             VALUES (?1,?2,'linux','x64','approved','active','verified',1,?3,?4,?5,?6,?6,?7,1,1,?4,?3,'normal',1,1)",
+        )
+        .bind(&host)
+        .bind(format!("machine-{index}"))
+        .bind(&boot)
+        .bind(&session)
+        .bind(INCARNATION)
+        .bind(now)
+        .bind(now + 90_000)
+        .execute(database)
+        .await?;
+        sqlx::query(
+            "INSERT INTO host_resource_domains (id,host_id,parent_domain_id,name,cpu_millis,memory_mib,disk_bytes)
+             VALUES (?,?,NULL,'Physical',?,16384,107374182400)",
+        )
+        .bind(&domain)
+        .bind(&host)
+        .bind(cpu_millis)
+        .execute(database)
+        .await?;
+        sqlx::query(
+            "INSERT INTO host_backends (id,host_id,domain_id,runtime_kind,execution_os,architecture,readiness,enabled,
+               capabilities_json,last_probed_at,probe_epoch,probe_session_id,probe_boot_id,probe_incarnation,created_at,updated_at)
+             VALUES (?,?,?,'docker','linux','x64','ready',1,?,?,1,?,?,?,1,1)",
+        )
+        .bind(&backend)
+        .bind(&host)
+        .bind(&domain)
+        .bind(&capabilities)
+        .bind(now)
+        .bind(&session)
+        .bind(&boot)
+        .bind(INCARNATION)
+        .execute(database)
+        .await?;
+        let secret = OneTimeSecret::generate();
+        sqlx::query(
+            "INSERT INTO host_credentials (id,host_id,host_epoch,generation,verifier,created_at)
+             VALUES (?,?,1,1,?,?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&host)
+        .bind(Verifier::from_secret(secret.expose()).as_str())
+        .bind(now)
+        .execute(database)
+        .await?;
+        sqlx::query(
+            "INSERT INTO host_target_grants (host_id,target_id,allow_schedule,allow_docker_socket,revision)
+             VALUES (?,?,1,1,1)",
+        )
+        .bind(&host)
+        .bind(&target)
+        .execute(database)
+        .await?;
+        let host_id = host.parse::<HostId>()?;
+        let authenticated = self.registry.authenticate(host_id, secret.expose()).await?;
+        self.others.push(authenticated);
+        Ok(host_id)
     }
 
     /// The machine keeps its heartbeat, inventory, authority and probe
@@ -1913,15 +1999,13 @@ impl Fleet {
     async fn fresh(&self) -> Result<()> {
         let now = now_millis();
         sqlx::query(
-            "UPDATE fleet_hosts SET last_heartbeat_at=?1,last_inventory_at=?1,authority_expires_at=?1+90000 WHERE id=?2",
+            "UPDATE fleet_hosts SET last_heartbeat_at=?1,last_inventory_at=?1,authority_expires_at=?1+90000",
         )
         .bind(now)
-        .bind(HOST)
         .execute(&self.setup.app.database)
         .await?;
-        sqlx::query("UPDATE host_backends SET last_probed_at=? WHERE id=?")
+        sqlx::query("UPDATE host_backends SET last_probed_at=?")
             .bind(now)
-            .bind(BACKEND)
             .execute(&self.setup.app.database)
             .await?;
         Ok(())
@@ -2009,13 +2093,15 @@ impl Fleet {
             observed_at: WireTimestamp::from_millis(now_millis())?,
             outcome,
         };
-        self.registry
-            .record_command_result(&self.host, &result)
-            .await?;
+        let host = std::iter::once(&self.host)
+            .chain(&self.others)
+            .find(|host| host.host_id() == envelope.host_id)
+            .context("the command's machine")?;
+        self.registry.record_command_result(host, &result).await?;
         Ok(())
     }
 
-    fn container() -> Result<LocalResourceIdentity> {
+    pub(crate) fn container() -> Result<LocalResourceIdentity> {
         Ok(LocalResourceIdentity::Docker {
             object_id: UpstreamText::new("gitlab-runner-container")?,
         })

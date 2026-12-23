@@ -436,6 +436,16 @@ pub(super) async fn start_worker(app: Reconciler) {
     }
 }
 
+/// How many quick inspects a finished job gets (#410).
+pub(super) const QUICK_RECHECKS: u32 = 10;
+/// The least time between two quick inspects of one placement (#410).
+pub(super) const QUICK_RECHECK_GAP_MILLIS: i64 = 3_000;
+
+/// One tick of the end worker (#410).
+pub(super) async fn end_tick(_app: &Reconciler, _now: i64) -> Result<()> {
+    Ok(())
+}
+
 /// [`start_worker`]'s step: registers the runner of every prepared
 /// (`registering`) placement upstream and issues its start, or gives up one
 /// that could not be started in time ([`expire_registering`]). A placement
