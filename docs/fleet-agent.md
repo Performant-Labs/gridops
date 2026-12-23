@@ -360,7 +360,6 @@ sudo systemctl enable --now gridops-host-agent
 | `GRIDOPS_AGENT_PLAYWRIGHT_CACHE` | `on` caches the Playwright browsers the machine's GitHub runner containers install, each verified by hash; unset or any other value leaves it off. See [Playwright browser cache](#playwright-browser-cache). |
 | `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB` | Size of the stored browsers above which the hourly pass evicts (default `10`). A value that is not a number of GB logs a warning and uses 10; it does not stop the agent. |
 | `GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH` | `on` installs the browsers of each new Playwright release into the Playwright browser cache before a job downloads them, of the kinds the cache already holds; unset or any other value leaves it off. Needs `GRIDOPS_AGENT_PLAYWRIGHT_CACHE=on`: without it, the agent logs a warning and does not prefetch. See [Prefetch of new Playwright releases](#prefetch-of-new-playwright-releases). |
-
 | `GRIDOPS_AGENT_WORK_IN_MEMORY` | `<pool>=<cap MiB>[,<pool>=<cap MiB>…]`, for example `merge-queue=2560`: keeps the work folder of each job of those pools in memory, at most that large. Unset or empty: every work folder is on disk. See [Work folder in memory](#work-folder-in-memory). |
 
 Native profiles use the image `native:actions-runner` and must be ephemeral.
@@ -484,20 +483,27 @@ folder.
 
 ### Memory
 
-- **The folder counts in the runner's memory limit.** The job's processes and
-  its files share it. These runners get no swap, because swap is on the same
-  drive.
+- **What the runner writes there counts in its memory limit.** The job's
+  processes and its files share it. These runners get no swap, because swap is
+  on the same drive.
+- **What another container writes there counts in that container's limit**, not
+  the runner's: a `container:` or `services:` container, or one the job starts
+  through the socket. If it has no limit, only the cap bounds those files, and
+  they can go to swap if it may use swap.
 - **The processes must keep 1,536 MiB of the limit** after the cap and, when the
   pool has it, the [in-memory `/tmp`](#in-memory-tmp). Otherwise the folder is on
   disk.
-- **The host must have the runner's limit plus 2,304 MiB available**
-  (`MemAvailable`) when the runner starts, less the limits of runners that are
-  still starting. The 2,304 MiB are for what comes on top of the limit: a test
-  database in memory (1,280 MiB) and the Git cache (1,024 MiB).
+- **The host must have the runner's limit plus 2,304 MiB available** when the
+  runner starts. The agent takes the host's `MemAvailable` and first subtracts
+  the limits of other runners that are still starting; what remains must be
+  enough. The 2,304 MiB are for what comes on top of the limit: a test database
+  in memory (1,280 MiB) and the Git cache (1,024 MiB).
 - That check is made once. A runner that has started fills its limit only as its
   job runs, so also count the worst case yourself: the runners of the machine
   times the limit plus 1,280 MiB, plus 1 GiB. With 5 GiB per runner that is
-  51 GiB for 8 runners and 63.5 GiB for 10.
+  51 GiB for 8 runners and 63.5 GiB for 10. If the pool's jobs write to the
+  folder from other containers, add the cap for each runner: with 2,560 MiB that
+  is 71 GiB for 8 and 88.5 GiB for 10.
 
 ### Choosing the cap
 
@@ -519,6 +525,9 @@ under the cap:
 
 (Sampled every 40 to 80 s on two hosts, so a short peak may be missed.)
 
+- List only pools of **ephemeral** runners. A persistent runner keeps one folder
+  for all its jobs, until its Cleanup, so several jobs can fill it together even
+  when each stays under the cap.
 - To start, use a cap of 2,560 MiB, which is 37% over the largest type that
   would use it, and a runner limit of 5,120 MiB.
 - The agent starts a runner before it knows its job. A pool that also takes the

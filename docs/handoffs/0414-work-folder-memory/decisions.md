@@ -56,3 +56,16 @@
   - Whether the binary-level test is skipped on CI was not checked.
 - **Evidence:**
   - handoff-R.md, findings 1 to 9.
+
+## F (Phase 5, round 2) - 2026-12-23
+- **Decided:**
+  - Fixed R's findings 1 to 4, 7 and 9.
+  - Finding 6 needs no code: a second Start of a live runner answers with its container and never reaches the folder in memory.
+  - Finding 8 stays: sharing the pool-name check means changing `gridops-core`, which is out of scope.
+- **Assumed:**
+  - The worst case for jobs that write from other containers adds the whole cap per runner.
+- **Hedged:**
+  - If Docker fails to answer the first look for the container and then recovers at once, finding 6 can still happen. By reading only.
+  - Finding 5 is T's; whether CI skips that test was not checked.
+- **Evidence:**
+  - All 16 tests of `work_in_memory.rs` and the crate's suite pass; a second Start was run in a scratch copy (handoff-F.md, evidence.md).

@@ -357,7 +357,9 @@ impl Folder {
     }
 
     /// Makes the volume, the link and the holder. `like` is the runner's root, whose owner and
-    /// mode the volume takes. On a failure nothing is left.
+    /// mode the volume takes. On a failure nothing is left, not even what an earlier attempt left
+    /// under the same name. A live runner's folder does not come to that: a Start that finds the
+    /// runner's container answers with it before this.
     pub(super) async fn make(
         environment: PreparedEnvironmentId,
         work_root: &Path,
@@ -762,10 +764,7 @@ async fn remove(name: &str, link: &Path) {
         tracing::warn!("Could not remove the container {name}: {error:#}");
     }
     if let Err(error) = docker(&["volume", "rm", name]).await
-        && !error
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("no such volume")
+        && !missing(&error)
     {
         tracing::warn!(
             "Could not remove the volume {name}, a work folder in memory; the agent tries again when it next starts: {error:#}"

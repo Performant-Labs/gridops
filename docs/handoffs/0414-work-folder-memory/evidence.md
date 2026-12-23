@@ -81,3 +81,12 @@
   >             format!("{}m", resources.memory_mib()),
   >             "--pids-limit".into(),
   >             "4096".into(),
+
+- **Fact:** A Start of a GitHub runner whose container already exists answers with that container before anything of the folder in memory is made or removed.
+  **Source:** `crates/gridops-host-agent/src/docker.rs:240-244`
+  **Verbatim excerpt:**
+  >         let name = format!("gridops-{environment}");
+  >         // A retried start finds the container it already created.
+  >         if let Ok(id) = docker(&["inspect", "-f", "{{.Id}}", &name]).await {
+  >             return started(start, id);
+  >         }

@@ -1759,7 +1759,7 @@ impl RuntimeHelper for DockerRuntime {
                 if let Some(id) = self.owned(expected_resource).await {
                     // Read the shared folders and image before the container goes.
                     let mounts = container_mounts(&id).await;
-                    let runner_roots: Vec<PathBuf> = self
+                    let roots: Vec<PathBuf> = self
                         .runner_cache
                         .as_ref()
                         .map(RunnerCache::runner_tools_root)
@@ -1771,11 +1771,10 @@ impl RuntimeHelper for DockerRuntime {
                         )
                         .chain([self.roots.work.clone(), self.roots.runners.clone()])
                         .collect();
-                    let runner_roots: Vec<&Path> =
-                        runner_roots.iter().map(PathBuf::as_path).collect();
+                    let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
                     let leftover = mounts
                         .as_deref()
-                        .and_then(|mounts| parse_shared_folders_leftover_in(mounts, &runner_roots));
+                        .and_then(|mounts| parse_shared_folders_leftover_in(mounts, &roots));
                     // The runner cache's worker log too, for a GitHub runner.
                     let github = !request
                         .prepared
@@ -2180,37 +2179,28 @@ async fn container_mounts(id: &str) -> Option<String> {
     .ok()
 }
 
-/// [`parse_shared_folders_leftover_in`] with no cache's per-runner folders.
+/// [`parse_shared_folders_leftover_in`] with the agent's own roots and no cache's.
 #[cfg(test)]
 fn parse_shared_folders_leftover(inspect: &str) -> Option<(String, Vec<String>)> {
-    parse_shared_folders_leftover_in(inspect, &[])
+    let roots = SharedRoots::default();
+    parse_shared_folders_leftover_in(inspect, &[&roots.work, &roots.runners])
 }
 
 /// The image and the shared folders of a runner container, from [`container_mounts`]. First line
-/// is the image; every later line that is a direct child of the shared work root or of the runners
-/// root, or of one of `runner_roots` (the caches' per-runner roots: the runner cache's
-/// `tools/runners`, #299, and the Playwright cache's `runners`, #304), is a folder to remove. The
-/// externals cache is never one: other runners of the image share it.
+/// is the image; every later line that is a direct child of one of `roots` is a folder to remove.
+/// They are the work root, the runners root ([`SharedRoots`]) and the caches' per-runner roots (the
+/// runner cache's `tools/runners`, #299, and the Playwright cache's `runners`, #304), never the
+/// externals cache: other runners of the image share it.
 fn parse_shared_folders_leftover_in(
     inspect: &str,
-    runner_roots: &[&Path],
+    roots: &[&Path],
 ) -> Option<(String, Vec<String>)> {
     let mut lines = inspect.lines();
     let image = lines.next()?.trim();
-    let roots = [
-        gridops_core::fleet::SHARED_WORK_ROOT,
-        gridops_core::fleet::SHARED_RUNNERS_ROOT,
-    ];
     let folders: Vec<String> = lines
         .map(str::trim)
         .filter(|line| {
-            roots.iter().any(|root| {
-                line.strip_prefix(root)
-                    .and_then(|rest| rest.strip_prefix('/'))
-                    .is_some_and(|rest| {
-                        !rest.is_empty() && !rest.contains('/') && rest != ".." && rest != "."
-                    })
-            }) || runner_roots
+            roots
                 .iter()
                 .any(|root| is_direct_child(Path::new(line), root))
         })
@@ -3057,7 +3047,9 @@ async fn docker_within(limit: Duration, args: &[&str]) -> anyhow::Result<String>
 /// Whether a failed `docker` call failed because the object doesn't exist.
 fn missing(error: &anyhow::Error) -> bool {
     let message = error.to_string().to_ascii_lowercase();
-    message.contains("no such object") || message.contains("no such container")
+    ["no such object", "no such container", "no such volume"]
+        .iter()
+        .any(|absent| message.contains(absent))
 }
 
 fn started(start: &StartRunner, id: String) -> HelperResponse {

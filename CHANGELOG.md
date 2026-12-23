@@ -70,8 +70,8 @@ Known problems in the current release are in the README's
 - **A pool can keep its jobs' work folder in memory.** With
   `GRIDOPS_AGENT_WORK_IN_MEMORY=<pool>=<cap MiB>[,…]` on a machine's agent (off
   by default), the checkout and build output of those pools' GitHub runners that
-  share the Docker socket stay off the disk. The folder counts toward the
-  runner's memory limit, without swap, and a job that outgrows the cap gets "No
+  share the Docker socket stay off the disk. What the runner writes there counts
+  toward its memory limit, without swap, and a job that outgrows the cap gets "No
   space left on device". Where the memory or Docker does not allow it, the folder
   is on disk as before and the agent logs why. Turn it off before rolling the
   agent back. See

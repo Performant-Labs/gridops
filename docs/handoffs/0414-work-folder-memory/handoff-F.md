@@ -1,10 +1,28 @@
-# Handoff-F: Phase 5 - A job's work folder in memory, per pool (#414)
+# Handoff-F: Phase 5, round 2 - A job's work folder in memory, per pool (#414)
 
 **Date:** 2026-12-23
 **Branch:** issue-414-work-folder-memory
 **Issue:** #414
 
-With `GRIDOPS_AGENT_WORK_IN_MEMORY=<pool>=<cap MiB>[,...]`, a listed pool's socket-sharing GitHub runners keep their work folder in memory. All 13 of T's tests pass, six of them on a real Docker daemon. It has not run on a rootful daemon, which is what the CI hosts use.
+With `GRIDOPS_AGENT_WORK_IN_MEMORY=<pool>=<cap MiB>[,...]`, a listed pool's socket-sharing GitHub runners keep their work folder in memory. All 16 of T's tests pass, six of them on a real Docker daemon. It has not run on a rootful daemon, which is what the CI hosts use.
+
+## Round 2: R's findings
+
+The blocking finding is fixed. Of the eight warnings, five are fixed, one does not hold, one is for T, and one stays as it is.
+
+| # | Finding | Result |
+|---|---|---|
+| 1 (block) | Settings-table row cut off | Fixed: the blank line is gone. |
+| 2 | Memory limit and swap of other containers | Fixed in the docs: files count in the limit of the container that writes them, which may have no limit and may swap. The worst case for such jobs adds the cap (71 GiB for 8 runners, 88.5 GiB for 10). `CHANGELOG.md` now speaks of what the runner writes. |
+| 3 | "less the limits of runners that are still starting" | Fixed: reworded as a subtraction from what is available. |
+| 4 | Persistent runners | Fixed: the docs say to list only pools of ephemeral runners, and why. |
+| 5 | Silent skip of the binary test | Not changed: it is a test. See "Tests that look wrong". |
+| 6 | A second Start removes a live runner's holder and link | **Does not hold.** `start_runner` first looks for the runner's container and, if it exists, answers with it. It never reaches `make` (`evidence.md`, last entry). I ran a second Start in a scratch copy against T's stand-in: it succeeded, and the container, holder, volume, link and runner root stayed. I added only a comment on `Folder::make`. |
+| 7 | Hard-coded roots in `parse_shared_folders_leftover_in` | Fixed: it takes every root from its caller and uses `is_direct_child` for all of them. |
+| 8 | `pool_name` repeats `valid_pool_name` | Left: sharing it means changing `gridops-core`, which the brief rules out. For the operator to file. |
+| 9 | "no such volume" matched beside `missing` | Fixed: `missing` knows the message and `remove` calls it. |
+
+One case of finding 6 remains, by reading: if Docker fails to answer that first look for a reason other than "no such object", and answers again right after, the Start goes on as if there were no container.
 
 ## What was done
 
@@ -69,16 +87,16 @@ The paths under `src/` are in `crates/gridops-host-agent/`.
 cargo fmt --all -- --check                                   clean
 cargo clippy -p gridops-host-agent --all-targets (CI flags)  clean
 
-cargo test -p gridops-host-agent --test work_in_memory -- --include-ignored
-test result: ok. 13 passed; 0 failed; 0 ignored; finished in 37.72s
+cargo test -p gridops-host-agent --locked --test work_in_memory -- --include-ignored
+test result: ok. 16 passed; 0 failed; 0 ignored; finished in 49.74s
 
 sh scripts/check-temp-leaks.sh cargo test -p gridops-host-agent --locked
 every test file: 0 failed
 the run left no entries in its temporary directory
 ```
 
-- After the real-Docker run, no container, volume or image of the tests was left.
-- Only comments and docs changed after these test runs; format and clippy ran again after that.
+- After the real-Docker run, no `gridops-work` container or volume was left.
+- One comment changed after these runs; format and clippy ran again after that.
 - I did not run the other crates' tests: nothing in them changed.
 
 ## Evidence appendix
@@ -87,16 +105,8 @@ the run left no entries in its temporary directory
 
 ## Tests that look wrong (for T)
 
-None. Two notes:
-
-- The `Contract` trait in `work_in_memory.rs` can go: `DockerRuntime` has all four methods.
-- The stand-in `docker` needed no extension.
-
-Not covered by a test, should T want to add it:
-
-- A Cleanup whose volume is still mounted by a leftover container of the job.
-- A Cleanup of a runner whose container something else removed.
-- `interrupted_start` removing a leftover folder.
+- **Finding 5:** `the_agent_reads_the_setting_...` returns `Ok` when the user can read `/var/lib/gridops-agent`, so the skip is silent. That would happen in a CI job whose runner shares the socket, because the folder exists there (I did not check CI). The skip looks wider than needed. With the stand-in `docker`, the sweep can only act on links in `/var/lib/gridops-agent/work`, so it would do to skip only when that folder holds a link.
+- **Finding 6:** no test covers a second Start of a live runner with its folder in memory. One against the stand-in is short: start twice, then check that the second succeeds and that the containers, volume and link are the same.
 
 ## Known issues
 
@@ -107,6 +117,8 @@ Not covered by a test, should T want to add it:
 - **A volume that a leftover container of the job still mounts** stays, with a warning, until the agent next starts. It holds its memory until that container ends.
 
 ## Files changed
+
+Round 2 changed `docker.rs`, `docker/work_in_memory.rs`, `docs/fleet-agent.md`, `CHANGELOG.md` and the three handoff files. The whole change:
 
 - `crates/gridops-host-agent/src/docker/work_in_memory.rs` (new)
 - `crates/gridops-host-agent/src/docker.rs`
