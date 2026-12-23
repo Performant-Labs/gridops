@@ -90,10 +90,12 @@ macro_rules! machine_takes_commands {
 }
 
 /// The running placements of ephemeral GitHub runners whose job the webhook
-/// has ended (#410): the runner row is not busy, holds no current job and has
-/// a last one (an ephemeral runner never has one before its job), on a machine
-/// that can be asked now (`?1`), with no inspect open. At most `?2`, the ones
-/// idle longest first. The last job comes as `last_job_id`.
+/// has ended (#410): the runner row is not busy, is `online` or `idle`, not
+/// deleted, holds no current job and has a last one (an ephemeral runner never
+/// has one before its job), on a machine that can be asked now (`?1`), with no
+/// inspect open. At most `?2`, the most recently ended first (the webhook sets
+/// the runner's `updated_at`), so jobs that have used up their looks never crowd
+/// out a new one. The last job comes as `last_job_id`.
 ///
 /// Led by the placements in `running` (`workload_placements_state_idx`: tens,
 /// not the history), then the runner by its primary key.
@@ -111,24 +113,33 @@ pub const ENDED_RUNNER_HINTS: &str = select_placements!(
                             WHERE c.placement_id=p.id AND c.kind='inspect' AND ",
         open_command!("c"),
         ")
-          ORDER BY p.updated_at,p.id LIMIT ?2"
+          ORDER BY r.updated_at DESC,p.id LIMIT ?2"
     )
 );
 
-/// The placements whose newest inspect failed and have no cleanup command at
-/// all yet, on a machine that can be asked now (`?1`), at most `?2` (#410).
-/// A failed inspect is only the cheap filter: the caller confirms with
-/// [`reported_gone`], which reads the result.
+/// The placements whose newest inspect the agent answered with
+/// `resource_unavailable` (the runner is gone) and that have no cleanup command
+/// at all yet, on a machine that can be asked now (`?1`), at most `?2` (#410).
+/// The caller confirms with [`reported_gone`], which is exact; this reads only
+/// the newest inspect's own result, so a placement whose inspects fail for any
+/// other reason is never returned, and costs nothing here, however long its
+/// history.
 ///
 /// Led by the `running` and `stopped` placements, then the placement's own
-/// commands (`host_commands_placement_idx`).
+/// commands (`host_commands_placement_idx`, whose last column is the cursor,
+/// so the newest inspect is one step).
 pub const GONE_WITHOUT_CLEANUP: &str = select_placements!(
     "workload_placements p",
     concat!(
         "WHERE p.state IN ('running','stopped')
            AND NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.placement_id=p.id AND c.kind='cleanup')
-           AND (SELECT c.state FROM host_commands c WHERE c.placement_id=p.id AND c.kind='inspect'
-                 ORDER BY c.cursor DESC LIMIT 1)='failed'
+           AND (SELECT json_extract(r.result_json,'$.outcome.code')
+                  FROM host_command_results r
+                 WHERE r.disposition='applied'
+                   AND r.command_id=(SELECT c.id FROM host_commands c
+                                      WHERE c.placement_id=p.id AND c.kind='inspect'
+                                      ORDER BY c.cursor DESC LIMIT 1)
+                 ORDER BY r.received_at DESC LIMIT 1)='resource_unavailable'
            AND ",
         machine_takes_commands!(),
         "
@@ -1172,6 +1183,42 @@ mod end_worker_plan_tests {
         // Newest inspect failed and no cleanup: none of the live ones has a
         // failed inspect, the history all has a cleanup.
         assert!(gone_without_cleanup(&pool, NOW, 20).await?.is_empty());
+        // One live placement's inspect failed for another reason: still none.
+        // Failed with `resource_unavailable`: that one, and only that one.
+        let live = format!("00000000-0000-4000-8000-{:012}", HISTORY + 1);
+        let other = format!("00000000-0000-4000-8000-{:012}", HISTORY + 2);
+        let mut connection = pool.acquire().await?;
+        sqlx::query("PRAGMA foreign_keys=OFF")
+            .execute(&mut *connection)
+            .await?;
+        for (placement, code) in [(&live, "resource_unavailable"), (&other, "permission")] {
+            let id = format!("failed-{code}");
+            sqlx::query(
+                "INSERT INTO host_commands (id,operation_id,scope,placement_id,host_id,backend_id,host_epoch,generation,kind,state,protocol_version,request_hash,payload_json,expected_revision,issued_at,deadline_at,idempotency_key)
+                 VALUES (?1,'intent-1','placement',?2,'00000000-0000-4000-8000-0000000000aa','backend',1,1,'inspect','failed',1,'test','{}',1,5000,5001,?1)",
+            )
+            .bind(&id)
+            .bind(placement)
+            .execute(&mut *connection)
+            .await?;
+            sqlx::query(
+                "INSERT INTO host_command_results (id,command_id,result_hash,disposition,result_json,received_at)
+                 VALUES (?1,?1,?1,'applied',?2,5002)",
+            )
+            .bind(&id)
+            .bind(format!(r#"{{"outcome":{{"kind":"failed","code":"{code}","retryable":false,"diagnostic":null}}}}"#))
+            .execute(&mut *connection)
+            .await?;
+        }
+        drop(connection);
+        let gone = gone_without_cleanup(&pool, NOW, 20).await?;
+        assert_eq!(
+            gone.iter()
+                .map(|placement| placement.id.to_string())
+                .collect::<Vec<_>>(),
+            [live],
+            "only the placement the agent reported gone"
+        );
         Ok(())
     }
 }

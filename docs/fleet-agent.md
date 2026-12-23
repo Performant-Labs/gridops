@@ -69,9 +69,9 @@ long ones (#318):
      on the runner (not busy, last job set); within a second the worker asks
      the machine to inspect that runner, and again every 3 seconds, **at most
      10 times for the job** (30 seconds, one pass interval, where the pass's own
-     inspect takes over). It never has more than one inspect open for a runner,
-     or more than two quick ones on a machine, and asks no machine that holds
-     no work authority.
+     inspect takes over). It never has more than one of its inspects open for a
+     runner, adds none while two inspects are open on the machine, and asks no
+     machine that holds no work authority.
   2. When the agent answers that the runner is gone and no cleanup was issued,
      the worker issues it (the pass would, within 30 seconds).
   3. When the agent answers `Cleaned`, the worker finishes the placement and
