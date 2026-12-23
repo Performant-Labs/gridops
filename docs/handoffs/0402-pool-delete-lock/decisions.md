@@ -29,3 +29,9 @@
 - **Assumed:** The criterion "nothing may start new work for a pool in `deleting`" covers a pass already under way, although that race predates this change. `uiSurface: false` means no visual audit.
 - **Hedged:** The finding comes from reading the code; it was not reproduced, and no build or test was run here.
 - **Evidence:** The diff against 872975e, the two reconciler runner inserts, and the foreign keys of a schema built from the migrations in memory. See `handoff-R.md`.
+
+## F (Phase 6, after the review's REWORK) — 2026-12-22T23:03:43-07:00
+- **Decided:** Every runner insert outside the start retry checks in the statement itself that the pool exists and is not `deleting`; without a row nothing starts. The API's own start got the same guard. The two fleet `PUT`s answer `409 revision_conflict`, and three runner actions `409`. `live_placement!` decides inside `LIVE_WORKLOADS`.
+- **Assumed:** Reusing `revision_conflict` is better than a new error code for a warning. A pass has nothing left to do for a pool whose deletion has begun.
+- **Hedged:** The new guards have no test yet (listed for T). A start already under way when the pool is marked can still leave a container behind (see "Known issues").
+- **Evidence:** Format, clippy and the suites of the three crates pass; the inserts and the check's query plan were run on a migrated schema in SQLite 3.46. See `handoff-F.md`.

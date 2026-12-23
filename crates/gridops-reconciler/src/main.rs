@@ -458,6 +458,9 @@ enum ProvisionAttempt {
     HeldBack,
     /// No queued job needs another runner, so none was started.
     NoDemand,
+    /// The pool was deleted, or marked `deleting`, after this pass loaded it,
+    /// so no runner was recorded or started (#402).
+    PoolDeleting,
     /// The host had no safe capacity. `full_provider` names the provider whose
     /// runner budget is exhausted, so idle runners of that provider could make
     /// room.
@@ -1166,6 +1169,11 @@ async fn reconcile_pool(
                     break;
                 }
                 ProvisionAttempt::NoDemand => break,
+                // What is left of the pool belongs to its deletion.
+                ProvisionAttempt::PoolDeleting => {
+                    tracing::info!(pool_id = %pool.id, "started no runner: the pool is being deleted");
+                    return Ok(());
+                }
                 ProvisionAttempt::Deferred {
                     reason,
                     full_provider,
@@ -2722,7 +2730,10 @@ async fn provision_on_host(
     } else {
         ("linux", gridops_core::runner_arch_label())
     };
-    if let Err(error) = sqlx::query("INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,bitbucket_connection_id,gitlab_connection_id,os,architecture,status,ephemeral,configuration_version,runtime,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'starting',?,?,?,?,?)")
+    // The pass loaded the pool earlier, so the insert itself asks whether it
+    // may still get a runner: one recorded after the pool was marked would
+    // start for a pool whose deletion no longer looks for it (#402).
+    let recorded = sqlx::query("INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,bitbucket_connection_id,gitlab_connection_id,os,architecture,status,ephemeral,configuration_version,runtime,created_at,updated_at) SELECT ?,?,?,?,?,?,?,?,?,?,'starting',?,?,?,?,? WHERE EXISTS (SELECT 1 FROM runner_pools WHERE id=? AND state!='deleting')")
         .bind(&runner_id)
         .bind(&pool.id)
         .bind((platform == "github").then(|| target_repository.as_ref().map(|repository| repository.repository_id)).flatten())
@@ -2738,13 +2749,17 @@ async fn provision_on_host(
         .bind(&plan.runtime)
         .bind(now)
         .bind(now)
+        .bind(&pool.id)
         .execute(&app.database)
         .await
+        .map(|inserted| inserted.rows_affected() > 0);
+    if !matches!(recorded, Ok(true))
+        && gridops_core::failure_cleanup(true, false, false).release_capacity
     {
-        if gridops_core::failure_cleanup(true, false, false).release_capacity {
-            release_runner_capacity(app, &capacity_lease).await;
-        }
-        return Err(error.into());
+        release_runner_capacity(app, &capacity_lease).await;
+    }
+    if !recorded? {
+        return Ok(ProvisionAttempt::PoolDeleting);
     }
     let start = AdmittedStart {
         runner_id,

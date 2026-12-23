@@ -4,10 +4,26 @@
 **Branch:** issue-402-pool-delete-lock
 **Issue:** #402
 
-T's 13 tests pass. One existing test fails and needs T: it pins the list of `gitlab_jobs` indexes, and
-T's plan test requires a new one there (see "Tests that look wrong").
+This is the round after the combined review's REWORK. All four findings are addressed in production code and the
+three crates' suites pass. **The new behaviour has no test yet: T has to add them** (see "Tests for T").
 
-## What was done
+## This round: the review's findings
+
+1. **A stale pass could start a runner (block).** Both reconciler inserts now put a runner in only if the pool exists
+   and is not `deleting`, checked in the insert statement itself. When no row goes in, nothing is started: on the
+   built-in host the capacity lease is released and the Tart lane freed; on the fleet path no intent is submitted.
+   `provision` answers with a new `ProvisionAttempt::PoolDeleting`, and the pass leaves that pool alone.
+   The API's own runner start read the pool and inserted later in the same way, so it has the same guard and answers
+   `409`. The review did not name that one. The only other insert, the start retry, already decides under the write lock.
+2. **Fleet profile and capacity `PUT`s (warn).** Both answer `409` with the existing code `revision_conflict` for a pool in
+   `deleting`. A code of its own would have changed the API contract, the OpenAPI file and the web types for a warning. The
+   web form therefore shows its general text for that code ("The machine changed since this page loaded").
+3. **Runner `start`, `resume` and `restart` (warn).** Refused with `409` for a runner of a pool in `deleting`.
+   `stop`, `pause`, `delete` and `rebuild` are unchanged; a rebuild there removes the runner and starts none.
+4. **`LIVE_WORKLOADS` (warn).** It now ends in `live_placement!`, which decides. The state ranges stay only so that the
+   state index is used, and the plan still uses it. A finished state added to the macro alone now counts as finished here.
+
+## What was done (both rounds)
 
 - `crates/gridops-core/src/fleet/targets.rs`: `delete_pool` deletes in batches; new `mark_pool_deleting`; the
   live-workload check starts from the unfinished placements and held allocations, not the pool's history.
@@ -83,8 +99,9 @@ This is in `docs/disaster-recovery.md`, "Upgrade a large database". The pull req
 ## Architecture notes for A
 
 - Schema: seven indexes, no table or column change.
-- Contract: `DELETE /api/v1/runner-pools/{pool_id}` can answer `202`; `PUT` and the pool actions can answer `409` for a
-  pool in `deleting`; a new queue reason, `pool_deleting`.
+- Contract: `DELETE /api/v1/runner-pools/{pool_id}` can answer `202`; `PUT`, the pool actions, the runner actions that start work and
+  the two fleet `PUT`s can answer `409` for a pool in `deleting`; a new queue reason, `pool_deleting`.
+- New public error variant: `FleetError::PoolDeleting`.
 - New public functions: `targets::mark_pool_deleting` with `PoolDeletion`, `registry::logs::prune_agent_logs`.
 - The API gains a background task per deletion, held only in memory.
 
@@ -98,6 +115,20 @@ This is in `docs/disaster-recovery.md`, "Upgrade a large database". The pull req
   failing (for example lost Bitbucket credentials) stays in `deleting` until that is fixed.
 
 ## Tier 1 self-check (incl. tests now GREEN)
+
+This round, on the final code, with the machine state GREEN:
+
+```
+cargo fmt --all -- --check                     exit 0
+cargo clippy (core, api, reconciler; CI flags) exit 0
+cargo test -p gridops-core -p gridops-reconciler -p gridops-api --locked --no-fail-fast   exit 0, no failure
+```
+
+- I ran the three insert statements and the live-workload check in SQLite 3.46 on a database built from the migrations: an
+  active pool gets its row, a pool in `deleting` and a missing pool get none.
+- The web files did not change this round, so its build and tests were not run again.
+
+The first round's results:
 
 Re-run in full on the final code after the run was restarted, in the worktree, under the run's build environment and
 process guard. The restart changed no production code; only this file and `decisions.md` were updated.
@@ -126,15 +157,25 @@ npx vitest run                                77 files, 776 passed
 
 ## Tests that look wrong (for T)
 
-1. **Fails now:** `gitlab_tables_enforce_the_pinned_constraints` (`crates/gridops-core/tests/fleet_schema.rs:1267`) lists the
-   exact indexes of `gitlab_jobs`. It needs `"gitlab_jobs_pool_idx": (false, "pool_id")`. T's plan test fails without that
-   index, so the two can't both pass as written.
-2. Passes, stale comment: `the_start_retry_reads_one_hosts_events_not_the_whole_table`
-   (`crates/gridops-core/src/fleet/registry/query_plan_tests.rs`) says `fleet_events` has no index on `placement_id`.
+None. T repaired the two named in the first round.
+
+### Tests for T
+
+- **Stale pass, built-in host:** load the pool, mark it `deleting`, run `provision`. Expect `PoolDeleting`, no runner row, the lease
+  released (`DELETE v1/admissions/{lease}`) and no `POST v1/runners`.
+- **Stale pass, fleet path:** the same with a fleet platform. Expect no runner row and no intent.
+- The API's own start has the same guard, but its window is inside one request, so it is hard to reach over HTTP.
+- `a_pool_being_deleted_cannot_be_put_back_to_work` can also cover the two fleet `PUT`s and the three runner actions.
+- Finding 4: compare the live-workload check with `live_placement!` over every placement state in the schema.
 
 ## Known issues
 
-- Not tested: the 202 after 20 s, the 409 on `PUT`, the guards in the webhook, OAuth and reconciler writers, the
+- **A start already under way when the pool is marked is not stopped.** If the runner row went in just before the mark, the
+  deletion finds that runner without a container id and removes only its row. The manager's start then goes on, and a running
+  container and its CI registration can be left behind. The window is one start: seconds for Docker, longer for an image pull or a
+  Tart VM. Deleting a single runner while it starts has the same gap today. Closing it means cleaning up when a finished
+  start finds its row gone, which this round's findings did not ask for. Read from the code, not reproduced.
+- Not tested: this round's changes (above), the 202 after 20 s, the guards in the OAuth, queued-job and autoscale writers, the
   100 ms early end of a batch, and the rollback with an older binary.
 - A pool in `deleting` that still has a live workload answers `DELETE` with a `409` that says to scale it to zero, but
   scaling is refused too, and the reconciler does not load such a pool. It has to wait for the workload to end. New
@@ -156,6 +197,7 @@ npx vitest run                                77 files, 776 passed
 ## Files changed
 
 - `CHANGELOG.md`
+- `crates/gridops-api/src/fleet/profiles.rs`
 - `crates/gridops-api/src/oauth.rs`
 - `crates/gridops-api/src/resources.rs`
 - `crates/gridops-api/src/resources/pool_deletion.rs` (new)
@@ -164,7 +206,9 @@ npx vitest run                                77 files, 776 passed
 - `crates/gridops-core/src/fleet/admission.rs`
 - `crates/gridops-core/src/fleet/registry/logs.rs`
 - `crates/gridops-core/src/fleet/retry.rs`
+- `crates/gridops-core/src/fleet/service.rs`
 - `crates/gridops-core/src/fleet/targets.rs`
+- `crates/gridops-reconciler/src/fleet.rs`
 - `crates/gridops-reconciler/src/main.rs`
 - `docs/disaster-recovery.md`
 - `docs/fleet-api.md`

@@ -173,8 +173,9 @@ Known problems in the current release are in the README's
   short batches, in a task that goes on when the client goes away; a request
   that has waited 20 seconds is answered `202` with `deleting: true`. An
   interrupted deletion keeps its progress and is finished by deleting the pool
-  again. A pool in `deleting` gets no new runners and refuses edits and pool
-  actions. A pool with a start that was retried on another machine could not be
+  again. A pool in `deleting` gets no new runners, not even from a reconciler
+  pass that was already under way, and refuses edits, pool actions and starting
+  its runners. A pool with a start that was retried on another machine could not be
   deleted at all; now it can. The reconciler also prunes agent log lines in
   batches. (#402)
 - **`npm ci` no longer waits 5 minutes on a stalled request in a runner with the package cache.** On

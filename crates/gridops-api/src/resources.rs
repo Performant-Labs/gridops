@@ -2940,10 +2940,11 @@ pub async fn runner_action(
             }
         }
         "start" | "stop" | "pause" | "resume" | "restart" => {
-            if matches!(input.action.as_str(), "start" | "resume" | "restart")
-                && !builtin_host_enabled(&state).await
-            {
-                return Err(builtin_host_refusal());
+            if matches!(input.action.as_str(), "start" | "resume" | "restart") {
+                refuse_while_deleting(&pool_access(&state, &user, &runner.pool_id).await?)?;
+                if !builtin_host_enabled(&state).await {
+                    return Err(builtin_host_refusal());
+                }
             }
             if runner.ephemeral && matches!(input.action.as_str(), "start" | "restart") {
                 return Err(ApiError::Conflict(
@@ -4455,16 +4456,21 @@ async fn provision(
     )
     .await?;
     let now = now_millis();
-    if let Err(error) = sqlx::query("INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,bitbucket_connection_id,status,ephemeral,configuration_version,runtime,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'starting',?,?,?,?,?)")
+    // The pool may have been marked `deleting` since it was read above, so the
+    // insert asks again (#402).
+    let recorded = sqlx::query("INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,bitbucket_connection_id,status,ephemeral,configuration_version,runtime,created_at,updated_at) SELECT ?,?,?,?,?,?,?,'starting',?,?,?,?,? WHERE EXISTS (SELECT 1 FROM runner_pools WHERE id=? AND state!='deleting')")
         .bind(&runner_id).bind(pool_id)
         .bind((platform == "github").then(|| target_repository.as_ref().map(|repository| repository.repository_id)).flatten())
         .bind(&runner_name).bind(&provider).bind(platform).bind(bitbucket_connection.as_ref().map(|connection| &connection.id)).bind(runner_ephemeral)
-        .bind(pool.configuration_version).bind(runtime).bind(now).bind(now).execute(&state.database).await
+        .bind(pool.configuration_version).bind(runtime).bind(now).bind(now).bind(pool_id).execute(&state.database).await
+        .map(|inserted| inserted.rows_affected() > 0);
+    if !matches!(recorded, Ok(true))
+        && gridops_core::failure_cleanup(true, false, false).release_capacity
     {
-        if gridops_core::failure_cleanup(true, false, false).release_capacity {
-            release_runner_capacity(state, &capacity_lease).await;
-        }
-        return Err(error.into());
+        release_runner_capacity(state, &capacity_lease).await;
+    }
+    if !recorded? {
+        return Err(pool_being_deleted());
     }
     let result = async {
         let mut request = json!({
@@ -4596,11 +4602,15 @@ async fn provision(
 /// finishes the deletion (#402).
 fn refuse_while_deleting(pool: &PoolAccess) -> ApiResult<()> {
     if pool.state == "deleting" {
-        return Err(ApiError::Conflict(
-            "This pool is being deleted. Delete it again if the deletion was interrupted.".into(),
-        ));
+        return Err(pool_being_deleted());
     }
     Ok(())
+}
+
+fn pool_being_deleted() -> ApiError {
+    ApiError::Conflict(
+        "This pool is being deleted. Delete it again if the deletion was interrupted.".into(),
+    )
 }
 
 async fn set_pool_paused(

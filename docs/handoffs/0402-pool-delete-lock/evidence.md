@@ -9,16 +9,16 @@ Facts in unchanged code that the change relies on.
   >     StatusCode::REQUEST_TIMEOUT,
   >     Duration::from_secs(30),
   > ))
-- **Fact:** The reconciler never loads a pool in `deleting`, so it neither starts work for one nor resumes its deletion.
-  **Source:** `crates/gridops-reconciler/src/main.rs:922`
+- **Fact:** A reconciler pass that begins after a pool was marked `deleting` does not load it, so it neither starts work for it nor resumes its deletion. A pass that loaded it earlier is stopped by the two runner inserts, which are in the diff.
+  **Source:** `crates/gridops-reconciler/src/main.rs:925`
   **Verbatim excerpt:**
   > WHERE p.state != 'deleting'"#
 - **Fact:** A failed start is not retried for a pool in `deleting`.
   **Source:** `crates/gridops-core/src/fleet/retry.rs:205`
   **Verbatim excerpt:**
   > "paused" | "draining" | "deleting"
-- **Fact:** The API's own runner starts refuse a paused pool, and a pool marked `deleting` is always paused.
-  **Source:** `crates/gridops-api/src/resources.rs:4347-4349`
+- **Fact:** The API's own runner starts refuse a paused pool, and a pool marked `deleting` is always paused. A pool marked after this read is stopped by the runner insert, which is in the diff.
+  **Source:** `crates/gridops-api/src/resources.rs:4348-4350`
   **Verbatim excerpt:**
   > if pool.paused {
   >     return Err(ApiError::Conflict("Runner pool is paused.".into()));
@@ -69,3 +69,21 @@ Facts in unchanged code that the change relies on.
   > BEGIN
   > 	INSERT OR IGNORE INTO `runner_pool_installations` (`pool_id`,`installation_id`)
   > 	VALUES (NEW.`id`,NEW.`installation_id`);
+- **Fact:** Returning from a Tart start before `claim.start` gives the lane back without waking the pass, so a start refused for a pool in `deleting` does not hold up other pools' Tart starts.
+  **Source:** `crates/gridops-reconciler/src/tart_lane.rs:202-216`
+  **Verbatim excerpt:**
+  > impl Drop for TartClaim {
+  >     fn drop(&mut self) {
+  >         {
+  >             let mut state = self.lane.state();
+  >             state.claimed = false;
+  >             state.in_flight = None;
+  >         }
+  >         // An admission that was refused or failed started nothing, and the
+  >         // pass that asked carries on; a start that ran wakes the pass to
+  >         // record how it ended and to ask for the pools held back meanwhile.
+  >         if self.started {
+  >             self.lane.wake.notify_one();
+  >         }
+  >     }
+  > }

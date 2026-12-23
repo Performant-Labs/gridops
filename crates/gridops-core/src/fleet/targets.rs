@@ -569,7 +569,7 @@ async fn pool_docker_image(pool: &SqlitePool, pool_id: &str) -> Result<String, F
 /// Saves the pool's fleet settings: updates the platforms that are kept,
 /// adds new ones and archives the ones left out. A platform's revision only
 /// moves when it actually changes, so runners already waiting for it stay
-/// valid.
+/// valid. Refused for a pool in `deleting`.
 pub async fn save_pool_fleet(
     pool: &SqlitePool,
     pool_id: &str,
@@ -635,6 +635,15 @@ pub async fn save_pool_fleet(
     sync_gitlab_targets(pool).await?;
     let targets = pool_targets(pool, pool_id).await?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let deleting: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM runner_pools WHERE id=? AND state='deleting')",
+    )
+    .bind(pool_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if deleting {
+        return Err(FleetError::PoolDeleting);
+    }
     let now = crate::now_millis();
     let existing: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM pool_execution_profiles WHERE pool_id=? AND archived_at IS NULL",
@@ -831,18 +840,24 @@ macro_rules! live_placement {
 /// [`live_placement!`] for any placement of pool `?1`. A deletion asks this
 /// in every batch, under the write lock, so it starts from the few placements
 /// that have not finished and the few allocations still held, not from the
-/// pool's whole history. The ranges are "not cleaned, failed or stopped" in a
-/// form the state index can serve; a state added later counts as live.
-const LIVE_WORKLOADS: &str = "SELECT EXISTS (
+/// pool's whole history. The macro decides what is live; the ranges before it
+/// only let the state index skip placements, so they may skip no state but the
+/// macro's finished ones. A state added later counts as live.
+const LIVE_WORKLOADS: &str = concat!(
+    "SELECT EXISTS (
        SELECT 1 FROM workload_placements p CROSS JOIN workload_intents i ON i.id=p.intent_id
         WHERE (p.state<'cleaned' OR (p.state>'cleaned' AND p.state<'failed')
                OR (p.state>'failed' AND p.state<'stopped') OR p.state>'stopped')
-          AND i.pool_id=?1)
+          AND i.pool_id=?1
+          AND ",
+    live_placement!(),
+    ")
     OR EXISTS (
        SELECT 1 FROM capacity_allocations a INDEXED BY capacity_allocations_held_idx
         CROSS JOIN workload_placements p ON p.id=a.placement_id
         CROSS JOIN workload_intents i ON i.id=p.intent_id
-        WHERE a.state != 'released' AND i.pool_id=?1)";
+        WHERE a.state != 'released' AND i.pool_id=?1)"
+);
 
 /// The names of the pools with work on a target of GitLab connection `?1`
 /// that may still be on a machine, or that is queued for one. An admitted

@@ -441,8 +441,10 @@ so other writes go on meanwhile. The request waits up to 20 seconds for it:
 
 The deletion goes on when the client goes away. While it runs, and until it is
 finished, the pool is paused and its `state` is `deleting`: it gets no new
-runners, and editing it or any pool action (pause, resume, scale, retry,
-reconcile) is refused with `409`. It can't be taken back.
+runners. Editing it, any pool action (pause, resume, scale, retry, reconcile)
+and starting, resuming or restarting one of its runners are refused with `409`.
+So are saving its fleet profile and its capacity, with the code
+`revision_conflict`; repeating those does not help. It can't be taken back.
 
 A deletion that was interrupted (the API restarted, or a step failed, which the
 API log names as `runner pool was not deleted`) leaves the pool in `deleting`.
