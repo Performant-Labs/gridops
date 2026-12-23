@@ -1318,32 +1318,14 @@ pub(super) async fn removed(database: &SqlitePool, runner: &str) -> Result<bool>
     )
 }
 
-/// As before #409: while the replacement of a finished runner waits in a full
-/// pool, an idle runner of the pool gives way to it. The change to that rule
-/// is #405's.
-#[tokio::test]
-async fn without_per_run_labels_a_queued_replacement_costs_an_idle_runner_as_before() -> Result<()>
-{
-    let (fleet, runners) = warm_fleet(2, 2, 2).await?;
-    let database = &fleet.setup.app.database;
-    later(database, 5).await?;
-    seen_listening(&fleet.setup).await?;
-    sql(
-        database,
-        &format!(
-            "UPDATE runners SET status='failed' WHERE id='{}'",
-            runners[0]
-        ),
+/// Why the pool's start requests that still wait do so.
+pub(super) async fn waiting_for(database: &SqlitePool, pool: &str) -> Result<Vec<Option<String>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT reason_code FROM workload_intents WHERE pool_id=? AND status='queued'",
     )
-    .await?;
-    for _ in 0..3 {
-        fleet.pass().await?;
-    }
-    assert!(
-        removed(database, &runners[1]).await?,
-        "the idle runner was kept for a request that waits"
-    );
-    fleet.finish().await
+    .bind(pool)
+    .fetch_all(database)
+    .await?)
 }
 
 /// Runners idle past the pool's idle timeout still go, down to its minimum.

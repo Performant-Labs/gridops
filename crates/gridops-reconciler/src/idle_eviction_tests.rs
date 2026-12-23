@@ -210,13 +210,15 @@ impl Full {
     }
 
     /// Two more runners are wanted than the machine has room for, and their
-    /// requests wait. The pass that makes them finds the runners just started,
-    /// so it takes none.
+    /// requests wait, and so does that of a job of another pool, which none of
+    /// the runners could take. The pass that makes them finds the runners just
+    /// started, so it takes none.
     async fn let_work_wait(&self) -> Result<()> {
         for runner in &self.runners {
             self.online_for(runner, 0).await?;
         }
         want(self.database(), self.runners.len() + 2).await?;
+        a_job_of_another_pool_waits(self.database()).await?;
         self.fleet.pass().await?;
         let waiting: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM workload_intents WHERE pool_id='pool-gh' AND status='queued'",
@@ -224,6 +226,12 @@ impl Full {
         .fetch_one(self.database())
         .await?;
         anyhow::ensure!(waiting == 2, "{waiting} start requests wait, not 2");
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM workload_intents WHERE pool_id='pool-two' AND status='queued'",
+        )
+        .fetch_one(self.database())
+        .await?;
+        anyhow::ensure!(waiting >= 1, "no request of the other pool waits");
         self.age().await
     }
 
@@ -251,6 +259,52 @@ impl Full {
     async fn finish(self) -> Result<()> {
         self.fleet.finish().await
     }
+}
+
+/// A second pool on the machine, `pool-two`, for `other-label`.
+pub(crate) async fn add_a_pool(database: &SqlitePool) -> Result<()> {
+    sql(
+        database,
+        r#"INSERT INTO runner_pools (id,installation_id,name,scope,image,provider,providers,labels,docker_image,tart_image,desired_count,min_count,max_count,idle_timeout_minutes,autoscaling_enabled,created_at,updated_at)
+             VALUES ('pool-two',1,'pool-two','organization','runner:latest','docker','["docker"]','["other-label"]','runner:latest','',0,0,5,1440,1,20,20)"#,
+    )
+    .await?;
+    let target = gridops_core::fleet::targets::pool_targets(database, "pool-two")
+        .await?
+        .into_iter()
+        .next()
+        .context("pool-two has an organization fleet target")?;
+    sql(
+        database,
+        &format!(
+            "INSERT INTO pool_execution_profiles (id,pool_id,name,revision,enabled,runtime_kind,execution_os,architecture,mode,
+                 requires_docker_socket,all_authorized_hosts,image,labels_json,cpu_millis,memory_mib,disk_bytes,placement,created_at,updated_at)
+               SELECT 'c1000000-0000-4000-8000-000000000002','pool-two',name,revision,enabled,runtime_kind,execution_os,architecture,mode,
+                 requires_docker_socket,all_authorized_hosts,image,labels_json,cpu_millis,memory_mib,disk_bytes,placement,2,2
+                 FROM pool_execution_profiles WHERE pool_id='pool-gh' ORDER BY id LIMIT 1;
+             INSERT INTO profile_ci_targets (profile_id,target_id,enabled)
+               VALUES ('c1000000-0000-4000-8000-000000000002','{target}',1);"
+        ),
+    )
+    .await
+}
+
+/// Another pool of the machine, `pool-two`, with a job that waits for it: a job
+/// the pool's own runners cannot take, so a start request has a job behind it
+/// and an idle runner of `pool-gh` may give its place (#405).
+pub(crate) async fn a_job_of_another_pool_waits(database: &SqlitePool) -> Result<()> {
+    add_a_pool(database).await?;
+    let queued = now_millis() - MINUTE;
+    sql(
+        database,
+        &format!(
+            r#"INSERT INTO workflow_runs (id,repository_id,workflow_name,run_number,event,status,head_branch,head_sha,html_url,github_created_at,github_updated_at,created_at,updated_at)
+                 VALUES (900,10,'CI',1,'pull_request','in_progress','topic','abc','https://github.com/octo-org/app/actions/runs/900',{queued},{queued},{queued},{queued});
+               INSERT INTO workflow_jobs (id,run_id,name,status,labels,html_url,created_at,updated_at)
+                 VALUES (9000,900,'job-9000','queued','["other-label"]','https://github.com/octo-org/app/actions/runs/900/job/9000',{queued},{queued});"#
+        ),
+    )
+    .await
 }
 
 async fn want(database: &SqlitePool, runners: usize) -> Result<()> {
