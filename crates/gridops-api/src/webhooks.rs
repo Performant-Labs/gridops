@@ -17,8 +17,8 @@ use crate::{
 use gridops_core::{
     associate_runner_with_job, compatible_runner_provider, finish_earlier_attempts,
     fleet_health::classifier_cache::{JobOrigin, NewJob, category_for_insert},
-    now_millis, pool_demand, provider_capacities, provider_capacity_deficit, record_job_report,
-    scale_up_target,
+    now_millis, plain_queued_jobs, provider_capacities, provider_capacity_deficit,
+    record_job_report, scale_up_target,
 };
 
 mod gitlab;
@@ -936,7 +936,7 @@ async fn scale_for_queued_job(
     // tier, repository pools before organization pools, then age.
     let candidates = sqlx::query(concat!(
         r#"SELECT p.id,p.providers,p.labels,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.desired_count,p.max_count,p.queue_scale_factor,
-          COUNT(CASE WHEN r.deleted_at IS NULL AND r.busy=1
+          COUNT(CASE WHEN r.deleted_at IS NULL AND r.busy=1 AND r.target_run_id IS NULL
             AND r.status IN ('online','idle','busy') THEN 1 END) AS busy_count
         FROM runner_pools p JOIN repositories event_repo ON event_repo.id=?
         LEFT JOIN runners r ON r.pool_id=p.id
@@ -973,7 +973,7 @@ async fn scale_for_queued_job(
         let maximum = candidate.get::<i64, _>("max_count");
         let busy = candidate.get::<i64, _>("busy_count");
         let factor = candidate.get::<i64, _>("queue_scale_factor");
-        let demand = pool_demand(database, &pool_id, factor).await?;
+        let queued = plain_queued_jobs(database, &pool_id).await?;
         let provider_capacity =
             provider_capacities(database, &pool_id, &providers, &labels).await?;
         let active = provider_capacity
@@ -984,16 +984,11 @@ async fn scale_for_queued_job(
             .iter()
             .map(|capacity| provider_capacity_deficit(capacity, factor).max(0))
             .sum::<i64>();
-        // A run's runners are one per job, whatever the pool's factor (#409).
-        let target = scale_up_target(
-            desired,
-            busy.saturating_add(demand.run_runners),
-            demand.plain_queued,
-            factor,
-            maximum,
-        )
-        .max(active.saturating_add(placement_needed))
-        .min(maximum);
+        // The desired count is of plain runners. A job for its run's own runner
+        // raises nothing: the reconciler's next pass starts it (#409).
+        let target = scale_up_target(desired, busy, queued, factor, maximum)
+            .max(active.saturating_add(placement_needed))
+            .min(maximum);
         if target <= desired {
             return Ok(());
         }

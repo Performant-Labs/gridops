@@ -2037,6 +2037,41 @@ async fn a_job_only_a_manual_pool_can_run_is_neither_unmatched_nor_promised_a_ru
     Ok(())
 }
 
+/// #409: a manual pool's runners have its plain labels, so for a job that asks
+/// for its run's label the run page must not say it waits for one of them.
+#[tokio::test]
+async fn the_run_page_promises_no_manual_pool_runner_to_a_per_run_job() -> Result<()> {
+    let fixture = ApiFixture::start().await?;
+    let database = fixture.database().await?;
+    seed(
+        &database,
+        &[
+            DASHBOARD_REPOSITORIES.to_owned(),
+            org_pool("manual-pool", "[\"needs-manual\"]", ""),
+            "UPDATE runner_pools SET autoscaling_enabled=0 WHERE id='manual-pool';".to_owned(),
+            runner("idle", "manual-pool", "online", 0, false),
+            QUEUED_RUN.to_owned(),
+            job(1000, 100, "queued", "[\"needs-manual--run-100\"]", 10),
+        ],
+    )
+    .await?;
+
+    let run = run_detail(&fixture, 100).await?;
+    assert_eq!(
+        run_page_pools(&run, 1000).get("manual-pool"),
+        Some(&("manual".to_owned(), true))
+    );
+    let summary = run["jobs"][0]["diagnosis"]["summary"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        summary.contains("until autoscaling is turned on"),
+        "{summary}"
+    );
+    assert!(!summary.contains("to be free"), "{summary}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_queued_tile_counts_every_waiting_status_and_skips_finished_runs() -> Result<()> {
     let fixture = ApiFixture::start().await?;

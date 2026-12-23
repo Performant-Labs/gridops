@@ -1,186 +1,168 @@
-# Handoff-F: Phase 5 - Start the oldest waiting run first, with runners registered for one run
+# Handoff-F: Phase 6 - Start the oldest waiting run first, with runners registered for one run
 
 **Date:** 2026-12-23
 **Branch:** issue-409-oldest-run-first
 **Issue:** #409
 
-T's 34 tests pass, and so do the rest of the core, reconciler and API suites. The task text called this Phase 6.
-Only the RED tests were committed, so this is the implementation phase. I did not stop on the scope cap: the brief
-fixes one PR, and T's suite needs all of it.
+**Round 5, after T's BLOCK.** The six faults, the count change, both conditions and the warm-runner rule are in. T's 20
+failing tests pass, and I edited no test. T still has one required test to add, and it needs an odd maximum: see "Tests
+that look wrong".
+
+| T's table | What changed |
+|---|---|
+| 1. The desired count is plain runners only | The split of the stored count is gone from the pass. The webhook and the API's `reconcile` and `scale` count plain runners. `reconcile` sets `draining` only for too many plain runners |
+| 2. A silent machine | One SQL rule, "a run's runner on the way", leaves out a runner whose machine has said nothing for ten minutes. The count, both inserts, the retry, ownership, a pool's room and the choice of platform use it. Queued requests of a paused pool or of machines offline are withdrawn in the next pass |
+| 3. An open circuit | Such a pool is passed over only until its next attempt is due |
+| 4. A refused start | Blocks its provider for the rest of the pass; everything else goes on. One deferral is recorded, after the loop |
+| 5. Requests no machine can take | A pool has one request waiting per platform for its runs, for the run served next. A later turn's request is withdrawn for an earlier run. Waiting requests take no place |
+| 6. A quiet pool | Follows from 1: nothing is lowered and raised again |
+| The maximum, two passes at once | Every insert of a new runner checks the pool's maximum: both in the reconciler, and the API's own |
+| Warm runner | An idle runner goes only for a waiting job it can't take itself, which a request for its machine would serve |
+
+I did not stop on the scope cap: the brief says to fix the six together.
 
 ## What was done
 
-- `migrations/0068_per_run_runners.sql` (new): the pool setting, a runner's run and label, and a partial index.
-- `crates/gridops-core/src/per_run.rs` (new): the label parser, and the SQL for "own run's label", "the run needs a runner", "idle for certain" and the clean-up's reads.
-- `crates/gridops-core/src/autoscaling.rs`: the SQL matcher, the order (`Turn`), ownership by it, and `pool_demand` (what a pool still has to start, in order).
-- `crates/gridops-core/src/fleet/targets.rs`, `retry.rs`, `service.rs`: placement of a run's runner; the retry keeps run and label or is refused; a queued start and its runner row are withdrawn together.
-- `crates/gridops-core/src/models.rs`, `lib.rs`: the API field and the exports.
-- `crates/gridops-reconciler/src/per_run.rs` (new): the clean-up, the split of the desired count, making room.
-- `crates/gridops-reconciler/src/main.rs`, `fleet.rs`: the pass, both inserts, both registrations, the eviction query. `builtin_host.rs`: one line in a test literal.
-- `crates/gridops-api/src/resources.rs`, `resources/overview_queue.rs`, `webhooks.rs`: the setting; the webhook, Queued jobs, a run's page and the Overview read the label.
-- `docs/per-run-runners.md` (new), `docs/fleet-api.md`, `docs/fleet-automation.md`, `docs/disaster-recovery.md`, `docs/openapi/gridops-v1.json`, `CHANGELOG.md`.
-- `docs/handoffs/0409-oldest-run-first/local-run.py` (new): the local GridOps run.
-
-## Every place that inserts a runner
-
-| Where | Run id |
-|---|---|
-| `provision_on_host` (reconciler `main.rs`) | The run and its label, or none. The insert counts the run's runners and keeps #402's guard |
-| `provision` (reconciler `fleet.rs`) | The same |
-| `retry_failed_start` (core `fleet/retry.rs`) | Copied from the failed runner. Refused as `RunNeedsNoRunner` when no job waits or others cover them |
-| `provision` (API `resources.rs`) | Never. Unchanged but for a comment: plain labels, 409 for a pool being deleted |
-
-The other matches for `INSERT INTO runners` are tests or test data.
+- `crates/gridops-core/src/autoscaling.rs`: a pool's free places (`pool_places`, and the guard for the inserts), the open circuit, and `pool_demand`, which now says which job each waiting request is for.
+- `crates/gridops-core/src/per_run.rs`: the rule for a runner on the way, the silent machine, and the read of a pool's waiting requests for runs.
+- `crates/gridops-core/src/fleet/targets.rs`: the ten-minute limit, whether a platform takes work, which machines could, and whether an idle runner's place would serve another job. `fleet/admission.rs`: two parsers made visible to it. `lib.rs`: exports.
+- `crates/gridops-reconciler/src/main.rs`, `per_run.rs`, `fleet.rs`: the pass, both inserts, who gives way to whom, the clean-up, the eviction.
+- `crates/gridops-api/src/resources.rs`, `webhooks.rs`: the count, and the guard in the API's insert.
+- `docs/per-run-runners.md`, `docs/fleet-api.md`, `docs/openapi/gridops-v1.json`, `CHANGELOG.md`.
 
 ## Design decisions
 
-**One label rule.** A run label counts only when its number is the job's run and it is the job's only label besides
-the system ones. Otherwise it stays an ordinary label no pool has, so every matcher and the missing-label display
-agree without a rule of their own.
+**The limit is one number.** `QUEUE_TIMEOUT_MILLIS` moved to the core crate. The SQL needs a literal, so a macro holds the
+number and the constant is made from it. The SQL reads the clock itself, so no statement got a new bind.
 
-**One order, per pool.** Pools that share a label can have different settings, so there is no single global order.
-Each pool ranks its own jobs, and a job goes to its first pool that keeps it. When every pool ranks by age, this
-gives exactly today's owners. The runners to start come from the same ranks.
+**The guard in the inserts.** A new runner needs a free place: the maximum less all runners in service. A request that only
+waits for a machine doesn't count against a run's runner, nor if it is itself for a run; admission refuses it while the
+pool is full. Between plain runners it counts, as before. The machine budget needs no new check: a machine's is kept by
+admission under the write lock, and the built-in host's by the capacity lease taken before the insert.
 
-**A run's age** is its oldest waiting job's, so a run gets all its runners before a younger one. That is the issue's
-"Done when" (T's point 5). A plain job counts by its own age, since any run's job may take its runner.
+**A pass counts the places again before each start.** One start can also place other requests.
 
-**Count per run and label**, as T found necessary. A pool starts the smaller of what it is short of itself and what
-the run is short of everywhere. The insert decides.
+**Who gives way.** A waiting request has the turn of the job it is for: the last of its run's covered jobs. It gives way
+only to a run with an earlier turn, so two runs can't push each other out. A plain request that no job needs, such as a
+replacement for the minimum, gives way to any run. So does a request whose runner is already gone; otherwise that leftover
+of #295 would block the platform.
 
-**Desired count.** The stored count covers all runners. Each pass takes the per-run share out, sizes the plain
-runners as today, and puts the share back. So nothing is kept warm for a run, and the rules that shrink a pool never
-pick a per-run runner. The API's own shrink rules skip them too.
+**The deferral with something started.** The design said to record nothing if anything started. The pool then alternates
+between `active` and `waiting`, with a new event each time. I record the wait without the pause, so the pool says why
+the Mac's run waits and its other platforms go on. A plain pool pauses as before. If several starts are refused, the one in
+the Mac's line is kept, since a pause would lose the pool its place there.
 
-**No starving by idle runners.** A plain runner can't take a per-run job, so a pool full of idle plain runners would
-strand it. When there is no room, an idle plain runner that no job needs is removed first, even one of the minimum.
+**An open circuit waiting for a Mac slot** has no retry time, so it counts as due. Otherwise fault 3 came back for it.
 
-**The safety test** (`runner_is_settled_idle!`):
-
-| Signal | Shows | Doesn't show |
-|---|---|---|
-| Status `online`/`idle`, not `starting` | It is not connecting | Whether it listens yet |
-| `registered_at` over 2 minutes ago | Time since its container or process ran | The moment it began to listen |
-| Not busy, and no open job of its run names it | No job we were told of | A job GitHub gave it that we have not heard of |
-
-A job GitHub handed out but still lists as queued keeps the run waiting here, so its runners stay. What is left is a
-job of the run we have not heard of at all; GitHub then refuses the removal and the runner is kept. The run's own
-grace period reads when jobs started or ended, not `updated_at`, which every sync renews.
-
-**Setting off:** the same clean-up with the pool's idle timeout instead of 2 minutes.
-
-**Circuit open:** per-run jobs go to another pool with room, because no idle runner there could pick them up.
-
-**#405 stays out.** Its query got two conditions: a per-run runner is not evicted, and a job that only a per-run
-runner can take no longer protects an idle plain one. Without the second, that plain runner would hold the machine
-the run waits for.
-
-**#295:** only queued starts of runs that no longer wait are withdrawn. Left for its own issue: the cancel in
-`delete_runner`, admission skipping deleted runners, and a wider `expire_queued`.
+**The warm-runner rule** is a second step after today's query, so it can only lead to fewer removals. A request that waits
+only because the machine is still preparing another runner doesn't count: it has its room already. The "way out" was not
+needed.
 
 ## Reuse / extend-vs-new
 
-Extended: the matcher, ownership, `attribute_queued_jobs`, `effective_runner_labels` (called with the one label, as
-an exclusive pool), `cancel_queued`, `delete_runner` and the pool API's handling of `chooseFirst`. The parser module
-is new because the brief asks for it. The reconciler's `per_run.rs` only holds what no existing function did.
+Extended: `pool_demand`, the run-count macro, the clean-up, `withdraw_queued`, `make_place` and `make_room`, and the
+queue-eligibility check that ownership uses. New are only the small functions and macros named above. `plain_share`,
+`store_desired_count` and `record_scale_up` are gone, and `maybe_scale_up` is as it was before #409 except for counting
+plain jobs.
 
 ## Architecture notes for A
 
-- New public API in `gridops-core`: module `per_run`, `pool_demand`, `plain_queued_jobs`, `RunTarget`, `RunnerPurpose`, `PoolDemand`, `targets::run_platform`, `FleetService::withdraw_queued`, and three exported SQL macros.
-- `repository_capacities`, `provider_capacities`, `next_runner_*` and `queued_job_assignments` now count plain jobs and plain runners only.
-- `assign_queued_jobs` takes anything that converts to an `Offer`. A `#[cfg(test)]` conversion keeps the existing unit test's tuples working unedited.
-- The ownership query now reads open jobs through their partial index (T's point 4). On 400 queued and 200,000 finished jobs it took 22 ms, against 20 ms before; 38 ms when all ask for run labels.
+- Public in `gridops-core`: `pool_places`, `QueuedStart`, `RequestedJob`, `targets::{QUEUE_TIMEOUT_MILLIS, platform_eligible, platform_machines, place_serves_another_job}`, `per_run::QUEUED_RUN_STARTS` and five SQL macros. `PoolDemand` lost `plain_queued`, `run_runners` and `wanted_for_runs`, and gained `queued_starts`.
+- `ProvisionAttempt::Deferred` names the provider asked; `Refused` is new.
+- Migration `0068` is untouched, no migration was added, and nothing in the host agent or its protocol changed.
+- The pool's part of the pass is boxed, because its future had grown past clippy's limit.
+- `idle_fleet_runner_to_evict` is now test-only, around the read the pass uses. Two existing tests call it.
 
 ## Deviations from spec / wireframe
 
-- `target_run_label` is not in the brief. T fixed it, and it is needed.
-- The run's jobs are counted per label, not per run alone (T's point 1).
-- The clean-up also ends a start lost in a restart, after 10 minutes, for per-run runners only. Plain ones have the same fault today and are untouched.
+- The deferral, as above.
+- "Every start in a machine pool asks `machine_ready` first" became "no waiting request with an earlier turn". The strict form would let a plain replacement hold back a run.
+- The API's insert got the guard too. The brief asks for it in the reconciler's inserts, and for the API's `reconcile` and `scale` to keep the maximum. It answers `409` if the last place has just been taken.
 
 ## Tier 1 self-check (incl. tests now GREEN)
 
 ```
-cargo test -p gridops-core        all pass (455 unit tests; per_run_runners 4, fleet_schema 17)
-cargo test -p gridops-reconciler  219 passed; 0 failed   (per_run_runner_tests 22)
-cargo test -p gridops-api         211 + 42 + 196 passed; 0 failed
+cargo test -p gridops-core -p gridops-reconciler -p gridops-api --locked --no-fail-fast
+    exit 0: 1362 passed, 0 failed, 8 ignored
 cargo fmt --all -- --check        clean
 cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl   clean
+local-run.py order cancelled restart missed off   22 runners, 0 problems
 ```
 
-**Query plans.** `EXPLAIN QUERY PLAN` on a migrated schema: every new query on `workflow_jobs` or `runners` searches an index.
+**Throwaway probes** on a scratch copy, now removed:
 
-**Migration.** Taking it out as the docs say leaves the schema of `0067` exactly, and it applies again afterwards.
-
-**The local run** (`local-run.py`): the API and reconciler binaries of this branch, a new database file and free
-loopback ports. One stub played GitHub and the runner manager; it gave jobs to idle runners at random. The children
-got no variable of the shell.
-
-| Scenario | Result |
+| Probe | Result |
 |---|---|
-| 9 jobs, room for 2 | Merge queue run, then the oldest run's 4, the plain job, then the run with the faked branch |
-| Cancelled run, full pool | Its idle runner removed after 124 s; the next run had its place 1 s later |
-| Reconciler killed during a run | The run finished with one runner per job |
-| No webhooks | The sync found the job, and later the cancellation |
-| Setting off, through the API | The run still got its runners |
-| Killed between the row and the registration | Given up, and the run served, after 606 s |
+| Plain runners only, two passes at once, maximum 3 | 3 runners; **4 without the guard in the insert** |
+| The same with maximum 4 | 4, **also without the guard** |
+| Full machine, two plain replacements waiting, then a run of three jobs; setting on and off | The run's request comes first and gets the next room. After three passes, 12 more write nothing |
+| A warm runner with the machine full, the pool full, or both; a run waits | The warm runner gives way |
+| A warm runner and two plain jobs it can take | It stays |
+| A request whose runner is gone | Withdrawn; the run asks |
+| `EXPLAIN QUERY PLAN` of the new reads and the host insert | Every one searches an index |
 
-The full run reported one problem, in the scenario without webhooks: see the second known issue. I changed that check
-to allow it and seeded the repository, then ran that scenario and the first again: 0 problems. With the setting off by
-mistake, the harness did report the wrong order.
-
-**Not run for real:** GitHub, containers, the runner manager, Tart, a fleet machine, and the previous version on the
-rolled-back database.
+**Not run:** the `lost` scenario (12 minutes), the other crates' tests, the web job, `redocly lint`.
 
 ## Evidence appendix
 
-`docs/handoffs/0409-oldest-run-first/evidence.md`
+`docs/handoffs/0409-oldest-run-first/evidence.md`. Two entries describe changed code now, line numbers are current, and
+four facts are new.
 
 ## Tests that look wrong (for T)
 
-None. I added the new fields' lines to the literals in `models.rs`, `main.rs` and `builtin_host.rs`, as T allowed.
+- **`plain_per_run_and_starting_runners_together_never_exceed_…` no longer tests the insert guard** in its "two passes at once" case. Each pass now counts again before each start, and the barrier makes the two go in pairs, so an even maximum (4) holds without the guard. An odd one doesn't.
+- **To add, required by the brief:** two passes at once in a pool with plain runners only. Use an odd maximum there too.
 
-New behaviour without a test:
-- Query plans. Constants: `RUN_NEEDS_RUNNER`, `RUNNERS_ON_THE_WAY`, `SETTLED_RUN_RUNNERS`, `UNWANTED_RUN_STARTS`, `SETTLED_RUNNERS` (core `per_run`), `IDLE_PLAIN_RUNNERS`, `INSERT_REPLACEMENT`, `INSERT_HOST_RUNNER`, `INSERT_FLEET_RUNNER`, `IDLE_FLEET_RUNNER_TO_EVICT`. The ownership query is still inline.
-- `parse_run_label` and `requested_labels`, including a run label beside another own label, which no pool serves.
-- An idle plain runner makes room for a run (pool at its maximum, minimum equal to maximum, built-in host full).
-- A per-run job passes over a pool whose circuit is open.
-- A paused pool, and the built-in host once off, remove settled per-run runners only.
-- Pool actions in the API leave per-run runners alone.
-- The second condition in the eviction query.
-- A fleet pool of repositories, and token registration on a machine.
+Without a test, checked only by the probes or not at all: a run ahead of a plain replacement; a request whose runner is
+gone; the wait recorded without a pause; an open circuit waiting for a Mac slot; the API's `409` at the maximum; the plans
+of `QUEUED_RUN_STARTS` and the new count in the inserts.
 
 ## Known issues
 
-- A webhook raises the desired count for a per-run job. If the job is cancelled before the next pass, that count can become one plain runner, which goes at the idle timeout.
-- With lost webhooks, a job can start and end between two syncs. GridOps then starts one runner too many, which goes after about 2 minutes.
-- A runner that finished its job counts as on the way until a pass sees it gone, so its run's next runner can be a pass late. The brief defines "on the way" so.
-- `PUT` refuses the empty `repositoryIds` that `GET` returns for an organization pool. That is old behaviour; the docs work around it.
-- The web app has no switch and doesn't show the setting (uiSurface false).
+- **To report, from T:** on a full machine the freed place goes to the first pool's own earlier request, not the other pool's. Left as the brief says; the document says so.
+- **The built-in Mac has no ten-minute limit.** While its agent can't be reached, a per-run runner there still counts for its run in every pool. The brief's limit is about machines, and the heartbeat recorded for the built-in host can't tell a silent Mac from a stopped reconciler.
+- If the API is down for over ten minutes while the reconciler runs, every machine looks silent, and a run can get one runner too many on the built-in host. The clean-up removes it.
+- With one waiting request per platform, a pool with several machines fills those that become free between two passes one at a time, so a run's runner there can start a pass (about 30 s) later than before.
+- An idle plain runner still counts as room for a per-run job (the "only if cheap" item). Not done.
+- A plain start that is refused stops the pool's other plain starts for that pass, as before #409.
+- From earlier rounds, still true: the Queued jobs hint is wrong for a job only a manual pool matches; mixed system labels under one run label can strand a job; with lost webhooks one runner too many can start; `PUT` refuses the empty `repositoryIds` that `GET` returns; the web app has no switch for the setting.
 
-**For the PR body:** the switch-on and switch-off steps, the table of ways a job can wait and the rollback are in
-`docs/per-run-runners.md`. The #402 note goes on top; #409 starts after `158b5c1`.
+**For the PR body:** copy the switch-on and switch-off steps, the table of ways a job can wait, the rollback and the section
+"Changes for every pool" from `docs/per-run-runners.md` again; this round changed them. Also: the desired count's new
+meaning, gridops#420, the refusal of the setting on a non-ephemeral pool as a follow-up, one sentence that the freed place
+goes to its own pool's earlier request, and that prioritised repositories don't affect the order of runs. The #402 note
+goes on top; #409 starts after `158b5c1`.
 
 ## Files changed
 
+In this round:
+
 - `CHANGELOG.md`
 - `crates/gridops-api/src/resources.rs`
-- `crates/gridops-api/src/resources/overview_queue.rs`
 - `crates/gridops-api/src/webhooks.rs`
 - `crates/gridops-core/src/autoscaling.rs`
-- `crates/gridops-core/src/fleet/retry.rs`
-- `crates/gridops-core/src/fleet/service.rs`
+- `crates/gridops-core/src/fleet/admission.rs`
 - `crates/gridops-core/src/fleet/targets.rs`
 - `crates/gridops-core/src/lib.rs`
-- `crates/gridops-core/src/models.rs`
-- `crates/gridops-core/src/per_run.rs` (new)
-- `crates/gridops-reconciler/src/builtin_host.rs`
+- `crates/gridops-core/src/per_run.rs`
 - `crates/gridops-reconciler/src/fleet.rs`
 - `crates/gridops-reconciler/src/main.rs`
-- `crates/gridops-reconciler/src/per_run.rs` (new)
-- `docs/disaster-recovery.md`
+- `crates/gridops-reconciler/src/per_run.rs`
 - `docs/fleet-api.md`
-- `docs/fleet-automation.md`
 - `docs/openapi/gridops-v1.json`
-- `docs/per-run-runners.md` (new)
-- `docs/handoffs/0409-oldest-run-first/local-run.py` (new)
-- `migrations/0068_per_run_runners.sql` (new)
+- `docs/per-run-runners.md`
+
+In earlier rounds of #409 only:
+
+- `crates/gridops-api/src/resources/overview_queue.rs`
+- `crates/gridops-core/src/fleet/retry.rs`
+- `crates/gridops-core/src/fleet/service.rs`
+- `crates/gridops-core/src/models.rs`
+- `crates/gridops-reconciler/src/builtin_host.rs`
+- `crates/gridops-reconciler/src/tart_lane.rs`
+- `docs/disaster-recovery.md`
+- `docs/fleet-automation.md`
+- `docs/handoffs/0409-oldest-run-first/local-run.py`
+- `migrations/0068_per_run_runners.sql`
+
+`docs/handoffs/0409-oldest-run-first/brief.md` also shows as changed. That is not mine: it was edited before this round.

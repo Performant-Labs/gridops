@@ -13,7 +13,10 @@ use gridops_core::{
     connect_database_path,
     fleet::targets::{self, FleetSettingsInput},
     now_millis,
-    per_run::{RUNNERS_WITH_AN_OPEN_JOB, SETTLED_RUN_RUNNERS, SETTLED_RUNNERS},
+    per_run::{
+        RUN_NEEDS_RUNNER, RUNNERS_ON_THE_WAY, RUNNERS_WITH_AN_OPEN_JOB, SETTLED_RUN_RUNNERS,
+        SETTLED_RUNNERS, UNWANTED_RUN_STARTS, parse_run_label, requested_labels,
+    },
     queued_job_ownership,
 };
 use serde::Deserialize;
@@ -284,6 +287,58 @@ async fn ownership_gives_the_first_pools_last_place_to_the_run_served_first() ->
     db.close().await
 }
 
+/// The brief's rule that SQL and the Rust parser agree on what the label of a
+/// job's own run is, over every label of the table and a job's other labels.
+#[tokio::test]
+async fn the_sql_and_the_rust_parser_name_the_same_labels_as_a_runs_own() -> Result<()> {
+    const OWN_IN_SQL: &str = concat!(
+        "SELECT ",
+        gridops_core::own_run_label!("job", "?1"),
+        " FROM (SELECT ?2 AS run_id,?3 AS labels) job"
+    );
+    let db = Db::new("").await?;
+    let mut cases = label_table()?
+        .into_iter()
+        .map(|case| {
+            let own = parse_run_label(&case.label).is_some_and(|label| label.run_id == case.run);
+            (vec![case.label], case.run, own)
+        })
+        .collect::<Vec<_>>();
+    let label = "a--run-1--run-2";
+    for (others, own) in [
+        (vec!["self-hosted", "Linux", "X64"], true),
+        (vec!["A--RUN-1--RUN-2"], true),
+        (vec!["shared"], false),
+        (vec!["a--run-1--run-3"], false),
+    ] {
+        let labels = [vec![label], others].concat();
+        cases.push((labels.into_iter().map(str::to_owned).collect(), 2, own));
+    }
+    for (labels, run, own) in cases {
+        let rust = requested_labels(&labels, run);
+        let sql: bool = sqlx::query_scalar(OWN_IN_SQL)
+            .bind(&labels[0])
+            .bind(run)
+            .bind(serde_json::to_string(&labels)?)
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(
+            (rust.run_label.is_some(), sql),
+            (own, own),
+            "{labels:?} of run {run}: (Rust, SQL)"
+        );
+        if !own {
+            assert_eq!(rust.pool_labels, labels, "an ordinary label is kept");
+        }
+    }
+    assert_eq!(
+        requested_labels(&[label.to_owned()], 2).pool_labels,
+        ["a--run-1"],
+        "split at the last --run-"
+    );
+    db.close().await
+}
+
 /// #405: the one test for "idle for certain" also holds for a plain runner. It
 /// was registered for no run, so an open job of any run that names it, by name,
 /// by GitHub id or as its current job, keeps it although it is not marked busy.
@@ -339,26 +394,62 @@ async fn an_open_job_of_any_run_that_names_a_plain_runner_keeps_it() -> Result<(
     db.close().await
 }
 
-/// The widened check, wherever it is used, searches `runners` and
-/// `workflow_jobs` through an index and reads no finished job: production's
-/// database is large. A runner for one run still has its jobs read by run.
+/// A pool whose provisioning circuit is open starts nothing, and no idle runner
+/// of another pool can take a per-run job: that job moves to a pool with room,
+/// while a plain job stays. With no other pool it stays where it was.
 #[tokio::test]
-async fn the_settled_idle_check_reads_runners_and_jobs_through_indexes() -> Result<()> {
-    const OPEN: &str = "workflow_jobs_open_created_idx";
+async fn a_per_run_job_passes_over_a_pool_whose_circuit_is_open() -> Result<()> {
+    const LABEL: &str = "self-hosted-linux-fast";
+    let db = Db::new(&format!(
+        "{}{}{}{} UPDATE runner_pools SET provision_circuit_open=1 WHERE id='old';",
+        pool("old", LABEL, 1, 9),
+        pool("new", LABEL, 2, 9),
+        run_with_job(100, 10, "push", 100, &format!("{LABEL}--run-100")),
+        run_with_job(101, 10, "push", 101, LABEL),
+    ))
+    .await?;
+    assert_eq!(
+        db.owners().await?,
+        BTreeMap::from([(100, "new".to_owned()), (101, "old".to_owned())])
+    );
+    db.sql("UPDATE runner_pools SET paused=1 WHERE id='new'")
+        .await?;
+    assert_eq!(
+        db.owners().await?,
+        BTreeMap::from([(100, "old".to_owned()), (101, "old".to_owned())])
+    );
+    db.close().await
+}
+
+/// The clean-up's reads and the count of a run's runners search `runners` and
+/// `workflow_jobs` through an index: production's database is large.
+#[tokio::test]
+async fn the_count_and_the_clean_up_scan_neither_runners_nor_workflow_jobs() -> Result<()> {
     let db = Db::new("").await?;
     let mut wrong = Vec::new();
-    for (name, statement, runner_index) in [
+    for (name, statement, tables) in [
         (
-            "SETTLED_RUNNERS",
-            SETTLED_RUNNERS,
-            "sqlite_autoindex_runners_1",
+            "RUN_NEEDS_RUNNER",
+            RUN_NEEDS_RUNNER,
+            &["waiting_job", "coming"][..],
         ),
+        ("RUNNERS_ON_THE_WAY", RUNNERS_ON_THE_WAY, &["runners"]),
+        (
+            "SETTLED_RUN_RUNNERS",
+            SETTLED_RUN_RUNNERS,
+            &["runner", "taken", "asking"],
+        ),
+        (
+            "UNWANTED_RUN_STARTS",
+            UNWANTED_RUN_STARTS,
+            &["runner", "asking"],
+        ),
+        ("SETTLED_RUNNERS", SETTLED_RUNNERS, &["runner", "taken"]),
         (
             "RUNNERS_WITH_AN_OPEN_JOB",
             RUNNERS_WITH_AN_OPEN_JOB,
-            "sqlite_autoindex_runners_1",
+            &["runner", "taken"],
         ),
-        ("SETTLED_RUN_RUNNERS", SETTLED_RUN_RUNNERS, "runners_"),
     ] {
         let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {statement}"
@@ -368,27 +459,24 @@ async fn the_settled_idle_check_reads_runners_and_jobs_through_indexes() -> Resu
         .iter()
         .map(|row| row.get("detail"))
         .collect();
-        for (table, indexes) in [
-            ("runner", &[runner_index][..]),
-            ("taken", &["workflow_jobs_run_status_idx", OPEN]),
-        ] {
+        for table in tables {
+            // Walking the partial index of the open jobs reads no finished one.
+            // A per-run runner takes its own run's jobs only, so its job
+            // check searches that run's and walks nothing.
+            let bounded = |step: &String| {
+                step.starts_with(&format!("SEARCH {table} "))
+                    || (step.contains("workflow_jobs_open_created_idx")
+                        && (name, *table) != ("SETTLED_RUN_RUNNERS", "taken"))
+            };
             let steps = plan
                 .iter()
                 .filter(|step| {
+                    let step = format!("{step} ");
                     step.starts_with(&format!("SEARCH {table} "))
                         || step.starts_with(&format!("SCAN {table} "))
-                        || **step == format!("SCAN {table}")
                 })
                 .collect::<Vec<_>>();
-            // Walking the partial index of the open jobs reads no finished one.
-            let bounded = steps.iter().all(|step| {
-                (step.starts_with("SEARCH ") || step.contains(OPEN))
-                    && indexes.iter().any(|index| step.contains(index))
-            });
-            let used = indexes
-                .iter()
-                .all(|index| steps.iter().any(|step| step.contains(index)));
-            if !(bounded && used) {
+            if steps.is_empty() || !steps.into_iter().all(bounded) {
                 wrong.push(format!("{name}, {table}: {plan:#?}"));
             }
         }

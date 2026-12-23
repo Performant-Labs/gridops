@@ -6,6 +6,9 @@
 //! database file. What a runner is for is read from the registration GitHub
 //! got, since that alone decides which job the runner can be given.
 
+// Starts that cannot be made, and the limits a pool and a machine keep.
+mod blocked_starts;
+
 use std::collections::{BTreeMap, HashMap};
 
 use super::*;
@@ -59,23 +62,13 @@ pub(crate) async fn sql(database: &SqlitePool, sql: &str) -> Result<()> {
     Ok(())
 }
 
-/// Switches the per-run setting of every pool. Answers whether there is such
-/// a setting: before migration 0068 there is none, the pools keep today's
-/// behaviour, and the tests fail on that behaviour.
-async fn switch(database: &SqlitePool, on: bool) -> Result<bool> {
-    let known: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('runner_pools') WHERE name='per_run_runners')",
+/// Switches the per-run setting of every pool.
+async fn switch(database: &SqlitePool, on: bool) -> Result<()> {
+    sql(
+        database,
+        &format!("UPDATE runner_pools SET per_run_runners={}", i64::from(on)),
     )
-    .fetch_one(database)
-    .await?;
-    if known {
-        sql(
-            database,
-            &format!("UPDATE runner_pools SET per_run_runners={}", i64::from(on)),
-        )
-        .await?;
-    }
-    Ok(known)
+    .await
 }
 
 /// Run `id` in repository 10.
@@ -458,10 +451,7 @@ async fn a_queue_without_per_run_labels_is_served_as_before_whatever_the_setting
         let database = &setup.app.database;
         // One busy runner, so `ci` has room for one job only.
         sql(database, "INSERT INTO runners (id,pool_id,name,status,busy,created_at,updated_at) VALUES ('busy','ci','busy','busy',1,1,1)").await?;
-        assert!(
-            switch(database, on).await?,
-            "runner pools have no per-run setting"
-        );
+        switch(database, on).await?;
         pass(&setup).await?;
 
         let owners = gridops_core::queued_job_ownership(database)
@@ -584,13 +574,12 @@ async fn runners_on_the_way_in_one_pool_count_for_the_run_in_every_pool() -> Res
     ))
     .await?;
     let database = &setup.app.database;
-    if switch(database, true).await? {
-        sql(
-            database,
-            "UPDATE runner_pools SET per_run_runners=0 WHERE id='pool-b'",
-        )
-        .await?;
-    }
+    switch(database, true).await?;
+    sql(
+        database,
+        "UPDATE runner_pools SET per_run_runners=0 WHERE id='pool-b'",
+    )
+    .await?;
     let expected = BTreeMap::from([(Some(100), 2), (Some(101), 1)]);
     pass(&setup).await?;
     assert_eq!(in_service(&setup).await?, expected, "started in pool-b");
@@ -924,6 +913,198 @@ async fn only_a_runner_no_job_was_given_to_is_removed_when_a_runs_jobs_are_taken
     Ok(())
 }
 
+/// Only a run's own runner takes its jobs, so an idle plain runner no job
+/// needs gives its place to a waiting run, even one of the pool's minimum,
+/// and the minimum comes back once the run is done. A runner a job names is
+/// not idle, though GitHub does not show it as busy yet (#405): it stays.
+#[tokio::test]
+async fn an_idle_plain_runner_makes_room_for_a_run_unless_a_job_names_it() -> Result<()> {
+    for named in [false, true] {
+        let setup = setup(&format!(
+            "{} UPDATE runner_pools SET min_count=1,desired_count=1 WHERE id='ci';",
+            pool("ci", 1, 9),
+        ))
+        .await?;
+        let database = &setup.app.database;
+        switch(database, true).await?;
+        pass(&setup).await?;
+        assert_eq!(registered(&setup), [None], "the pool's minimum");
+        let plain = setup.github_registrations.accepted()[0].clone();
+        later(database, PAST_GRACE).await?;
+        if named {
+            sql(
+                database,
+                &format!(
+                    "{}{} UPDATE workflow_jobs SET status='in_progress',runner_name='{}',runner_id={},started_at=updated_at WHERE id=2000",
+                    run(200, "pull_request", "topic"),
+                    job(2000, 200, 1, LABEL),
+                    plain.name,
+                    row(database, &plain)
+                        .await?
+                        .github_runner_id
+                        .context("its GitHub id")?,
+                ),
+            )
+            .await?;
+        }
+        sql(database, &waiting_run(100, 1, 1)).await?;
+        pass(&setup).await?;
+        pass(&setup).await?;
+
+        if named {
+            let kept = row(database, &plain).await?;
+            assert!(
+                !kept.deleted && kept.status != "failed",
+                "a runner a job was given to was removed"
+            );
+            assert_eq!(registered(&setup), [None], "the pool is full");
+        } else {
+            assert_removed(&setup, &plain, "the idle plain runner").await?;
+            assert_eq!(registered(&setup), [None, Some(100)]);
+            cancel(database, 1000).await?;
+            later(database, PAST_GRACE).await?;
+            for _ in 0..3 {
+                pass(&setup).await?;
+            }
+            assert_eq!(
+                in_service(&setup).await?,
+                BTreeMap::from([(None, 1)]),
+                "the minimum is back"
+            );
+        }
+        setup.finish().await?;
+    }
+    Ok(())
+}
+
+/// An operator lowers the maximum under a pool's idle runners while a run
+/// waits: no pass starts a runner over the new maximum, not even in a place it
+/// has just freed, and `max_count = 0` starts nothing. Below the maximum the
+/// run then gets every place.
+#[tokio::test]
+async fn a_pool_lowered_below_its_runners_starts_none_over_the_new_maximum() -> Result<()> {
+    for max in [0, 1, 2] {
+        let setup = setup(&format!(
+            "{} UPDATE runner_pools SET min_count=3,desired_count=3 WHERE id='ci';",
+            pool("ci", 3, 9),
+        ))
+        .await?;
+        let database = &setup.app.database;
+        switch(database, true).await?;
+        pass(&setup).await?;
+        assert_eq!(registered(&setup), [None; 3], "max {max}: the setup");
+        later(database, PAST_GRACE).await?;
+        sql(
+            database,
+            &format!(
+                "UPDATE runner_pools SET min_count=0,max_count={max} WHERE id='ci'; {}",
+                waiting_run(100, 3, 1)
+            ),
+        )
+        .await?;
+        for round in 1..=4 {
+            pass(&setup).await?;
+            let live = in_service(&setup).await?;
+            assert!(
+                live.values().sum::<usize>() <= max,
+                "max {max}, pass {round}: {live:?}"
+            );
+            if round >= 2 {
+                let expected = (max > 0).then_some((Some(100), max));
+                assert_eq!(
+                    live,
+                    expected.into_iter().collect(),
+                    "max {max}, pass {round}"
+                );
+            }
+        }
+        setup.finish().await?;
+    }
+    Ok(())
+}
+
+/// A full pool's desired count cannot hold the plain share beside the per-run
+/// one, so every pass takes it out and raises it again. Only a rise of the
+/// pool's whole count is recorded, or both logs grow with every pass.
+#[tokio::test]
+async fn a_full_pool_records_an_autoscale_once_and_not_on_every_pass() -> Result<()> {
+    for plain_job_waits in [true, false] {
+        let plain = if plain_job_waits {
+            format!(
+                "{}{}",
+                run(200, "pull_request", "topic"),
+                job(2000, 200, 1, LABEL)
+            )
+        } else {
+            String::new()
+        };
+        let setup = setup(&format!(
+            "{}{}{plain}",
+            pool("ci", 2, 9),
+            waiting_run(100, 2, 5),
+        ))
+        .await?;
+        let database = &setup.app.database;
+        switch(database, true).await?;
+        for round in 1..=6 {
+            pass(&setup).await?;
+            let records: (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM audit_events WHERE action='runner_pool.autoscaled'),
+                        (SELECT COUNT(*) FROM runner_events WHERE event='Autoscale requested')",
+            )
+            .fetch_one(database)
+            .await?;
+            let expected = i64::from(plain_job_waits);
+            assert_eq!(
+                records,
+                (expected, expected),
+                "audits and events after pass {round}, plain job waiting: {plain_job_waits}"
+            );
+        }
+        assert_eq!(registered(&setup), [Some(100), Some(100)], "a full pool");
+        setup.finish().await?;
+    }
+    Ok(())
+}
+
+/// A paused pool, and the built-in host once it is off, keep no idle per-run
+/// runner, though its run still waits. One a job names stays, busy or not.
+#[tokio::test]
+async fn a_draining_pool_removes_only_the_per_run_runners_no_job_was_given_to() -> Result<()> {
+    for (why, drain) in [
+        ("paused", "UPDATE runner_pools SET paused=1"),
+        (
+            "built-in host off",
+            "INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES ('builtinRunnerHostEnabled','false',1)",
+        ),
+    ] {
+        let setup = setup(&format!("{}{}", pool("ci", 5, 9), waiting_run(100, 2, 5))).await?;
+        let database = &setup.app.database;
+        switch(database, true).await?;
+        pass(&setup).await?;
+        assert_eq!(registered(&setup), [Some(100), Some(100)], "{why}");
+        let accepted = setup.github_registrations.accepted();
+        sqlx::query("UPDATE workflow_jobs SET status='in_progress',runner_name=? WHERE id=1000")
+            .bind(&accepted[0].name)
+            .execute(database)
+            .await?;
+        later(database, PAST_GRACE).await?;
+        sql(database, drain).await?;
+        pass(&setup).await?;
+        pass(&setup).await?;
+        assert_removed(&setup, &accepted[1], why).await?;
+        let kept = row(database, &accepted[0]).await?;
+        assert!(
+            !kept.deleted && kept.status != "failed",
+            "{why}: the runner a job names was removed ({})",
+            kept.status
+        );
+        assert_eq!(registered(&setup).len(), 2, "{why}: a runner was started");
+        setup.finish().await?;
+    }
+    Ok(())
+}
+
 /// With the setting off, the clean-up does not run, but a per-run runner must
 /// not hold its place for ever: it goes once it has been idle for the pool's
 /// idle timeout and its run has no job waiting, even while another runner of
@@ -1032,6 +1213,42 @@ async fn a_fleet_runner_has_only_its_runs_label_and_is_not_removed_while_it_conn
     fleet.finish().await
 }
 
+/// The count is per run over every host: a machine's runner on the way counts
+/// for its job when a pool on the built-in host takes the run over, which then
+/// starts one for the next job only.
+#[tokio::test]
+async fn a_machines_runner_counts_for_the_run_on_the_built_in_host_too() -> Result<()> {
+    let fleet = fleet(1).await?;
+    let database = &fleet.setup.app.database;
+    fleet.running().await?;
+    sql(
+        database,
+        &format!(
+            "{} UPDATE runner_pools SET choose_first=1,per_run_runners=1 WHERE id='ci';",
+            pool("ci", 5, 9)
+        ),
+    )
+    .await?;
+    fleet.pass().await?;
+    fleet.pass().await?;
+    assert_eq!(
+        registered(&fleet.setup),
+        [Some(100)],
+        "a second runner for the one job"
+    );
+
+    sql(database, &job(1001, 100, 1, &per_run(100))).await?;
+    fleet.pass().await?;
+    fleet.pass().await?;
+    let pools: Vec<String> = sqlx::query_scalar(
+        "SELECT pool_id FROM runners WHERE target_run_id=100 AND deleted_at IS NULL ORDER BY pool_id",
+    )
+    .fetch_all(database)
+    .await?;
+    assert_eq!(pools, ["ci", "pool-gh"]);
+    fleet.finish().await
+}
+
 /// A machine that fails a per-run runner's start gets the run another runner,
 /// again with its run's label only and for the same run.
 #[tokio::test]
@@ -1114,10 +1331,8 @@ async fn a_failed_fleet_start_is_not_retried_when_the_run_needs_no_other_runner(
 async fn a_cancelled_runs_queued_start_request_is_withdrawn() -> Result<()> {
     let fleet = fleet(1).await?;
     let database = &fleet.setup.app.database;
-    sqlx::query("UPDATE fleet_hosts SET lifecycle_state='draining' WHERE id=?")
-        .bind(HOST)
-        .execute(database)
-        .await?;
+    // The machine is online and full, so the request can only wait.
+    sql(database, "UPDATE host_resource_domains SET cpu_millis=0").await?;
     fleet.pass().await?;
     let requests = async || -> Result<Vec<(String, String)>> {
         Ok(sqlx::query_as(
@@ -1157,11 +1372,8 @@ async fn an_idle_per_run_runner_is_not_evicted_for_other_work() -> Result<()> {
         fleet.setup.github_registrations.accepted()[0].run(),
         Some(100)
     );
-    // Another run waits for a machine that takes no more work.
-    sqlx::query("UPDATE fleet_hosts SET lifecycle_state='draining' WHERE id=?")
-        .bind(HOST)
-        .execute(database)
-        .await?;
+    // Another run waits for the machine, which the first runner fills.
+    sql(database, "UPDATE host_resource_domains SET cpu_millis=1000").await?;
     sql(database, &waiting_run(101, 1, 1)).await?;
     fleet.pass().await?;
     later(database, PAST_GRACE).await?;
@@ -1171,6 +1383,57 @@ async fn an_idle_per_run_runner_is_not_evicted_for_other_work() -> Result<()> {
         .bind(&runner)
         .execute(database)
         .await?;
-    assert_eq!(evicted().await?, Some(runner), "the same runner, plain");
+    assert_eq!(
+        evicted().await?,
+        Some(runner.clone()),
+        "the same runner, plain"
+    );
+
+    // In its repository, a job only a run's own runner can take keeps no plain
+    // one; a job it can take does.
+    sql(
+        database,
+        "UPDATE runners SET target_repository_id=(SELECT repository_id FROM workflow_runs WHERE id=101)",
+    )
+    .await?;
+    assert_eq!(evicted().await?, Some(runner), "only per-run jobs wait");
+    sql(
+        database,
+        r#"UPDATE workflow_jobs SET labels='["self-hosted","linux"]' WHERE run_id=101"#,
+    )
+    .await?;
+    assert_eq!(evicted().await?, None, "a job it can take waits");
     fleet.finish().await
+}
+
+// ---------------------------------------------------------------------------
+// Query plans
+// ---------------------------------------------------------------------------
+
+/// The built-in host's insert searches `runners` and `workflow_jobs` through an
+/// index. The eviction's reads have their plan test in `idle_eviction_tests`.
+#[tokio::test]
+async fn the_host_insert_and_the_eviction_scan_neither_runners_nor_workflow_jobs() -> Result<()> {
+    let setup = setup("").await?;
+    for (statement, tables) in [(INSERT_HOST_RUNNER, ["waiting_job", "coming"])] {
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {statement}"
+        )))
+        .fetch_all(&setup.app.database)
+        .await?
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        for table in tables {
+            assert!(
+                plan.iter()
+                    .any(|step| step.starts_with(&format!("SEARCH {table} ")))
+                    && !plan
+                        .iter()
+                        .any(|step| format!("{step} ").starts_with(&format!("SCAN {table} "))),
+                "{table}: {plan:#?}"
+            );
+        }
+    }
+    setup.finish().await
 }

@@ -2282,7 +2282,7 @@ pub async fn workflow_run(
                     run.get::<i64, _>("repository_id"),
                     run.get::<i64, _>("installation_id"),
                     // A label of this run stands for the pool label in it.
-                    &gridops_core::per_run::requested_labels(&labels, run.get("id")).pool_labels,
+                    &gridops_core::per_run::requested_labels(&labels, run.get("id")),
                     waiting.get(&row.get::<i64, _>("id")),
                 )
                 .await?,
@@ -4472,11 +4472,15 @@ async fn provision(
     .await?;
     let now = now_millis();
     // The pool may have been marked `deleting` since it was read above, so the
-    // insert asks again (#402).
+    // insert asks again (#402), and whether it is below its maximum: a pass of
+    // the reconciler may have started runners meanwhile (#409).
     // It names no run: this is always one of the pool's plain runners, and no
     // run counts it as on the way, though the pool's per-run setting is on and
     // runs wait (#409). The reconciler starts theirs.
-    let recorded = sqlx::query("INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,bitbucket_connection_id,status,ephemeral,configuration_version,runtime,created_at,updated_at) SELECT ?,?,?,?,?,?,?,'starting',?,?,?,?,? WHERE EXISTS (SELECT 1 FROM runner_pools WHERE id=? AND state!='deleting')")
+    let recorded = sqlx::query(concat!(
+        "INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,bitbucket_connection_id,status,ephemeral,configuration_version,runtime,created_at,updated_at) SELECT ?,?,?,?,?,?,?,'starting',?,?,?,?,? WHERE ",
+        gridops_core::pool_takes_a_runner!("?", "0"),
+    ))
         .bind(&runner_id).bind(pool_id)
         .bind((platform == "github").then(|| target_repository.as_ref().map(|repository| repository.repository_id)).flatten())
         .bind(&runner_name).bind(&provider).bind(platform).bind(bitbucket_connection.as_ref().map(|connection| &connection.id)).bind(runner_ephemeral)
@@ -4488,7 +4492,17 @@ async fn provision(
         release_runner_capacity(state, &capacity_lease).await;
     }
     if !recorded? {
-        return Err(pool_being_deleted());
+        let stays: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM runner_pools WHERE id=? AND state!='deleting')",
+        )
+        .bind(pool_id)
+        .fetch_one(&state.database)
+        .await?;
+        return Err(if stays {
+            ApiError::Conflict("The pool already has its maximum number of runners.".into())
+        } else {
+            pool_being_deleted()
+        });
     }
     let result = async {
         let mut request = json!({
@@ -4817,10 +4831,20 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
         }));
     }
     let refreshed = runners_for_pool(state, pool_id).await?;
-    let active = refreshed
+    // The desired count is of the plain runners. Those registered for one run
+    // are the reconciler's to start and remove, and share the maximum (#409).
+    let plain_desired = pool.desired_count as usize;
+    let in_service = refreshed
         .iter()
         .filter(|runner| active_status(&runner.runner_status))
+        .count();
+    let plain = refreshed
+        .iter()
+        .filter(|runner| !runner.for_a_run && active_status(&runner.runner_status))
         .collect::<Vec<_>>();
+    let missing = plain_desired
+        .saturating_sub(plain.len())
+        .min((pool.max_count as usize).saturating_sub(in_service));
     let mut provisioned = 0;
     let mut removed = 0;
     let mut handed_over = 0;
@@ -4829,27 +4853,24 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
     // pool's runners on machines, and a pool without fleet execution is shown
     // as unable to run.
     let host_on = builtin_host_enabled(state).await;
-    if active.len() < pool.desired_count as usize {
+    if missing > 0 {
         if starts_belong_to_reconciler(
             &json_array(&pool.providers),
             gitlab::pool_has_gitlab_targets(state, pool_id).await?,
         ) {
-            handed_over = pool.desired_count as usize - active.len();
+            handed_over = missing;
         } else if host_on {
-            for _ in active.len()..pool.desired_count as usize {
+            for _ in 0..missing {
                 provision(state, user, pool_id, None).await?;
                 provisioned += 1;
             }
         }
-    } else if active.len() > pool.desired_count as usize {
-        let count = active.len() - pool.desired_count as usize;
-        for runner in active
+    } else if plain.len() > plain_desired {
+        let count = plain.len() - plain_desired;
+        for runner in plain
             .into_iter()
             .filter(|runner| {
-                runner.ci_platform != "bitbucket"
-                    && !runner.busy
-                    && !runner.for_a_run
-                    && !out_of_sight(runner)
+                runner.ci_platform != "bitbucket" && !runner.busy && !out_of_sight(runner)
             })
             .take(count)
         {
@@ -4862,6 +4883,10 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
         .iter()
         .filter(|runner| active_status(&runner.runner_status))
         .count();
+    let final_plain = final_runners
+        .iter()
+        .filter(|runner| !runner.for_a_run && active_status(&runner.runner_status))
+        .count();
     let outdated = final_runners
         .iter()
         .filter(|runner| runner.configuration_version < pool.configuration_version)
@@ -4869,7 +4894,7 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
     sqlx::query("UPDATE runner_pools SET state=?,updated_at=? WHERE id=? AND state!='deleting'")
         .bind(if outdated > 0 {
             "updating"
-        } else if final_active > pool.desired_count as usize {
+        } else if final_plain > plain_desired {
             "draining"
         } else {
             "active"
@@ -5507,7 +5532,8 @@ fn workflow_run_json(row: &sqlx::sqlite::SqliteRow, system_admin: bool) -> Value
 /// - `paused`: the pool is paused.
 /// - `incompatible`: it can't run the job's labels.
 /// - `manual`: it can run the job but is in manual mode, so nothing starts a
-///   runner for it; the job waits for one of the pool's own runners.
+///   runner for it; the job waits for one of the pool's own runners, and one
+///   that asks for its run's label (#409) for autoscaling to be turned on.
 /// - `circuit_open`: its provisioning circuit is open.
 /// - `ready`: it owns the job and has room to start or free a runner for it.
 /// - `at_capacity`: it can run the job but has used up its room (`max_count`
@@ -5520,10 +5546,11 @@ async fn diagnose_queued_job(
     user: &AuthUser,
     repository_id: i64,
     installation_id: i64,
-    requested_labels: &[String],
+    requested: &gridops_core::per_run::RequestedLabels,
     waiting: Option<&gridops_core::WaitingJobPools>,
 ) -> ApiResult<Value> {
     use gridops_core::{PoolStanding, WaitingJobOwner};
+    let requested_labels = requested.pool_labels.as_slice();
     let rows = sqlx::query(
         r#"SELECT p.id,p.name,p.labels,p.providers,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.paused,p.provision_circuit_open,p.max_count,
           (SELECT json_group_array(json_array(fp.execution_os,fp.architecture,fp.placement))
@@ -5670,6 +5697,12 @@ async fn diagnose_queued_job(
         (Some(WaitingJobOwner::Scaling(_)), None) => {
             "A pool that also covers repositories you can't access will start a runner for this job."
                 .to_owned()
+        }
+        (Some(WaitingJobOwner::Manual { .. }), Some(pool)) if requested.run_label.is_some() => {
+            format!(
+                "No autoscaling pool can start a runner for this job. {} matches it but is in manual mode: GridOps does not start runners for queued jobs in manual mode, and the pool's own runners can't take a job that asks for a runner of its workflow run. The job will not start until autoscaling is turned on.",
+                pool["name"].as_str().unwrap_or_default()
+            )
         }
         (Some(WaitingJobOwner::Manual { .. }), Some(pool)) => {
             let name = pool["name"].as_str().unwrap_or_default();

@@ -21,7 +21,9 @@ pub(crate) struct ManagerLog {
     /// The runners it started, as `GET /v1/runners` lists them.
     pub(crate) running: Mutex<Vec<Value>>,
     /// Refuse Tart admissions for want of a VM slot.
-    refuse_tart: AtomicBool,
+    pub(crate) refuse_tart: AtomicBool,
+    /// Refuse Docker admissions for want of room on the host.
+    pub(crate) refuse_docker: AtomicBool,
     /// A Tart start waits for a permit here, so a test decides when it ends.
     pub(crate) tart_gate: Semaphore,
     /// A Tart start that ends fails.
@@ -69,6 +71,7 @@ impl Default for ManagerLog {
             starts: Mutex::default(),
             running: Mutex::default(),
             refuse_tart: AtomicBool::default(),
+            refuse_docker: AtomicBool::default(),
             tart_gate: Semaphore::new(0),
             tart_fails: AtomicBool::default(),
             slots_in_use: AtomicU64::default(),
@@ -341,6 +344,15 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
                             Json(json!({
                                 "code": "vm_slot_busy",
                                 "error": "Waiting for a macOS VM slot: position 1 of 1 in the queue. 2 of 2 slots in use (GridOps runners: 0; other software: 2 — runner-warm-1 (ci), runner-warm-2 (ci)).",
+                            })),
+                        );
+                    }
+                    if provider == "docker" && log.refuse_docker.load(Ordering::SeqCst) {
+                        return (
+                            Status::TOO_MANY_REQUESTS,
+                            Json(json!({
+                                "code": "host_capacity_exhausted",
+                                "error": "the host has no safe capacity",
                             })),
                         );
                     }

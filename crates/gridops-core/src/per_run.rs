@@ -134,9 +134,49 @@ macro_rules! own_run_label {
     };
 }
 
+/// SQL: `runners` row `$runner` is placed on a machine that has not been heard
+/// from for the queue timeout ([`queue_timeout_millis!`](crate::queue_timeout_millis)),
+/// so nobody can say whether it will ever take a job. Binds nothing.
+#[macro_export]
+macro_rules! on_a_silent_machine {
+    ($runner:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM workload_placements silent_placement
+               JOIN fleet_hosts silent_host ON silent_host.id=silent_placement.host_id
+              WHERE silent_placement.workload_id=",
+            $runner,
+            ".id AND COALESCE(silent_host.last_heartbeat_at,0)<unixepoch()*1000-",
+            $crate::queue_timeout_millis!(),
+            ")"
+        )
+    };
+}
+
+/// SQL: `runners` row `$runner`, registered for one run, is on the way for a job
+/// of it: recorded, not deleted, without a job yet, and not on a machine that
+/// went silent. Everything that asks whether a job still needs a runner uses
+/// this, so a runner that stops counting stops counting everywhere. It keeps
+/// its place in its own pool all the same. Binds nothing.
+#[macro_export]
+macro_rules! run_runner_on_the_way {
+    ($runner:literal) => {
+        concat!(
+            "(",
+            $runner,
+            ".status IN ('starting','online','idle') AND ",
+            $runner,
+            ".busy=0 AND ",
+            $runner,
+            ".deleted_at IS NULL AND NOT ",
+            $crate::on_a_silent_machine!($runner),
+            ")"
+        )
+    };
+}
+
 /// SQL: run `$run` has more jobs waiting for `$label` than runners with that
-/// label on the way (recorded, not deleted, and without a job yet), over every
-/// pool and machine. Both sides count by label: a run may ask for two pools'
+/// label on the way ([`run_runner_on_the_way!`](crate::run_runner_on_the_way)),
+/// over every pool and machine. Both sides count by label: a run may ask for two pools'
 /// labels, and a runner carries one. Spliced into the statements that record
 /// a runner, so that two passes, pools or processes never start one too many
 /// between them: `SQLite` runs one write at a time. Binds nothing.
@@ -152,43 +192,11 @@ macro_rules! run_needs_runner {
             $crate::asks_only_for!("waiting_job", $label),
             ") > (SELECT COUNT(*) FROM runners coming WHERE coming.target_run_id=",
             $run,
-            " AND coming.status IN ('starting','online','idle') AND coming.busy=0
-                AND coming.deleted_at IS NULL AND lower(coming.target_run_label)=lower(",
+            " AND ",
+            $crate::run_runner_on_the_way!("coming"),
+            " AND lower(coming.target_run_label)=lower(",
             $label,
             ")))"
-        )
-    };
-}
-
-/// SQL: a job that is not finished names `runners` row `$runner`, by name, GitHub
-/// id or `current_job_id`, whatever the runner's own row says (#405). A runner
-/// registered for one run can only have that run's jobs, which are read by run.
-/// Any other runner may have a job of any run: no index covers `runner_name`, so
-/// the open jobs are read, through their partial index and never the finished
-/// ones. Binds nothing.
-#[macro_export]
-macro_rules! open_job_names_runner {
-    ($runner:literal) => {
-        concat!(
-            "(EXISTS (SELECT 1 FROM workflow_jobs taken WHERE taken.run_id=",
-            $runner,
-            ".target_run_id AND taken.status<>'completed' AND (taken.runner_name=",
-            $runner,
-            ".name OR taken.runner_id=",
-            $runner,
-            ".github_runner_id OR taken.id=",
-            $runner,
-            ".current_job_id)) OR (",
-            $runner,
-            ".target_run_id IS NULL AND EXISTS (SELECT 1
-                FROM workflow_jobs taken INDEXED BY workflow_jobs_open_created_idx
-               WHERE taken.status<>'completed' AND (taken.runner_name=",
-            $runner,
-            ".name OR taken.runner_id=",
-            $runner,
-            ".github_runner_id OR taken.id=",
-            $runner,
-            ".current_job_id))))"
         )
     };
 }
@@ -201,14 +209,34 @@ macro_rules! open_job_names_runner {
 /// - it connected before `$before`, whenever it was started. `registered_at`
 ///   is when its container or process was first seen running, the closest
 ///   `GridOps` knows to when it began to listen;
-/// - no open job names it ([`open_job_names_runner!`](crate::open_job_names_runner)).
+/// - no open job names it, by name, GitHub id or `current_job_id`. For a runner
+///   of one run (`for_a_run`) only that run's jobs count, since it can take no
+///   other, and they are found by the run's index; for a `plain` runner every
+///   open job does, read through the partial index of open jobs, which the
+///   statement names so that a different plan cannot scan the finished ones.
 ///
 /// What none of these can show is a job GitHub gave the runner that `GridOps`
 /// has not heard of. GitHub then refuses to remove the runner, and it is kept.
 /// `$before` is a bind or an expression.
 #[macro_export]
 macro_rules! runner_is_settled_idle {
-    ($runner:literal, $before:literal) => {
+    (plain $runner:literal, $before:literal) => {
+        $crate::runner_is_settled_idle!(
+            @jobs " INDEXED BY workflow_jobs_open_created_idx",
+            "",
+            $runner,
+            $before
+        )
+    };
+    (for_a_run $runner:literal, $before:literal) => {
+        $crate::runner_is_settled_idle!(
+            @jobs "",
+            concat!("taken.run_id=", $runner, ".target_run_id AND "),
+            $runner,
+            $before
+        )
+    };
+    (@jobs $index:literal, $of_its_run:expr, $runner:literal, $before:literal) => {
         concat!(
             "(",
             $runner,
@@ -222,9 +250,17 @@ macro_rules! runner_is_settled_idle {
             $runner,
             ".updated_at)<=",
             $before,
-            " AND NOT ",
-            $crate::open_job_names_runner!($runner),
-            ")"
+            " AND NOT EXISTS (SELECT 1 FROM workflow_jobs taken",
+            $index,
+            " WHERE ",
+            $of_its_run,
+            "taken.status<>'completed' AND (taken.runner_name=",
+            $runner,
+            ".name OR taken.runner_id=",
+            $runner,
+            ".github_runner_id OR taken.id=",
+            $runner,
+            ".current_job_id)))"
         )
     };
 }
@@ -265,11 +301,13 @@ pub const RUN_NEEDS_RUNNER: &str = concat!(
 
 /// The runners on the way for the runs in the JSON array `?1`, by run, label
 /// (lower case) and pool.
-pub const RUNNERS_ON_THE_WAY: &str = "SELECT target_run_id,lower(target_run_label),pool_id,COUNT(*)
-   FROM runners
-  WHERE target_run_id IN (SELECT value FROM json_each(?1)) AND status IN ('starting','online','idle')
-    AND busy=0 AND deleted_at IS NULL
-  GROUP BY 1,2,3";
+pub const RUNNERS_ON_THE_WAY: &str = concat!(
+    "SELECT target_run_id,lower(target_run_label),pool_id,COUNT(*)
+       FROM runners
+      WHERE target_run_id IN (SELECT value FROM json_each(?1)) AND ",
+    crate::run_runner_on_the_way!("runners"),
+    " GROUP BY 1,2,3"
+);
 
 /// The per-run runners of pool `?1` that are idle for certain and connected by
 /// `?2`, each with whether to keep it: it connected after `?3`, or its run had
@@ -279,7 +317,7 @@ pub const SETTLED_RUN_RUNNERS: &str = concat!(
     run_wants_runner!("?3"),
     ") AS wanted FROM runners runner
       WHERE runner.pool_id=?1 AND runner.target_run_id IS NOT NULL AND ",
-    crate::runner_is_settled_idle!("runner", "?2")
+    crate::runner_is_settled_idle!(for_a_run "runner", "?2")
 );
 
 /// The start requests of pool `?1` that wait for a machine, for a run with no
@@ -293,20 +331,33 @@ pub const UNWANTED_RUN_STARTS: &str = concat!(
     run_wants_runner!("?2")
 );
 
-/// Those of the runners in the JSON array `?1` that are idle for certain and
-/// connected by `?2`.
+/// The start requests of pool `?1` that wait for a machine for a runner of one
+/// run, each with its platform.
+pub const QUEUED_RUN_STARTS: &str =
+    "SELECT intent.id,intent.profile_id FROM workload_intents intent
+   JOIN runners runner ON runner.id=intent.workload_id
+  WHERE intent.status='queued' AND intent.pool_id=?1 AND runner.target_run_id IS NOT NULL";
+
+/// Those of the plain runners in the JSON array `?1` that are idle for certain
+/// and connected by `?2`.
 pub const SETTLED_RUNNERS: &str = concat!(
     "SELECT runner.id FROM runners runner
       WHERE runner.id IN (SELECT value FROM json_each(?1)) AND ",
-    crate::runner_is_settled_idle!("runner", "?2")
+    crate::runner_is_settled_idle!(plain "runner", "?2")
 );
 
-/// Those of the runners in the JSON array `?1` that an open job names, though
-/// their own rows may not say they are busy yet.
+/// Those of the online or idle runners, not busy, in the JSON array `?1` that an
+/// open job names, though their own rows may not say they are busy yet (#405).
+/// Built from the 'plain' form of [`runner_is_settled_idle!`](crate::runner_is_settled_idle),
+/// so there is one rule for what an open job naming a runner is: bind `?2` as
+/// `i64::MAX`, so that no runner is too new, and what is left unsettled is
+/// what a job names.
 pub const RUNNERS_WITH_AN_OPEN_JOB: &str = concat!(
     "SELECT runner.id FROM runners runner
-      WHERE runner.id IN (SELECT value FROM json_each(?1)) AND ",
-    crate::open_job_names_runner!("runner")
+      WHERE runner.id IN (SELECT value FROM json_each(?1))
+        AND runner.status IN ('online','idle') AND runner.busy=0 AND runner.deleted_at IS NULL
+        AND NOT ",
+    crate::runner_is_settled_idle!(plain "runner", "?2")
 );
 
 /// Whether run `run_id` has more jobs waiting for `label` than runners with it

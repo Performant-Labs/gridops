@@ -57,6 +57,10 @@ use crate::runner_cache::{self, RunnerCache};
 use crate::tree::{is_direct_child, is_real_dir, link_out_of, remove_tree};
 use crate::verified_tree::{self, PassSummary};
 
+mod work_in_memory;
+pub use work_in_memory::SETTING as WORK_IN_MEMORY_SETTING;
+use work_in_memory::{Admission, CopiedWork, Folder, WorkInMemory};
+
 const LABEL: &str = "io.gridops.fleet.environment";
 /// Where the container that deletes the integrity pass's evictions sees the cache's `cargo/`.
 const CARGO_DELETION_MOUNT_POINT: &str = "/c/cargo";
@@ -89,6 +93,10 @@ pub struct DockerRuntime {
     runner_cache: Option<RunnerCache>,
     /// The Playwright browser cache GitHub runners get (#304), when the agent has one.
     playwright_cache: Option<PlaywrightCache>,
+    /// Where the runners that share the socket keep their folders.
+    roots: SharedRoots,
+    /// The pools whose runners keep their work folder in memory (#414).
+    work_in_memory: WorkInMemory,
 }
 
 /// Registration material produced by the reconciler.
@@ -120,7 +128,21 @@ impl DockerRuntime {
             git_cache: None,
             runner_cache: None,
             playwright_cache: None,
+            roots: SharedRoots::default(),
+            work_in_memory: WorkInMemory::off(),
         }
+    }
+
+    /// `work/`, `runners/` and `externals/` under `root` instead of `/var/lib/gridops-agent`. For
+    /// tests.
+    #[must_use]
+    pub fn with_shared_roots(mut self, root: &Path) -> Self {
+        self.roots = SharedRoots {
+            work: root.join("work"),
+            runners: root.join("runners"),
+            externals: root.join("externals"),
+        };
+        self
     }
 
     /// Sends the git of every GitHub runner this creates through `cache`
@@ -159,7 +181,7 @@ impl DockerRuntime {
         // time for: Start only checks it is there.
         if uses_externals_cache(request, prepare) {
             if let Err(refusal) = self
-                .fill_externals_cache(Path::new(gridops_core::fleet::EXTERNALS_CACHE_ROOT), &image)
+                .fill_externals_cache(&self.roots.externals, &image)
                 .await
             {
                 return refusal.answer();
@@ -195,7 +217,7 @@ impl DockerRuntime {
         let (
             Some(environment),
             Some(prepared),
-            Some(Bootstrap(material)),
+            Some(bootstrap),
             AgentOperation::StartRunner(start),
         ) = (
             request.environment_id,
@@ -206,6 +228,7 @@ impl DockerRuntime {
         else {
             return failed(FailureCode::Configuration, false);
         };
+        let Bootstrap(material) = bootstrap;
         if prepared.target.is_gitlab() {
             return self
                 .start_gitlab(request, environment, prepared, material, start)
@@ -244,35 +267,85 @@ impl DockerRuntime {
             _ => return failed(FailureCode::Configuration, false),
         };
         let shared = uses_externals_cache(request, prepared);
-        let script = github_runner_script(prepared.mode, shared);
         // We bypass the runner image's own entrypoint below (which otherwise exports
         // this itself) because we run its registration/run scripts as root.
         env.push("RUNNER_ALLOW_RUNASROOT=1".into());
-        let mut args = self.create_args(&name, environment, prepared);
+        let runner = NewRunner {
+            name: &name,
+            environment,
+            prepared,
+            shared,
+            secret: &secret,
+            env: &env,
+        };
+        // Only a runner sharing the socket has its work folder on the host (#414).
+        let admission = shared
+            .then(|| self.work_in_memory.admit(bootstrap, prepared))
+            .flatten();
+        let mut launched = self.launch(&runner, admission.as_ref()).await;
+        if let (Some(admission), Err(NotLaunched::Failed(reason))) = (admission, &launched) {
+            // Nothing of it is left, so the Start goes on as it would without the setting.
+            admission.give_up(reason);
+            launched = self.launch(&runner, None).await;
+        }
+        match launched {
+            Ok(id) => started(start, id),
+            Err(NotLaunched::Refused(refusal)) => refusal.answer(),
+            Err(NotLaunched::Failed(_)) => failed(FailureCode::Runtime, true),
+        }
+    }
+
+    /// Creates and starts the container of a GitHub `runner`, with its work folder in memory when
+    /// it has an `admission`, and answers its id. A failure leaves no container, shared folder or
+    /// folder in memory.
+    async fn launch(
+        &self,
+        runner: &NewRunner<'_>,
+        admission: Option<&Admission>,
+    ) -> Result<String, NotLaunched> {
+        let NewRunner {
+            name,
+            environment,
+            prepared,
+            shared,
+            ..
+        } = *runner;
+        let mut args = self.create_args(name, environment, prepared);
         let mut image = String::from(prepared.image.clone());
         // Held until the runner runs, so the hourly check never empties the cache under it.
-        let _package_cache = match self.add_package_cache(&mut args, &image).await {
-            Ok(held) => held,
-            Err(refusal) => return refusal.answer(),
-        };
+        let _package_cache = self.add_package_cache(&mut args, &image).await?;
         let mut folders = Vec::new();
+        let mut in_memory = None;
         if shared {
             let Some(socket) = &self.socket else {
-                return failed(FailureCode::Permission, false);
+                return Err(NotLaunched::Refused(Refusal {
+                    code: FailureCode::Permission,
+                    retryable: false,
+                    reason: format!(
+                        "The runner {name} is to share the Docker socket, and the agent has none to share"
+                    ),
+                }));
             };
             // Jobs now drive the host's daemon, which resolves bind-mount paths on the host. Give
             // the runner a work folder, a runner root and its image's externals cache, each at the
             // same absolute path in both places (the server put the same work folder in the
             // runner's registration).
-            match shared_runner(socket, &image, &SharedPaths::of(environment)).await {
-                Ok(runner) => {
-                    args.extend(runner.args);
-                    // The image the cache was checked for, not the tag, which may have moved.
-                    image = runner.image_id;
-                    folders = runner.folders;
+            let paths = self.roots.of(environment);
+            let shared_runner = match admission {
+                Some(admission) => {
+                    args.extend(admission.swap_args());
+                    let (runner, folder) =
+                        shared_runner_in_memory(socket, &image, &paths, environment, admission)
+                            .await?;
+                    in_memory = Some(folder);
+                    runner
                 }
-                Err(refusal) => return refusal.answer(),
-            }
+                None => shared_runner(socket, &image, &paths).await?,
+            };
+            args.extend(shared_runner.args);
+            // The image the cache was checked for, not the tag, which may have moved.
+            image = shared_runner.image_id;
+            folders = shared_runner.folders;
         }
         // Only while the listener is up: git does not fall back when its proxy is unreachable.
         if let Some(cache) = self.git_cache.as_ref().filter(|cache| cache.is_up()) {
@@ -280,38 +353,55 @@ impl DockerRuntime {
         }
         // In a fixed order: the runner cache's lock, then the Playwright cache's. Both are held
         // shared until `docker start` has set up the store mounts they name.
-        let runner_cache = self
-            .add_runner_cache(&mut args, environment, shared, &image)
-            .await;
+        let runner_cache = match self
+            .add_runner_cache(&mut args, environment, shared, in_memory.as_ref(), &image)
+            .await
+        {
+            Ok(held) => held,
+            Err(error) => {
+                discard_launch(in_memory, &folders, &image).await;
+                return Err(error);
+            }
+        };
         let playwright_cache = self
             .add_playwright_cache(&mut args, environment, &image)
             .await;
-        for variable in env {
-            args.extend(["-e".into(), variable]);
+        for variable in runner.env {
+            args.extend(["-e".into(), variable.clone()]);
         }
+        let script = github_runner_script(prepared.mode, shared);
         args.extend([image.clone(), "/bin/bash".into(), "-lc".into(), script]);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let created = docker(&args).await;
-        let Ok(id) = created else {
-            drop(playwright_cache);
-            drop(runner_cache);
-            // No container holds the folders, so no Cleanup could ever find them.
-            remove_shared_folders(&folders, &image).await;
-            return failed(FailureCode::Runtime, true);
+        let id = match docker(&args).await {
+            Ok(id) => id,
+            Err(error) => {
+                drop(playwright_cache);
+                drop(runner_cache);
+                // No container holds the folders, so no Cleanup could ever find them.
+                discard_launch(in_memory, &folders, &image).await;
+                return Err(NotLaunched::Failed(format!(
+                    "Docker could not create the runner's container with it: {error:#}"
+                )));
+            }
         };
-        let fed = feed_secret(&id, &secret).await;
+        let fed = feed_secret(&id, runner.secret).await;
         // Docker sets up the read-only mounts of the Playwright store's entries and of the tool
         // store's units at `docker start`, not at create: until then no eviction may move one
         // aside (#357, #365).
         drop(playwright_cache);
         drop(runner_cache);
-        if fed.is_err() {
+        if let Err(error) = fed {
             // `-v`: the anonymous overlay volumes of the tool store's units go with it (#377).
             let _ = docker(&["rm", "-f", "-v", &id]).await;
-            remove_shared_folders(&folders, &image).await;
-            return failed(FailureCode::Runtime, true);
+            discard_launch(in_memory, &folders, &image).await;
+            return Err(NotLaunched::Failed(format!(
+                "the runner's container did not start with it: {error:#}"
+            )));
         }
-        started(start, id)
+        if let Some(folder) = in_memory {
+            folder.keep();
+        }
+        Ok(id)
     }
 
     /// `docker create` up to the volumes, environment and command: what every
@@ -943,22 +1033,33 @@ impl DockerRuntime {
     /// that no longer match their SHA-256 (which takes the cache's exclusive lock, so first), then, under
     /// its shared lock (answered, to hold until `docker start` has set up the mounts), creates the
     /// runner's folders and the units' mount points and adds their arguments to `args`. A runner
-    /// sharing the socket gets the units in `<work folder>/_tool`.
+    /// sharing the socket gets the units in `<work folder>/_tool`. With that folder in memory the
+    /// mount points are made in it, the one thing here that can fail.
     async fn add_runner_cache(
         &self,
         args: &mut Vec<String>,
         environment: PreparedEnvironmentId,
         shared: bool,
+        in_memory: Option<&Folder>,
         image: &str,
-    ) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
-        let cache = self.runner_cache.as_ref()?;
+    ) -> Result<Option<tokio::sync::RwLockReadGuard<'_, ()>>, NotLaunched> {
+        let Some(cache) = self.runner_cache.as_ref() else {
+            return Ok(None);
+        };
         cache.verify_archives().await;
         let held = cache.reading().await;
-        let work =
-            shared.then(|| PathBuf::from(gridops_core::fleet::shared_work_folder(environment)));
-        args.extend(cache.start_args(environment, work.as_deref()));
+        let work = self.roots.of(environment).work;
+        args.extend(match in_memory {
+            Some(folder) => {
+                folder
+                    .make_folders(&cache.mount_points(environment, &work))
+                    .await?;
+                cache.start_args_with_mount_points_made(environment, &work)
+            }
+            None => cache.start_args(environment, shared.then_some(work.as_path())),
+        });
         cache.remember_image(image);
-        Some(held)
+        Ok(Some(held))
     }
 
     /// After a failed Start: no container holds the runner's tool folder, so no Cleanup could ever
@@ -999,8 +1100,8 @@ impl DockerRuntime {
             .collect();
         let sources = runner_cache::cleanup_sources(
             &mounts,
-            Path::new(gridops_core::fleet::SHARED_WORK_ROOT),
-            Path::new(gridops_core::fleet::SHARED_RUNNERS_ROOT),
+            &self.roots.work,
+            &self.roots.runners,
             cache.root(),
         );
         let (diag, copy) = match &sources.worker_log {
@@ -1015,7 +1116,7 @@ impl DockerRuntime {
             tool_cache: sources.tool_cache,
             work: sources.work,
             diag,
-            copy,
+            copies: copy.into_iter().collect(),
         })
     }
 }
@@ -1027,11 +1128,19 @@ struct RunnerCleanup {
     /// The work folder of a runner sharing the socket, whose checkouts name Go versions (#378).
     work: Option<PathBuf>,
     diag: Option<PathBuf>,
-    /// The staging folder holding the copy of a container's `_diag`.
-    copy: Option<PathBuf>,
+    /// The staging folders holding copies: of a container's `_diag`, and of what is read of a work
+    /// folder in memory (#414).
+    copies: Vec<PathBuf>,
 }
 
 impl RunnerCleanup {
+    /// Reads the tool cache and the checkouts from `copied`, the copy of a work folder in memory.
+    fn read_from(&mut self, copied: CopiedWork) {
+        self.tool_cache = copied.tool_cache;
+        self.work = copied.work;
+        self.copies.push(copied.folder);
+    }
+
     /// Records the archives the worker log names and the Go versions the work folder's checkouts
     /// ask for, and harvests the tool cache. Failures are logged: they never fail the Cleanup.
     async fn finish(self) {
@@ -1062,9 +1171,9 @@ impl RunnerCleanup {
         self.discard().await;
     }
 
-    /// Removes the copy of the worker log.
+    /// Removes the copies.
     async fn discard(self) {
-        if let Some(copy) = &self.copy {
+        for copy in &self.copies {
             let _ = remove_tree(copy).await;
         }
     }
@@ -1650,7 +1759,7 @@ impl RuntimeHelper for DockerRuntime {
                 if let Some(id) = self.owned(expected_resource).await {
                     // Read the shared folders and image before the container goes.
                     let mounts = container_mounts(&id).await;
-                    let runner_roots: Vec<PathBuf> = self
+                    let roots: Vec<PathBuf> = self
                         .runner_cache
                         .as_ref()
                         .map(RunnerCache::runner_tools_root)
@@ -1660,18 +1769,18 @@ impl RuntimeHelper for DockerRuntime {
                                 .as_ref()
                                 .map(PlaywrightCache::runners_root),
                         )
+                        .chain([self.roots.work.clone(), self.roots.runners.clone()])
                         .collect();
-                    let runner_roots: Vec<&Path> =
-                        runner_roots.iter().map(PathBuf::as_path).collect();
+                    let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
                     let leftover = mounts
                         .as_deref()
-                        .and_then(|mounts| parse_shared_folders_leftover_in(mounts, &runner_roots));
+                        .and_then(|mounts| parse_shared_folders_leftover_in(mounts, &roots));
                     // The runner cache's worker log too, for a GitHub runner.
                     let github = !request
                         .prepared
                         .as_ref()
                         .is_some_and(|prepared| prepared.target.is_gitlab());
-                    let (runner_cache, playwright_folder) = if github {
+                    let (mut runner_cache, playwright_folder) = if github {
                         (
                             self.runner_cache_before_rm(&id, mounts.as_deref()).await,
                             self.playwright_folder_before_rm(mounts.as_deref()),
@@ -1704,6 +1813,19 @@ impl RuntimeHelper for DockerRuntime {
                             make_readable(folder, image, "Playwright cache").await;
                         }
                     }
+                    // The work folder in memory (#414), read as soon as nothing of the job runs, and
+                    // given back before the harvest works on the copy.
+                    if let Some(folder) =
+                        self.work_folder_in_memory(request.environment_id, mounts.as_deref())
+                    {
+                        folder.log_use().await;
+                        if let Some(cleanup) = &mut runner_cache
+                            && let Some(copied) = folder.copy_out(&cleanup.cache).await
+                        {
+                            cleanup.read_from(copied);
+                        }
+                        folder.discard().await;
+                    }
                     if let Some(cleanup) = runner_cache {
                         cleanup.finish().await;
                     }
@@ -1728,7 +1850,15 @@ impl RuntimeHelper for DockerRuntime {
                     return failed(FailureCode::Unsupported, false);
                 };
                 match docker(&["inspect", object_id.as_str()]).await {
-                    Err(error) if missing(&error) => cleaned(Some(expected_resource)),
+                    Err(error) if missing(&error) => {
+                        // Of a container something else removed: it would hold its memory on.
+                        if let Some(folder) =
+                            self.work_folder_in_memory(request.environment_id, None)
+                        {
+                            folder.discard().await;
+                        }
+                        cleaned(Some(expected_resource))
+                    }
                     _ => failed(FailureCode::Runtime, true),
                 }
             }
@@ -1759,7 +1889,13 @@ impl RuntimeHelper for DockerRuntime {
                         StartRemains::Runner(LocalResourceIdentity::Docker { object_id })
                     });
                 }
-                Err(error) if missing(&error) => return StartRemains::Nothing,
+                Err(error) if missing(&error) => {
+                    // What the sweep at the agent's start missed while Docker did not answer.
+                    if let Some(folder) = self.work_folder_in_memory(Some(environment), None) {
+                        folder.discard().await;
+                    }
+                    return StartRemains::Nothing;
+                }
                 Err(_) => tokio::time::sleep(Duration::from_secs(3)).await,
             }
         }
@@ -2043,37 +2179,28 @@ async fn container_mounts(id: &str) -> Option<String> {
     .ok()
 }
 
-/// [`parse_shared_folders_leftover_in`] with no cache's per-runner folders.
+/// [`parse_shared_folders_leftover_in`] with the agent's own roots and no cache's.
 #[cfg(test)]
 fn parse_shared_folders_leftover(inspect: &str) -> Option<(String, Vec<String>)> {
-    parse_shared_folders_leftover_in(inspect, &[])
+    let roots = SharedRoots::default();
+    parse_shared_folders_leftover_in(inspect, &[&roots.work, &roots.runners])
 }
 
 /// The image and the shared folders of a runner container, from [`container_mounts`]. First line
-/// is the image; every later line that is a direct child of the shared work root or of the runners
-/// root, or of one of `runner_roots` (the caches' per-runner roots: the runner cache's
-/// `tools/runners`, #299, and the Playwright cache's `runners`, #304), is a folder to remove. The
-/// externals cache is never one: other runners of the image share it.
+/// is the image; every later line that is a direct child of one of `roots` is a folder to remove.
+/// They are the work root, the runners root ([`SharedRoots`]) and the caches' per-runner roots (the
+/// runner cache's `tools/runners`, #299, and the Playwright cache's `runners`, #304), never the
+/// externals cache: other runners of the image share it.
 fn parse_shared_folders_leftover_in(
     inspect: &str,
-    runner_roots: &[&Path],
+    roots: &[&Path],
 ) -> Option<(String, Vec<String>)> {
     let mut lines = inspect.lines();
     let image = lines.next()?.trim();
-    let roots = [
-        gridops_core::fleet::SHARED_WORK_ROOT,
-        gridops_core::fleet::SHARED_RUNNERS_ROOT,
-    ];
     let folders: Vec<String> = lines
         .map(str::trim)
         .filter(|line| {
-            roots.iter().any(|root| {
-                line.strip_prefix(root)
-                    .and_then(|rest| rest.strip_prefix('/'))
-                    .is_some_and(|rest| {
-                        !rest.is_empty() && !rest.contains('/') && rest != ".." && rest != "."
-                    })
-            }) || runner_roots
+            roots
                 .iter()
                 .any(|root| is_direct_child(Path::new(line), root))
         })
@@ -2096,6 +2223,11 @@ async fn remove_shared_folders(folders: &[String], image: &str) {
 /// runner's cleanup.
 async fn remove_shared_folder(folder: &str, image: &str) {
     if std::fs::remove_dir(folder).is_ok() {
+        return;
+    }
+    // The daemon would follow a link and empty what it leads to.
+    if std::fs::symlink_metadata(folder).is_ok_and(|found| found.is_symlink()) {
+        tracing::warn!("Could not remove the runner folder {folder}: it is a link");
         return;
     }
     let mount = format!("{folder}:/w");
@@ -2205,6 +2337,42 @@ impl Refusal {
     }
 }
 
+/// What a Start of a GitHub runner launches.
+struct NewRunner<'a> {
+    name: &'a str,
+    environment: PreparedEnvironmentId,
+    prepared: &'a PrepareEnvironment,
+    /// Whether it shares the Docker socket ([`uses_externals_cache`]).
+    shared: bool,
+    /// The line written to its stdin.
+    secret: &'a str,
+    env: &'a [String],
+}
+
+/// Why a runner's container is not running.
+enum NotLaunched {
+    /// The image, the host or a cache refuses the Start, wherever the work folder is.
+    Refused(Refusal),
+    /// Docker did not create or start the container, or its work folder could not be put in
+    /// memory (#414), and why. With the folder in memory, the Start is tried again on disk.
+    Failed(String),
+}
+
+impl From<Refusal> for NotLaunched {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+/// After a launch that failed: removes the folder in memory, with whatever Docker made of the
+/// runner's container, and the shared `folders`.
+async fn discard_launch(in_memory: Option<Folder>, folders: &[String], image: &str) {
+    if let Some(folder) = in_memory {
+        folder.discard_with_runner().await;
+    }
+    remove_shared_folders(folders, image).await;
+}
+
 /// Whether a runner keeps its job files and its runner at host paths: a GitHub runner (or a fix
 /// sandbox, which starts as one) whose jobs share the host's Docker socket. Prepare fills the
 /// externals cache and Start requires it on exactly this condition.
@@ -2257,13 +2425,25 @@ fn shared_socket_args(
     runner_root: &Path,
     externals: &Path,
 ) -> Vec<String> {
+    let bind = ["-v".into(), format!("{0}:{0}", work.display())];
+    socket_args(socket, bind, work, runner_root, externals)
+}
+
+/// [`shared_socket_args`] with `work_mount` as the mount of the work folder.
+fn socket_args(
+    socket: &str,
+    [work_flag, work_mount]: [String; 2],
+    work: &Path,
+    runner_root: &Path,
+    externals: &Path,
+) -> Vec<String> {
     let (work, root, externals) = (work.display(), runner_root.display(), externals.display());
     let tools = format!("{work}/_tool");
     vec![
         "-v".into(),
         format!("{socket}:/var/run/docker.sock"),
-        "-v".into(),
-        format!("{work}:{work}"),
+        work_flag,
+        work_mount,
         "-v".into(),
         format!("{root}:{root}"),
         "--mount".into(),
@@ -2343,19 +2523,34 @@ struct SharedPaths {
     cache_root: PathBuf,
 }
 
-impl SharedPaths {
-    /// The agent's own paths for one environment, under its `StateDirectory`.
-    fn of(environment: PreparedEnvironmentId) -> Self {
-        use gridops_core::fleet::{
-            EXTERNALS_CACHE_ROOT, SHARED_RUNNERS_ROOT, SHARED_WORK_ROOT, shared_runner_root,
-            shared_work_folder,
-        };
+/// The parents of those folders: the agent's own, under its `StateDirectory`, unless a test gives
+/// others.
+struct SharedRoots {
+    work: PathBuf,
+    runners: PathBuf,
+    externals: PathBuf,
+}
+
+impl Default for SharedRoots {
+    fn default() -> Self {
+        use gridops_core::fleet::{EXTERNALS_CACHE_ROOT, SHARED_RUNNERS_ROOT, SHARED_WORK_ROOT};
         Self {
-            work_root: SHARED_WORK_ROOT.into(),
-            work: shared_work_folder(environment).into(),
-            runners_root: SHARED_RUNNERS_ROOT.into(),
-            runner_root: shared_runner_root(environment).into(),
-            cache_root: EXTERNALS_CACHE_ROOT.into(),
+            work: SHARED_WORK_ROOT.into(),
+            runners: SHARED_RUNNERS_ROOT.into(),
+            externals: EXTERNALS_CACHE_ROOT.into(),
+        }
+    }
+}
+
+impl SharedRoots {
+    /// The paths of one environment, as `shared_work_folder` and `shared_runner_root` name them.
+    fn of(&self, environment: PreparedEnvironmentId) -> SharedPaths {
+        SharedPaths {
+            work_root: self.work.clone(),
+            work: self.work.join(environment.to_string()),
+            runners_root: self.runners.clone(),
+            runner_root: self.runners.join(environment.to_string()),
+            cache_root: self.externals.clone(),
         }
     }
 }
@@ -2372,12 +2567,95 @@ struct SharedRunner {
 
 /// The socket branch of Start, in this order: resolve the image's id (never reusing Prepare's),
 /// check its externals cache, and only then create the work folder and the runner root, so a
-/// missing cache leaves nothing behind (`Runtime, true`).
+/// missing cache leaves nothing behind (`Runtime, true`). Only the folders this Start created are
+/// its to remove: one already there may be a live runner's (a repeated Start whose first look for
+/// the container got no answer).
 async fn shared_runner(
     socket: &str,
     image: &str,
     paths: &SharedPaths,
 ) -> Result<SharedRunner, Refusal> {
+    let (image_id, cache) = resolve_externals(image, paths).await?;
+    let work_made = !exists(&paths.work);
+    create_shared_folder(&paths.work_root, &paths.work).map_err(|error| {
+        Refusal::configuration(format!(
+            "Could not create the runner work folder {}: {error}",
+            paths.work.display()
+        ))
+    })?;
+    let root_made = match create_runner_root(paths) {
+        Ok(made) => made,
+        Err(refusal) => {
+            if work_made {
+                let _ = std::fs::remove_dir(&paths.work);
+            }
+            return Err(refusal);
+        }
+    };
+    Ok(SharedRunner {
+        args: shared_socket_args(socket, &paths.work, &paths.runner_root, &cache),
+        folders: [(work_made, &paths.work), (root_made, &paths.runner_root)]
+            .into_iter()
+            .filter(|(made, _)| *made)
+            .map(|(_, folder)| folder.display().to_string())
+            .collect(),
+        image_id,
+    })
+}
+
+/// Whether anything, a link included, is at `path`.
+fn exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// [`shared_runner`] with the work folder in memory (#414): the same, but for the work folder,
+/// which is the volume of the [`Folder`] it also answers.
+async fn shared_runner_in_memory(
+    socket: &str,
+    image: &str,
+    paths: &SharedPaths,
+    environment: PreparedEnvironmentId,
+    admission: &Admission,
+) -> Result<(SharedRunner, Folder), NotLaunched> {
+    let (image_id, cache) = resolve_externals(image, paths).await?;
+    let root_made = create_runner_root(paths)?;
+    let made = Folder::make(
+        environment,
+        &paths.work_root,
+        admission,
+        &image_id,
+        &paths.runner_root,
+    )
+    .await;
+    let folder = match made {
+        Ok(folder) => folder,
+        Err(error) => {
+            if root_made {
+                let _ = std::fs::remove_dir(&paths.runner_root);
+            }
+            return Err(error);
+        }
+    };
+    let runner = SharedRunner {
+        args: socket_args(
+            socket,
+            folder.mount(),
+            &paths.work,
+            &paths.runner_root,
+            &cache,
+        ),
+        folders: if root_made {
+            vec![paths.runner_root.display().to_string()]
+        } else {
+            Vec::new()
+        },
+        image_id,
+    };
+    Ok((runner, folder))
+}
+
+/// The id of `image`, and its externals cache, which Prepare must have filled.
+async fn resolve_externals(image: &str, paths: &SharedPaths) -> Result<(String, PathBuf), Refusal> {
     let image_id = docker(&["image", "inspect", "-f", "{{.Id}}", image])
         .await
         .map_err(|error| {
@@ -2386,27 +2664,20 @@ async fn shared_runner(
             ))
         })?;
     let cache = externals_cache(&paths.cache_root, &image_id)?;
-    create_shared_folder(&paths.work_root, &paths.work).map_err(|error| {
-        Refusal::configuration(format!(
-            "Could not create the runner work folder {}: {error}",
-            paths.work.display()
-        ))
-    })?;
-    if let Err(error) = create_shared_folder(&paths.runners_root, &paths.runner_root) {
-        let _ = std::fs::remove_dir(&paths.work);
-        return Err(Refusal::configuration(format!(
-            "Could not create the runner root {}: {error}",
-            paths.runner_root.display()
-        )));
-    }
-    Ok(SharedRunner {
-        args: shared_socket_args(socket, &paths.work, &paths.runner_root, &cache),
-        folders: vec![
-            paths.work.display().to_string(),
-            paths.runner_root.display().to_string(),
-        ],
-        image_id,
-    })
+    Ok((image_id, cache))
+}
+
+/// Creates the runner root, answering whether it was not there before.
+fn create_runner_root(paths: &SharedPaths) -> Result<bool, Refusal> {
+    let made = !exists(&paths.runner_root);
+    create_shared_folder(&paths.runners_root, &paths.runner_root)
+        .map(|()| made)
+        .map_err(|error| {
+            Refusal::configuration(format!(
+                "Could not create the runner root {}: {error}",
+                paths.runner_root.display()
+            ))
+        })
 }
 
 /// The configuration of an image that matters to its externals cache.
@@ -2800,7 +3071,9 @@ async fn docker_within(limit: Duration, args: &[&str]) -> anyhow::Result<String>
 /// Whether a failed `docker` call failed because the object doesn't exist.
 fn missing(error: &anyhow::Error) -> bool {
     let message = error.to_string().to_ascii_lowercase();
-    message.contains("no such object") || message.contains("no such container")
+    ["no such object", "no such container", "no such volume"]
+        .iter()
+        .any(|absent| message.contains(absent))
 }
 
 fn started(start: &StartRunner, id: String) -> HelperResponse {

@@ -346,6 +346,7 @@ sudo systemctl enable --now gridops-host-agent
 | `GRIDOPS_AGENT_HELPER_SOCKET` | Use a separate privileged helper (`gridops-host-agent helper <socket>`) instead of running runtimes in-process. The Git cache, the package cache, the runner cache and the Playwright browser cache do not run with it. |
 | `GRIDOPS_AGENT_GIT_CACHE_LISTEN` | Turns on the [Git cache](#git-cache): the address and port it listens on, one the runner containers reach, such as the docker0 gateway `172.17.0.1:7878`. Never `0.0.0.0`. Unset: no cache. |
 | `GRIDOPS_AGENT_GIT_CACHE_MAX_GB` | The Git cache's size limit in GB (default 20). Above it, the least recently used mirrors are removed. |
+| `GRIDOPS_AGENT_GIT_CACHE_CHECK_MEMORY_MB` | The memory, in whole MB, that the Git cache's checks of its mirrors may hold together, for the copies they otherwise write to disk (default 0: off, every copy on disk). Leave this amount out of the machine's runner budget. See [Check mirrors in memory](#check-mirrors-in-memory). |
 | `GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS` | The longest, in whole seconds, a job's fetch waits for the Git cache to fetch what it lacks from GitHub (default 60, at most 3600). Past it the job's fetch goes to GitHub and the cache's fetch carries on in the background. `0`: a fetch the mirror can't answer at once goes to GitHub at once. See [Git cache](#git-cache). |
 | `GRIDOPS_AGENT_GIT_CACHE_WARM_INTERVAL_SECS` | How often, in whole seconds, the Git cache warms each mirror a job used recently (default 180, plus up to a quarter more at random). `0` turns the warm-up off. |
 | `GRIDOPS_AGENT_GIT_CACHE_WARM_WINDOW_SECS` | How long, in whole seconds, after a job last used a mirror the Git cache keeps warming it (default 3600). `0` turns the warm-up off. |
@@ -360,6 +361,7 @@ sudo systemctl enable --now gridops-host-agent
 | `GRIDOPS_AGENT_PLAYWRIGHT_CACHE` | `on` caches the Playwright browsers the machine's GitHub runner containers install, each verified by hash; unset or any other value leaves it off. See [Playwright browser cache](#playwright-browser-cache). |
 | `GRIDOPS_AGENT_PLAYWRIGHT_CACHE_MAX_GB` | Size of the stored browsers above which the hourly pass evicts (default `10`). A value that is not a number of GB logs a warning and uses 10; it does not stop the agent. |
 | `GRIDOPS_AGENT_PLAYWRIGHT_PREFETCH` | `on` installs the browsers of each new Playwright release into the Playwright browser cache before a job downloads them, of the kinds the cache already holds; unset or any other value leaves it off. Needs `GRIDOPS_AGENT_PLAYWRIGHT_CACHE=on`: without it, the agent logs a warning and does not prefetch. See [Prefetch of new Playwright releases](#prefetch-of-new-playwright-releases). |
+| `GRIDOPS_AGENT_WORK_IN_MEMORY` | `<pool>=<cap MiB>[,<pool>=<cap MiB>…]`, for example `merge-queue=2560`: keeps the work folder of each job of those pools in memory, at most that large. Unset or empty: every work folder is on disk. See [Work folder in memory](#work-folder-in-memory). |
 
 Native profiles use the image `native:actions-runner` and must be ephemeral.
 
@@ -420,6 +422,149 @@ feature, turn it off on every pool and let the runners placed with it finish.
 An older GridOps cannot read such a pool's profile (its work waits with the
 reason `invalid_profile`, and it cannot turn the setting off), and an older
 agent cannot read the journal of a runner that has it.
+
+## Work folder in memory
+
+A job's work folder (its checkout, `node_modules`, build output) is written to
+disk and thrown away minutes later. On a busy CI host it is the largest writer,
+and jobs that start together can stall the drive. A pool can keep it in memory
+instead (#414). It is off by default, and set on each machine:
+
+```sh
+sudo systemctl edit gridops-host-agent
+# [Service]
+# Environment=GRIDOPS_AGENT_WORK_IN_MEMORY=merge-queue=2560
+sudo systemctl daemon-reload && sudo systemctl restart gridops-host-agent
+```
+
+The value is a list of `<pool>=<cap in MiB>`, separated by commas:
+`merge-queue=2560,web=1024`. With a separate helper
+(`GRIDOPS_AGENT_HELPER_SOCKET`), set it for the helper's process, which runs the
+containers.
+
+- An entry that is not of that form, has a cap of 0 or has a name no pool can
+  have is refused with one warning when the agent starts. The other entries
+  still count. A pool named more than once is refused altogether.
+- The agent finds a runner's pool in the runner's name, `<pool>-<8 hex digits>`,
+  and the whole pool name must match: `linux` never matches `linux-x`.
+
+**Which runners.** Only a GitHub Docker runner that shares the Docker socket
+(see [Docker-in-job profiles](#docker-in-job-profiles)), on Linux. A runner
+without the socket, a GitLab runner, and native and Tart runners stay as they
+are, also when their pool is listed.
+
+**What the job sees.** The same path, owner and mode as on disk. A container it
+starts through the socket reads and writes the same files at that path.
+
+### How it works
+
+For each runner the agent has Docker make a volume in memory (`type=tmpfs`)
+with the cap as its size, and mounts it in the runner at
+`/var/lib/gridops-agent/work/<environment>`. On the host that path is a link to
+the volume. One volume per runner, so no job can fill another's.
+
+Docker empties such a volume when the last running container that uses it
+exits, and an ephemeral runner exits before its Cleanup. So a second small
+container, `gridops-work-<environment>`, holds the volume from Start to Cleanup.
+It is made from the runner's image, sleeps, and has no network. Don't remove it
+while its runner exists. The memory stays in use until Cleanup, a little longer
+than the job.
+
+Cleanup removes the container, the volume and the link. What a crash left is
+removed when the agent starts, whether or not the setting is still there.
+
+A job that has the Docker socket can already control every container and volume
+of the machine. This adds nothing to that: no volume is shared between jobs or
+used again, and Cleanup follows no link a job made.
+
+**Still on disk:** the runner's own folder, what a job writes into a cached
+tool, the new tools and the few files Cleanup copies out for the
+[runner cache](#runner-cache), and everything a job writes outside its work
+folder.
+
+### Memory
+
+- **What the runner writes there counts in its memory limit.** The job's
+  processes and its files share it. These runners get no swap, because swap is
+  on the same drive.
+- **What another container writes there counts in that container's limit**, not
+  the runner's: a `container:` or `services:` container, or one the job starts
+  through the socket. If it has no limit, only the cap bounds those files, and
+  they can go to swap if it may use swap.
+- **The processes must keep 1,536 MiB of the limit** after the cap and, when the
+  pool has it, the [in-memory `/tmp`](#in-memory-tmp). Otherwise the folder is on
+  disk.
+- **The host must have the runner's limit plus 2,304 MiB available** when the
+  runner starts. The agent takes the host's `MemAvailable` and first subtracts
+  the limits of other runners that are still starting; what remains must be
+  enough. The 2,304 MiB are for what comes on top of the limit: a test database
+  in memory (1,280 MiB) and the Git cache (1,024 MiB).
+- That check is made once. A runner that has started fills its limit only as its
+  job runs, so also count the worst case yourself: the runners of the machine
+  times the limit plus 1,280 MiB, plus 1 GiB. With 5 GiB per runner that is
+  51 GiB for 8 runners and 63.5 GiB for 10. If the pool's jobs write to the
+  folder from other containers, add the cap for each runner: with 2,560 MiB that
+  is 71 GiB for 8 and 88.5 GiB for 10.
+
+### Choosing the cap
+
+**A job that outgrows the cap fails with "No space left on device".** Nothing is
+killed, and no other job is affected, but the job does not move to disk part
+way. So turn it on only for a pool whose every job type has a measured peak well
+under the cap:
+
+| Job type | Highest work folder seen |
+|---|---|
+| Rust format, lint and tests | 5,278 MB, still growing |
+| OpenCode plugin | 1,866 MB |
+| Hook and script tests | 1,586 MB |
+| Real-Docker tests | 1,414 MB |
+| Typecheck, build and e2e | 1,182 MB |
+| Unit tests | 1,175 MB |
+| Drift checks | 1,042 MB |
+| Web build, lint and tests | 505 MB |
+
+(Sampled every 40 to 80 s on two hosts, so a short peak may be missed.)
+
+- List only pools of **ephemeral** runners. A persistent runner keeps one folder
+  for all its jobs, until its Cleanup, so several jobs can fill it together even
+  when each stays under the cap.
+- To start, use a cap of 2,560 MiB, which is 37% over the largest type that
+  would use it, and a runner limit of 5,120 MiB.
+- The agent starts a runner before it knows its job. A pool that also takes the
+  Rust job, or a job type nobody measured, must stay on disk until its labels
+  are split.
+
+### What the agent logs
+
+Search the agent's log for `work folder`:
+
+- **At Cleanup**, once per job: how much its folder held and the cap. Over 80% of
+  the cap it is a warning: raise the cap or take the pool out before a job fails.
+  It is what the folder held when the job **ended**, not the most it ever held: a
+  job that deletes files before it ends used more.
+- **At Start**, when a runner's folder is on disk although the setting is there:
+  one line with the reason. The runner starts and the job runs in every case.
+
+| The line says | Meaning |
+|---|---|
+| `does not list its pool` | The pool is not in the setting. Normal for every other pool. |
+| `has no usable entry for its pool` | Its entry was refused when the agent started. |
+| `its pool is unknown` | The runner's name or registration could not be read. |
+| `memory limit` | The caps leave the processes less than 1,536 MiB. |
+| `available` | The host is short of memory, or its memory is unknown. |
+| `volume`, `mountpoint`, `link` | Docker could not make or mount the volume, or the link could not be made. |
+| `create`, `start` | The runner's container failed with the volume. The Start was tried once more on disk. |
+
+### Turning it off
+
+Remove the pool from the setting, or the whole setting for the machine, and
+restart the agent. Runners that start after that are on disk. Running ones keep
+their folder in memory until their Cleanup, which removes it as before.
+
+**Before a rollback** of the agent to a build without this feature, turn it off
+and let the runners that have it finish. An older agent does not remove the
+volume, its holding container or the link.
 
 ## GitLab runners
 
@@ -780,6 +925,13 @@ limit, warm-ups, checks and rebuilds are logged too:
 
 - `Git cache: verified the history in the mirror of acme/widgets in 2.4s`
   (info), once a check passes;
+- with [memory for checks](#check-mirrors-in-memory) set, `Git cache: checks
+  of the mirrors' history use up to 1024 MB of memory, in /dev/shm` (info)
+  when the cache starts, or `Git cache: checks of the mirrors' history run on
+  disk, not in the 1024 MB of memory set: <why>` (warning). A check that does
+  not use the memory is `Git cache: checking the mirror <path> on disk, not in
+  memory: <why>` (info), or `Git cache: checking the mirror <path> in memory
+  did not finish, so it is checked on disk: <why>` (info) when it began there;
 - `Git cache: the mirror <path> is unchanged since its last check, so its
   history is served` (info), for the first history fetch of a mirror after
   the agent restarts, when its fingerprint still matches, or `Git cache: the
@@ -944,12 +1096,59 @@ on a whole mirror it repacks the whole history, which takes longer than on
 a shallow one.
 
 A check of a whole mirror writes a copy of its pack beside it, in
-`<owner>/.verifying-<id>`, and deletes it when it ends; a rebuild makes the new
+`<owner>/.verifying-<id>`, and deletes it when it ends (or, with
+[memory set for it](#check-mirrors-in-memory), keeps the copy off the disk);
+a rebuild makes the new
 mirror in `<owner>/.creating-<id>` and moves the old one to
 `<owner>/.replaced-<id>` before deleting it. While a rebuild runs, the
 repository takes about twice its mirror's size on disk. None of these counts
 toward `GRIDOPS_AGENT_GIT_CACHE_MAX_GB`. The hourly upkeep deletes any of them
 a crash left, once it is 6 hours old.
+
+### Check mirrors in memory
+
+Each check writes a full copy of the mirror's history, and one follows every
+fetch that changes a whole mirror: for a large, busy repository that is
+hundreds of MB written to the disk every few minutes. To keep those copies in
+memory, set aside an amount for them (Linux only):
+
+```sh
+sudo systemctl edit gridops-host-agent
+# [Service]
+# Environment=GRIDOPS_AGENT_GIT_CACHE_CHECK_MEMORY_MB=1024
+sudo systemctl daemon-reload && sudo systemctl restart gridops-host-agent
+```
+
+- **Leave the amount out of the machine's runner budget.** The agent does not
+  know how much memory GridOps has promised to runners, so nothing else keeps
+  the two apart: lower the memory in the machine's
+  [budget](#capacity-each-machines-budget) by this amount.
+- **How much.** A check needs about the size of its mirror's `objects` folder
+  and an eighth more. The amount is for all checks together: with room for one
+  copy, a second check at the same time runs on disk. 1024 is enough for a
+  mirror of about 900 MB.
+- **Where.** The copy goes in `/dev/shm`, the host's memory file system, in a
+  new directory with a random name that only the agent's user can enter. The
+  agent checks that it is a tmpfs before each use. It mounts nothing from
+  `/dev/shm` into a runner or job container, and a container's own `/dev/shm`
+  is not the host's. The systemd unit needs no change.
+- **When the disk is used instead.** The check is the same either way, and
+  goes to disk at once, without waiting for room, when the copy does not fit
+  in what is left of the amount or in `/dev/shm`, or when the machine's
+  available memory (`MemAvailable`) is less than the copies need plus 1 GiB. A
+  copy that outgrows its room part way is removed, and the check runs again on
+  disk. Running out of memory never marks a mirror as broken, rebuilds it or
+  fails a job.
+- **A memory limit on the agent's service.** The shipped unit sets none. The
+  kernel counts the copy as the agent's own memory, so with a `MemoryMax=` or
+  `MemoryHigh=` on the unit, or on a slice above it, the agent also keeps
+  1 GiB free under that limit and otherwise uses the disk. Set the limit at
+  least the amount plus 1 GiB above what the agent uses without it. On a host
+  with cgroup v1 the agent does not read the limits and always uses the disk.
+- **Turn it off** by removing the setting or setting it to `0`, then
+  restarting the agent. A copy that a killed agent left in memory is removed
+  when the agent next starts with the Git cache on, whatever this setting is
+  then. While the Git cache is off, the copy stays until the machine reboots.
 
 ## Package cache
 

@@ -434,7 +434,7 @@ fn validate_pool_configuration(
     runner_group_id: i64,
     gitlab: bool,
 ) -> Result<(), String> {
-    if name.len() < 2 || name.len() > 48 || !valid_pool_name(name) {
+    if !valid_pool_name(name) {
         return Err("Use 2-48 lowercase letters, numbers, and hyphens for the pool name.".into());
     }
     if !matches!(mode, "ephemeral" | "persistent") {
@@ -680,8 +680,12 @@ fn valid_image(image: &str) -> bool {
     image.trim() == image && !image.is_empty() && image.len() <= 300
 }
 
-fn valid_pool_name(value: &str) -> bool {
-    !value.starts_with('-')
+/// Whether `value` can name a pool: 2 to 48 lowercase letters, digits and hyphens, not starting
+/// or ending with a hyphen. The host agent checks its work-folder setting with it (#414).
+#[must_use]
+pub fn valid_pool_name(value: &str) -> bool {
+    (2..=48).contains(&value.len())
+        && !value.starts_with('-')
         && !value.ends_with('-')
         && value
             .bytes()

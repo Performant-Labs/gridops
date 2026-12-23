@@ -87,9 +87,19 @@ Known problems in the current release are in the README's
   `perRunRunners` on, a pool serves merge queue runs and long waits first, then
   the run that has waited longest, and removes a cancelled run's idle runners
   after about 2 minutes. A run never gets more runners than it has waiting jobs,
-  over all pools. Off by default, and nothing changes for plain labels. See
-  [Runners for one workflow run](docs/per-run-runners.md) for how to switch it
-  on. (#409)
+  over all pools. A run that can't be served now, because its Mac is full or
+  away for example, holds up no other job. Off by default. See [Runners for one
+  workflow run](docs/per-run-runners.md) for how to switch it on, and
+  [Changes for every pool](docs/per-run-runners.md#changes-for-every-pool) for
+  what changes without it. (#409)
+- **The Git cache can check its mirrors in memory.** Each check of a mirror's
+  history writes a full copy of it to the machine's disk. Set
+  `GRIDOPS_AGENT_GIT_CACHE_CHECK_MEMORY_MB` and the copies go in memory
+  instead, up to that amount for all checks together, and to disk as before
+  when one does not fit or the machine is short of memory. Leave the amount
+  out of the machine's runner budget. Off by default. See
+  [Check mirrors in memory](docs/fleet-agent.md#check-mirrors-in-memory).
+  (#406)
 - **A pool can keep its runners' `/tmp` in memory.** With `inMemoryTmp` on the
   pool's fleet profile (API only, off by default), its Docker runners on fleet
   machines get a `/tmp` of at most 1 GiB in memory, so throwaway test files
@@ -98,6 +108,15 @@ Known problems in the current release are in the README's
   "No space left on device". An agent without the feature starts the pool's
   runners as before. See [In-memory `/tmp`](docs/fleet-agent.md#in-memory-tmp).
   (#394)
+- **A pool can keep its jobs' work folder in memory.** With
+  `GRIDOPS_AGENT_WORK_IN_MEMORY=<pool>=<cap MiB>[,…]` on a machine's agent (off
+  by default), the checkout and build output of those pools' GitHub runners that
+  share the Docker socket stay off the disk. What the runner writes there counts
+  toward its memory limit, without swap, and a job that outgrows the cap gets "No
+  space left on device". Where the memory or Docker does not allow it, the folder
+  is on disk as before and the agent logs why. Turn it off before rolling the
+  agent back. See
+  [Work folder in memory](docs/fleet-agent.md#work-folder-in-memory). (#414)
 - **Host caches for container jobs (#391).** A `container:` job can opt in to the machine's package
   cache and Git cache. The agent publishes `<state dir>/container-job/env.sh` and the variables it
   prints; a workflow mounts the package cache and that folder, and runs the script before
@@ -191,6 +210,21 @@ Known problems in the current release are in the README's
   concern naming the machine and its busiest disk. See
   [Fleet machines](docs/fleet-agent.md#io-pressure). (#352, #363)
 
+### Changed
+
+- **A warm runner on a machine gives way only to a job it can't take.** GridOps
+  removes a runner idle for two minutes when a start request waits for its
+  machine. That request now has to have a waiting job behind it which this runner
+  can't take itself. A pool's own replacement for a runner that just finished no
+  longer costs it a warm one. This is for every pool, also without per-run
+  labels. (#409)
+- **A pool's maximum also holds when two passes run at once.** The statement that
+  records a runner checks it. A pool action that finds the last place just taken
+  answers `409`. (#409)
+- **A pool's desired count means its plain runners.** Runners for one run come on
+  top, within the pool's maximum, so a pool that serves such runs can show more
+  runners than its desired count. Nothing changes for other pools. (#409)
+
 ### Fixed
 
 - **A fleet runner that is still connecting, or has accepted a job, is no longer
@@ -228,6 +262,11 @@ Known problems in the current release are in the README's
   token; a transfer that is moving is never cut, and no request GitHub may have
   received is sent again. The log says how many connections a fetch into a
   mirror needed. (#401)
+- **A repeated Start no longer empties a live runner's folders.** When the
+  agent's first look for a runner's container got no answer from Docker, a
+  Start sent again for a runner that was running went on as for a new one, and
+  on the name conflict that followed it emptied that runner's work folder and
+  runner root. A Start now removes only the folders it created itself. (#414)
 - **`npm ci` no longer waits 5 minutes on a stalled request in a runner with the package cache.** On
   a lossy link, a request that stalled held the job for npm's default 5 minutes before npm asked
   again, and `npm ci` took 2 to 23 minutes where a warm cache needs seconds. Runners with the package

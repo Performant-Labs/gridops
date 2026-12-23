@@ -90,6 +90,27 @@ async fn runner(database: &SqlitePool, id: &str) -> Result<Listed> {
     .context("the runner's row")
 }
 
+/// For the tests of other rules that need an idle fleet runner to go: GitHub
+/// shows the fleet runner `id` as online and idle from now on. A pass then
+/// notes when it first saw it so, and the next one, `minutes` later with
+/// [`the_clock_moves`], may take its place.
+pub(crate) async fn github_shows_it_idle(
+    github: &GitHubRegistrations,
+    database: &SqlitePool,
+    id: &str,
+) -> Result<()> {
+    shows(github, &runner(database, id).await?, "online", false);
+    Ok(())
+}
+
+/// Lets `minutes` pass on `tokio`'s clock, which the first sighting of a runner
+/// is counted on, as [`later`] does in the database.
+pub(crate) async fn the_clock_moves(minutes: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(minutes * 60)).await;
+    tokio::time::resume();
+}
+
 fn locked<T>(mutex: &std::sync::Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -787,7 +808,9 @@ async fn the_pick_and_the_claim_read_runners_and_jobs_through_indexes() -> Resul
         // are used.
         for (table, indexes) in [
             ("r", &[runner_index][..]),
-            ("taken", &["workflow_jobs_run_status_idx", OPEN]),
+            // Only plain runners are candidates: every open job is read, through
+            // the partial index of the open jobs.
+            ("taken", &[OPEN]),
             ("wj", &[OPEN]),
             ("run", &["INTEGER PRIMARY KEY"]),
         ] {

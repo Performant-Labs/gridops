@@ -1,5 +1,50 @@
 # [feat(fleet): start the oldest waiting run first, with runners registered for one run](https://github.com/Performant-Labs/gridops/issues/409)
 
+## Read this before you finish
+
+Added 2026-12-23 at the operator's order. It is for the running fix stage and for the next test stage.
+
+- If you are the **fix stage** and still read this before you end: in this round take **B2 and B3 (code)** below. **B1 is replaced by the silent-machine rule** (next section): do not build a version of B1 of your own now; if you already did, it is judged by that rule, not kept for its own sake. The tests follow in the next test stage. That saves a whole round. B3 takes the warm-runner item out of #409 whole: its production code, its tests, docs and CHANGELOG lines go, and the item goes to #405 (the way out of the section "Terms for the warm-runner item"). Pools without per-run labels keep master's eviction rule exactly.
+- If you are the **next test stage** and the fix stage has ended without them: write the tests for B1 and B2, remove the warm-runner tests, and block.
+- The PR body says the warm-runner item went to #405, and lists S2 and S3 below (accepted, documented) as existing behaviour. This overrides the earlier sections "A warm runner swapped for a cold one" and "Terms for the warm-runner item" and the PR section "Changes for every pool, also without per-run labels" as far as the warm-runner item goes (the desired-count meaning stays in that section).
+
+### B1 is replaced: the one rule for runners on silent machines (decision of the operator's coordinator, 2026-12-23)
+
+The text of B1 below is **replaced** by `~/.gridops-409/class/silent-rule.md` (read it in full; stages read it from there, as they read `designs.md`). B2, B3, S1 and S5 stay as written. In that file:
+
+- **Sections 1 to 5 are the rule** (words, what counts with the table, when a job goes elsewhere, what GridOps may and may not do meanwhile, what happens when the machine returns). They go into `docs/per-run-runners.md` in short plain words, with the table, and with the two accepted cases (server down for over 10 minutes; a machine heard from every 9 minutes).
+- **Section 6 is the design.** It is built in one go, all together: `runner_out_of_sight!`, `run_runner_on_the_way!`, `unsettled_without_row!` (from the partial indexes of migration 0059, as `MANAGED_RUNNER_COUNT` does, never from `runners`), `stuck!`, `pool_room!` with two columns, `Offer`/`assign_queued_jobs`, `pool_places!`, the pass loop and `make_place`, `pool_runners`, `clean_up`, `make_room` (45 s), `follow`/`finish`. All SQL terms side by side in `gridops-core/src/per_run.rs`; nothing else tests heartbeats, epochs or proof for these questions. Admission, `capacity_allocations` and `retry_failed_start`: no change.
+- **Section 7 is the tests**, numbers 1 to 9, 11 and 12 (plus the plan test with a long history of deleted runners). **Test 10 is out**: the "open job names it" check on `follow`/`finish` is an existing fault on master, gridops#421. So is the placement in `running` that holds a place for ever when its machine never returns, gridops#422 (do not solve it with CleanupPlacement). Name both in the PR body as existing faults; build neither.
+- Limits: no migration beyond 0068 (0068 stays byte-identical), no host agent or protocol change. Pools without per-run runners keep master's results: test 11 proves it.
+
+**Order of the stages.** The next test stage writes the tests for this rule (section 7) and for B2 **before any more production code for them**, removes the warm-runner tests, and blocks. Each new test must fail on the code as it is; where one holds already, the handoff says which ones. The fix stage after it builds section 6 in one go. If the fix stage that is running now already did its own version of B1, that version is judged by this rule.
+
+### Second pass of the independent reviewer, on the uncommitted fix (7:38 AM MST, diff sha1 3cc38b12), in full
+
+By reading only: check each case against the code. Closed as a whole: findings 1, 4 and 6; 5 but for the smaller points; no two passes can take the last place. Left:
+
+### Required
+**B1 (REPLACED by the silent-machine rule above; kept for reference only). A silent machine can still block a run in every other pool for ever, and its runner doesn't always keep its place.** autoscaling.rs `pool_room!`, `pool_places!`; reconciler per_run.rs `clean_up`, `make_room`; fleet.rs:955-1016 `finish`. `pool_room!` subtracts a silent runner only if it is per-run and its row is in service; admission (`pool_has_capacity`) counts every unsettled placement, whatever its row says. Pool A has maximum 1, machines only, a silent M1 and a healthy M2; pool B is empty with the same label.
+ a. A PLAIN runner of A is `starting` on M1: A shows room 1 and keeps the per-run job, but has no place; B never gets the job.
+ b. A plain runner of A is idle on M1: `make_room` deletes its row, A asks, admission says `pool_capacity_exhausted`, the request expires after 10 minutes and is asked again for ever; B may not start one meanwhile.
+ c. A per-run runner is idle on M1, its run was served by B: `clean_up` deletes the row during the silence; the next run ends as in b.
+ d. The start was issued just before the silence: after 5 minutes the placement is `uncertain`, `finish` fails the row, and the next run ends as in b.
+ In b, c and d the built-in host may also take the place, so A has two runners when M1 returns.
+ Fix: for per-run jobs, subtract from the room every unsettled placement of the pool on a machine silent for 10 minutes, plain or per-run, whatever its row says, per job, so plain ownership doesn't change; count the same placements in `pool_places!` when their row is out of service, at least for per-run starts; `clean_up` and `make_room` skip runners on a silent machine until it returns.
+ Tests: a to d, and no start on the built-in host takes the place while M1 is silent.
+**B2. An open circuit without a retry time is never tried for a per-run job.** autoscaling.rs `circuit_waits`: with `provision_retry_at` NULL it waits unless the state is exactly `waiting`; the state changes to `blocked`, `scaling` or `active` in ordinary ways. NULL must mean due, as in the reconciler's `retry_deferred`: `circuit_open=1 AND COALESCE(provision_retry_at,0)>now`. Test: open circuit, NULL, state `blocked`, other pools full: the next pass tries once.
+**B3. Take the warm-runner item OUT of this change, whole** (production code, its tests, docs, CHANGELOG). Its terms say so when it causes a block of its own, and it does: a GitLab runner of connection X is held for ever while a job of connection Y waits in the same pool, because the new rule treats any GitLab runner as able to take the job. It also runs `pool_demand` once per idle runner and pool, about 3 s per pass on a large database. It goes to #405. Pools without per-run labels then keep master's eviction rule exactly. Finding 5(c) stays: a request made for a RUN never evicts a runner whose machine cannot serve it. `the_idle_timeout_still_lowers_a_pool_to_its_minimum` may stay.
+
+### Also, if small
+- S1. A run withdraws ALL later requests of its platform (fleet.rs `provision`, per_run.rs `give_way`): in a mixed pool up to 10 plain rows fail each time a run is placed and are asked again. While runs wait, queue at most one plain request per platform.
+- S5. If a later start of the same pass fails, the pass returns before it records an earlier deferral.
+- A plan test for `pool_places!` with a long history of deleted runners.
+
+### Accepted: document, don't change
+- S2. A queued request holds no place, so a younger run on another platform can take the last one while a merge-queue run's request waits a few seconds for the machine's prepare limit.
+- S3. `Room::load` and `machine_available` ignore a pool's machine pin; master has the same fault in its attribution. List it in the PR body as existing.
+
+
 - Title (Conventional Commit): feat(fleet): start the oldest waiting run first, with runners registered for one run
 - Refs (PR body): #409 (measuring real runs comes after a deploy; the operator closes it)
 - Review-rigor: single-review (the operator's choice; if the pipeline refuses it for a change with a migration, report and stop, do not pick another level)
@@ -99,3 +144,66 @@ Start a local GridOps (API and reconciler built from this branch) on this machin
 - Never contact the live GridOps server or its database, never change a live pool, budget, route or repository variable. No deploy, release or tag.
 - The PR body: `Refs #409`; the #402 note at its top; the switch-on and switch-off steps per pool and the order; the table of ways a job could wait for ever; what was run for real and what was not; the rollback (what the migration leaves behind and whether the previous version runs against the migrated schema); the #405 decision. The PR is not merged and not queued in Mergify: the operator approves the merge and the deploy.
 - Keep the change to what the issue needs; no unrelated refactors.
+
+## Added requirements: starts that cannot be made (independent review of dc250ed, 2026-12-23)
+
+An independent review of the code at `dc250ed` found six more faults of the same class as finding 1 of `handoff-R.md`: a start that cannot be made, or a count that is wrong, harms runners and jobs that are fine. Each was reproduced with whole reconciler passes. They are required behaviour, as much as the sections above. T writes a test for each that fails without its fix (whole passes, real database files, the stand-in manager and GitHub of `start_tests`) and blocks until F has fixed it; F fixes the class, not the probe. The probes are `~/.gridops-409/class/rv.rs` (append to `per_run_runner_tests.rs`) and `patch.py` (adds a `refuse_docker` switch to the stand-in manager) on this machine, not committed: throwaway, to be turned into proper tests. Line numbers are at `dc250ed`.
+
+Limits that stay: migration `0068` is byte-identical (frozen: its checksum is stored and the rollback is built on it), no change in `crates/gridops-host-agent` or the agent protocol, no change in behaviour without per-run labels. If a fix would need one of those, F says so in handoff-F and T blocks on it; nobody changes them.
+
+1. **A failed per-run start must not remove a healthy plain runner** (setting on or off). `main.rs:1033-1038`, `per_run.rs:79-87`, removal at `main.rs:1299-1312`. `for_runs_before` counts every undeleted per-run row, `failed` ones included, while the stored desired count holds only the active ones, so `plain_share` subtracts too much; the removal also runs while the pool is backing off. Three warm plain runners went 3, 2, 1, 0; also with 2 plain jobs waiting, and after one failed machine start whose retry succeeded. Counting only active rows is not enough: a machine runner that finishes is marked `failed` before the pool's pass but was in the stored value, so that would start an unneeded plain runner. Store the plain share or the per-run share separately, without changing migration 0068. The API's reconcile action has the same code (`crates/gridops-api/src/resources.rs:4824-4829`, `4861-4872`): fix it the same way.
+2. **A runner on a silent machine must not block its run in every other pool for ever.** `autoscaling.rs:1351`, `run_needs_runner!`, `RUNNERS_ON_THE_WAY`. Runners on the way count wherever they are, and nothing ends a `preparing` or `running` placement on a machine that stopped answering: after 2 simulated hours the per-run job had no other runner, while the same job with a plain label got one from a second pool. The same cause, for about 10 minutes: a request queued in a pool that was then paused, or whose machines went offline (`fleet.rs:549`). A runner that cannot start must stop counting after a bounded time, and the document's table says which time.
+3. **A pool with an open circuit must be tried again.** `autoscaling.rs:1143-1144`, fallback at `:1218`. The open pool is not eligible for per-run jobs; when the others are full the job stays with the first candidate, so the open pool never makes its 15-minute attempt, which the document promises.
+4. **One deferred start must not stop the pool's other platforms.** `main.rs:1278-1292` (`break`), the same shape at `1268-1271` (`HeldBack`). With all macOS slots taken, the oldest run needing macOS and a younger run needing Linux, the Linux job got nothing in 4 passes; with plain labels both started on the first pass. Skip only the provider or platform that was refused.
+5. **Requests no machine can take must not hold every place.** `fleet.rs:386-416` returns `Provisioned` for a request that is only queued; `autoscaling.rs:1294`. (a) A merge-queue run got no request while run 100 held 1 placed and 4 queued ones. (b) Six older macOS jobs with no Mac online took all 5 places and a younger Linux run never started (the same shape is already on master with plain labels). (c) One macOS request nobody could take made `evict_idle_fleet_runner` (`main.rs:1578-1631`) delete the warm Linux runner; one per-run job triggers it, one plain job did not. Ask only for what a machine can take now, or withdraw queued requests when a run with an earlier turn waits; evict only when the freed room helps the waiting request.
+6. **A quiet mixed pool must not write an event and an audit entry about once a minute** (setting on or off). `per_run.rs:81-85`, `main.rs:1105-1150`. With the host full every second pass is deferred; the deferred pass lowers the stored count and the next one raises it and records "Autoscale requested": 12 passes gave 7 events and 6 audits, still growing, where plain pools gave 2 and 1, at the start only. The 20-pass test of finding 2 misses it because its pool is full, not deferred: add the deferred variant, for the four kinds of pool (setting on with plain and per-run runners, per-run only, setting off with both, plain only), and expect no repeated event or audit entry.
+
+Smaller, only if cheap: an idle plain runner counts as room for a per-run job (`pool_room!`, `autoscaling.rs:136`), so the job waited out the 2-minute grace while a second, empty pool could have started at once.
+
+Not to change: the order (merge-queue runs and runs past `priority_wait_minutes` form one group, oldest first), which is as the issue asks.
+
+### Designs and decisions for the six (read before writing a test or a fix)
+
+The independent reviewer's designs for the six, with the tests each must have and how the fixes can break each other, are in `~/.gridops-409/class/designs.md` on this machine (not committed). **Read it in full, with `~/.gridops-409/class/class-findings.md`.** The reviewer worked by reading: check each claim against the code, and if one is wrong, say so in the handoff with the proof and do what is right. Four decisions come first in that file and win over everything else in it and in this brief:
+
+1. A pool's desired count means its **plain** runners only. Per-run runners are never added to the stored count. `docs/per-run-runners.md`, the API description (OpenAPI) and the CHANGELOG are changed where they say the count covers all runners. The change of meaning is stated in the PR body.
+2. **Ten minutes** is the limit for a silent machine. It has the same source as the existing queue timeout (`QUEUE_TIMEOUT_MILLIS` in `crates/gridops-reconciler/src/fleet.rs`), not a second number: put one constant where both can read it.
+3. Refusing the per-run setting on a non-ephemeral pool is **not** in this change. It is a follow-up issue, named in the PR body.
+4. The six are fixed **together**: they interact. Migration 0068 stays byte-identical and no other migration is added.
+
+The designs' tests are required, each failing without its fix. In particular: three warm plain runners survive repeated failed per-run starts (setting on and off, also with plain jobs waiting); a failed machine start whose retry works removes no plain runner; a finished per-run machine runner is not replaced by a plain one; the API's reconcile with a failed per-run row removes no plain runner and does not set `draining` with active per-run runners; 20 passes with every second one deferred write no repeated event or audit entry for the four kinds of pool; a webhook for a per-run job does not change the desired count; a silent machine blocks its run in no other pool after ten minutes (placement `preparing` and `running`, maximum 1, a second platform, queued requests of a paused pool or offline machines); an open circuit is tried once after 15 minutes; a merge-queue run gets the next machine start ahead of an older ordinary run's queued request; Mac offline and Mac online but full leave Linux jobs behind it started and no warm Linux runner removed; one deferred Tart start stops no other platform (also from a background Tart start); everything blocked writes one "waiting" event over 20 passes.
+
+Two more tests are required, by name, as the conditions for decisions 1 and 2 (their full text is at the end of `~/.gridops-409/class/designs.md`; they are written even if the present code already keeps the rule, and the handoff then says it passed without a change):
+
+- `plain_per_run_and_starting_runners_together_never_exceed_the_pool_maximum_or_the_machine_budget`: with the target meaning plain runners only, all of a pool's runners together (plain, per-run, `starting`, on every machine and platform) never exceed the pool's maximum, nor a machine's CPU and memory budget or its runner limit. Over repeated passes and with two passes at once; plain and per-run demand both above the maximum; a target already at the maximum when per-run jobs arrive; a machine whose limit is below the pool's maximum; the API's reconcile and scale actions as well. The count is checked after every pass, not only at the end.
+- `a_silent_machines_late_runner_keeps_its_place_and_is_removed_when_the_machine_returns_with_nothing_to_do`: while the machine is silent, and after it returns, its runner counts towards its own pool's maximum and its machine's budget; another pool serves the job after the ten minutes; when the machine returns and the runner has no job, the clean-up removes and deregisters it; if it took a job meanwhile, it is left alone.
+
+Persistent per-run runners are not refused in this change: that is gridops#420, a follow-up. The PR body says so.
+
+### A warm runner swapped for a cold one (same function as finding 5c; read the last section of `~/.gridops-409/class/designs.md`)
+
+`evict_idle_fleet_runner` removes a runner idle for 2 minutes whenever any request of the pool is queued, also when that request is only the pool's own replacement for a runner that just finished and no job waits. Master does this today. **Rule:** an idle plain fleet runner gives way only when a job waits that this runner cannot take itself, and that a queued request of the pool would serve on the room it frees. A request with no waiting job behind it never costs a runner. This is the **one intended change for pools without per-run labels**, and so the one exception to "with no per-run labels waiting, behaviour identical to today": say so in `docs/per-run-runners.md`, the CHANGELOG and the PR body. The existing eviction tests (another repository, another system) must still pass. Tests, each failing on the code before the fix:
+
+- `a_queued_replacement_with_no_waiting_job_removes_no_idle_runner`: pool at its maximum, a finished runner's place not free yet, its replacement queued, no job waiting; over 10 passes past the grace period.
+- `a_replacement_waiting_only_for_the_machines_prepare_limit_removes_no_idle_runner`: the same, where the request waits only because the machine already prepares its maximum number of runners.
+
+**Terms for the warm-runner item** (they refine the rule above; full text at the end of `~/.gridops-409/class/designs.md`):
+
+- **Only ever fewer removals than today.** Today's condition stays: a request of the same pool is queued, the grace period has passed, no job names the runner. Added to it: a job waits that this runner cannot take itself, and a queued request of **any** pool that can run on this runner's machine would serve on the room freed. "The pool's own queued request would serve it" above is too narrow: a full machine shared by several pools must not lose a release it has today.
+- Two more tests, besides the two above:
+  - `an_idle_runner_on_a_full_machine_still_leaves_when_another_pool_there_waits_with_a_job`: both pools have a queued request, only the other pool's has a job behind it. The runner goes, and the other pool's request is admitted within the next passes. If on the present code the freed place does not reach the other pool, do not invent a mechanism: report it in the handoff.
+  - `the_idle_timeout_still_lowers_a_pool_to_its_minimum`: plain runners above the minimum leave after `idle_timeout_minutes`, with the new rule in place. It may pass without a change.
+- **Way out:** if this item causes a review block of its own, or costs more than 20 minutes, it is taken out of #409 whole (code, tests, docs) and the handoff says so; it then goes to #405.
+- The PR body gets a section "Changes for every pool, also without per-run labels", with this item in it and anything else that belongs there (the desired count meaning plain runners only is one).
+
+## Note for the repeated test stage (2026-12-23)
+
+- The previous test stage's tests and its `handoff-T-green.md` (verdict BLOCK, 20 failing tests) are complete in the working tree, uncommitted. The repeated stage checks them, runs the tests of the crates concerned once, and settles its own verdict and handoff. It does not write the tests again and does not repeat the prototype.
+- Test logs do not stay in the session scratchpad: names like `api_tokens` in cargo's output look like secrets to the scan. Keep only the failures and the summary lines, or remove the log before the stage ends.
+
+## Two passes at once, in a pool with plain runners only (decision of the operator's coordinator)
+
+- The gap of two reconciler passes running at the same time is closed in the insert statements for **plain runners too**, not only for per-run runners: the count of runners in service against the pool maximum (and the machine budget) is enforced inside the INSERT...SELECT, so two passes cannot both start the last place.
+- Required test: two passes really running at the same time (two tasks, two connections on the same database file) in a pool with **plain runners only**, besides the test of the mixed pool. If the present test covers only the mixed case, the stage that writes tests adds the plain one. It must fail without the change to the insert statement.
+- Kept as it is: the added test for a full Mac (fault 4 of the independent review).
+- Left as today: an idle runner and another pool's request. The freed place goes to its own pool's earlier request; the PR body says so in one sentence.
