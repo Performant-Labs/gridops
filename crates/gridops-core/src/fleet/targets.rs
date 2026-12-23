@@ -1038,13 +1038,6 @@ pub async fn retire_gitlab_connection_targets(
     Ok(ConnectionTargetsRetirement::Retired(retired))
 }
 
-pub async fn pool_has_live_workloads(pool: &SqlitePool, pool_id: &str) -> Result<bool, FleetError> {
-    Ok(sqlx::query_scalar::<_, bool>(LIVE_WORKLOADS)
-        .bind(pool_id)
-        .fetch_one(pool)
-        .await?)
-}
-
 /// Whether a pool can be deleted, as [`mark_pool_deleting`] found it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolDeletion {

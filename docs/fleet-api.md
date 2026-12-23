@@ -436,7 +436,7 @@ so other writes go on meanwhile. The request waits up to 20 seconds for it:
 |---|---|
 | `200 { "ok": true }` | The pool is gone. |
 | `202 { "ok": true, "deleting": true }` | The deletion is still running: it takes longer than the request waits, or an earlier request started it. Read the pool until it answers `404`. |
-| `409` | The pool still has runners on fleet machines. Nothing was deleted. |
+| `409` | A workload of the pool is still running on a fleet machine. For a pool that was not yet `deleting`, nothing was deleted or changed: scale it to zero, wait for its runners to stop, then delete it. For a pool already `deleting` (an earlier deletion stopped at a workload), what was deleted stays deleted and the pool stays `deleting`: send the same `DELETE` again once the workload has ended. |
 | `404` | There is no such pool, or no longer. |
 
 The deletion goes on when the client goes away. While it runs, and until it is

@@ -125,3 +125,28 @@ Facts in unchanged code that the change relies on.
   **Source:** `crates/gridops-core/src/builtin_host.rs:55`
   **Verbatim excerpt:**
   > .unwrap_or(false)
+
+## After the review: master merged in, review warnings fixed (2026-12-23, MST)
+
+- **Merge:** `origin/master` at `b155bdb` (#403, #407) merged into the branch as `f3c7ab0`, a merge, no rebase. Only
+  `CHANGELOG.md` conflicted (two hunks); both sides' entries are kept. Master adds no migration, so `0063` to `0067`
+  are still the next numbers.
+- **#407 overlap:** read the merged `crates/gridops-api/src/fleet/profiles.rs` and `crates/gridops-core/src/fleet/targets.rs`.
+  `save_pool_fleet` checks `state='deleting'` inside its `BEGIN IMMEDIATE` before #407's `inMemoryTmp` check, so a
+  profile save for a pool in `deleting` is refused with `revision_conflict` whatever `inMemoryTmp` says. The test
+  `a_pool_being_deleted_refuses_new_fleet_settings` now also saves with `inMemoryTmp: true`, with and without room for it.
+- **Review warnings fixed:** 1 (admission reports `pool_deleting` before `pool_paused`; the test writes `paused=1` and
+  `state='deleting'` and asserts the reason), 3 (the `409` for a pool already `deleting` says to repeat the delete once
+  the workload has ended; `docs/fleet-api.md` row narrowed; new API test), 4 (`pool_has_live_workloads` removed; its
+  tests go through `mark_pool_deleting`). Warning 2 is #412.
+- **Checks on the merged tree**, `CARGO_BUILD_JOBS=2`, `RUST_TEST_THREADS=2`, machine GREEN throughout:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl` | pass |
+| `cargo test --locked -p gridops-core` | 652 passed, 0 failed, 3 ignored (none new) |
+| `cargo test --locked -p gridops-reconciler` | 198 passed, 0 failed |
+| `cargo test --locked -p gridops-api --test fleet_http` | 199 passed, 0 failed, 1 ignored (not new) |
+| `cargo test --locked -p gridops-api --test control_plane_contracts` | 42 passed, 0 failed |
+| `npm run validate:openapi` | valid (72 warnings, as on master) |

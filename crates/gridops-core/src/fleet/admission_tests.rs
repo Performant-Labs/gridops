@@ -1492,8 +1492,9 @@ async fn paused_control_plane_leaves_intent_queued() -> Result<()> {
     database.close().await
 }
 
-/// A pool being deleted gets no new placement, whatever its `paused` flag
-/// says: one would stop the deletion, or lose its rows to it (#402).
+/// A pool being deleted gets no new placement: one would stop the deletion,
+/// or lose its rows to it. Its queued work says the pool is being deleted,
+/// not paused, though marking sets both (#402).
 #[tokio::test]
 async fn a_pool_being_deleted_gets_no_new_placement() -> Result<()> {
     let database = Database::ready().await?;
@@ -1505,7 +1506,8 @@ async fn a_pool_being_deleted_gets_no_new_placement() -> Result<()> {
             request("deleting-pool", "52000000-0000-4000-8000-000000000402")?,
         )
         .await?;
-    sqlx::query("UPDATE runner_pools SET state='deleting' WHERE id='legacy-pool'")
+    // What marking the pool writes (`targets::mark_pool_deleting`).
+    sqlx::query("UPDATE runner_pools SET paused=1,state='deleting' WHERE id='legacy-pool'")
         .execute(&database.pool)
         .await?;
     let report = service
@@ -1517,6 +1519,15 @@ async fn a_pool_being_deleted_gets_no_new_placement() -> Result<()> {
             .fetch_one(&database.pool)
             .await?;
     assert_eq!((report.admitted, placements), (0, 0));
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT reason_code FROM workload_intents WHERE workload_id=?",
+        )
+        .bind("52000000-0000-4000-8000-000000000402")
+        .fetch_one(&database.pool)
+        .await?,
+        "pool_deleting"
+    );
     database.close().await
 }
 

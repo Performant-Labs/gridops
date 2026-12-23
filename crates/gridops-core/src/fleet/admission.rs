@@ -421,19 +421,19 @@ async fn pool_refusal(
     else {
         return Ok(None);
     };
-    Ok(
-        if row.get::<bool, _>("paused") || row.get::<String, _>("state") == "paused" {
-            Some("pool_paused")
-        } else if row.get::<String, _>("state") == "deleting" {
-            Some("pool_deleting")
-        } else if row.get::<String, _>("state") == "draining" {
-            Some("pool_draining")
-        } else if row.get::<bool, _>("provisioning_paused") {
-            Some("provisioning_paused")
-        } else {
-            None
-        },
-    )
+    // Deleting comes first: marking a pool for deletion also sets `paused`,
+    // and its queued work should say why it will never run (#402).
+    Ok(if row.get::<String, _>("state") == "deleting" {
+        Some("pool_deleting")
+    } else if row.get::<bool, _>("paused") || row.get::<String, _>("state") == "paused" {
+        Some("pool_paused")
+    } else if row.get::<String, _>("state") == "draining" {
+        Some("pool_draining")
+    } else if row.get::<bool, _>("provisioning_paused") {
+        Some("provisioning_paused")
+    } else {
+        None
+    })
 }
 
 /// Names the first requirement no machine meets, so an operator can tell why

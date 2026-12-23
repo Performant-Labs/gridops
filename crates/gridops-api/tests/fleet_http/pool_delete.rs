@@ -178,7 +178,10 @@ async fn a_pool_with_a_live_workload_is_refused_and_can_be_deleted_once_it_ends(
     seed_live_workload(&f.database, POOL).await?;
     let before = pool_rows(&f.database, POOL).await?;
 
-    assert_eq!(delete(&f).send().await?.status(), StatusCode::CONFLICT);
+    let answer = delete(&f).send().await?;
+    assert_eq!(answer.status(), StatusCode::CONFLICT);
+    let body = answer.text().await?;
+    assert!(body.contains("Scale it to zero"), "{body}");
     assert_eq!(pool_rows(&f.database, POOL).await?, before);
     assert_eq!(pool_state(&f).await?, ("active".to_owned(), false));
 
@@ -200,6 +203,30 @@ async fn a_pool_with_a_live_workload_is_refused_and_can_be_deleted_once_it_ends(
     assert!(!pool_exists(&f).await?);
     assert_eq!(total_rows(&f).await?, 0, "history left without its pool");
     assert_eq!(audited_deletions(&f).await?, 1);
+    Ok(())
+}
+
+/// A pool already `deleting` (an earlier deletion stopped at a workload)
+/// can't be scaled, so its refusal says to repeat the delete once the
+/// workload has ended, and the pool stays `deleting` with its workload's rows.
+#[tokio::test]
+async fn a_pool_being_deleted_with_a_live_workload_is_told_to_repeat_the_delete() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_administered_pool(&f, SMALL, true).await?;
+    seed_live_workload(&f.database, POOL).await?;
+    let before = pool_rows(&f.database, POOL).await?;
+
+    let answer = delete(&f).send().await?;
+    assert_eq!(answer.status(), StatusCode::CONFLICT);
+    let body = answer.text().await?;
+    assert!(
+        body.contains("A workload is still running")
+            && body.contains("Send the same delete again")
+            && !body.contains("Scale it to zero"),
+        "{body}"
+    );
+    assert_eq!(pool_rows(&f.database, POOL).await?, before);
+    assert_eq!(pool_state(&f).await?, ("deleting".to_owned(), true));
     Ok(())
 }
 
@@ -396,25 +423,42 @@ async fn a_pool_being_deleted_refuses_new_fleet_settings() -> Result<()> {
         .bind(POOL)
         .fetch_one(&f.database)
         .await?;
+    let profile = |memory_mib: u32, in_memory_tmp: Option<bool>| {
+        let mut body = json!({
+            "enabled": true, "placement": "machines", "mode": "ephemeral",
+            "cpuMillis": 2000, "memoryMib": memory_mib, "diskBytes": 0,
+            "platforms": [{"runtimeKind": "docker", "executionOs": "linux",
+                           "architecture": "x64", "image": "runner:other"}],
+        });
+        if let Some(in_memory_tmp) = in_memory_tmp {
+            body["inMemoryTmp"] = json!(in_memory_tmp);
+        }
+        body
+    };
+    // With `inMemoryTmp` (#394) too, and also when the memory has no room for
+    // it: the pool being deleted is the answer, before the setting is judged.
     let saves = [
+        ("profile", "profile", profile(2048, None)),
         (
+            "profile with inMemoryTmp",
             "profile",
-            json!({
-                "enabled": true, "placement": "machines", "mode": "ephemeral",
-                "cpuMillis": 2000, "memoryMib": 2048, "diskBytes": 0,
-                "platforms": [{"runtimeKind": "docker", "executionOs": "linux",
-                               "architecture": "x64", "image": "runner:other"}],
-            }),
+            profile(2048, Some(true)),
         ),
         (
+            "profile with no room for inMemoryTmp",
+            "profile",
+            profile(1024, Some(true)),
+        ),
+        (
+            "capacity",
             "capacity",
             json!({"minCount": 1, "desiredCount": 2, "maxCount": 3}),
         ),
     ];
-    for (what, body) in saves {
+    for (what, path, body) in saves {
         let answer = f
             .client
-            .put(f.url(&format!("/pools/{POOL}/{what}")))
+            .put(f.url(&format!("/pools/{POOL}/{path}")))
             .header(header::COOKIE, &f.cookie)
             .header(header::ORIGIN, &f.origin)
             .json(&body)
