@@ -1215,6 +1215,7 @@ async fn reconcile_pool(
         if starting.done.contains(purpose) {
             continue;
         }
+        starting.at = at;
         let attempt = start_next(
             app,
             view,
@@ -3241,8 +3242,9 @@ async fn provision(
             .await?
             .map(|profile| (profile, true)),
     };
-    // While a run waits, a platform that has its one plain request waiting gets
-    // no other: the runner is for another platform that is behind, or for none.
+    // A platform that a run before this start waits for gets no plain request, and
+    // while any run waits, one that has its one such request waiting gets no
+    // other: the runner is for another platform that is behind, or for none.
     let others;
     if run.is_none()
         && let Some((profile, _)) = chosen
@@ -3292,13 +3294,14 @@ async fn provision(
             return Ok(ProvisionAttempt::NoDemand);
         }
     }
-    let demand = starting.demand;
-    let on_machine = || fleet::provision(app, pool, profiles, profile, run, demand);
+    let on_machine = async |starting: &mut per_run::Starting<'_>| {
+        fleet::provision(app, pool, profiles, profile, run, starting).await
+    };
     // The start may have no place yet: a warm runner gives way for it here, or
     // on the built-in host once that has admitted it.
     if placement == Placement::Machines || !host {
         return if per_run::make_way_on_machines(app, view, pool, profile, run, starting).await? {
-            on_machine().await
+            on_machine(starting).await
         } else {
             Ok(ProvisionAttempt::NoDemand)
         };
@@ -3308,7 +3311,7 @@ async fn provision(
             if fleet::machine_ready(app, pool, profile, run).await?
                 && per_run::make_way_on_machines(app, view, pool, profile, run, starting).await?
             {
-                on_machine().await
+                on_machine(starting).await
             } else {
                 provision_on_host(app, view, pool, builtin_enabled, run, starting).await
             }
@@ -3323,7 +3326,7 @@ async fn provision(
                 && fleet::machine_ready(app, pool, profile, run).await?
                 && per_run::make_way_on_machines(app, view, pool, profile, run, starting).await?
             {
-                return on_machine().await;
+                return on_machine(starting).await;
             }
             Ok(attempt)
         }
@@ -3332,9 +3335,16 @@ async fn provision(
 
 /// Whether [`provision`] can start a runner for one run now.
 enum RunStart {
+    /// On a machine or the built-in host.
     Possible,
-    /// On one of these machines, once an idle runner there has made room.
-    PossibleOn(Vec<String>),
+    /// On machines only.
+    PossibleOnMachines {
+        platform: String,
+        /// The start requests there with a later turn ([`per_run::requests_behind`]).
+        behind: Vec<String>,
+        /// The machines, when none has room: an idle runner there has to make it.
+        full: Option<Vec<String>>,
+    },
     /// On the built-in host with this provider, if the host admits it: whether it
     /// has room only shows when it is asked.
     PossibleOnHost(String),
@@ -3352,7 +3362,7 @@ async fn run_start(
     pool: &Pool,
     builtin_enabled: bool,
     run: &RunTarget,
-    starting: &per_run::Starting<'_>,
+    starting: &mut per_run::Starting<'_>,
 ) -> Result<RunStart> {
     use gridops_core::fleet::targets::{self, Placement};
     if !gridops_core::per_run::run_needs_runner(&app.database, run.run_id, &run.label).await? {
@@ -3380,17 +3390,15 @@ async fn run_start(
     };
     let (placement, host) = platform_placement(pool, builtin_enabled, profile);
     if placement == Placement::Machines || !host {
-        if per_run::requests_behind(app, pool, &profile.id, starting.demand, run)
-            .await?
-            .is_none()
-        {
+        let Some(behind) = per_run::requests_behind(app, pool, &profile.id, run, starting).await?
+        else {
             return Ok(RunStart::Impossible);
-        }
+        };
         let (machines, has_room) = targets::platform_machines(&app.database, profile).await?;
-        return Ok(if has_room {
-            RunStart::Possible
-        } else {
-            RunStart::PossibleOn(machines)
+        return Ok(RunStart::PossibleOnMachines {
+            platform: profile.id.clone(),
+            behind,
+            full: (!has_room).then_some(machines),
         });
     }
     // The machine takes it at the latest once the host has refused it.

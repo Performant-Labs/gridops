@@ -112,7 +112,10 @@ request of a later run that still waits is withdrawn, and asked for again
 afterwards. A request that can't be served, because the pool was paused, has no
 room left for a run or its machines went offline, is withdrawn at once. While a
 run waits, for a place or for a machine, the pool also has at most one new plain
-start request waiting per platform.
+start request waiting per platform. On a platform that runs on machines only, no
+job behind a run that waits there for its turn or its place, plain or of a later
+run, gets or keeps a request, even when another place is left. Other platforms go
+on, and a run no machine can take now holds nothing back.
 
 **The pool's desired count means its plain runners.** Those for one run come on
 top, and all of them together stay within the pool's maximum. The same goes for
