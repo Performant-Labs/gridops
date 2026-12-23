@@ -16,7 +16,7 @@
 use super::*;
 use gitlab_lifecycle_tests::Fleet;
 use gridops_core::fleet::{
-    PlacementId,
+    PlacementId, placement,
     protocol::outcomes::{CommandOutcome, DiagnosticCode, FailureCode, SuccessEvidence},
 };
 
@@ -979,4 +979,54 @@ async fn a_burst_of_twelve_endings_is_refilled_sooner_for_a_bounded_number_of_co
         );
     }
     Ok(())
+}
+
+/// The pass and the worker share one claim on a placement's end: while one
+/// holds it the other leaves the placement, and nothing is lost once it is
+/// given back (the pass or the next tick does it).
+#[tokio::test]
+async fn a_placement_whose_end_is_claimed_is_left_to_the_claimant_and_done_once_it_is_released()
+-> Result<()> {
+    let (fleet, _runner, placement) = full_machine_unanswered().await?;
+    gone(&fleet, placement).await?;
+    let record = placement::placements(database(&fleet), &["running"])
+        .await?
+        .into_iter()
+        .find(|candidate| candidate.id == placement)
+        .context("the running placement")?;
+    let claim = fleet::EndClaim::take(&record).context("the claim")?;
+    assert!(fleet::EndClaim::take(&record).is_none(), "one claimant");
+    let start = now_millis();
+    tick(&fleet, start + 1_000).await?;
+    fleet.pass().await?;
+    assert_eq!(
+        fleet.commands(placement, "cleanup").await?,
+        0,
+        "neither the worker nor the pass acts while the claim is held"
+    );
+    drop(claim);
+    tick(&fleet, start + 2_000).await?;
+    assert_eq!(fleet.commands(placement, "cleanup").await?, 1);
+    fleet.finish().await
+}
+
+/// A cleaned placement the pass finishes first (inside the worker's second)
+/// still has the request that waited for its room placed in that pass.
+#[tokio::test]
+async fn a_pass_that_finishes_a_cleaned_placement_places_the_request_that_waited_for_it()
+-> Result<()> {
+    let (fleet, _runner, placement) = full_machine_unanswered().await?;
+    gone(&fleet, placement).await?;
+    fleet.pass().await?;
+    fleet.cleaned(placement).await?;
+    assert_eq!(intents(&fleet).await?, ["admitted", "queued", "queued"]);
+    // One pass: the finish loop is after its first admission, so this is the
+    // pass's own, not the next one's.
+    fleet.pass().await?;
+    assert_eq!(
+        intents(&fleet).await?,
+        ["admitted", "admitted", "queued"],
+        "placed in the pass that finished the placement"
+    );
+    fleet.finish().await
 }
