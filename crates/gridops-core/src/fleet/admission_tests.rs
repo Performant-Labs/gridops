@@ -4281,5 +4281,246 @@ async fn the_capacity_count_counts_what_it_counted_before() -> Result<()> {
     Ok(())
 }
 
+/// Records the runner a start request is for.
+async fn runner(pool: &SqlitePool, id: &str, status: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO runners (id,pool_id,name,status,deleted_at,created_at,updated_at)
+         VALUES (?1,'legacy-pool',?1,?2,CASE WHEN ?2='deleted' THEN 1 END,1,1)",
+    )
+    .bind(id)
+    .bind(status)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// #295: on 2026-12-09 a pool had 656 queued start requests whose runners were
+/// deleted. A slice takes the oldest 100, so those filled every slice and the
+/// pool's new requests were never looked at. With more dead requests than one
+/// slice takes, older than the live one, the live one is placed in the next
+/// slice and the dead ones are left alone.
+#[tokio::test]
+async fn requests_of_runners_that_are_gone_do_not_starve_the_pool() -> Result<()> {
+    const DEAD: usize = 120;
+    let database = Database::ready().await?;
+    configure_default(&database).await?;
+    sqlx::query("UPDATE runner_pools SET max_count=500 WHERE id='legacy-pool'")
+        .execute(&database.pool)
+        .await?;
+    let service = FleetService::new(database.pool.clone());
+    for n in 0..DEAD {
+        let id = format!("52000000-0000-4000-8000-{:012}", 295_000 + n);
+        runner(
+            &database.pool,
+            &id,
+            if n % 2 == 0 { "deleted" } else { "failed" },
+        )
+        .await?;
+        service
+            .submit_intent(&principal(), request(&format!("dead-{n}"), &id)?)
+            .await?;
+    }
+    sqlx::query(
+        "UPDATE workload_intents SET created_at=2,updated_at=2 WHERE workload_id LIKE '52000000-%'",
+    )
+    .execute(&database.pool)
+    .await?;
+    let live_runner = "52000000-0000-4000-8000-000000295999";
+    runner(&database.pool, live_runner, "starting").await?;
+    let live = service
+        .submit_intent(&principal(), request("live", live_runner)?)
+        .await?;
+
+    let report = service
+        .run_scheduling_slice(&Principal::Reconciler, ScanLimit::new(100)?)
+        .await?;
+
+    assert_eq!(
+        (report.scanned, report.admitted, report.queued),
+        (1, 1, 0),
+        "the slice looks at the live request only: {report:?}"
+    );
+    let placed: Vec<String> =
+        sqlx::query_scalar("SELECT intent_id FROM workload_placements WHERE id<>?")
+            .bind(FIXTURE_PLACEMENT)
+            .fetch_all(&database.pool)
+            .await?;
+    assert_eq!(placed, [live.operation_id.to_string()]);
+    let untouched: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM workload_intents
+          WHERE status='queued' AND reason_code IS NULL AND updated_at=2",
+    )
+    .fetch_one(&database.pool)
+    .await?;
+    assert_eq!(
+        usize::try_from(untouched)?,
+        DEAD,
+        "no dead request is written"
+    );
+    database.close().await
+}
+
+/// A runner can go between the scan and its request's turn: its request is not
+/// admitted then either, and nothing is written (#295).
+#[tokio::test]
+async fn a_request_whose_runner_went_after_the_scan_is_not_admitted() -> Result<()> {
+    let database = Database::ready().await?;
+    configure_default(&database).await?;
+    let service = FleetService::new(database.pool.clone());
+    let id = "52000000-0000-4000-8000-000000295001";
+    runner(&database.pool, id, "starting").await?;
+    let submission = service
+        .submit_intent(&principal(), request("went", id)?)
+        .await?;
+    for (status, expected) in [
+        ("deleted", AdmissionOutcome::Noop),
+        ("failed", AdmissionOutcome::Noop),
+        ("starting", AdmissionOutcome::Admitted),
+    ] {
+        sqlx::query("UPDATE runners SET status=? WHERE id=?")
+            .bind(status)
+            .bind(id)
+            .execute(&database.pool)
+            .await?;
+        let mut tx = database.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let outcome = admit_operation(
+            &mut tx,
+            &Principal::Reconciler,
+            &submission.operation_id.to_string(),
+        )
+        .await?;
+        let reason: Option<String> =
+            sqlx::query_scalar("SELECT reason_code FROM workload_intents WHERE id=?")
+                .bind(submission.operation_id.to_string())
+                .fetch_one(&mut *tx)
+                .await?;
+        tx.rollback().await?;
+        assert_eq!((outcome, reason), (expected, None), "a {status} runner");
+    }
+    database.close().await
+}
+
+/// Requests of runners that are gone take no turn, and leaving them out changes
+/// nothing about the order of the others (#295; #409 relies on that order):
+/// pools take turns, a prioritised repository goes first in its pool, then the
+/// oldest. A request with no runner row, of whichever kind, keeps its turn.
+#[tokio::test]
+async fn requests_of_runners_that_are_gone_take_no_turn_and_the_others_keep_theirs() -> Result<()> {
+    let database = Database::ready().await?;
+    let mut conn = database.pool.acquire().await?;
+    // Bare rows, without the operations, profiles and pools they reference.
+    sqlx::query("PRAGMA foreign_keys=OFF")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "INSERT INTO runner_pool_priority_repositories (pool_id,repository_id,created_at) VALUES ('p',10,1)",
+    )
+    .execute(&mut *conn)
+    .await?;
+    // (request, pool, kind, target, created, its runner's status)
+    type Request = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        i64,
+        Option<&'static str>,
+    );
+    let live: [Request; 6] = [
+        ("p-oldest", "p", "ci_runner", "other", 10, Some("starting")),
+        ("p-no-row", "p", "ci_runner", "other", 20, None),
+        ("p-flagged", "p", "ci_runner", TARGET, 30, Some("starting")),
+        ("q-oldest", "q", "ci_runner", "other", 15, Some("starting")),
+        ("q-sandbox", "q", "fix_sandbox", "other", 25, None),
+        ("q-newest", "q", "ci_runner", "other", 40, Some("online")),
+    ];
+    let gone: [Request; 6] = [
+        ("p-gone-1", "p", "ci_runner", "other", 1, Some("deleted")),
+        ("p-gone-2", "p", "ci_runner", "other", 15, Some("failed")),
+        ("p-gone-3", "p", "ci_runner", TARGET, 2, Some("deleted")),
+        ("q-gone-1", "q", "ci_runner", "other", 1, Some("failed")),
+        ("q-gone-2", "q", "ci_runner", "other", 20, Some("deleted")),
+        ("r-gone-1", "r", "ci_runner", "other", 3, Some("deleted")),
+    ];
+    let expected = [
+        "q-oldest",
+        "p-flagged",
+        "p-oldest",
+        "q-sandbox",
+        "p-no-row",
+        "q-newest",
+    ];
+    for (requests, which) in [(live, "without"), (gone, "with")] {
+        for (id, pool, kind, target, created, status) in requests {
+            sqlx::query(
+                "INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,
+                   target_id,expected_profile_revision,agent_run_id,created_at,updated_at)
+                 VALUES (?1,?1,1,?2,?3,'profile',?4,1,?5,?6,?6)",
+            )
+            .bind(id)
+            .bind(kind)
+            .bind(pool)
+            .bind(target)
+            .bind((kind == "fix_sandbox").then_some("run"))
+            .bind(created)
+            .execute(&mut *conn)
+            .await?;
+            if let Some(status) = status {
+                sqlx::query(
+                    "INSERT INTO runners (id,pool_id,name,status,created_at,updated_at)
+                     VALUES (?1,?2,?1,?3,1,1)",
+                )
+                .bind(id)
+                .bind(pool)
+                .bind(status)
+                .execute(&mut *conn)
+                .await?;
+            }
+        }
+        let order: Vec<String> = sqlx::query(super::QUEUED_SCAN)
+            .bind(now_millis())
+            .bind(100_i64)
+            .fetch_all(&mut *conn)
+            .await?
+            .iter()
+            .map(|row| row.get("id"))
+            .collect();
+        assert_eq!(order, expected, "{which} requests of runners that are gone");
+    }
+    drop(conn);
+    database.close().await
+}
+
+/// What tells a request's runner is gone is one look-up by the runner's key,
+/// and neither statement of admission walks a table that keeps history (#295).
+/// Production keeps no planner statistics, and neither does this database.
+#[tokio::test]
+async fn whether_a_requests_runner_is_gone_is_looked_up_by_its_key() -> Result<()> {
+    let database = Database::ready().await?;
+    for sql in [super::QUEUED_SCAN, super::INTENT_TO_ADMIT] {
+        let plan: Vec<String> =
+            sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                .fetch_all(&database.pool)
+                .await?
+                .iter()
+                .map(|row| row.get::<String, _>("detail"))
+                .collect();
+        assert!(
+            plan.iter()
+                .any(|step| step == "SEARCH gone USING INDEX sqlite_autoindex_runners_1 (id=?)"),
+            "the runner is looked up by its key: {plan:?}"
+        );
+        for step in &plan {
+            assert!(
+                !step.contains("AUTOMATIC")
+                    // The scan sorts the queued requests it found, in a subquery.
+                    && (!step.starts_with("SCAN") || step.starts_with("SCAN (subquery")),
+                "no table is read in full: {plan:?}"
+            );
+        }
+    }
+    database.close().await
+}
+
 #[path = "admission_lock_tests.rs"]
 mod lock_tests;
