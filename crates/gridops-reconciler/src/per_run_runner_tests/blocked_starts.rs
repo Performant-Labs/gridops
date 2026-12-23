@@ -44,7 +44,7 @@ async fn warm(setup: &Setup) -> Result<usize> {
 
 /// What has been written about runners and by whom: events, audit entries,
 /// runner rows and start requests.
-async fn written(database: &SqlitePool) -> Result<[i64; 4]> {
+pub(super) async fn written(database: &SqlitePool) -> Result<[i64; 4]> {
     let mut counts = [0; 4];
     for (at, table) in [
         "runner_events",

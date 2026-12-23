@@ -113,3 +113,9 @@
 - **Assumed:** A busy runner on a machine that is heard from ends and gives its place back, also on a paused one. One on a silent machine does not.
 - **Hedged:** Five behaviours of this round have no committed test; each passed a throwaway one. A platform that runs on machines and on the built-in host still takes a full machine for a ready one, which is older and only documented. The `lost` scenario, the web job and the OpenAPI lint were not run.
 - **Evidence:** Core, reconciler and API: 1387 passed, 0 failed, with T's four failing tests unedited; fmt and workspace clippy clean; `local-run.py` five scenarios, 22 runners, 0 problems. No test log was kept. See `handoff-F.md`.
+
+## T (Phase 7, verify, fresh run) — 2026-12-23T14:46:00-07:00
+- **Decided:** PASS. B1, M1 and `235bfe0` hold. Nine tests were added for the behaviours without one, with one switch in the stand-in manager. The churn left where a Mac machine and the built-in Mac are both full is reported and does not block: it is outside the sequence the brief names, it is bounded by the queue timeout, and the run is served.
+- **Assumed:** M1 means the built-in case the review traced and the brief's required test names.
+- **Hedged:** M1's wording also fits the both-full case, where the warm runner is still replaced about every ten minutes. The `lost` scenario, the web job and the OpenAPI lint were not run. The leak check gave no verdict, since `gridops-manager` fails under the run's long temp path.
+- **Evidence:** Workspace: 1825 passed, 14 failed (`SUN_LEN`), 11 ignored; manager alone 117 passed; reconciler on the final tests 286 passed; fmt, clippy and the OpenAPI parse clean; `local-run.py` five scenarios, 22 runners, 0 problems; each new test fails with its behaviour removed. See `handoff-T-green.md`.
