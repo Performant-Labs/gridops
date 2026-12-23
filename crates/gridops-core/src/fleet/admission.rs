@@ -395,7 +395,7 @@ async fn reject(
 }
 
 /// Why the intent's pool takes no new runners, if it doesn't: an operator
-/// paused it or all provisioning, or it is shedding runners it no longer
+/// paused it or all provisioning, it is being deleted, or it is shedding runners it no longer
 /// needs. The passing states a reconcile pass sets (scaling, waiting,
 /// updating, backoff, blocked) don't hold work back: the pass that raises a
 /// pool to scaling is the one asking for this runner, and backoff and blocked
@@ -419,6 +419,8 @@ async fn pool_refusal(
     Ok(
         if row.get::<bool, _>("paused") || row.get::<String, _>("state") == "paused" {
             Some("pool_paused")
+        } else if row.get::<String, _>("state") == "deleting" {
+            Some("pool_deleting")
         } else if row.get::<String, _>("state") == "draining" {
             Some("pool_draining")
         } else if row.get::<bool, _>("provisioning_paused") {

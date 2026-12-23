@@ -350,6 +350,8 @@ curl -sS -X PUT "$GRIDOPS_URL/api/v1/runner-pools/$POOL_ID" \
   -H 'Content-Type: application/json' -d @pool.json
 curl -sS -X DELETE "$GRIDOPS_URL/api/v1/runner-pools/$POOL_ID" \
   -H "Authorization: Bearer $GRIDOPS_API_TOKEN"
+# → 200 { "ok": true }, or 202 { "ok": true, "deleting": true } while a long
+#   history is still being deleted (see fleet-api.md, Deleting a runner pool)
 ```
 
 For a pool that includes Tart, `tartImage` is the Tart base VM each runner

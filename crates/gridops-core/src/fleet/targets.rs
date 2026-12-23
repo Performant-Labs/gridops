@@ -5,11 +5,17 @@
 //! A pool runs on fleet hosts when it has an enabled execution profile; the
 //! profile covers the pool's repositories (or its organization).
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 use sqlx::{Row as _, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
-use crate::autoscaling::FleetQueuedJob;
+use crate::{
+    autoscaling::FleetQueuedJob,
+    now_millis,
+    retention::{BATCH_PAUSE, BATCH_SIZE},
+};
 
 use super::{
     FleetError,
@@ -821,14 +827,22 @@ macro_rules! live_placement {
     };
 }
 
-/// Whether one of the pool's fleet workloads may still be on a machine.
-const LIVE_WORKLOADS: &str = concat!(
-    "SELECT EXISTS (
-       SELECT 1 FROM workload_placements p JOIN workload_intents i ON i.id=p.intent_id
-       WHERE i.pool_id=?1 AND ",
-    live_placement!(),
-    ")"
-);
+/// Whether one of the pool's fleet workloads may still be on a machine:
+/// [`live_placement!`] for any placement of pool `?1`. A deletion asks this
+/// in every batch, under the write lock, so it starts from the few placements
+/// that have not finished and the few allocations still held, not from the
+/// pool's whole history. The ranges are "not cleaned, failed or stopped" in a
+/// form the state index can serve; a state added later counts as live.
+const LIVE_WORKLOADS: &str = "SELECT EXISTS (
+       SELECT 1 FROM workload_placements p CROSS JOIN workload_intents i ON i.id=p.intent_id
+        WHERE (p.state<'cleaned' OR (p.state>'cleaned' AND p.state<'failed')
+               OR (p.state>'failed' AND p.state<'stopped') OR p.state>'stopped')
+          AND i.pool_id=?1)
+    OR EXISTS (
+       SELECT 1 FROM capacity_allocations a INDEXED BY capacity_allocations_held_idx
+        CROSS JOIN workload_placements p ON p.id=a.placement_id
+        CROSS JOIN workload_intents i ON i.id=p.intent_id
+        WHERE a.state != 'released' AND i.pool_id=?1)";
 
 /// The names of the pools with work on a target of GitLab connection `?1`
 /// that may still be on a machine, or that is queued for one. An admitted
@@ -971,93 +985,265 @@ pub async fn pool_has_live_workloads(pool: &SqlitePool, pool_id: &str) -> Result
         .await?)
 }
 
-/// Deletes a pool along with its finished fleet history (platforms,
-/// workloads, placements and their host commands), which would otherwise
-/// keep the pool row alive. Returns false, deleting nothing, while a
-/// workload may still be on a machine.
-pub async fn delete_pool(pool: &SqlitePool, pool_id: &str) -> Result<bool, FleetError> {
+/// Whether a pool can be deleted, as [`mark_pool_deleting`] found it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolDeletion {
+    /// It is `deleting` and paused, and has no live workload.
+    Marked,
+    /// Nothing changed: a workload may still be on a machine.
+    StillRunning,
+    /// There is no such pool (any more).
+    Gone,
+}
+
+/// Marks a pool `deleting` and paused, unless a workload may still be on a
+/// machine. Both are decided under one write lock, and admission places
+/// nothing for a pool in `deleting`, so no workload starts afterwards.
+pub async fn mark_pool_deleting(
+    pool: &SqlitePool,
+    pool_id: &str,
+) -> Result<PoolDeletion, FleetError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let marked = mark_deleting(&mut tx, pool_id).await?;
+    tx.commit().await?;
+    Ok(marked)
+}
+
+async fn mark_deleting(
+    conn: &mut SqliteConnection,
+    pool_id: &str,
+) -> Result<PoolDeletion, FleetError> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM runner_pools WHERE id=?)")
+        .bind(pool_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if !exists {
+        return Ok(PoolDeletion::Gone);
+    }
     if sqlx::query_scalar::<_, bool>(LIVE_WORKLOADS)
         .bind(pool_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?
     {
-        return Ok(false);
+        return Ok(PoolDeletion::StillRunning);
     }
-    macro_rules! placements {
-        () => {
-            "SELECT p.id FROM workload_placements p
-             JOIN workload_intents i ON i.id=p.intent_id WHERE i.pool_id=?1"
-        };
+    sqlx::query(
+        "UPDATE runner_pools SET paused=1,state='deleting',updated_at=?
+          WHERE id=? AND (paused=0 OR state!='deleting')",
+    )
+    .bind(now_millis())
+    .bind(pool_id)
+    .execute(conn)
+    .await?;
+    Ok(PoolDeletion::Marked)
+}
+
+/// How long a batch may have held the write lock and still start another
+/// statement. A batch is normally done in a few milliseconds; this ends it
+/// early when its pages have to come from a slow disk.
+const MAX_LOCK_HOLD: Duration = Duration::from_millis(100);
+
+/// The pool's next intents, a few at a time. Each has at most one placement,
+/// so a batch reads the history of these few and never walks past what
+/// earlier batches deleted.
+macro_rules! next_intents {
+    () => {
+        "SELECT id FROM workload_intents WHERE pool_id=?1 ORDER BY kind,rowid LIMIT 50"
+    };
+}
+macro_rules! next_placements {
+    () => {
+        concat!(
+            "SELECT id FROM workload_placements WHERE intent_id IN (",
+            next_intents!(),
+            ")"
+        )
+    };
+}
+macro_rules! next_commands {
+    () => {
+        concat!(
+            "SELECT id FROM host_commands WHERE placement_id IN (",
+            next_placements!(),
+            ")"
+        )
+    };
+}
+macro_rules! next_runners {
+    () => {
+        "SELECT id FROM runners WHERE pool_id=?1 ORDER BY status,rowid LIMIT 50"
+    };
+}
+macro_rules! pool_profiles {
+    () => {
+        "SELECT id FROM pool_execution_profiles WHERE pool_id=?1"
+    };
+}
+/// Deletes at most `?2` rows of a table.
+macro_rules! delete_rows {
+    ($table:literal, $($condition:tt)+) => {
+        concat!(
+            "DELETE FROM ", $table, " WHERE rowid IN (SELECT rowid FROM ", $table,
+            " WHERE ", $($condition)+, " LIMIT ?2)"
+        )
+    };
+}
+
+/// What a pool's deletion removes, children before parents, binding
+/// `(pool_id, rows)`. The statements of a step run in order, each until it
+/// finds no more, and the step repeats until its last one, which deletes the
+/// parents, finds none. What the pool row would cascade to or clear in bulk is
+/// listed too, so that deleting the row itself has almost nothing left to do.
+const DELETION_STEPS: [&[&str]; 9] = [
+    &[
+        delete_rows!(
+            "host_command_attempts",
+            "command_id IN (",
+            next_commands!(),
+            ")"
+        ),
+        delete_rows!(
+            "host_command_results",
+            "command_id IN (",
+            next_commands!(),
+            ")"
+        ),
+        delete_rows!(
+            "host_commands",
+            "placement_id IN (",
+            next_placements!(),
+            ")"
+        ),
+        delete_rows!("fleet_events", "placement_id IN (", next_placements!(), ")"),
+        delete_rows!(
+            "fleet_bootstrap_material",
+            "placement_id IN (",
+            next_placements!(),
+            ")"
+        ),
+        delete_rows!(
+            "capacity_allocations",
+            "placement_id IN (",
+            next_placements!(),
+            ")"
+        ),
+        delete_rows!(
+            "adoption_operations",
+            "replacement_placement_id IN (",
+            next_placements!(),
+            ")"
+        ),
+        // A retried start names the placement it retries (0041), whose own
+        // intent may be in another batch.
+        concat!(
+            "UPDATE workload_intents SET retry_of_placement_id=NULL WHERE rowid IN (
+               SELECT rowid FROM workload_intents WHERE retry_of_placement_id IN (",
+            next_placements!(),
+            ") LIMIT ?2)"
+        ),
+        delete_rows!(
+            "workload_placements",
+            "intent_id IN (",
+            next_intents!(),
+            ")"
+        ),
+        delete_rows!("workload_intents", "id IN (", next_intents!(), ")"),
+    ],
+    &[delete_rows!(
+        "adoption_operations",
+        "profile_id IN (",
+        pool_profiles!(),
+        ")"
+    )],
+    &[delete_rows!(
+        "profile_ci_targets",
+        "profile_id IN (",
+        pool_profiles!(),
+        ")"
+    )],
+    &[delete_rows!(
+        "profile_host_selectors",
+        "profile_id IN (",
+        pool_profiles!(),
+        ")"
+    )],
+    &[delete_rows!("pool_execution_profiles", "pool_id=?1")],
+    &[delete_rows!("runner_events", "pool_id=?1")],
+    &[delete_rows!("capacity_samples", "pool_id=?1")],
+    &["UPDATE gitlab_jobs SET pool_id=NULL WHERE rowid IN (
+         SELECT rowid FROM gitlab_jobs WHERE pool_id=?1 LIMIT ?2)"],
+    &[
+        delete_rows!("runner_events", "runner_id IN (", next_runners!(), ")"),
+        delete_rows!("runners", "id IN (", next_runners!(), ")"),
+    ],
+];
+
+/// Deletes a pool along with its finished fleet history (platforms,
+/// workloads, placements and their host commands), which would otherwise
+/// keep the pool row alive, and its runners, events and samples. Returns
+/// false while a workload may still be on a machine.
+///
+/// The history can be long, and every other writer waits at most
+/// `busy_timeout` for the write lock (#402). So it goes in batches, each its
+/// own transaction of at most [`BATCH_SIZE`] rows, with the lock left free
+/// between them for as long as it was held. Each batch looks for a live
+/// workload again before it deletes anything, and the pool stays `deleting`
+/// until the last one, which removes its row. Dropping this future or an error
+/// keeps what the batches before it deleted; calling again deletes the rest,
+/// and two calls at once share the work.
+pub async fn delete_pool(pool: &SqlitePool, pool_id: &str) -> Result<bool, FleetError> {
+    loop {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let locked = Instant::now();
+        match mark_deleting(&mut tx, pool_id).await? {
+            PoolDeletion::Marked => {}
+            PoolDeletion::StillRunning => return Ok(false),
+            PoolDeletion::Gone => return Ok(true),
+        }
+        let finished = delete_pool_batch(&mut tx, pool_id, locked).await?;
+        tx.commit().await?;
+        if finished {
+            return Ok(true);
+        }
+        tokio::time::sleep(BATCH_PAUSE.max(locked.elapsed())).await;
     }
-    macro_rules! profiles {
-        () => {
-            "SELECT id FROM pool_execution_profiles WHERE pool_id=?1"
-        };
+}
+
+/// Deletes the pool's next rows. Returns true once that included the pool's
+/// own row; nothing can have been added since its last child was looked for,
+/// because `conn` holds the write lock.
+async fn delete_pool_batch(
+    conn: &mut SqliteConnection,
+    pool_id: &str,
+    locked: Instant,
+) -> Result<bool, FleetError> {
+    let mut left = BATCH_SIZE;
+    for step in DELETION_STEPS {
+        loop {
+            let mut rows = 0;
+            for statement in step {
+                rows = sqlx::query(*statement)
+                    .bind(pool_id)
+                    .bind(left)
+                    .execute(&mut *conn)
+                    .await?
+                    .rows_affected();
+                left -= i64::try_from(rows).unwrap_or(left);
+                // Only a batch that deleted something may end early, or a
+                // slow disk could keep one from ever getting anywhere.
+                if left <= 0 || (left < BATCH_SIZE && locked.elapsed() >= MAX_LOCK_HOLD) {
+                    return Ok(false);
+                }
+            }
+            if rows == 0 {
+                break;
+            }
+        }
     }
-    for statement in [
-        concat!(
-            "DELETE FROM host_command_attempts WHERE command_id IN (SELECT id FROM host_commands WHERE placement_id IN (",
-            placements!(),
-            "))"
-        ),
-        concat!(
-            "DELETE FROM host_command_results WHERE command_id IN (SELECT id FROM host_commands WHERE placement_id IN (",
-            placements!(),
-            "))"
-        ),
-        concat!(
-            "DELETE FROM host_commands WHERE placement_id IN (",
-            placements!(),
-            ")"
-        ),
-        concat!(
-            "DELETE FROM fleet_events WHERE placement_id IN (",
-            placements!(),
-            ")"
-        ),
-        concat!(
-            "DELETE FROM fleet_bootstrap_material WHERE placement_id IN (",
-            placements!(),
-            ")"
-        ),
-        concat!(
-            "DELETE FROM capacity_allocations WHERE placement_id IN (",
-            placements!(),
-            ")"
-        ),
-        concat!(
-            "DELETE FROM adoption_operations WHERE replacement_placement_id IN (",
-            placements!(),
-            ") OR profile_id IN (",
-            profiles!(),
-            ")"
-        ),
-        concat!(
-            "DELETE FROM workload_placements WHERE id IN (",
-            placements!(),
-            ")"
-        ),
-        "DELETE FROM workload_intents WHERE pool_id=?1",
-        concat!(
-            "DELETE FROM profile_ci_targets WHERE profile_id IN (",
-            profiles!(),
-            ")"
-        ),
-        concat!(
-            "DELETE FROM profile_host_selectors WHERE profile_id IN (",
-            profiles!(),
-            ")"
-        ),
-        "DELETE FROM pool_execution_profiles WHERE pool_id=?1",
-        "DELETE FROM runner_pools WHERE id=?1",
-    ] {
-        sqlx::query(statement)
-            .bind(pool_id)
-            .execute(&mut *tx)
-            .await?;
-    }
-    tx.commit().await?;
+    sqlx::query("DELETE FROM runner_pools WHERE id=?")
+        .bind(pool_id)
+        .execute(conn)
+        .await?;
     Ok(true)
 }
 

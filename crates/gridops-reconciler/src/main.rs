@@ -749,11 +749,7 @@ async fn reconcile(app: &Reconciler) -> Result<()> {
         }
     }
     cleanup_retention(app).await?;
-    // Agent logs are kept for a day, including for machines that went quiet.
-    sqlx::query("DELETE FROM fleet_agent_logs WHERE received_at < ?")
-        .bind(now_millis() - gridops_core::fleet::registry::logs::AGENT_LOG_RETENTION_MILLIS)
-        .execute(&app.database)
-        .await?;
+    prune_agent_logs(app).await;
     sqlx::query("DELETE FROM oauth_states WHERE expires_at < ?")
         .bind(now_millis())
         .execute(&app.database)
@@ -878,12 +874,14 @@ async fn show_provider_unavailable(
         return Ok(());
     }
     if pool.state != PROVIDER_UNAVAILABLE_STATE {
-        sqlx::query("UPDATE runner_pools SET state=?,updated_at=? WHERE id=?")
-            .bind(PROVIDER_UNAVAILABLE_STATE)
-            .bind(now_millis())
-            .bind(&pool.id)
-            .execute(database)
-            .await?;
+        sqlx::query(
+            "UPDATE runner_pools SET state=?,updated_at=? WHERE id=? AND state!='deleting'",
+        )
+        .bind(PROVIDER_UNAVAILABLE_STATE)
+        .bind(now_millis())
+        .bind(&pool.id)
+        .execute(database)
+        .await?;
     }
     let mut providers = pool_providers(pool);
     providers.sort();
@@ -1330,7 +1328,7 @@ fn pool_state(outcome: &PassOutcome) -> &'static str {
 /// Stores the state the pass ended in; the wait reason is kept only while
 /// the pool is waiting.
 async fn finish_pool_pass(database: &SqlitePool, pool_id: &str, state: &str) -> Result<()> {
-    sqlx::query("UPDATE runner_pools SET state=?,updated_at=? WHERE id=?")
+    sqlx::query("UPDATE runner_pools SET state=?,updated_at=? WHERE id=? AND state!='deleting'")
         .bind(state)
         .bind(now_millis())
         .bind(pool_id)
@@ -1396,7 +1394,7 @@ async fn maybe_scale_up(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> Re
         return Ok(());
     }
     let now = now_millis();
-    sqlx::query("UPDATE runner_pools SET desired_count=?,state='scaling',updated_at=? WHERE id=?")
+    sqlx::query("UPDATE runner_pools SET desired_count=?,state='scaling',updated_at=? WHERE id=? AND state!='deleting'")
         .bind(target)
         .bind(now)
         .bind(&pool.id)
@@ -1651,7 +1649,7 @@ async fn maybe_scale_down(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> 
     if target >= pool.desired_count {
         return Ok(());
     }
-    sqlx::query("UPDATE runner_pools SET desired_count=?,state='scaling',updated_at=? WHERE id=?")
+    sqlx::query("UPDATE runner_pools SET desired_count=?,state='scaling',updated_at=? WHERE id=? AND state!='deleting'")
         .bind(target)
         .bind(now_millis())
         .bind(&pool.id)
@@ -3562,6 +3560,26 @@ async fn prune_inventory_snapshots(app: &Reconciler, now: i64) {
     }
 }
 
+/// Deletes the agent log lines older than a day, including those of machines
+/// that went quiet, in bounded batches (#402). A failure is logged and does
+/// not fail the pass: what is left goes on the next pass, as does anything
+/// past the per-pass cap.
+async fn prune_agent_logs(app: &Reconciler) {
+    use gridops_core::fleet::registry::logs;
+    match logs::prune_agent_logs(
+        &app.database,
+        now_millis() - logs::AGENT_LOG_RETENTION_MILLIS,
+        retention::BATCH_SIZE,
+        retention::MAX_BATCHES,
+    )
+    .await
+    {
+        Ok(0) => {}
+        Ok(deleted) => tracing::info!(deleted, "pruned old agent log lines"),
+        Err(error) => tracing::warn!(error = ?error, "could not prune old agent log lines"),
+    }
+}
+
 async fn enforce_log_storage_budget(app: &Reconciler) -> Result<()> {
     let budget_bytes = setting_i64(&app.database, "logStorageBudgetMb", 4_096)
         .await
@@ -3949,7 +3967,7 @@ async fn defer_pool_capacity(
         .retry_after_ms
         .map(|delay| now_millis().saturating_add(delay));
     sqlx::query(
-        "UPDATE runner_pools SET state='waiting',provision_retry_at=?,updated_at=? WHERE id=?",
+        "UPDATE runner_pools SET state='waiting',provision_retry_at=?,updated_at=? WHERE id=? AND state!='deleting'",
     )
     .bind(retry_at)
     .bind(now_millis())
@@ -4022,7 +4040,7 @@ async fn record_provision_failure(database: &SqlitePool, pool: &Pool) -> Result<
     let (circuit_open, delay_ms) = provision_failure_policy(attempts);
     let retry_at = now_millis().saturating_add(delay_ms);
     sqlx::query(
-        "UPDATE runner_pools SET provision_failure_count=?,provision_retry_at=?,provision_circuit_open=?,state=?,updated_at=? WHERE id=?",
+        "UPDATE runner_pools SET provision_failure_count=?,provision_retry_at=?,provision_circuit_open=?,state=?,updated_at=? WHERE id=? AND state!='deleting'",
     )
     .bind(attempts)
     .bind(retry_at)

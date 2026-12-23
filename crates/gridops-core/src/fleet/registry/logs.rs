@@ -10,6 +10,10 @@ use crate::fleet::ids::HostId;
 
 /// How long shipped lines are kept.
 pub const AGENT_LOG_RETENTION_MILLIS: i64 = 86_400_000;
+/// One batch of the prune, binding `(cutoff_millis, batch_size)`: the oldest
+/// lines received before the cutoff, found through the `received_at` index.
+const PRUNE_BATCH: &str = "DELETE FROM fleet_agent_logs WHERE rowid IN (
+  SELECT rowid FROM fleet_agent_logs WHERE received_at < ? ORDER BY received_at LIMIT ?)";
 const MAX_BATCH: usize = 500;
 /// Lines a host may store in a clock hour. A busy machine's timeline is a few
 /// hundred an hour and a full agent buffer (5,000) still fits; past this the
@@ -44,6 +48,23 @@ pub struct StoredAgentLog {
     pub level: String,
     pub target: String,
     pub message: String,
+}
+
+/// Deletes every host's lines received before `cutoff_millis`, oldest first,
+/// in the bounded batches of [`crate::retention`]. Returns how many went; past
+/// `batch_size * max_batches` the rest goes on the next call.
+///
+/// # Errors
+///
+/// The database error of a failing batch. Batches before it stay deleted.
+pub async fn prune_agent_logs(
+    pool: &sqlx::SqlitePool,
+    cutoff_millis: i64,
+    batch_size: i64,
+    max_batches: u32,
+) -> Result<u64, sqlx::Error> {
+    crate::retention::delete_in_batches(pool, PRUNE_BATCH, cutoff_millis, batch_size, max_batches)
+        .await
 }
 
 impl RegistryService {

@@ -161,7 +161,7 @@ export function runnerPoolAction({ data }: { data: {
   poolId: string;
   desiredCount?: number;
 } }) {
-  if (data.action === "delete") return api<{ ok: true }>(`/api/v1/runner-pools/${data.poolId}`, { method: "DELETE" });
+  if (data.action === "delete") return api<{ ok: true; deleting?: true }>(`/api/v1/runner-pools/${data.poolId}`, { method: "DELETE" });
   return api<{ ok: true }>(`/api/v1/runner-pools/${data.poolId}/action`, {
     method: "POST", body: { action: data.action, desiredCount: data.desiredCount },
   });

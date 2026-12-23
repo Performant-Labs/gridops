@@ -5,3 +5,15 @@
 - **Assumed:** `delete_pool` keeps its signature and runs to the end. 409 is the right refusal (the API's existing conflict answer). One `runner_pool.deleted` audit event is what "the work is done once" means over HTTP.
 - **Hedged:** The writer and two-at-once tests are RED because the old lock is held past 5 s, which depends on the machine. The live-workload re-check's cost, the index build's lock time and the docs are not tested. The five tests outside `pool_delete.rs` in core were not tried against a prototype. That the retried-start failure caused the production rollback is a guess.
 - **Evidence:** `cargo test -p gridops-core -p gridops-reconciler -p gridops-api --locked --no-fail-fast` (13 new failures, no others); the 8 core tests passed on a throwaway prototype, since removed; clippy and fmt clean; query plans from the migrations on an empty database. See `handoff-T-red.md`.
+
+## F (Phase 6, implementation) — 2026-12-22T21:01:33-07:00
+- **Decided:** `delete_pool` works in transactions of at most 500 rows, each re-checking for a live workload, with a pause as long as the lock was held. A task in the API runs it and outlives the request, which answers `202` after 20 s or when a deletion of the pool is already running. Nothing resumes a pool in `deleting`; that takes a new request. New indexes instead of replacing `host_commands_placement_idx`. The page cache is warmed by the operator, not by the API.
+- **Assumed:** One API process per database (the "already running" claim is in memory; two processes would share the work safely but could audit twice). Existing clients treat any 2xx as success.
+- **Hedged:** The index builds' time on production is unknown: seconds from cache, possibly minutes cold. The API and reconciler are not proven against a real cold 10 GB database. The rollback was read from sqlx's source and its SQL re-run on a test database, not tried with an older binary.
+- **Evidence:** T's 13 tests pass; the three crates' suites pass except `gitlab_tables_enforce_the_pinned_constraints`, which pins the index list T's plan test requires to grow. See `handoff-F.md` and `evidence.md`.
+
+## F (Phase 6, after the restart) — 2026-12-22T22:04:45-07:00
+- **Decided:** Kept the finished implementation unchanged after reviewing it again.
+- **Assumed:** Nothing new.
+- **Hedged:** An old pool in `deleting` with a live workload can only wait for it to end (see "Known issues"). The API and reconciler suites were started while the machine state was YELLOW, against the machine's rules.
+- **Evidence:** Full suites of the three crates (one failure, for T) and the web build, lint and 776 Vitest tests, all in the worktree. See `handoff-F.md`.

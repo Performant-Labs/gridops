@@ -61,6 +61,14 @@ Known problems in the current release are in the README's
   older GridOps refuses a sample from a newer agent. Migration `0062` adds
   seven nullable columns to `host_samples` (a schema change only; the table
   is not rewritten). (#352, #363)
+- **Migrations `0063` to `0067` can take minutes on a large database.** They
+  index the lookups a runner pool's deletion makes, and each holds the write
+  lock while it reads its whole table (`fleet_events` and `host_commands` are
+  the large ones). The API answers nothing until they are done. Read
+  [Upgrade a large database](docs/disaster-recovery.md#upgrade-a-large-database)
+  first; it also says how to roll back. (#402)
+- A pool that an older version left in `deleting` stays as it is after the
+  upgrade: delete it again to finish it. (#402)
 
 ### Added
 - **Host caches for container jobs (#391).** A `container:` job can opt in to the machine's package
@@ -158,6 +166,17 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **Deleting a runner pool with a long history no longer locks the database.**
+  The whole history went in one transaction whose foreign-key checks read every
+  event and command of the pool's machines once per placement, so every other
+  write failed for minutes and machines lost their sessions. It now goes in
+  short batches, in a task that goes on when the client goes away; a request
+  that has waited 20 seconds is answered `202` with `deleting: true`. An
+  interrupted deletion keeps its progress and is finished by deleting the pool
+  again. A pool in `deleting` gets no new runners and refuses edits and pool
+  actions. A pool with a start that was retried on another machine could not be
+  deleted at all; now it can. The reconciler also prunes agent log lines in
+  batches. (#402)
 - **`npm ci` no longer waits 5 minutes on a stalled request in a runner with the package cache.** On
   a lossy link, a request that stalled held the job for npm's default 5 minutes before npm asked
   again, and `npm ci` took 2 to 23 minutes where a warm cache needs seconds. Runners with the package

@@ -1,0 +1,50 @@
+# Evidence: #402 pool deletion lock
+
+Facts in unchanged code that the change relies on.
+
+- **Fact:** An API request ends after 30 seconds, so a deletion inside the request is dropped then; the handler answers `202` after 20.
+  **Source:** `crates/gridops-api/src/main.rs:146-149`
+  **Verbatim excerpt:**
+  > .layer(TimeoutLayer::with_status_code(
+  >     StatusCode::REQUEST_TIMEOUT,
+  >     Duration::from_secs(30),
+  > ))
+- **Fact:** The reconciler never loads a pool in `deleting`, so it neither starts work for one nor resumes its deletion.
+  **Source:** `crates/gridops-reconciler/src/main.rs:922`
+  **Verbatim excerpt:**
+  > WHERE p.state != 'deleting'"#
+- **Fact:** A failed start is not retried for a pool in `deleting`.
+  **Source:** `crates/gridops-core/src/fleet/retry.rs:205`
+  **Verbatim excerpt:**
+  > "paused" | "draining" | "deleting"
+- **Fact:** The API's own runner starts refuse a paused pool, and a pool marked `deleting` is always paused.
+  **Source:** `crates/gridops-api/src/resources.rs:4347-4349`
+  **Verbatim excerpt:**
+  > if pool.paused {
+  >     return Err(ApiError::Conflict("Runner pool is paused.".into()));
+  > }
+- **Fact:** An intent has at most one placement, so 50 intents bound the placements of one round of a batch.
+  **Source:** `migrations/0022_fleet_foundation.sql:238`
+  **Verbatim excerpt:**
+  > intent_id TEXT NOT NULL UNIQUE,
+- **Fact:** A placement is retried by at most one intent, and the lookup by the retried placement is indexed.
+  **Source:** `migrations/0041_placement_start_retry.sql:12-13`
+  **Verbatim excerpt:**
+  > CREATE UNIQUE INDEX workload_intents_retry_of_idx ON workload_intents(retry_of_placement_id)
+  >   WHERE retry_of_placement_id IS NOT NULL;
+- **Fact:** The live-workload check reads placements by state through an existing index, and held allocations through an existing partial one.
+  **Source:** `migrations/0028_fleet_bootstrap.sql:18`
+  **Verbatim excerpt:**
+  > CREATE INDEX workload_placements_state_idx ON workload_placements(state,updated_at);
+- **Fact:** A deleted placement cascades to at most one row, its finish-queue entry.
+  **Source:** `migrations/0052_placement_finish_queue.sql:19`
+  **Verbatim excerpt:**
+  > placement_id TEXT PRIMARY KEY NOT NULL REFERENCES workload_placements(id) ON DELETE CASCADE
+- **Fact:** Every connection gives up on the write lock after 5 seconds.
+  **Source:** `crates/gridops-core/src/db.rs:47`
+  **Verbatim excerpt:**
+  > .busy_timeout(Duration::from_secs(5))
+- **Fact:** The API migrates the database before it listens, so nothing answers during the index builds.
+  **Source:** `crates/gridops-api/src/main.rs:87`
+  **Verbatim excerpt:**
+  > let database = connect_database(&config).await?;
