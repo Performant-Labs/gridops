@@ -44,3 +44,15 @@
   - Rootless daemon only. A second Start for a live environment was read in the code, not exercised.
 - **Evidence:**
   - 16 of 16 tests in `work_in_memory.rs`; the crate's suite under the temp-leak check; eight single breaks each caught (handoff-T-green.md).
+
+## R (Phase 7, combined review) - 2026-12-23
+- **Decided:**
+  - REWORK (production): one blocking finding, the settings-table row in `docs/fleet-agent.md` that a blank line cuts off. No code change is required.
+  - No parallel path: the holder and the new submodule are justified, and the existing readers, the harvest and the Go read are reused.
+- **Assumed:**
+  - T's test results stand; no test was run again.
+- **Hedged:**
+  - The teardown of a live holder and link by a second Start was read in the code, not exercised (warning only).
+  - Whether the binary-level test is skipped on CI was not checked.
+- **Evidence:**
+  - handoff-R.md, findings 1 to 9.
