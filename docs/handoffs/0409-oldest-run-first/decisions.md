@@ -83,3 +83,9 @@
 - **Assumed:** Setting a placement's state and a machine's epoch directly stands for what the pass and a recovery do.
 - **Hedged:** `local-run.py` was not run (the machine sentinel was YELLOW after the tests). Three results differ from the reviewer's expected ones (test 6, test 8's late case, B2's order of pools); the handoff says why.
 - **Evidence:** Core, reconciler and API: 1361 passed, 13 failed (the intended ones), 8 ignored; fmt, clippy and the OpenAPI parse clean; both two-pass tests fail with the insert guard removed. No test log was kept. See `handoff-T-green.md`.
+
+## F (Phase 6, rework after T, round 6) — 2026-12-23T10:18:32-07:00
+- **Decided:** The silent-machine rule, B2 and B3 are built. A pool's room has one number for plain jobs and one for runs; a runner's place follows its placement until the machine proves it gone; a place that is coming back starts no run and costs no second warm runner. The unproven placements are read only when a per-run job waits or a runner for a run has existed. R1 and R2 of the separate review are left open, because the brief wants their failing tests first.
+- **Assumed:** A recovered machine either has no work authority yet or has delivered its inventory; the state in between, which the earlier-epoch test sets, does not occur.
+- **Hedged:** R1 and R2 are real and make a run wait without limit, so this round is not ready to merge. The change to the room read came after the reviewer's reading. S1, S5, the `lost` scenario, the web job and the OpenAPI lint are not done.
+- **Evidence:** Core, reconciler and API: 1371 passed, 3 failed, 8 ignored; the three pass, or behave as the rule says, with their setup corrected in a scratch copy. fmt and workspace clippy clean; `local-run.py` five scenarios, 22 runners, 0 problems. See `handoff-F.md`.

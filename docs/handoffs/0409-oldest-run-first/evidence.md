@@ -11,7 +11,7 @@ Facts in unchanged code that the change relies on.
   >                 Ok(false)
   >             }
 - **Fact:** A runner GitHub refuses to remove is kept and marked busy, unless its container is already known to be gone: the last line behind the clean-up's own test.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3507`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3503`
   **Verbatim excerpt:**
   >                     Ok(false) if runner.status != "failed" => {
 - **Fact:** A run known only from a job event has the event `unknown`, so it is an ordinary run until GitHub's own run event arrives.
@@ -48,7 +48,7 @@ Facts in unchanged code that the change relies on.
   >         if let Some(container_id) = &runner.container_id {
   >             let docker_state = view
 - **Fact:** Only stopped containers without a runner row are swept as orphans, so a lost start's container has to be looked for by the runner's id.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3728`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3724`
   **Verbatim excerpt:**
   >             matches!(runner.state.as_str(), "created" | "exited" | "dead")
 - **Fact:** A run's jobs are read by an index that starts with the run id.
@@ -77,7 +77,7 @@ Facts in unchanged code that the change relies on.
   **Verbatim excerpt:**
   >         WHERE p.autoscaling_enabled=1 AND p.paused=0 AND (
 - **Fact:** The scaler counts a job for an autoscaling pool only, so nothing is started for a job that only a manual-mode pool matches.
-  **Source:** `crates/gridops-core/src/autoscaling.rs:571-573`
+  **Source:** `crates/gridops-core/src/autoscaling.rs:666-668`
   **Verbatim excerpt:**
   >     fn scaler_counts(self) -> bool {
   >         matches!(self, Self::Scales | Self::CircuitOpen)
@@ -111,7 +111,7 @@ Facts in unchanged code that the change relies on.
   >             continue;
   >         }
 - **Fact:** A pass removes the idle plain runners above the pool's desired count, which the maximum caps, so a pool above its maximum comes down without `make_room`.
-  **Source:** `crates/gridops-reconciler/src/main.rs:1309`
+  **Source:** `crates/gridops-reconciler/src/main.rs:1293`
   **Verbatim excerpt:**
   >     if active.len() > desired as usize {
 - **Fact:** The web app scales a pool from the stored desired count it shows, so `scale` takes a number with the same meaning as that count (plain runners only, by the brief's decision 1).
@@ -155,14 +155,14 @@ Facts in unchanged code that the change relies on.
   **Verbatim excerpt:**
   > pub const DEFAULT_MAX_PENDING_PREPARES: i64 = 1;
 - **Fact:** A refused admission names the full provider only for `host_capacity_exhausted`, so a `vm_slot_busy` refusal of Tart has no `full_provider`; the pass blocks by the new `provider` instead.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3027-3030`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3023-3026`
   **Verbatim excerpt:**
   >             full_provider: host_capacity_exhausted(admission.reason.as_deref())
   >                 .then(|| provider.clone()),
   >             reason: admission.reason,
   >             provider: Some(provider),
 - **Fact:** An unreachable Tart agent defers a start and is not a failure; the background-start test uses it.
-  **Source:** `crates/gridops-reconciler/src/main.rs:4244-4247`
+  **Source:** `crates/gridops-reconciler/src/main.rs:4240-4243`
   **Verbatim excerpt:**
   >         // The Mac went to sleep, or its agent stopped, during the admission
   >         // or the start: the Mac is away, the pool's start is not broken
@@ -174,19 +174,8 @@ Facts in unchanged code that the change relies on.
   >         .ok_or(FleetError::Invariant("pool count overflow"))?
   >         < max_count)
   > }
-- **Fact:** A request gets the reason `machines_busy_preparing` only on a machine that has room for it, so freeing room there would not help it.
-  **Source:** `crates/gridops-core/src/fleet/admission.rs:345-352`
-  **Verbatim excerpt:**
-  >         if let Some(reason) = domains_fit(tx, &candidate).await? {
-  >             last_reason = Some(reason);
-  >             continue;
-  >         }
-  >         if busy_preparing(tx, &candidate.host_id).await? {
-  >             last_reason = Some("machines_busy_preparing");
-  >             continue;
-  >         }
 - **Fact:** A start that waits for one of the Mac's slots leaves no time to ask again, also while the circuit is open: such a pool is `waiting` and asks on every pass.
-  **Source:** `crates/gridops-reconciler/src/main.rs:4292-4296`
+  **Source:** `crates/gridops-reconciler/src/main.rs:4288-4292`
   **Verbatim excerpt:**
   >     let retry_after_ms = if in_tart_line(reason, full_provider) {
   >         None
@@ -230,3 +219,27 @@ Facts in unchanged code that the change relies on.
   **Verbatim excerpt:**
   >                 "UPDATE fleet_hosts SET epoch=?,revision=revision+1,enrollment_state='pending',
   >                  lifecycle_state='paused',integrity_state='unverified',
+- **Fact:** Any change of a machine's epoch clears its inventory, so a test that raises `epoch` alone leaves a machine without one.
+  **Source:** `migrations/0023_fleet_authority_inventory.sql:22-31`
+  **Verbatim excerpt:**
+  > AFTER UPDATE OF epoch,agent_session_id,boot_id,authority_incarnation ON fleet_hosts
+  > WHEN NEW.epoch IS NOT OLD.epoch
+  >   OR NEW.agent_session_id IS NOT OLD.agent_session_id
+  >   OR NEW.boot_id IS NOT OLD.boot_id
+  >   OR NEW.authority_incarnation IS NOT OLD.authority_incarnation
+  > BEGIN
+  >   UPDATE fleet_hosts SET inventory_complete=0,last_inventory_at=NULL,
+  >     inventory_epoch=NULL,inventory_session_id=NULL,inventory_boot_id=NULL
+  >   WHERE id=NEW.id;
+  > END;
+- **Fact:** The server gives a machine work authority only with a complete inventory of its current session, so an active machine with authority and no inventory does not occur. The earlier-epoch test's machine is in that state.
+  **Source:** `crates/gridops-core/src/fleet/registry/inventory.rs:1148-1151`
+  **Verbatim excerpt:**
+  >             "UPDATE fleet_hosts SET authority_expires_at=CASE WHEN ? THEN ? ELSE NULL END
+  >               WHERE id=? AND agent_session_id=?
+  >                 AND (NOT ? OR (enrollment_state='approved' AND lifecycle_state IN ('active','draining')
+  >                      AND integrity_state='verified' AND inventory_complete=1 AND inventory_session_id=?))",
+- **Fact:** Admission takes a machine only with an inventory of its current epoch; queue ownership (`fleet_authorized_backends!`) asks for work authority alone.
+  **Source:** `crates/gridops-core/src/fleet/admission.rs:789-789`
+  **Verbatim excerpt:**
+  >             AND h.inventory_epoch=h.epoch
