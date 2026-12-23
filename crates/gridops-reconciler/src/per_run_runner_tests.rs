@@ -10,6 +10,7 @@
 mod blocked_starts;
 mod idle_cost;
 mod machines_route;
+mod one_for_one;
 mod place_kept;
 mod queued_jobs;
 mod silent_machines;
