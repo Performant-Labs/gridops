@@ -79,13 +79,15 @@ the warm runner leaves, also when its own runner goes to a machine. If its
 machines are full or out of reach and the built-in host can't start it either,
 the job keeps its turn and the run behind it goes on. In a pool that mixes fleet
 machines with the built-in host there are exceptions, see the
-[known limits](#known-limits-of-mixed-pools).
+[known limits](#known-limits).
 
 The warm runner also stays when its own machine is paused or has not been heard
 from for 45 seconds, since removing it would free nothing. On a machine the
 place is free only once the machine has proved the runner gone, and until then
-GridOps gives up no other. A pool with more runners than its maximum, because
-that was lowered, starts none until enough of them are gone.
+GridOps gives up no other for a start that this place is enough for. While a run
+waits that holds for the pool's plain starts too, and on a full machine as in a
+full pool. A pool with more runners than its maximum, because that was lowered,
+starts none until enough of them are gone.
 
 **A place that comes free is for the run that waits for it.** Until the run has
 its place, plain runners behind it start only where another place is left, also
@@ -147,9 +149,16 @@ run waits:
 
 This holds when the pool is full and when the machine is. GridOps asks GitHub
 about the runners that stay too, within the limits of those questions, so a run
-may wait a few passes longer. If GitHub gives no answer about a runner, the
-runner stays. A job that nobody takes keeps its runner for as long as it is
-queued.
+may wait a few passes longer. A job that nobody takes keeps its runner for as
+long as it is queued.
+
+**If GitHub gives no answer about a runner, or answers with an error, the runner
+stays,** since it may have a job. There is no time limit: if the errors last, for
+example because the installation of its repository is suspended, it keeps its
+place for as long. That costs this one place only. GridOps still asks about the
+others and gives up one of them. The reconciler's log says "could not ask GitHub
+whether a fleet runner is idle; keeping it", with the runner's id and the error.
+An administrator can remove the runner by hand.
 
 One risk is left: if GitHub hands out a job that has been queued for longer than
 2 minutes at just the moment its runner makes room, the job can lose that runner.
@@ -160,16 +169,20 @@ however long the job has waited.
 setting is on or off. With autoscaling off (manual mode) a pool keeps its fixed
 number of runners. Those have the plain label, so they can't take a per-run job.
 
-## Known limits of mixed pools
+## Known limits
 
-A mixed pool runs on fleet machines and on the built-in host: Linux on machines
-and macOS on the built-in Mac, for example, or arm64 machines beside a built-in
-Docker host on x64. Three things can go wrong there. They don't depend on the
-pool's own `perRunRunners` setting: it is enough that a job asks for its run's
-label and the pool carries that label. A pool that runs only on fleet machines,
-or only on the built-in host, has none of them.
+[The check before you switch it on](#switch-it-on) excludes all of these (#432).
+They don't depend on a pool's own `perRunRunners` setting: it is enough that a
+job asks for its run's label and the pool carries that label.
 
-- **A run can wait for as long as the built-in host stays busy (#432).** The
+**A pool that mixes platforms or hosts.** It has more than one platform, or it
+runs on fleet machines and on the built-in host: Linux on machines and macOS on
+the built-in Mac, for example, or arm64 machines beside a built-in Docker host on
+x64. A pool with exactly one platform, on fleet machines only, has none of these
+four limits. The first three need the built-in host beside machines, the last one
+two platforms.
+
+- **A run can wait for as long as the built-in host stays busy.** The
   run's runner is for the built-in host, the pool is full, and its idle plain
   runner is on a machine. That runner can't make way at once: its place is free
   only when the machine has proved it gone. So the host's admission is given
@@ -186,9 +199,15 @@ or only on the built-in host, has none of them.
   request waits for a machine.** The plain job then gets no idle runner's place,
   and the run for the built-in host does. It can happen again for as long as that
   request waits. A place that comes free by itself goes to the job.
+- **The next plain runner may not be for the oldest plain job.** A pool with two
+  platforms starts it on the platform that lacks the most runners, not on the one
+  of the oldest job. Only prioritised jobs, and those that have waited longer
+  than the pool's priority window, go by age there.
 
-**The safe rule:** don't put a label in `CI_RUNNER_PER_RUN` if a pool with that
-label mixes the two.
+**Two pools with the same label that share a machine** have no common start
+order. Each serves its own waiting jobs in order, but when both want the
+machine's next place, the younger job of one pool can get it before the older job
+of the other.
 
 ## Changes for every pool
 
@@ -217,7 +236,8 @@ The words:
 - **Not proven gone:** the machine has not yet confirmed that the runner is gone
   and can't start later. A runner may exist, whatever GridOps shows for it.
 - **Leaving:** the runner is out of service but not proven gone, for less than
-  10 minutes, and its machine is not silent. This is normal after every job.
+  10 minutes, and its machine is not silent. This is normal after every job. The
+  10 minutes start again when the machine is first asked to clean up.
   A runner that a job still holds is not leaving, though its row is out of
   service: its place counts like that of a busy runner until the job ends,
   however long that takes, unless the machine is silent.
@@ -333,11 +353,23 @@ server comes first.
    No runner is replaced. List the pools again: each that should serve these
    jobs shows `"autoscalingEnabled": true` and `"perRunRunners": true`. There is
    no switch for `perRunRunners` in the web app yet.
-3. **Check this before you set the variable.** No pool that shares a label in
-   `CI_RUNNER_PER_RUN` mixes fleet machines with the built-in host. Check every
-   pool that carries one of the labels, also pools whose own setting for these
-   runners is off. If one pool fails the check, do not set the variable. The
-   [known limits](#known-limits-of-mixed-pools) say why.
+3. **Check the pools before you set the variable.** Every pool that carries a label
+   in `CI_RUNNER_PER_RUN` must have exactly one enabled platform, on fleet machines
+   only (placement `machines`). Check every pool with the label, whatever its state
+   and also when its `perRunRunners` is off: it can get such a job too. A pool
+   without a platform fails the check. If one pool fails, don't set the variable
+   (#432).
+
+   No two enabled pools that carry the same label in `CI_RUNNER_PER_RUN` share a
+   machine. Each pool serves its own waiting jobs in order; two pools with one
+   label that compete for the same machine have no common order. If two of them
+   share a machine, the variable is not set.
+   For this second check count every pool with the label, paused ones too, and every
+   machine the pool may use that isn't retired, also one that is draining, offline or
+   busy: those on the platform's machine list, or, for a platform that runs on all
+   authorized machines, every machine with its system.
+
+   The [known limits](#known-limits) say why.
 4. **Let the workflows ask for the label.** For workflows that read the
    repository variable `CI_RUNNER_PER_RUN`, add the pool label to it. It is a
    list of pool labels separated by spaces, and only jobs on a listed label ask
