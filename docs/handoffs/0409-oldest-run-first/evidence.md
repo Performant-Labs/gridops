@@ -339,3 +339,18 @@ Facts in unchanged code that the change relies on.
   >     }
   >     let has_room = room.slots(0) > 0;
   >     Ok((machines, has_room))
+- **Fact:** A Linux platform is served by the built-in host only if the pool has the Docker provider. Without it, its starts go to machines alone: the routing test's cases with a `tart`-only host use this.
+  **Source:** `crates/gridops-reconciler/src/fleet.rs:263-267`
+  **Verbatim excerpt:**
+  >     match profile.input.execution_os {
+  >         ExecutionOs::Linux => has("docker") && gridops_core::runner_arch_label() == host_arch,
+  >         ExecutionOs::Macos => has("tart") && profile.input.architecture == Architecture::Arm64,
+  >         ExecutionOs::Windows => false,
+  >     }
+- **Fact:** Whether a machine is ready for a start does not look at room: a full machine with no request waiting on it counts as ready. The routing test's `machine full` cases rely on the room check that follows.
+  **Source:** `crates/gridops-core/src/fleet/targets.rs:1739-1742`
+  **Verbatim excerpt:**
+  >     Ok(sqlx::query_scalar(concat!(
+  >         "SELECT NOT EXISTS (SELECT 1 FROM workload_intents WHERE pool_id=? AND profile_id=? AND status='queued') AND ",
+  >         authorized_machine!()
+  >     ))
