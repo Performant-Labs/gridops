@@ -2567,31 +2567,45 @@ struct SharedRunner {
 
 /// The socket branch of Start, in this order: resolve the image's id (never reusing Prepare's),
 /// check its externals cache, and only then create the work folder and the runner root, so a
-/// missing cache leaves nothing behind (`Runtime, true`).
+/// missing cache leaves nothing behind (`Runtime, true`). Only the folders this Start created are
+/// its to remove: one already there may be a live runner's (a repeated Start whose first look for
+/// the container got no answer).
 async fn shared_runner(
     socket: &str,
     image: &str,
     paths: &SharedPaths,
 ) -> Result<SharedRunner, Refusal> {
     let (image_id, cache) = resolve_externals(image, paths).await?;
+    let work_made = !exists(&paths.work);
     create_shared_folder(&paths.work_root, &paths.work).map_err(|error| {
         Refusal::configuration(format!(
             "Could not create the runner work folder {}: {error}",
             paths.work.display()
         ))
     })?;
-    if let Err(refusal) = create_runner_root(paths) {
-        let _ = std::fs::remove_dir(&paths.work);
-        return Err(refusal);
-    }
+    let root_made = match create_runner_root(paths) {
+        Ok(made) => made,
+        Err(refusal) => {
+            if work_made {
+                let _ = std::fs::remove_dir(&paths.work);
+            }
+            return Err(refusal);
+        }
+    };
     Ok(SharedRunner {
         args: shared_socket_args(socket, &paths.work, &paths.runner_root, &cache),
-        folders: vec![
-            paths.work.display().to_string(),
-            paths.runner_root.display().to_string(),
-        ],
+        folders: [(work_made, &paths.work), (root_made, &paths.runner_root)]
+            .into_iter()
+            .filter(|(made, _)| *made)
+            .map(|(_, folder)| folder.display().to_string())
+            .collect(),
         image_id,
     })
+}
+
+/// Whether anything, a link included, is at `path`.
+fn exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
 }
 
 /// [`shared_runner`] with the work folder in memory (#414): the same, but for the work folder,
@@ -2604,7 +2618,7 @@ async fn shared_runner_in_memory(
     admission: &Admission,
 ) -> Result<(SharedRunner, Folder), NotLaunched> {
     let (image_id, cache) = resolve_externals(image, paths).await?;
-    create_runner_root(paths)?;
+    let root_made = create_runner_root(paths)?;
     let made = Folder::make(
         environment,
         &paths.work_root,
@@ -2616,7 +2630,9 @@ async fn shared_runner_in_memory(
     let folder = match made {
         Ok(folder) => folder,
         Err(error) => {
-            let _ = std::fs::remove_dir(&paths.runner_root);
+            if root_made {
+                let _ = std::fs::remove_dir(&paths.runner_root);
+            }
             return Err(error);
         }
     };
@@ -2628,7 +2644,11 @@ async fn shared_runner_in_memory(
             &paths.runner_root,
             &cache,
         ),
-        folders: vec![paths.runner_root.display().to_string()],
+        folders: if root_made {
+            vec![paths.runner_root.display().to_string()]
+        } else {
+            Vec::new()
+        },
         image_id,
     };
     Ok((runner, folder))
@@ -2647,13 +2667,17 @@ async fn resolve_externals(image: &str, paths: &SharedPaths) -> Result<(String, 
     Ok((image_id, cache))
 }
 
-fn create_runner_root(paths: &SharedPaths) -> Result<(), Refusal> {
-    create_shared_folder(&paths.runners_root, &paths.runner_root).map_err(|error| {
-        Refusal::configuration(format!(
-            "Could not create the runner root {}: {error}",
-            paths.runner_root.display()
-        ))
-    })
+/// Creates the runner root, answering whether it was not there before.
+fn create_runner_root(paths: &SharedPaths) -> Result<bool, Refusal> {
+    let made = !exists(&paths.runner_root);
+    create_shared_folder(&paths.runners_root, &paths.runner_root)
+        .map(|()| made)
+        .map_err(|error| {
+            Refusal::configuration(format!(
+                "Could not create the runner root {}: {error}",
+                paths.runner_root.display()
+            ))
+        })
 }
 
 /// The configuration of an image that matters to its externals cache.

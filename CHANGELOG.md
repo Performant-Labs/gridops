@@ -67,6 +67,14 @@ Known problems in the current release are in the README's
   migration. (#394)
 
 ### Added
+- **A pool can keep its runners' `/tmp` in memory.** With `inMemoryTmp` on the
+  pool's fleet profile (API only, off by default), its Docker runners on fleet
+  machines get a `/tmp` of at most 1 GiB in memory, so throwaway test files
+  stay off the machine's disk. It counts toward the runner's own memory limit,
+  so the pool needs at least 2048 MiB per runner, and a job that fills it gets
+  "No space left on device". An agent without the feature starts the pool's
+  runners as before. See [In-memory `/tmp`](docs/fleet-agent.md#in-memory-tmp).
+  (#394)
 - **A pool can keep its jobs' work folder in memory.** With
   `GRIDOPS_AGENT_WORK_IN_MEMORY=<pool>=<cap MiB>[,…]` on a machine's agent (off
   by default), the checkout and build output of those pools' GitHub runners that
@@ -76,14 +84,6 @@ Known problems in the current release are in the README's
   is on disk as before and the agent logs why. Turn it off before rolling the
   agent back. See
   [Work folder in memory](docs/fleet-agent.md#work-folder-in-memory). (#414)
-- **A pool can keep its runners' `/tmp` in memory.** With `inMemoryTmp` on the
-  pool's fleet profile (API only, off by default), its Docker runners on fleet
-  machines get a `/tmp` of at most 1 GiB in memory, so throwaway test files
-  stay off the machine's disk. It counts toward the runner's own memory limit,
-  so the pool needs at least 2048 MiB per runner, and a job that fills it gets
-  "No space left on device". An agent without the feature starts the pool's
-  runners as before. See [In-memory `/tmp`](docs/fleet-agent.md#in-memory-tmp).
-  (#394)
 - **Host caches for container jobs (#391).** A `container:` job can opt in to the machine's package
   cache and Git cache. The agent publishes `<state dir>/container-job/env.sh` and the variables it
   prints; a workflow mounts the package cache and that folder, and runs the script before
@@ -179,6 +179,11 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **A repeated Start no longer empties a live runner's folders.** When the
+  agent's first look for a runner's container got no answer from Docker, a
+  Start sent again for a runner that was running went on as for a new one, and
+  on the name conflict that followed it emptied that runner's work folder and
+  runner root. A Start now removes only the folders it created itself. (#414)
 - **The Git cache gives up a hung connection to GitHub after 10 s and tries a
   new one.** On a lossy link some connections hang in the TCP connect or the
   TLS handshake. A fetch into a mirror waited libcurl's 300 s on one, while

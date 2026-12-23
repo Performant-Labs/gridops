@@ -267,7 +267,7 @@ fn read_entry(entry: &str) -> Result<u64, &'static str> {
     let (pool, cap) = entry
         .split_once('=')
         .ok_or("it is not <pool>=<cap in MiB>")?;
-    if !pool_name(pool) {
+    if !gridops_core::models::valid_pool_name(pool) {
         return Err("no pool can have that name");
     }
     cap.bytes()
@@ -276,17 +276,6 @@ fn read_entry(entry: &str) -> Result<u64, &'static str> {
         .flatten()
         .filter(|cap| *cap > 0)
         .ok_or("the cap is not a whole number of MiB above 0")
-}
-
-/// Whether the server takes `name` for a pool (`valid_pool_name` in `gridops-core`, which is
-/// private there).
-fn pool_name(name: &str) -> bool {
-    (2..=48).contains(&name.len())
-        && !name.starts_with('-')
-        && !name.ends_with('-')
-        && name
-            .bytes()
-            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
 }
 
 /// The one line for an obstacle.
@@ -343,7 +332,23 @@ pub(super) struct Folder {
     name: String,
     runner: String,
     link: PathBuf,
+    /// What this attempt made itself, and so may remove: the volume (and with it the holder, which
+    /// cannot outlive the volume it mounts) and the link.
+    made: Made,
     armed: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Made {
+    volume: bool,
+    link: bool,
+}
+
+/// What a look for a runner's container found.
+enum RunnerState {
+    There,
+    Missing,
+    Unknown(String),
 }
 
 impl Folder {
@@ -352,14 +357,28 @@ impl Folder {
             name: name_of(environment),
             runner: format!("gridops-{environment}"),
             link: work_root.join(environment.to_string()),
+            made: Made::default(),
             armed: true,
         }
     }
 
+    /// The whole folder of a runner that is being cleaned up, or that no runner has any more: all
+    /// of it is the agent's to remove.
+    fn existing(environment: PreparedEnvironmentId, work_root: &Path) -> Self {
+        let mut folder = Self::new(environment, work_root);
+        folder.made = Made {
+            volume: true,
+            link: true,
+        };
+        folder
+    }
+
     /// Makes the volume, the link and the holder. `like` is the runner's root, whose owner and
-    /// mode the volume takes. On a failure nothing is left, not even what an earlier attempt left
-    /// under the same name. A live runner's folder does not come to that: a Start that finds the
-    /// runner's container answers with it before this.
+    /// mode the volume takes. On a failure it removes only what it made itself. What is already
+    /// there under the same names is an earlier attempt's only when the runner's container is
+    /// certainly missing: then it is removed first, as that attempt would have. Otherwise it may
+    /// be a live runner's (a repeated Start whose first look for the container got no answer), and
+    /// it is left as it is and the folder goes on disk.
     pub(super) async fn make(
         environment: PreparedEnvironmentId,
         work_root: &Path,
@@ -367,12 +386,19 @@ impl Folder {
         image: &str,
         like: &Path,
     ) -> Result<Self, NotLaunched> {
-        let folder = Self::new(environment, work_root);
+        let mut folder = Self::new(environment, work_root);
+        if let Err(reason) = folder.clear_earlier_attempt().await {
+            // Nothing of this attempt exists, so its drop has nothing to remove.
+            folder.armed = false;
+            return Err(NotLaunched::Failed(reason));
+        }
         let made = async {
             folder
                 .create_volume(environment, work_root, admission.cap_mib)
                 .await?;
+            folder.made.volume = true;
             folder.make_link(work_root).await?;
+            folder.made.link = true;
             folder.hold(image, like).await
         }
         .await;
@@ -383,6 +409,50 @@ impl Folder {
                 Err(NotLaunched::Failed(reason))
             }
         }
+    }
+
+    /// Clears the way for this attempt: nothing under its names, or only what an earlier attempt
+    /// left of a runner whose container is certainly missing, which it removes. Anything else
+    /// there is refused and left alone: an entry at the usual path that is not a link to this
+    /// volume, or a volume or link while the runner's container is there or its state unknown.
+    async fn clear_earlier_attempt(&self) -> Result<(), String> {
+        let volume = volume_there(&self.name).await?;
+        let entry = fs::symlink_metadata(&self.link).is_ok();
+        if !volume && !entry {
+            return Ok(());
+        }
+        let link = self.link.display();
+        if entry && !links_to(&self.link, &self.name) {
+            return Err(format!(
+                "{link} is already there and is not a link to the volume {}; it is left as it is",
+                self.name
+            ));
+        }
+        match runner_state(&self.runner).await {
+            RunnerState::Missing => {}
+            RunnerState::There => {
+                return Err(format!(
+                    "the runner's container {} is there, so the volume and link it uses are left as they are",
+                    self.runner
+                ));
+            }
+            RunnerState::Unknown(error) => {
+                return Err(format!(
+                    "Docker did not say whether the runner's container {} is there, so the volume and link already there are left as they are: {error}",
+                    self.runner
+                ));
+            }
+        }
+        remove(&self.name, &self.link).await;
+        if volume_there(&self.name).await.unwrap_or(true)
+            || fs::symlink_metadata(&self.link).is_ok()
+        {
+            return Err(format!(
+                "what an earlier attempt left of the volume {} or the link {link} could not be removed",
+                self.name
+            ));
+        }
+        Ok(())
     }
 
     async fn create_volume(
@@ -542,16 +612,32 @@ impl Folder {
         self.armed = false;
     }
 
-    /// Removes the holder, the volume and the link.
+    /// Removes what this attempt made of the holder, the volume and the link.
     pub(super) async fn discard(mut self) {
-        remove(&self.name, &self.link).await;
+        remove_made(&self.name, &self.link, self.made).await;
         self.armed = false;
     }
 
-    /// Removes the runner's container too, for a Start that failed with this folder.
+    /// Removes the runner's container too, for a Start that failed with this folder: only a
+    /// container of the runner's name that mounts this attempt's own volume, which no other
+    /// attempt's container can.
     pub(super) async fn discard_with_runner(self) {
-        // `-v`: the anonymous overlay volumes of the tool store's units go with it (#377).
-        let _ = docker(&["rm", "-f", "-v", &self.runner]).await;
+        if self.made.volume {
+            let ours = docker(&[
+                "ps",
+                "-aq",
+                "--filter",
+                &format!("name=^/{}$", self.runner),
+                "--filter",
+                &format!("volume={}", self.name),
+            ])
+            .await
+            .unwrap_or_default();
+            for id in ours.split_whitespace() {
+                // `-v`: the anonymous overlay volumes of the tool store's units go with it (#377).
+                let _ = docker(&["rm", "-f", "-v", id]).await;
+            }
+        }
         self.discard().await;
     }
 
@@ -713,15 +799,18 @@ impl Drop for Folder {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let made = self.made;
+        if !made.volume && !made.link {
+            return;
+        }
         let (name, runner, link) = (
             std::mem::take(&mut self.name),
             std::mem::take(&mut self.runner),
             std::mem::take(&mut self.link),
         );
         runtime.spawn(async move {
-            let gone = docker(&["inspect", "-f", "{{.Id}}", &runner]).await;
-            if gone.is_err_and(|error| missing(&error)) {
-                remove(&name, &link).await;
+            if matches!(runner_state(&runner).await, RunnerState::Missing) {
+                remove_made(&name, &link, made).await;
             }
         });
     }
@@ -754,10 +843,45 @@ fn links_to(path: &Path, name: &str) -> bool {
     fs::read_link(path).is_ok_and(|target| names(&target, name))
 }
 
+/// Whether the volume `name` is there; an error when Docker does not say.
+async fn volume_there(name: &str) -> Result<bool, String> {
+    docker(&["volume", "ls", "-q", "--filter", &format!("name={name}")])
+        .await
+        .map(|listing| listing.lines().any(|line| line.trim() == name))
+        .map_err(|error| {
+            format!("Docker did not say whether the volume {name} is already there: {error:#}")
+        })
+}
+
+/// Whether the runner's container `runner` is there, as far as Docker says.
+async fn runner_state(runner: &str) -> RunnerState {
+    match docker(&["inspect", "-f", "{{.Id}}", runner]).await {
+        Ok(_) => RunnerState::There,
+        Err(error) if missing(&error) => RunnerState::Missing,
+        Err(error) => RunnerState::Unknown(format!("{error:#}")),
+    }
+}
+
+/// [`remove`] of only what one attempt `made`.
+async fn remove_made(name: &str, link: &Path, made: Made) {
+    if made.volume {
+        remove_volume(name).await;
+    }
+    if made.link {
+        remove_link(link, name);
+    }
+}
+
 /// Removes the holder and the volume `name`, and `link` when it leads to that volume. What is
 /// already gone is no error; what cannot be removed is logged, and is left to the sweep at the
 /// agent's next start.
 async fn remove(name: &str, link: &Path) {
+    remove_volume(name).await;
+    remove_link(link, name);
+}
+
+/// Removes the holder and the volume `name`.
+async fn remove_volume(name: &str) {
     if let Err(error) = docker(&["rm", "-f", "-v", name]).await
         && !missing(&error)
     {
@@ -770,6 +894,10 @@ async fn remove(name: &str, link: &Path) {
             "Could not remove the volume {name}, a work folder in memory; the agent tries again when it next starts: {error:#}"
         );
     }
+}
+
+/// Removes `link` when it leads to the volume `name`.
+fn remove_link(link: &Path, name: &str) {
     if links_to(link, name)
         && let Err(error) = fs::remove_file(link)
     {
@@ -867,7 +995,7 @@ impl DockerRuntime {
                 tracing::info!(
                     "Removing the work folder in memory of {environment}, which has no runner"
                 );
-                Folder::new(environment, root).discard().await;
+                Folder::existing(environment, root).discard().await;
             }
         }
         Ok(())
@@ -890,6 +1018,6 @@ impl DockerRuntime {
                     .skip(1)
                     .any(|source| names(Path::new(source.trim()), &name))
             });
-        has.then(|| Folder::new(environment, &self.roots.work))
+        has.then(|| Folder::existing(environment, &self.roots.work))
     }
 }

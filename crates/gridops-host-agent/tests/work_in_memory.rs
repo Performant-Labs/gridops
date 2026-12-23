@@ -356,6 +356,8 @@ fn first_on_path(directory: &Path) -> Result<String> {
 ///   `create-volume` or `start-volume` (a runner's with a volume at its work folder), `read`
 ///   (`run`, `exec` and `cp`), or `mount-points` (an `exec` that makes folders).
 /// - `hang-create`: while it exists, a runner's `create` with a volume never answers.
+/// - `inspect-fails-once`: the next `inspect` of a runner's container fails as a daemon that does
+///   not answer would (not "no such object"), and removes this file, so the one after answers.
 /// - `barrier`: a runner's `start` waits (10 s at most) until that many were created.
 const STAND_IN: &str = r#"#!/usr/bin/env bash
 d=$(cd "$(dirname "$0")" && pwd)
@@ -474,6 +476,11 @@ inspect_cmd() {
   while [ $# -gt 0 ]; do
     case "$1" in -f|--format) format=$2; shift 2 ;; --format=*) format=${1#*=}; shift ;; -*) shift ;; *) refs+=("$1"); shift ;; esac
   done
+  if [ -f "$d/inspect-fails-once" ]; then
+    case "${refs[0]}" in gridops-????????-????-????-????-????????????)
+      rm -f "$d/inspect-fails-once"; die "i/o timeout" ;;
+    esac
+  fi
   for ref in "${refs[@]}"; do
     c=$(container "$ref") || { echo "Error: No such object: $ref" >&2; exit 1; }
     if [ -n "$format" ]; then template "$format" "$c"; else echo "[{\"Id\":\"$(cat "$c/id")\"}]"; fi
@@ -635,7 +642,13 @@ impl StandIn {
         for state in ["containers", "volumes", "creates", "state"] {
             let _ = fs::remove_dir_all(directory.join(state));
         }
-        for state in ["calls", "fail", "hang-create", "barrier"] {
+        for state in [
+            "calls",
+            "fail",
+            "hang-create",
+            "barrier",
+            "inspect-fails-once",
+        ] {
             let _ = fs::remove_file(directory.join(state));
         }
         fs::write(directory.join("marker"), format!("{GITLAB_READY_MARKER}\n"))?;
@@ -1590,6 +1603,73 @@ async fn a_second_start_of_a_live_runner_leaves_its_folder_in_memory_alone() -> 
         log()
     );
     ensure!(stand_in.in_memory(&runner)?, "not in memory\n{}", log());
+    Ok(())
+}
+
+/// A Start sent again for a live runner whose first look for its container fails once (Docker
+/// answers, but not "no such object", then recovers) goes on as if the runner were new. What that
+/// attempt then fails at, it removes only what it made itself: the live runner's container,
+/// holder, volume, link and shared folders stay as they are, with the folder in memory and on disk.
+#[tokio::test]
+async fn a_repeated_start_whose_first_look_fails_leaves_the_live_runners_folders_alone()
+-> Result<()> {
+    let Some(directory) = rerun(
+        "a_repeated_start_whose_first_look_fails_leaves_the_live_runners_folders_alone",
+        STAND_IN,
+    )?
+    else {
+        return Ok(());
+    };
+    for setting in [Some("merge-queue=2560"), None] {
+        let stand_in = StandIn::fresh(&directory)?;
+        let runtime = stand_in.runtime(setting);
+        let runner = Runner::named("merge-queue-1a2b3c4d")?;
+        runner.started(&runtime).await?;
+        ensure!(
+            stand_in.in_memory(&runner)? == setting.is_some(),
+            "{setting:?}: not where it should be\n{}",
+            log()
+        );
+        // What the live job has written: in its work folder (through the link when it is in
+        // memory) and in its runner root.
+        let work = stand_in.work(&runner);
+        let runner_root = stand_in
+            .root()
+            .join("runners")
+            .join(runner.environment.to_string());
+        fs::write(work.join("checkout"), "the job's files")?;
+        fs::write(runner_root.join(".runner"), "the runner's files")?;
+        // The containers by id, so one that was removed and made again shows.
+        let containers = || entries(&directory.join("containers"));
+        let before = (containers()?, stand_in.left(&runner)?);
+        let calls_before = stand_in.calls().len();
+        stand_in.set("inspect-fails-once", "")?;
+        let _ = runner.start(&runtime).await?;
+        let calls = stand_in.calls();
+        let calls = &calls[calls_before..];
+        ensure!(
+            !stand_in.directory.join("inspect-fails-once").exists(),
+            "{setting:?}: the Start never looked for its container, so this shows nothing: {calls}"
+        );
+        let after = (containers()?, stand_in.left(&runner)?);
+        ensure!(
+            after == before,
+            "{setting:?}: the repeated Start changed {before:?} into {after:?}\n{calls}\n{}",
+            log()
+        );
+        ensure!(
+            fs::read_to_string(work.join("checkout")).is_ok()
+                && fs::read_to_string(runner_root.join(".runner")).is_ok()
+                && !calls.contains("-mindepth 1 -delete"),
+            "{setting:?}: the repeated Start emptied a folder of the live runner\n{calls}\n{}",
+            log()
+        );
+        ensure!(
+            stand_in.in_memory(&runner)? == setting.is_some(),
+            "{setting:?}: no longer where it was\n{}",
+            log()
+        );
+    }
     Ok(())
 }
 
