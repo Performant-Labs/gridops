@@ -942,7 +942,8 @@ ask for `<pool label>--run-<run id>`, whose runners are registered for that one
 run: with it on, the pool serves runs in order, the merge queue's and those
 past `priorityWaitMinutes` first, then the longest-waiting, and removes a run's
 idle runners once the run has no job waiting. With it off such jobs still get
-their runners, in the order they were queued.
+their runners, in the order they were queued. Either way the pool needs
+`autoscalingEnabled`: a pool in manual mode starts no runner for them.
 
 `POST /api/v1/runner-pools` takes it (default `false`), and so does `PUT
 /api/v1/runner-pools/{pool_id}`, where a body that leaves it out keeps the

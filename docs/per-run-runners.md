@@ -58,8 +58,12 @@ a run. When a pool is at its maximum, an idle plain runner that no job needs
 makes room for a waiting run, even one of the minimum; the minimum comes back
 when there is room.
 
-A runner that is still connecting, or that has a job, is never removed by the
-clean-up, even while GitHub does not show it as busy yet.
+A runner that is still connecting, or that a job names, is never removed by the
+clean-up or to make room, even while it is not shown as busy yet.
+
+**Only a pool with autoscaling on starts runners for these jobs**, whether the
+setting is on or off. With autoscaling off (manual mode) a pool keeps its fixed
+number of runners. Those have the plain label, so they can't take a per-run job.
 
 ## Switch it on
 
@@ -67,16 +71,28 @@ In this order. An older GridOps starts no runner for such a label, so the
 server comes first.
 
 1. **Deploy this version of GridOps.**
-2. **Turn the setting on for every pool that carries the label.** Several pools
-   can share one. With a token that has `pools:read` and `pools:manage`:
+2. **Check that every pool that carries the label has autoscaling on, and turn
+   the setting on for it.** Several pools can share one label. With a token that
+   has `pools:read` and `pools:manage`:
 
    ```sh
    LABEL=self-hosted-linux-fast
    curl -sS "$GRIDOPS_URL/api/v1/runner-pools?perPage=100" \
      -H "Authorization: Bearer $GRIDOPS_API_TOKEN" |
-     jq --arg label "$LABEL" '.items[] | select(.labels | index($label))
-        | {id, name, paused, maxCount, perRunRunners}'
+     jq -r --arg label "$LABEL" '.items[] | select(.labels | index($label)) | .id' |
+     while read -r id; do
+       curl -sS "$GRIDOPS_URL/api/v1/runner-pools/$id" \
+         -H "Authorization: Bearer $GRIDOPS_API_TOKEN" |
+         jq -c '{id, name, paused, maxCount, autoscalingEnabled, perRunRunners}'
+     done
    ```
+
+   A pool with `"autoscalingEnabled": false` serves plain jobs today and would
+   serve no per-run job. Turn its autoscaling on first, in the pool's settings,
+   and check its minimum and maximum there: from then on it starts and stops
+   runners by its queue. If it has to stay manual, another pool with autoscaling
+   must carry the label and have room for all its jobs; if none does, leave the
+   label out of step 3.
 
    Then for each of those pools:
 
@@ -91,8 +107,9 @@ server comes first.
    # → 200 { "ok": true, "configurationVersion": <unchanged>, "rollingReplacement": false }
    ```
 
-   No runner is replaced. List the pools again: each shows
-   `"perRunRunners": true`. There is no switch in the web app yet.
+   No runner is replaced. List the pools again: each that should serve these
+   jobs shows `"autoscalingEnabled": true` and `"perRunRunners": true`. There is
+   no switch for `perRunRunners` in the web app yet.
 3. **Let the workflows ask for the label.** For workflows that read the
    repository variable `CI_RUNNER_PER_RUN`, add the pool label to it. It is a
    list of pool labels separated by spaces, and only jobs on a listed label ask
@@ -112,7 +129,7 @@ Exactly the reverse, for one label at a time:
 
 1. Remove the label from `CI_RUNNER_PER_RUN`. New runs ask for the plain label.
 2. Let the per-run jobs still waiting finish, or cancel them. Queued jobs in
-   GridOps shows their labels.
+   GridOps shows their labels. Until they are gone, keep autoscaling on.
 3. Turn `perRunRunners` off for every pool that carries the label: step 2
    above, with `false`. Jobs that still wait get their runners all the same.
 4. The deployment can stay.
@@ -128,6 +145,7 @@ wait. An older version starts nothing for them, and GitHub fails them after
 |---|---|---|
 | The setting is off | As any waiting job | Nothing to do: it is served in the order jobs were queued |
 | Every pool with the label is paused, or its provisioning circuit is open | "… no available pool" on the Overview | Resuming the pool. A pool with an open circuit tries again every 15 minutes; meanwhile the job goes to another pool that has the label and room |
+| Only pools with autoscaling off (manual mode) have the label | `manual_pool` in Queued jobs, "Manual pool, no runner started". The text there and on the run's page says the job waits for one of the pool's runners to be free. **That is not true for a per-run job:** those runners have the plain label | Turning autoscaling on for one of them. A higher desired count does not help. Otherwise GitHub fails the job after 24 hours |
 | The pool is full, or its maximum is 0 | `pool_at_capacity` in Queued jobs | A finished job, or a higher maximum |
 | No room on the machine or the built-in host | The pool is `waiting`, with the reason | Room on it. A start no machine took is given up after 10 minutes and asked for again |
 | The label's pool part is wrong, or the number is another run's | "… no pool has it", with the label | A corrected workflow. GridOps never starts a runner for it |
@@ -136,7 +154,9 @@ wait. An older version starts nothing for them, and GitHub fails them after
 | GridOps was restarted while it started the runner | "Runner start lost" in the pool's events | The start is given up after 10 minutes, and another is made |
 | An older GridOps runs | Depends on that version | Upgrading it. GitHub fails the job after 24 hours |
 
-The Overview also warns when any job has waited for more than five minutes.
+The Overview also warns when a job that a pool with autoscaling serves has
+waited for more than five minutes. A job only a manual pool matches gets no
+warning: the Queued jobs tile counts it as "on a manual pool".
 
 ## The migration
 

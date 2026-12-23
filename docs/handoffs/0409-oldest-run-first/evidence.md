@@ -93,3 +93,12 @@ Facts in unchanged code that the change relies on.
   >             tracing::warn!(pool_id, error = ?error, "runner manager unavailable before first provision");
   >             json!({ "runners": [] })
   >         }
+- **Fact:** A pool's detail says whether it autoscales; the documented listing command reads it there, since the pool list leaves it out.
+  **Source:** `crates/gridops-api/src/resources.rs:1581`
+  **Verbatim excerpt:**
+  >         "autoscalingEnabled": pool.autoscaling_enabled,
+- **Fact:** The Overview's five-minute warning is only about jobs a pool with autoscaling serves.
+  **Source:** `crates/gridops-api/src/resources.rs:526-527`
+  **Verbatim excerpt:**
+  >     // Jobs no pool can run are named by their own alerts; this one is for jobs
+  >     // a pool serves that are waiting for it to have capacity.

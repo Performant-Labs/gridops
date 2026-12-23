@@ -17,3 +17,9 @@
 - **Assumed:** A plain runner named by a job but not marked busy can occur, as #405 describes for idle runners.
 - **Hedged:** The early drop of warm plain runners by `plain_share` comes from reading the code and has no test. The web job and the OpenAPI lint were not run (no `node_modules`).
 - **Evidence:** F's suite passes as committed. With the new tests the workspace has 1777 passing and 1 failing; fmt and clippy are clean; `local-run.py` shows 0 problems over six scenarios; a two-line prototype made the failing test pass and was removed. See `handoff-T-green.md`.
+
+## F (Phase 6, rework after T-green) — 2026-12-23T02:28:00-07:00
+- **Decided:** The safety predicate checks a plain runner against every open job, and a per-run runner against its run's, so `make_room` keeps a runner a job names. The setup document requires autoscaling on for every pool with the label and lists the manual-mode pool as a way to wait. The Queued jobs and run page texts are not changed: the document says they are wrong for this case. `plain_share` stays as it is.
+- **Assumed:** The open jobs stay few enough to walk once per idle runner considered; they have a partial index.
+- **Hedged:** A job of another organization's runner with the same GitHub id can keep an idle plain runner while that job is open. The local run was not repeated.
+- **Evidence:** Core, reconciler and API suites: 1326 passed, 0 failed, with T's failing test now passing and the plan tests unchanged. fmt and workspace clippy are clean. See `handoff-F.md`.

@@ -4,9 +4,24 @@
 **Branch:** issue-409-oldest-run-first
 **Issue:** #409
 
-T's 34 tests pass, and so do the rest of the core, reconciler and API suites. The task text called this Phase 6.
-Only the RED tests were committed, so this is the implementation phase. I did not stop on the scope cap: the brief
-fixes one PR, and T's suite needs all of it.
+**Round 2, after T-green's BLOCK.** Both blocking findings are fixed. All core, reconciler and API tests pass,
+including the one that failed. The sections below describe the whole change; this table is what round 2 changed.
+
+| Finding | Change |
+|---|---|
+| 1. `make_room` removed a plain runner an open job names | `runner_is_settled_idle!` in `crates/gridops-core/src/per_run.rs`: for a runner without a run, every open job is checked by name, GitHub id and `current_job_id`. For a per-run runner only its run's jobs count, as before. This is the form T tried |
+| 2. The document missed pools in manual mode | `docs/per-run-runners.md`: a row in "When a job waits"; autoscaling is checked in step 2 of the switch-on, and the listing command shows it; keep it on until the last per-run job is gone when switching off. One sentence in `docs/fleet-api.md` |
+| Advisory: `plain_share` | No change, see "Known issues" |
+
+**The "Queued jobs" text stays as it is.** For a per-run job that only a manual pool matches, Queued jobs and the
+run's page say it waits for one of the pool's runners to be free, which is untrue. The document says so in that row.
+Correcting it means different text in the web app and the API for this one case, and this story has no UI part. It
+is a known issue below and belongs in the PR body.
+
+I also corrected the document's last line on waiting: the Overview's five-minute warning covers only jobs that a
+pool with autoscaling serves, not "any job".
+
+I did not stop on the scope cap: the brief fixes one PR, and T's suite needs all of it.
 
 ## What was done
 
@@ -61,7 +76,10 @@ strand it. When there is no room, an idle plain runner that no job needs is remo
 |---|---|---|
 | Status `online`/`idle`, not `starting` | It is not connecting | Whether it listens yet |
 | `registered_at` over 2 minutes ago | Time since its container or process ran | The moment it began to listen |
-| Not busy, and no open job of its run names it | No job we were told of | A job GitHub gave it that we have not heard of |
+| Not busy, and no open job names it (for a per-run runner: no open job of its run) | No job we were told of | A job GitHub gave it that we have not heard of |
+
+The job check reads open jobs only, through their partial index or the run's index, never finished ones. For a plain
+runner a job of another organization's runner with the same GitHub id also counts, which can only keep a runner.
 
 A job GitHub handed out but still lists as queued keeps the run waiting here, so its runners stay. What is left is a
 job of the run we have not heard of at all; GitHub then refuses the removal and the runner is kept. The run's own
@@ -100,12 +118,15 @@ is new because the brief asks for it. The reconciler's `per_run.rs` only holds w
 ## Tier 1 self-check (incl. tests now GREEN)
 
 ```
-cargo test -p gridops-core        all pass (455 unit tests; per_run_runners 4, fleet_schema 17)
-cargo test -p gridops-reconciler  219 passed; 0 failed   (per_run_runner_tests 22)
-cargo test -p gridops-api         211 + 42 + 196 passed; 0 failed
+cargo test -p gridops-core -p gridops-reconciler -p gridops-api --locked --no-fail-fast
+    exit 0: 1326 passed, 0 failed, 8 ignored (reconciler 222, API 211 + 42 + 197, core 457 unit tests)
 cargo fmt --all -- --check        clean
 cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl   clean
 ```
+
+T's `an_idle_plain_runner_makes_room_for_a_run_unless_a_job_names_it` and the plan tests are among them. In this round
+I did not run the other crates' tests, `local-run.py`, the web job or the OpenAPI lint; no web or OpenAPI file changed.
+The new listing command's `jq` filters were tried on made-up input, not against a server. What follows is from round 1.
 
 **Query plans.** `EXPLAIN QUERY PLAN` on a migrated schema: every new query on `workflow_jobs` or `runners` searches an index.
 
@@ -139,18 +160,15 @@ rolled-back database.
 
 None. I added the new fields' lines to the literals in `models.rs`, `main.rs` and `builtin_host.rs`, as T allowed.
 
-New behaviour without a test:
-- Query plans. Constants: `RUN_NEEDS_RUNNER`, `RUNNERS_ON_THE_WAY`, `SETTLED_RUN_RUNNERS`, `UNWANTED_RUN_STARTS`, `SETTLED_RUNNERS` (core `per_run`), `IDLE_PLAIN_RUNNERS`, `INSERT_REPLACEMENT`, `INSERT_HOST_RUNNER`, `INSERT_FLEET_RUNNER`, `IDLE_FLEET_RUNNER_TO_EVICT`. The ownership query is still inline.
-- `parse_run_label` and `requested_labels`, including a run label beside another own label, which no pool serves.
-- An idle plain runner makes room for a run (pool at its maximum, minimum equal to maximum, built-in host full).
-- A per-run job passes over a pool whose circuit is open.
-- A paused pool, and the built-in host once off, remove settled per-run runners only.
-- Pool actions in the API leave per-run runners alone.
+T-green covered most of what I listed in round 1. Still without a test:
 - The second condition in the eviction query.
+- A paused pool, and the built-in host once off, remove settled per-run runners only.
 - A fleet pool of repositories, and token registration on a machine.
 
 ## Known issues
 
+- Queued jobs and the run's page give the wrong reason for a per-run job that only a manual pool matches (see the top).
+- T's advisory: while per-run jobs want a runner, `plain_share` takes them off the plain runners the pool asked for but has not started. From the code, plain runners in service stay counted, and the minimum holds. A webhook's raise and an earlier plain surplus look the same in the stored count, so keeping the surplus would turn per-run demand into plain runners.
 - A webhook raises the desired count for a per-run job. If the job is cancelled before the next pass, that count can become one plain runner, which goes at the idle timeout.
 - With lost webhooks, a job can start and end between two syncs. GridOps then starts one runner too many, which goes after about 2 minutes.
 - A runner that finished its job counts as on the way until a pass sees it gone, so its run's next runner can be a pass late. The brief defines "on the way" so.
@@ -158,7 +176,8 @@ New behaviour without a test:
 - The web app has no switch and doesn't show the setting (uiSurface false).
 
 **For the PR body:** the switch-on and switch-off steps, the table of ways a job can wait and the rollback are in
-`docs/per-run-runners.md`. The #402 note goes on top; #409 starts after `158b5c1`.
+`docs/per-run-runners.md`. Copy them from there again, as round 2 changed them: every pool with the label needs
+autoscaling on, and the table has the manual-mode row. The #402 note goes on top; #409 starts after `158b5c1`.
 
 ## Files changed
 
@@ -184,3 +203,6 @@ New behaviour without a test:
 - `docs/per-run-runners.md` (new)
 - `docs/handoffs/0409-oldest-run-first/local-run.py` (new)
 - `migrations/0068_per_run_runners.sql` (new)
+
+Round 2 touched only `crates/gridops-core/src/per_run.rs`, `docs/per-run-runners.md` and `docs/fleet-api.md`, besides
+this directory's handoff files.

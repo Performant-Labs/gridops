@@ -168,7 +168,9 @@ macro_rules! run_needs_runner {
 /// - it connected before `$before`, whenever it was started. `registered_at`
 ///   is when its container or process was first seen running, the closest
 ///   `GridOps` knows to when it began to listen;
-/// - no open job of its run names it, by name, GitHub id or `current_job_id`.
+/// - no open job names it, by name, GitHub id or `current_job_id`. For a runner
+///   of one run only that run's jobs count, since it can take no other; for a
+///   plain runner every open job does. Finished jobs are never read.
 ///
 /// What none of these can show is a job GitHub gave the runner that `GridOps`
 /// has not heard of. GitHub then refuses to remove the runner, and it is kept.
@@ -189,9 +191,11 @@ macro_rules! runner_is_settled_idle {
             $runner,
             ".updated_at)<=",
             $before,
-            " AND NOT EXISTS (SELECT 1 FROM workflow_jobs taken WHERE taken.run_id=",
+            " AND NOT EXISTS (SELECT 1 FROM workflow_jobs taken WHERE (",
             $runner,
-            ".target_run_id AND taken.status<>'completed' AND (taken.runner_name=",
+            ".target_run_id IS NULL OR taken.run_id=",
+            $runner,
+            ".target_run_id) AND taken.status<>'completed' AND (taken.runner_name=",
             $runner,
             ".name OR taken.runner_id=",
             $runner,
