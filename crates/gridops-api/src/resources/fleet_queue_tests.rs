@@ -117,3 +117,60 @@ async fn the_fleet_wide_queue_is_the_overviews_split_over_every_installation() -
     }
     Ok(())
 }
+
+/// A job that asks for its run's label (#409) is shown as any job of the pool
+/// is: under the pool that serves it, or, while that pool is paused, as having
+/// no available pool. A label whose number is another run's is served by
+/// nobody, and is shown as a label no pool has: the warning an operator gets
+/// for a job that would otherwise wait unseen.
+#[tokio::test]
+async fn a_per_run_job_is_shown_under_its_pool_and_a_wrong_run_id_as_a_missing_label() -> Result<()>
+{
+    let directory = tempfile::Builder::new()
+        .prefix("gridops-per-run-queue-")
+        .tempdir()?;
+    let database = gridops_core::connect_database_path(&directory.path().join("db.sqlite")).await?;
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
+          VALUES (1,1,'octo-org','Organization','Organization','all',1,1);
+        INSERT INTO repositories (id,installation_id,owner,name,full_name,private,default_branch,html_url,last_synced_at,created_at,updated_at)
+          VALUES (10,1,'octo-org','app','octo-org/app',0,'main','https://github.com/octo-org/app',1,1,1);
+        INSERT INTO runner_pools (id,installation_id,name,scope,labels,image,desired_count,max_count,autoscaling_enabled,created_at,updated_at)
+          VALUES ('pool-a',1,'pool-a','organization','["self-hosted-linux-fast"]','runner:latest',0,10,1,1,1);
+        INSERT OR IGNORE INTO runner_pool_installations (pool_id,installation_id) VALUES ('pool-a',1);
+        INSERT INTO workflow_runs (id,repository_id,workflow_name,run_number,event,status,head_sha,html_url,github_created_at,github_updated_at,created_at,updated_at)
+          VALUES (100,10,'CI',1,'push','in_progress','a','https://github.com/octo-org/app/actions/runs/100',1,1,1,1);
+        INSERT INTO workflow_jobs (id,run_id,name,status,labels,html_url,created_at,updated_at)
+          VALUES (1,100,'own','queued','["self-hosted-linux-fast--run-100"]','https://github.com/octo-org/app/actions/runs/100/job/1',1,1),
+                 (2,100,'wrong','queued','["self-hosted-linux-fast--run-101"]','https://github.com/octo-org/app/actions/runs/100/job/2',1,1);
+        "#,
+    )
+    .execute(&database)
+    .await?;
+    let missing = vec![super::overview_queue::MissingLabels {
+        labels: vec!["self-hosted-linux-fast--run-101".to_owned()],
+        jobs: 1,
+    }];
+
+    let served = fleet_queue_breakdown(&database, 2).await?.queue;
+    assert_eq!(
+        (served.waiting, served.unavailable, &served.missing_labels),
+        (1, 0, &missing),
+        "with the pool working"
+    );
+    assert_eq!(served.by_pool.get("pool-a"), Some(&1));
+
+    sqlx::query("UPDATE runner_pools SET paused=1")
+        .execute(&database)
+        .await?;
+    let paused = fleet_queue_breakdown(&database, 2).await?.queue;
+    assert_eq!(
+        (paused.waiting, paused.unavailable, &paused.missing_labels),
+        (0, 1, &missing),
+        "with the pool paused"
+    );
+    database.close().await;
+    directory.close()?;
+    Ok(())
+}

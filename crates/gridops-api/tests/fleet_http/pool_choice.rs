@@ -39,7 +39,7 @@ async fn post(f: &Fixture, body: &Value) -> Result<(StatusCode, Value)> {
     Ok((response.status(), response.json().await?))
 }
 
-async fn put(f: &Fixture, id: &str, body: &Value) -> Result<(StatusCode, Value)> {
+pub(super) async fn put(f: &Fixture, id: &str, body: &Value) -> Result<(StatusCode, Value)> {
     let response = f
         .client
         .put(format!("{}/api/v1/runner-pools/{id}", f.origin))
@@ -51,13 +51,13 @@ async fn put(f: &Fixture, id: &str, body: &Value) -> Result<(StatusCode, Value)>
     Ok((response.status(), response.json().await?))
 }
 
-async fn create(f: &Fixture, name: &str, delta: &Value) -> Result<String> {
+pub(super) async fn create(f: &Fixture, name: &str, delta: &Value) -> Result<String> {
     let (status, answer) = post(f, &pool(name, delta)?).await?;
     assert_eq!(status, StatusCode::CREATED, "{name}: {answer}");
     Ok(answer["id"].as_str().context("pool id")?.to_owned())
 }
 
-async fn read(f: &Fixture, id: &str) -> Result<Value> {
+pub(super) async fn read(f: &Fixture, id: &str) -> Result<Value> {
     let response = f
         .client
         .get(format!("{}/api/v1/runner-pools/{id}", f.origin))
@@ -94,7 +94,7 @@ async fn listed_choice(f: &Fixture, id: &str) -> Result<(Value, Value)> {
 }
 
 /// The metadata of the pool's audit events with `action`, oldest first.
-async fn audited(f: &Fixture, id: &str, action: &str) -> Result<Vec<Value>> {
+pub(super) async fn audited(f: &Fixture, id: &str, action: &str) -> Result<Vec<Value>> {
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT metadata FROM audit_events WHERE action=? AND target_id=? ORDER BY created_at,rowid",
     )
@@ -109,7 +109,7 @@ async fn audited(f: &Fixture, id: &str, action: &str) -> Result<Vec<Value>> {
 
 /// The edit body a client builds by reading the pool and sending it back,
 /// without either choice field, with `delta` on top.
-fn edit_of(read: &Value, delta: &Value) -> Result<Value> {
+pub(super) fn edit_of(read: &Value, delta: &Value) -> Result<Value> {
     let mut body = json!({});
     for key in [
         "name",

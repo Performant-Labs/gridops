@@ -834,35 +834,32 @@ fn shared_provisioning_contract_keeps_provider_labels_and_scale_targets_consiste
         None
     );
 
-    let input = CreateRunnerPool {
-        installation_id: 42,
-        repository_id: None,
-        repository_ids: vec![7],
-        bitbucket_connection_ids: vec![],
-        gitlab_connection_ids: vec![],
-        run_untagged: false,
-        choose_first: false,
-        choose_last: false,
-        name: "fixture-pool".into(),
-        scope: "repository".into(),
-        mode: "ephemeral".into(),
-        provider: "docker".into(),
-        providers: vec!["docker".into(), "tart".into()],
-        labels: vec!["gridops".into()],
-        image: "fixture-image".into(),
-        docker_image: "fixture-image".into(),
-        tart_image: "fixture-tart".into(),
-        macos_runtime: "vm".into(),
-        desired_count: 2,
-        min_count: 0,
-        max_count: 4,
-        autoscaling_enabled: true,
-        queue_scale_factor: 1,
-        idle_timeout_minutes: 5,
-        cpu_limit: 2.0,
-        memory_limit_mb: 2_048,
-        runner_group_id: 1,
-    };
+    // From the body a client sends, so an optional field added later needs no
+    // change here (#409).
+    let input: CreateRunnerPool = serde_json::from_value(json!({
+        "installationId": 42,
+        "repositoryId": null,
+        "repositoryIds": [7],
+        "name": "fixture-pool",
+        "scope": "repository",
+        "mode": "ephemeral",
+        "provider": "docker",
+        "providers": ["docker", "tart"],
+        "labels": ["gridops"],
+        "image": "fixture-image",
+        "dockerImage": "fixture-image",
+        "tartImage": "fixture-tart",
+        "macosRuntime": "vm",
+        "desiredCount": 2,
+        "minCount": 0,
+        "maxCount": 4,
+        "autoscalingEnabled": true,
+        "queueScaleFactor": 1,
+        "idleTimeoutMinutes": 5,
+        "cpuLimit": 2.0,
+        "memoryLimitMb": 2_048,
+        "runnerGroupId": 1,
+    }))?;
     input.validate().map_err(|error| anyhow!(error))?;
     Ok(())
 }

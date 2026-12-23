@@ -56,6 +56,10 @@ pub(crate) struct ManagerLog {
     /// Every request the routes above do not handle, as `METHOD /path`:
     /// capacity lease releases among them.
     pub(crate) other_requests: Mutex<Vec<String>>,
+    /// While set, an admission is answered only once as many are being asked
+    /// for as the barrier counts (or after two seconds), so that many passes
+    /// are between their decision and their runner's row at once (#409).
+    pub(crate) admissions_meet: Mutex<Option<Arc<tokio::sync::Barrier>>>,
 }
 
 impl Default for ManagerLog {
@@ -78,6 +82,7 @@ impl Default for ManagerLog {
             bodies: Mutex::default(),
             removal_fails: AtomicBool::default(),
             other_requests: Mutex::default(),
+            admissions_meet: Mutex::default(),
         }
     }
 }
@@ -319,6 +324,14 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
                             provider.clone(),
                             body["reconcilePass"].as_i64().unwrap_or_default(),
                         ));
+                    let meet = log
+                        .admissions_meet
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if let Some(meet) = meet {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), meet.wait()).await;
+                    }
                     if provider == "tart" && log.tart_down.load(Ordering::SeqCst) {
                         return tart_agent_unavailable();
                     }
@@ -399,6 +412,16 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
 /// The runner registrations the fake GitHub was asked to remove: the paths.
 pub(crate) type GitHubRemovals = Arc<Mutex<Vec<String>>>;
 
+/// A just-in-time registration GitHub accepted: where the runner was
+/// registered (`orgs/{org}` or `repos/{owner}/{repository}`), under which name
+/// and with which labels.
+#[derive(Clone, Debug)]
+pub(crate) struct Registration {
+    pub(crate) target: String,
+    pub(crate) name: String,
+    pub(crate) labels: Vec<String>,
+}
+
 /// How the fake GitHub answers just-in-time runner registrations.
 #[derive(Default)]
 pub(crate) struct GitHubRegistrations {
@@ -412,9 +435,32 @@ pub(crate) struct GitHubRegistrations {
     pub(crate) delay_millis: AtomicU64,
     /// The name the online runner holds: the last one refused.
     held: Mutex<Option<String>>,
+    /// The registrations accepted, in order.
+    accepted: Mutex<Vec<Registration>>,
+    /// What GitHub answers for any other `GET`, by path and query: runs and
+    /// their jobs, for the periodic sync. Anything else is not found.
+    pub(crate) pages: Mutex<HashMap<String, Value>>,
 }
 
 impl GitHubRegistrations {
+    pub(crate) fn accepted(&self) -> Vec<Registration> {
+        self.accepted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn accept(&self, target: String, body: &Value) {
+        self.accepted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Registration {
+                target,
+                name: body["name"].as_str().unwrap_or_default().to_owned(),
+                labels: serde_json::from_value(body["labels"].clone()).unwrap_or_default(),
+            });
+    }
+
     fn held(&self) -> Option<String> {
         self.held
             .lock()
@@ -433,11 +479,14 @@ async fn fake_github() -> Result<(String, GitHubRemovals, Arc<GitHubRegistration
         routing::{delete, get, post},
     };
     let next_runner = Arc::new(AtomicU64::new(1));
+    let next_repository_runner = Arc::clone(&next_runner);
     let removals = GitHubRemovals::default();
     let removed = Arc::clone(&removals);
     let registrations = Arc::new(GitHubRegistrations::default());
     let registering = Arc::clone(&registrations);
+    let registering_to_repositories = Arc::clone(&registrations);
     let listing = Arc::clone(&registrations);
+    let reading = Arc::clone(&registrations);
     let app = Router::new()
         .route(
             "/app/installations/{id}/access_tokens",
@@ -447,7 +496,7 @@ async fn fake_github() -> Result<(String, GitHubRemovals, Arc<GitHubRegistration
         )
         .route(
             "/orgs/{org}/actions/runners/generate-jitconfig",
-            post(move |Json(body): Json<Value>| {
+            post(move |Path(org): Path<String>, Json(body): Json<Value>| {
                 let id = next_runner.fetch_add(1, Ordering::SeqCst);
                 let registrations = Arc::clone(&registering);
                 async move {
@@ -467,6 +516,7 @@ async fn fake_github() -> Result<(String, GitHubRemovals, Arc<GitHubRegistration
                             })),
                         );
                     }
+                    registrations.accept(format!("orgs/{org}"), &body);
                     (
                         Status::OK,
                         Json(json!({
@@ -475,6 +525,26 @@ async fn fake_github() -> Result<(String, GitHubRemovals, Arc<GitHubRegistration
                         })),
                     )
                 }
+            }),
+        )
+        .route(
+            "/repos/{owner}/{repository}/actions/runners/generate-jitconfig",
+            post(move |Path((owner, repository)): Path<(String, String)>, Json(body): Json<Value>| {
+                let id = next_repository_runner.fetch_add(1, Ordering::SeqCst);
+                let registrations = Arc::clone(&registering_to_repositories);
+                async move {
+                    registrations.accept(format!("repos/{owner}/{repository}"), &body);
+                    Json(json!({
+                        "runner": { "id": id, "name": body["name"], "status": "offline", "busy": false },
+                        "encoded_jit_config": "jit",
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/orgs/{org}/actions/runners/registration-token",
+            post(|| async {
+                Json(json!({ "token": "fake-registration", "expires_at": "2099-01-01T00:00:00Z" }))
             }),
         )
         // Only while registrations conflict: the online runner holding the
@@ -509,7 +579,25 @@ async fn fake_github() -> Result<(String, GitHubRemovals, Arc<GitHubRegistration
                     Status::NO_CONTENT
                 }
             }),
-        );
+        )
+        .fallback(move |uri: axum::http::Uri| {
+            let reading = Arc::clone(&reading);
+            async move {
+                let asked = uri.path_and_query().map(ToString::to_string);
+                let page = asked.and_then(|asked| {
+                    reading
+                        .pages
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&asked)
+                        .cloned()
+                });
+                match page {
+                    Some(page) => (Status::OK, Json(page)),
+                    None => (Status::NOT_FOUND, Json(json!({ "message": "Not Found" }))),
+                }
+            }
+        });
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let url = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move { axum::serve(listener, app).await });
@@ -526,7 +614,7 @@ pub(crate) struct Setup {
     /// How GitHub answers runner registrations.
     pub(crate) github_registrations: Arc<GitHubRegistrations>,
     // Last, so the folder is removed after everything that uses it is dropped.
-    _temp: tempfile::TempDir,
+    directory: tempfile::TempDir,
 }
 
 impl Setup {
@@ -587,7 +675,7 @@ impl Setup {
             gitlab,
             github_removals,
             github_registrations,
-            _temp: directory_temp,
+            directory: directory_temp,
         })
     }
 
@@ -623,6 +711,20 @@ impl Setup {
         })
         .await
         .context("the Tart start did not end")
+    }
+
+    /// Another reconciler process against the same database file, manager and
+    /// GitHub, with its own connections.
+    pub(crate) async fn second_reconciler(&self) -> Result<Reconciler> {
+        Ok(Reconciler {
+            database: connect_database_path(&self.directory.path().join("gridops.sqlite")).await?,
+            pass: Arc::default(),
+            tart: Arc::new(tart_lane::TartLane::new(
+                Arc::default(),
+                tart_lane::SLOT_WATCH_INTERVAL,
+            )),
+            ..self.app.clone()
+        })
     }
 
     pub(crate) async fn finish(self) -> Result<()> {

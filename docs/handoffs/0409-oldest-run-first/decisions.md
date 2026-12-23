@@ -1,0 +1,7 @@
+# Decisions: #409 oldest run first
+
+## T (Phase 4, RED) — 2026-12-23T00:07:16-07:00
+- **Decided:** 31 new tests, most of them whole reconciler passes read through the registrations GitHub received, plus the three pinned upgrade tests. Fixed names: `per_run_runners`, `target_run_id`, `target_run_label`, `runners_target_run_idx`, `perRunRunners`. The last column is an addition to the brief: the label has to survive until a machine's runner is registered or retried. Runners on the way count per run and label, not per run alone, or a job can wait for ever. A pool must not keep plain warm runners because of per-run demand.
+- **Assumed:** Grace periods are under 10 minutes. A row left by a restart is ended within 20 minutes. Dropping a pool's surplus after per-run work counts as "no warm runners for per-run labels".
+- **Hedged:** The order when an older run also has a newer job has two readings in the issue; no test decides it. Query plan tests wait for Phase 6, since the SQL does not exist yet. A fleet pool of repositories and token registration on a machine are not covered. A job GitHub gave to a runner without saying so anywhere cannot be tested.
+- **Evidence:** The three crates' suites (34 expected failures, no others), fmt and clippy clean. A throwaway prototype, since removed, passed all but the OpenAPI test, and 11 injected faults each failed the test meant for them (the two-pass test only after it was repaired). See `handoff-T-red.md`.

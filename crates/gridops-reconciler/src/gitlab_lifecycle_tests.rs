@@ -1787,6 +1787,21 @@ impl Fleet {
         .await
     }
 
+    /// #409: `pool-gh` as [`Fleet::github`] has it, but scaling from nothing
+    /// to at most five runners on the jobs waiting for
+    /// `self-hosted-linux-fast`, with `extra` (SQL) applied.
+    pub(crate) async fn github_autoscaling(extra: &str) -> Result<Self> {
+        let fleet = Self::github().await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"UPDATE runner_pools SET desired_count=0,min_count=0,max_count=5,autoscaling_enabled=1,
+                 idle_timeout_minutes=1440,labels='["self-hosted-linux-fast","shared"]' WHERE id='pool-gh';
+               {extra}"#
+        )))
+        .execute(&fleet.setup.app.database)
+        .await?;
+        Ok(fleet)
+    }
+
     /// The machine, serving `pool` on `target`, which its backend can run
     /// runners of `target_kinds` for.
     async fn on_machine(
@@ -2057,7 +2072,7 @@ impl Fleet {
 
     /// The agent's failure of the placement's `kind` command, with the
     /// published codes.
-    async fn failed(
+    pub(crate) async fn failed(
         &self,
         placement: PlacementId,
         kind: &str,

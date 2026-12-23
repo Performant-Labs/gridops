@@ -1112,6 +1112,10 @@ mod sweep_tests;
 #[cfg(test)]
 mod category_contract_tests;
 
+// #409: per-run labels (T-owned mount).
+#[cfg(test)]
+mod per_run_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
