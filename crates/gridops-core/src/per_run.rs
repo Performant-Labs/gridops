@@ -171,7 +171,8 @@ macro_rules! run_needs_runner {
 /// - no open job names it, by name, GitHub id or `current_job_id`. For a runner
 ///   of one run (`for_a_run`) only that run's jobs count, since it can take no
 ///   other, and they are found by the run's index; for a `plain` runner every
-///   open job does. Finished jobs are never read.
+///   open job does, read through the partial index of open jobs, which the
+///   statement names so that a different plan cannot scan the finished ones.
 ///
 /// What none of these can show is a job GitHub gave the runner that `GridOps`
 /// has not heard of. GitHub then refuses to remove the runner, and it is kept.
@@ -179,16 +180,22 @@ macro_rules! run_needs_runner {
 #[macro_export]
 macro_rules! runner_is_settled_idle {
     (plain $runner:literal, $before:literal) => {
-        $crate::runner_is_settled_idle!(@jobs "", $runner, $before)
-    };
-    (for_a_run $runner:literal, $before:literal) => {
         $crate::runner_is_settled_idle!(
-            @jobs concat!("taken.run_id=", $runner, ".target_run_id AND "),
+            @jobs " INDEXED BY workflow_jobs_open_created_idx",
+            "",
             $runner,
             $before
         )
     };
-    (@jobs $of_its_run:expr, $runner:literal, $before:literal) => {
+    (for_a_run $runner:literal, $before:literal) => {
+        $crate::runner_is_settled_idle!(
+            @jobs "",
+            concat!("taken.run_id=", $runner, ".target_run_id AND "),
+            $runner,
+            $before
+        )
+    };
+    (@jobs $index:literal, $of_its_run:expr, $runner:literal, $before:literal) => {
         concat!(
             "(",
             $runner,
@@ -202,7 +209,9 @@ macro_rules! runner_is_settled_idle {
             $runner,
             ".updated_at)<=",
             $before,
-            " AND NOT EXISTS (SELECT 1 FROM workflow_jobs taken WHERE ",
+            " AND NOT EXISTS (SELECT 1 FROM workflow_jobs taken",
+            $index,
+            " WHERE ",
             $of_its_run,
             "taken.status<>'completed' AND (taken.runner_name=",
             $runner,
