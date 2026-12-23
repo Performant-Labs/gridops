@@ -290,6 +290,36 @@ async fn a_run_that_can_never_get_a_place_holds_back_no_plain_job() -> Result<()
     Ok(())
 }
 
+/// Nor does a job that still names the runner on the dead machine make its place
+/// one to come: when the job ends, nothing proves the runner gone.
+#[tokio::test]
+async fn a_job_on_a_dead_machine_keeps_no_run_waiting_for_its_place() -> Result<()> {
+    let fleet = no_place_left(1, 0).await?;
+    let database = &fleet.setup.app.database;
+    another_run(database, 100, 5).await?;
+    sql(
+        database,
+        &format!(
+            "{}{}{}{} UPDATE workflow_jobs SET status='in_progress',started_at=updated_at,
+               runner_name=(SELECT name FROM runners WHERE pool_id='pool-gh' AND target_run_id IS NULL) WHERE id=3000",
+            run(200, "pull_request", "topic"),
+            job(2000, 200, 1, LABEL),
+            run(300, "pull_request", "topic"),
+            job(3000, 300, 30, LABEL),
+        ),
+    )
+    .await?;
+    for _ in 0..3 {
+        dead_machine_pass(&fleet).await?;
+    }
+    assert_eq!(
+        fleet.setup.manager.starts("docker").len(),
+        1,
+        "plain runners started"
+    );
+    fleet.finish().await
+}
+
 /// The same where the pool's two places are held by a stuck runner and an idle
 /// one that can't make way: its machine is silent, or paused.
 #[tokio::test]

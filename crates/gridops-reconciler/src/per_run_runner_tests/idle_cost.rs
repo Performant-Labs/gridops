@@ -167,24 +167,8 @@ impl Read {
                 .count()
                 .to_string(),
             Self::Pick => {
-                let (arch, cutoff, now) = label_binds();
-                let needed = runners_jobs_need(connection, "pool-gh", grace, &shown).await?;
-                sqlx::query(IDLE_FLEET_RUNNERS)
-                    .bind("pool-gh")
-                    .bind(grace)
-                    .bind(grace)
-                    .bind(cutoff)
-                    .bind(now)
-                    .bind(arch)
-                    .bind(cutoff)
-                    .bind(now)
-                    .bind(cutoff)
-                    .bind(now)
-                    .bind(serde_json::to_string(&needed.iter().collect::<Vec<_>>())?)
-                    .fetch_all(connection)
-                    .await?
-                    .len()
-                    .to_string()
+                let picked = idle_fleet_runners(connection, "pool-gh", now_millis(), &shown);
+                picked.await?.0.len().to_string()
             }
             Self::ClaimForAPlace => {
                 let run = RunnerPurpose::Run(RunTarget {
@@ -268,7 +252,12 @@ async fn the_open_jobs_are_not_read_again_for_every_runner() -> Result<()> {
         for ((read, few), more) in READS.iter().zip(few).zip(more) {
             let per_runner = more.1.saturating_sub(few.1) / 50;
             let per_job = [few, more].map(|(some, many)| many.saturating_sub(*some) / jobs);
-            if per_runner >= 2 * jobs || per_job[1] > per_job[0] + per_job[0] / 10 + 1 {
+            // The pick also looks at the requests each runner's machine could
+            // take, whatever the number of jobs.
+            let for_its_machine = if *read == Read::Pick { 8_000 } else { 0 };
+            if per_runner >= 2 * jobs + for_its_machine
+                || per_job[1] > per_job[0] + per_job[0] / 10 + 1
+            {
                 wrong.push(format!(
                     "{read:?}, {takeable} of {JOBS} takeable: {per_runner} instructions for a runner more beside {} jobs, and for a job more {} with 10 runners, {} with 60",
                     2 * JOBS,

@@ -213,11 +213,12 @@ macro_rules! pool_room {
 
 /// SQL: how many places of `runner_pools` row `$pool` are free for a run or can
 /// still come free: [`pool_room!`] for a run, but with the places of busy runners,
-/// which end, also when the runner's row has left service and only its job keeps
-/// it. At zero a run that waits here waits for nothing. Binds nothing.
+/// which end, also when the runner's row has left service, however long ago, and
+/// only its job keeps it ([`nothing_gives_back!`](crate::nothing_gives_back)). At
+/// zero a run that waits here waits for nothing. Binds nothing.
 macro_rules! pool_places_to_come {
     ($pool:literal) => {
-        pool_room!(@without "0", crate::stuck!(), $pool, "1")
+        pool_room!(@without "0", crate::nothing_gives_back!(), $pool, "1")
     };
 }
 

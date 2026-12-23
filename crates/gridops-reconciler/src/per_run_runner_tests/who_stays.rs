@@ -349,17 +349,19 @@ async fn the_pick_finds_exactly_the_runners_the_claim_takes() -> Result<()> {
         database,
         &format!(
             "UPDATE runners SET busy=1 WHERE id='{}';
-             UPDATE runners SET updated_at={now} WHERE id='{}';
              UPDATE runners SET registered_at={now} WHERE id='{}';
              UPDATE runners SET status='starting' WHERE id IN ('{plain_request}','{run_request}');
-             {}{}
-             UPDATE workflow_jobs SET status='in_progress',runner_name=(SELECT name FROM runners WHERE id='{}') WHERE id=3000;",
+             {}{}{}
+             UPDATE workflow_jobs SET status='in_progress',runner_name=(SELECT name FROM runners WHERE id='{}') WHERE id=3000;
+             UPDATE workflow_jobs SET status='completed',completed_at={now},updated_at={now} WHERE id=3001;
+             UPDATE runners SET updated_at={now},last_job_id=3001 WHERE id='{}';",
             runners[4],
-            runners[5],
             runners[6],
             run(300, "pull_request", "topic"),
             job(3000, 300, 5, LABEL),
+            job(3001, 300, 5, LABEL),
             runners[7],
+            runners[5],
         ),
     )
     .await?;
@@ -394,7 +396,10 @@ async fn the_pick_finds_exactly_the_runners_the_claim_takes() -> Result<()> {
                     ),
                 )
                 .await?;
-                let (picked, _) = idle_fleet_runners(database, "pool-gh", now, &shown).await?;
+                let mut connection = database.acquire().await?;
+                let (picked, _) =
+                    idle_fleet_runners(&mut connection, "pool-gh", now, &shown).await?;
+                drop(connection);
                 let picked = picked.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
                 let mut taken = Vec::new();
                 for runner in runners.iter().rev() {
@@ -486,12 +491,14 @@ async fn two_processes_give_up_one_runner_for_a_request_on_a_full_machine() -> R
         "the second process gave up another runner"
     );
 
-    // The first process ends its work. The place is on its way back then.
+    // The first process ends its work. The place is on its way back then. (The
+    // pool keeps one plain runner, so no request for another waits too.)
     let now = now_millis();
     sql(
         database,
         &format!(
-            "UPDATE runners SET status='deleted',deleted_at={now},updated_at={now} WHERE id='{}'",
+            "UPDATE runners SET status='deleted',deleted_at={now},updated_at={now} WHERE id='{}';
+             UPDATE runner_pools SET min_count=1,desired_count=1 WHERE id='pool-gh'",
             runners[0]
         ),
     )

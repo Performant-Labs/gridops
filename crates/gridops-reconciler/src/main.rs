@@ -74,7 +74,7 @@ use futures_util::StreamExt as _;
 use gridops_core::fleet_health::classifier_cache::{JobOrigin, NewJob, category_for_insert};
 use gridops_core::gitlab::{GitLabApi, GitLabCredentials};
 use gridops_core::idle_runner::{
-    LastShown, NeededRunners, RUNNERS_WITH_AN_OPEN_JOB, jobs_need_runner, runners_jobs_need,
+    LastShown, RUNNERS_WITH_AN_OPEN_JOB, jobs_need_runner, runners_jobs_need,
 };
 use gridops_core::per_run::SETTLED_RUNNERS;
 use gridops_core::retention::{self, RetentionTable};
@@ -585,6 +585,7 @@ async fn run_passes(reconciler: Reconciler) {
 /// Answers how long it took.
 async fn run_pass(reconciler: &Reconciler) -> Duration {
     let started_at = now_millis();
+    reconciler.sightings.pass_begins();
     if reconciler.tart.begin_pass() {
         reconciler.pass.store(started_at, Ordering::Relaxed);
     }
@@ -1708,7 +1709,10 @@ async fn evict_idle_fleet_runner(
     }
     let now = now_millis();
     let shown = app.sightings.last_shown();
-    let (candidates, needed) = idle_fleet_runners(&app.database, &pool.id, now, &shown).await?;
+    let (candidates, kept) = {
+        let mut connection = app.database.acquire().await?;
+        idle_fleet_runners(&mut connection, &pool.id, now, &shown).await?
+    };
     let current = if candidates.is_empty() {
         Vec::new()
     } else {
@@ -1730,7 +1734,6 @@ async fn evict_idle_fleet_runner(
         tracing::info!(pool = %pool.id, runner = %runner.name, "evicting an idle fleet runner for queued work");
         return delete_runner(app, view, pool, runner).await;
     }
-    let kept = needed.by_older_jobs.into_iter().collect::<Vec<_>>();
     lookups.look_at(app, pool, &kept).await?;
     Ok(false)
 }
@@ -1761,10 +1764,15 @@ async fn claim_for_waiting_work(
     let now = now_millis();
     let grace = now - FLEET_IDLE_EVICTION_GRACE_MS;
     let (arch, cutoff, heartbeat_now) = label_binds();
-    if a_run_start_waits(connection, pool_id).await?
-        && jobs_need_runner(connection, pool_id, runner, grace, shown).await?
-    {
-        return Ok(per_run::Claim::Needed);
+    if a_run_start_waits(connection, pool_id).await? {
+        // Another process has given one up and still asks GitHub to remove it.
+        // Once its row has left service the statement below sees that it goes.
+        if per_run::another_runner_is_claimed(connection, pool_id, runner, grace).await? {
+            return Ok(per_run::Claim::Refused);
+        }
+        if jobs_need_runner(connection, pool_id, runner, grace, shown).await? {
+            return Ok(per_run::Claim::Needed);
+        }
     }
     let claimed = sqlx::query(CLAIM_IDLE_FLEET_RUNNER)
         .bind(now)
@@ -1864,39 +1872,49 @@ fn label_binds() -> (&'static str, i64, i64) {
 
 /// The fleet runners of `pool_id` that may be idle, as far as the database
 /// knows, while fleet work in the pool waits: longest unchanged first, each with
-/// when it was first seen running. And the runners that queued jobs need while a
-/// run's start request waits, which are not among them; none otherwise, since
-/// every runner that could take a queued job stays then
+/// when it was first seen running. And the runners that stay for a queued job that
+/// is no longer new while a run's start request waits, which are not among them;
+/// none otherwise, since every runner that could take a queued job stays then
 /// (`fleet_runner_may_be_idle!`).
+///
+/// What jobs wait is read once for all runners ([`runners_jobs_need`]), and not at
+/// all while no start request does.
 async fn idle_fleet_runners(
-    database: &SqlitePool,
+    connection: &mut SqliteConnection,
     pool_id: &str,
     now: i64,
     shown: &LastShown,
-) -> Result<(Vec<(String, i64)>, NeededRunners)> {
+) -> Result<(Vec<(String, i64)>, Vec<String>)> {
+    let a_start_waits =
+        sqlx::query("SELECT 1 FROM workload_intents WHERE status='queued' AND pool_id=? LIMIT 1")
+            .bind(pool_id)
+            .fetch_optional(&mut *connection)
+            .await?
+            .is_some();
+    if !a_start_waits {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let grace = now - FLEET_IDLE_EVICTION_GRACE_MS;
-    let (arch, cutoff, heartbeat_now) = label_binds();
-    let mut connection = database.acquire().await?;
-    let needed = if a_run_start_waits(&mut connection, pool_id).await? {
-        runners_jobs_need(&mut connection, pool_id, grace, shown).await?
-    } else {
-        NeededRunners::default()
-    };
+    let (cutoff, heartbeat_now) = gridops_core::platform_eligibility();
+    let needed = runners_jobs_need(connection, pool_id, grace, shown).await?;
     let candidates = sqlx::query_as(IDLE_FLEET_RUNNERS)
         .bind(pool_id)
         .bind(grace)
         .bind(grace)
         .bind(cutoff)
         .bind(heartbeat_now)
-        .bind(arch)
-        .bind(cutoff)
-        .bind(heartbeat_now)
+        .bind(serde_json::to_string(&needed.could_take_a_job)?)
         .bind(cutoff)
         .bind(heartbeat_now)
         .bind(serde_json::to_string(&needed.iter().collect::<Vec<_>>())?)
         .fetch_all(&mut *connection)
         .await?;
-    Ok((candidates, needed))
+    let kept = if a_run_start_waits(connection, pool_id).await? {
+        needed.by_older_jobs.into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    Ok((candidates, kept))
 }
 
 /// The first of [`idle_fleet_runners`].
@@ -1906,8 +1924,9 @@ async fn idle_fleet_runner_to_evict(
     pool_id: &str,
     now: i64,
 ) -> Result<Option<String>> {
+    let mut connection = database.acquire().await?;
     Ok(
-        idle_fleet_runners(database, pool_id, now, &LastShown::default())
+        idle_fleet_runners(&mut connection, pool_id, now, &LastShown::default())
             .await?
             .0
             .into_iter()
@@ -2018,28 +2037,50 @@ const IDLE_OTHER_FLEET_RUNNER: &str = concat!(
 ///   its machine could take, and no queued job needs this runner
 ///   ([`runners_jobs_need`]): a run doesn't wait for as long as a job does that
 ///   nobody takes (#409).
+///
+/// With `one_of_many` for a statement about many runners: it reads the open jobs
+/// once, and binds the runners that could take a queued job, as a JSON array
+/// ([`NeededRunners::could_take_a_job`](gridops_core::idle_runner::NeededRunners)),
+/// in place of the three binds of `queued_jobs_runner_could_take!`.
 macro_rules! fleet_runner_may_be_idle {
     () => {
+        fleet_runner_may_be_idle!(
+            @when gridops_core::runner_is_settled_idle!("r", "?"),
+            concat!(
+                "EXISTS (SELECT 1 FROM ",
+                gridops_core::queued_jobs_runner_could_take!(),
+                ")"
+            )
+        )
+    };
+    (one_of_many) => {
+        fleet_runner_may_be_idle!(
+            @when gridops_core::runner_is_settled_idle!(one_of_many "r", "?"),
+            "r.id IN (SELECT value FROM json_each(?))"
+        )
+    };
+    (@when $settled:expr, $could_take_a_job:expr) => {
         concat!(
-            gridops_core::runner_is_settled_idle!("r", "?"),
+            $settled,
             " AND r.updated_at<=? AND r.ci_platform='github' AND r.target_run_id IS NULL
             AND EXISTS (SELECT 1 FROM workload_intents own WHERE own.workload_id=r.id)
             AND ((",
             fleet_work_waits!(),
-            " AND NOT EXISTS (SELECT 1 FROM ",
-            gridops_core::queued_jobs_runner_could_take!(),
-            ")) OR (",
+            " AND NOT ",
+            $could_take_a_job,
+            ") OR (",
             fleet_work_waits!(a_run),
             " AND r.id NOT IN (SELECT value FROM json_each(?))))"
         )
     };
 }
 
-/// [`idle_fleet_runners`]. Binds the pool, then those of
-/// `fleet_runner_may_be_idle!`.
+/// [`idle_fleet_runners`]. Binds the pool, the end of the grace period twice, the
+/// heartbeat cutoff and now, the runners that could take a queued job, the cutoff
+/// and now again, and the runners queued jobs need (`fleet_runner_may_be_idle!`).
 const IDLE_FLEET_RUNNERS: &str = concat!(
     "SELECT r.id,COALESCE(r.registered_at,r.updated_at) FROM runners r WHERE r.pool_id=? AND ",
-    fleet_runner_may_be_idle!(),
+    fleet_runner_may_be_idle!(one_of_many),
     " ORDER BY r.updated_at,r.id"
 );
 

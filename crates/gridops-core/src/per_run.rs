@@ -325,33 +325,71 @@ macro_rules! unsettled_without_row {
 #[macro_export]
 macro_rules! stuck {
     () => {
+        $crate::stuck!("")
+    };
+    // With ` AND …` the second half holds only where that does too.
+    ($and:expr) => {
         concat!(
             "(",
             $crate::machine_unheard_for!("gone_host", $crate::queue_timeout_millis!()),
-            " OR COALESCE(gone.deleted_at,gone.updated_at,0)<=unixepoch()*1000-",
+            " OR (COALESCE(gone.deleted_at,gone.updated_at,0)<=unixepoch()*1000-",
             $crate::queue_timeout_millis!(),
+            $and,
+            "))"
+        )
+    };
+}
+
+/// SQL: a job holds the runner of a placement of
+/// [`unsettled_without_row!`](crate::unsettled_without_row), so that `GridOps`
+/// has not asked the machine to clean it up
+/// ([`open_job_keeps_runner!`](crate::open_job_keeps_runner), #421). A cleanup
+/// that was asked for counts whatever the job's row says: the machine reported
+/// the runner gone, and the end of the job is late. Binds nothing.
+#[macro_export]
+macro_rules! kept_by_its_job {
+    () => {
+        concat!(
+            "(NOT EXISTS (SELECT 1 FROM host_commands asked_for
+                    WHERE asked_for.placement_id=left_over.id AND asked_for.kind='cleanup') AND ",
+            $crate::open_job_keeps_runner!(one_of_many "gone"),
             ")"
         )
     };
 }
 
 /// SQL: a placement of [`unsettled_without_row!`](crate::unsettled_without_row)
-/// is not on its way back soon: it is [`stuck!`](crate::stuck), or a job holds
-/// its runner, so that `GridOps` has not asked the machine to clean it up
-/// ([`open_job_keeps_runner!`](crate::open_job_keeps_runner), #421). A cleanup
-/// that was asked for counts whatever the job's row says: the machine reported
-/// the runner gone, and the end of the job is late. Binds nothing.
+/// is not on its way back soon: it is [`stuck!`](crate::stuck), or
+/// [`kept_by_its_job!`](crate::kept_by_its_job). Binds nothing.
 #[macro_export]
 macro_rules! not_coming_back {
     () => {
         concat!(
             "(",
             $crate::stuck!(),
-            " OR (NOT EXISTS (SELECT 1 FROM host_commands asked_for
-                    WHERE asked_for.placement_id=left_over.id AND asked_for.kind='cleanup') AND ",
-            $crate::open_job_keeps_runner!(one_of_many "gone"),
-            "))"
+            " OR ",
+            $crate::kept_by_its_job!(),
+            ")"
         )
+    };
+}
+
+/// SQL: nothing gives back the place of a placement of
+/// [`unsettled_without_row!`](crate::unsettled_without_row), so nobody waits for
+/// it. It is [`stuck!`](crate::stuck), but its job doesn't hold it, which ends,
+/// and its machine was first asked to clean it up longer ago than that too: after
+/// a long job it is asked only when the job has ended. On a silent machine not
+/// even the end of a job gives the place back. Binds nothing.
+#[macro_export]
+macro_rules! nothing_gives_back {
+    () => {
+        $crate::stuck!(concat!(
+            " AND NOT ",
+            $crate::kept_by_its_job!(),
+            " AND COALESCE((SELECT MIN(first.issued_at) FROM host_commands first
+                    WHERE first.placement_id=left_over.id AND first.kind='cleanup'),0)<=unixepoch()*1000-",
+            $crate::queue_timeout_millis!()
+        ))
     };
 }
 

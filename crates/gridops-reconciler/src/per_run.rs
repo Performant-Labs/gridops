@@ -858,6 +858,22 @@ async fn claim(
     Ok(claim)
 }
 
+/// Whether another plain runner of the pool than `runner` was claimed since
+/// `grace` and is still in service ([`ANOTHER_RUNNER_IS_CLAIMED`]).
+pub(super) async fn another_runner_is_claimed(
+    connection: &mut SqliteConnection,
+    pool_id: &str,
+    runner: &str,
+    grace: i64,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(ANOTHER_RUNNER_IS_CLAIMED)
+        .bind(pool_id)
+        .bind(runner)
+        .bind(grace)
+        .fetch_one(connection)
+        .await?)
+}
+
 /// The part of [`claim`] under the write lock, for which every webhook waits.
 pub(super) async fn claim_for_a_place(
     connection: &mut SqliteConnection,
@@ -868,13 +884,7 @@ pub(super) async fn claim_for_a_place(
 ) -> Result<Claim> {
     let now = now_millis();
     let grace = now - GRACE_MILLIS;
-    let another_goes: bool = sqlx::query_scalar(ANOTHER_RUNNER_IS_CLAIMED)
-        .bind(pool_id)
-        .bind(runner)
-        .bind(grace)
-        .fetch_one(&mut *connection)
-        .await?;
-    if another_goes {
+    if another_runner_is_claimed(connection, pool_id, runner, grace).await? {
         return Ok(Claim::Refused);
     }
     if let Some(purpose) = for_place {
