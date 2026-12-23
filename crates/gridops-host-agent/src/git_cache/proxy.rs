@@ -1050,6 +1050,9 @@ impl hyper::body::Body for Channel {
 }
 
 #[cfg(test)]
+mod starts_tests;
+
+#[cfg(test)]
 mod listable_tests {
     use hyper::StatusCode;
 

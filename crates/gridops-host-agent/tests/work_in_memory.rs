@@ -23,7 +23,7 @@ use std::{
     io::Write,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -46,7 +46,7 @@ use gridops_core::{
             primitives::{ImageReference, WireTimestamp},
         },
     },
-    provisioning::GITLAB_READY_MARKER,
+    provisioning::{GITLAB_READY_MARKER, instrumented_runner_script},
 };
 use gridops_host_agent::{
     docker::DockerRuntime,
@@ -358,6 +358,7 @@ fn first_on_path(directory: &Path) -> Result<String> {
 /// - `hang-create`: while it exists, a runner's `create` with a volume never answers.
 /// - `inspect-fails-once`: the next `inspect` of a runner's container fails as a daemon that does
 ///   not answer would (not "no such object"), and removes this file, so the one after answers.
+/// - `df`: what `df -Pk` in a container prints; nothing without it.
 /// - `barrier`: a runner's `start` waits (10 s at most) until that many were created.
 const STAND_IN: &str = r#"#!/usr/bin/env bash
 d=$(cd "$(dirname "$0")" && pwd)
@@ -619,7 +620,10 @@ case "$cmd" in
   run) run_cmd "$@" ;;
   start) start_cmd "$@" ;;
   exec) fails read && die "stand-in: cannot exec"
-    case "$*" in *'mkdir -p "$folder"'*) fails mount-points && die "stand-in: cannot make a folder" ;; esac
+    case "$*" in
+      *'mkdir -p "$folder"'*) fails mount-points && die "stand-in: cannot make a folder" ;;
+      *' df -Pk '*) cat "$d/df" 2>/dev/null ;;
+    esac
     exit 0 ;;
   cp) fails read && die "stand-in: cannot copy"; die "Could not find the file in container" ;;
   stop|kill|wait) ;;
@@ -648,6 +652,7 @@ impl StandIn {
             "hang-create",
             "barrier",
             "inspect-fails-once",
+            "df",
         ] {
             let _ = fs::remove_file(directory.join(state));
         }
@@ -667,6 +672,13 @@ impl StandIn {
     fn work(&self, runner: &Runner) -> PathBuf {
         self.root()
             .join("work")
+            .join(runner.environment.to_string())
+    }
+
+    /// The folder a runner that shares the socket runs from, at the same path on the host.
+    fn runner_root(&self, runner: &Runner) -> PathBuf {
+        self.root()
+            .join("runners")
             .join(runner.environment.to_string())
     }
 
@@ -925,8 +937,8 @@ fn arguments_before_414(runner: &Runner, root: &Path) -> Vec<String> {
 }
 
 /// Off, every runner's arguments are byte for byte today's, and no volume is ever made. On, a
-/// GitHub runner that shares the socket differs in two places only: its work folder is a volume
-/// at the same path, and it gets no swap. A runner without the socket and a GitLab runner stay as
+/// GitHub runner that shares the socket differs in two places only, its script aside: its work
+/// folder is a volume at the same path, and it gets no swap. A runner without the socket and a GitLab runner stay as
 /// they are even when their pool is listed.
 #[tokio::test]
 async fn the_docker_arguments_change_only_for_a_listed_pools_runner_that_shares_the_socket()
@@ -1009,6 +1021,10 @@ async fn the_docker_arguments_change_only_for_a_listed_pools_runner_that_shares_
         .position(|arg| *arg == format!("{work}:{work}"))
         .context("the bind")?;
     off.drain(bind - 1..=bind);
+    // Its script also records its memory peak (#418), which
+    // `only_a_runner_with_its_folder_in_memory_records_its_memory_peak_as_it_exits` pins.
+    on.pop().context("a script")?;
+    off.pop().context("a script")?;
     assert_eq!(on, off, "something else changed");
 
     // The volume: memory, capped, and labelled so the sweep at agent start can tell whose it is.
@@ -1759,6 +1775,325 @@ fn the_agent_reads_the_setting_names_each_refused_entry_once_and_sweeps_at_start
 }
 
 // ---------------------------------------------------------------------------------------------
+// The peak of a job's memory (#418), against the stand-in
+// ---------------------------------------------------------------------------------------------
+
+/// Where a runner whose work folder is in memory leaves its container's memory peak, in its root.
+const PEAK_FILE: &str = ".gridops-memory-peak";
+/// Far more than a Cleanup against the stand-in takes.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// What Cleanup finds at [`PEAK_FILE`]. The folder is the job's to write to, so it may be anything.
+#[derive(Debug)]
+enum Peak {
+    Mib(u64),
+    Text(&'static str),
+    Missing,
+    /// To a file that holds a good figure.
+    Link,
+    Directory,
+    /// Opening it would wait for a writer.
+    Pipe,
+}
+
+impl Peak {
+    fn put(&self, root: &Path) -> Result<()> {
+        let path = root.join(PEAK_FILE);
+        match self {
+            Self::Mib(mib) => fs::write(path, format!("{}\n", mib << 20))?,
+            Self::Text(text) => fs::write(path, text)?,
+            Self::Missing => {}
+            Self::Link => {
+                let target = root.join("elsewhere");
+                fs::write(&target, format!("{}\n", CAP_MIB << 20))?;
+                std::os::unix::fs::symlink(target, path)?;
+            }
+            Self::Directory => fs::create_dir(path)?,
+            Self::Pipe => {
+                ensure!(Command::new("mkfifo").arg(&path).status()?.success());
+                // Frees a Cleanup that waits on it, so the test fails instead of hanging.
+                std::thread::spawn(move || {
+                    std::thread::sleep(PATIENCE);
+                    let _ = fs::OpenOptions::new().write(true).open(path);
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The lines about how much of a work folder in memory a job used.
+fn use_lines(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|line| line.contains("its work folder in memory"))
+        .collect()
+}
+
+/// Cleanup's one line has what the folder holds at the end and the runner's memory peak, with the
+/// cap, and warns when either is over 80% of it. The peak counts more than the folder, so the line
+/// never calls it the folder's use and says only that the folder may have come near its cap. A
+/// peak that cannot be read is said to be so, and never fails or delays Cleanup.
+#[tokio::test]
+async fn cleanup_warns_of_a_memory_peak_over_80_percent_that_the_end_figure_hides() -> Result<()> {
+    let Some(directory) = rerun(
+        "cleanup_warns_of_a_memory_peak_over_80_percent_that_the_end_figure_hides",
+        STAND_IN,
+    )?
+    else {
+        return Ok(());
+    };
+    // 80% of the cap of 2,560 MiB is 2,048 MiB.
+    for (end_mib, peak, level) in [
+        (40, Peak::Mib(2049), "WARN"),
+        (40, Peak::Mib(2048), "INFO"),
+        (2100, Peak::Mib(2200), "WARN"),
+        (40, Peak::Missing, "INFO"),
+        (2100, Peak::Missing, "WARN"),
+        (40, Peak::Text(""), "INFO"),
+        (40, Peak::Text("max\n"), "INFO"),
+        (40, Peak::Text("-2362232012\n"), "INFO"),
+        (40, Peak::Text("2362232012 bytes\n"), "INFO"),
+        // More than fits in 64 bits.
+        (40, Peak::Text("99999999999999999999999\n"), "INFO"),
+        (40, Peak::Link, "INFO"),
+        (40, Peak::Directory, "INFO"),
+        (40, Peak::Pipe, "INFO"),
+    ] {
+        let case = format!("{end_mib} MiB at the end, {peak:?} the peak");
+        let stand_in = StandIn::fresh(&directory)?;
+        let runtime = stand_in.runtime(Some("merge-queue=2560"));
+        let runner = Runner::named("merge-queue-1a2b3c4d")?;
+        runner.started(&runtime).await?;
+        ensure!(stand_in.in_memory(&runner)?, "not in memory\n{}", log());
+        let (size, used) = (CAP_MIB << 10, end_mib << 10);
+        stand_in.set(
+            "df",
+            &format!(
+                "Filesystem 1024-blocks Used Available Capacity Mounted on\ntmpfs {size} {used} {} {}% /gridops-work\n",
+                size - used,
+                used * 100 / size
+            ),
+        )?;
+        peak.put(&stand_in.runner_root(&runner))?;
+        clear_log();
+        let began = Instant::now();
+        runner.clean(&runtime).await.context(case.clone())?;
+        ensure!(began.elapsed() < PATIENCE, "{case}: Cleanup waited for it");
+        stand_in.nothing_left(&runner, &case)?;
+
+        let log = log();
+        let lines = use_lines(&log);
+        ensure!(
+            lines.len() == 1
+                && lines[0].contains(level)
+                && lines[0].contains(&format!("{end_mib} MiB"))
+                && lines[0].contains(&format!("{CAP_MIB} MiB")),
+            "{case}: expected one {level} line with \"{end_mib} MiB\" and \"{CAP_MIB} MiB\", got {lines:#?} in:\n{log}"
+        );
+        let line = lines[0];
+        if let Peak::Mib(peak_mib) = peak {
+            ensure!(
+                line.contains("memory peak")
+                    && line.contains(&format!("{peak_mib} MiB"))
+                    && !line.contains(&format!("{peak_mib} MiB in its work folder"))
+                    && !line.contains("could not be read"),
+                "{case}: the line does not give {peak_mib} MiB as the runner's memory peak: {line}"
+            );
+            ensure!(
+                end_mib > 2048 || level == "INFO" || line.contains(" may "),
+                "{case}: the line does not say that the folder only may have come near: {line}"
+            );
+        } else {
+            ensure!(
+                line.contains("memory peak could not be read"),
+                "{case}: the line does not say that the peak could not be read: {line}"
+            );
+        }
+    }
+
+    // Neither figure: the line it had before.
+    let stand_in = StandIn::fresh(&directory)?;
+    let runtime = stand_in.runtime(Some("merge-queue=2560"));
+    let runner = Runner::named("merge-queue-1a2b3c4d")?;
+    runner.started(&runtime).await?;
+    clear_log();
+    runner.clean(&runtime).await?;
+    let log = log();
+    let lines = use_lines(&log);
+    ensure!(
+        lines.len() == 1
+            && lines[0].contains("INFO")
+            && lines[0].contains("Could not read how much of its work folder in memory the job in"),
+        "neither figure: {lines:#?} in:\n{log}"
+    );
+    Ok(())
+}
+
+/// A GitHub runner's script before #418. Copied from `github_runner_script` and
+/// `SHARED_RUNNER_ROOT_SETUP` as they were.
+fn script_before_418(runner: &Runner) -> String {
+    let root = if runner.socket {
+        r#"gridops_image_dir=$PWD
+for gridops_entry in "$gridops_image_dir"/* "$gridops_image_dir"/.[!.]* "$gridops_image_dir"/..?*; do
+  [ -e "$gridops_entry" ] || [ -L "$gridops_entry" ] || continue
+  [ "${gridops_entry##*/}" = externals ] && continue
+  cp -a "$gridops_entry" "$GRIDOPS_RUNNER_ROOT/"
+done
+ln -sfn "$GRIDOPS_RUNNER_EXTERNALS" "$GRIDOPS_RUNNER_ROOT/externals"
+gridops_env=$GRIDOPS_RUNNER_ROOT/.env
+if [ -f "$gridops_env" ]; then
+  grep -v -e '^RUNNER_TOOL_CACHE=' -e '^AGENT_TOOLSDIRECTORY=' "$gridops_env" > "$gridops_env.gridops" || true
+  mv "$gridops_env.gridops" "$gridops_env"
+fi
+printf 'RUNNER_TOOL_CACHE=%s\nAGENT_TOOLSDIRECTORY=%s\n' "$RUNNER_TOOL_CACHE" "$RUNNER_TOOL_CACHE" >> "$gridops_env"
+cd "$GRIDOPS_RUNNER_ROOT"
+"#
+    } else {
+        ""
+    };
+    match runner.mode {
+        RunnerMode::Ephemeral => instrumented_runner_script(
+            &format!(
+                "set -euo pipefail\nIFS= read -r S\n[ -n \"$S\" ]\n{root}runner_args=(--jitconfig \"$S\")\nunset S"
+            ),
+            "./run.sh \"${runner_args[@]}\"",
+        ),
+        RunnerMode::Persistent => instrumented_runner_script(
+            &format!(
+                "set -euo pipefail\nIFS= read -r S\n{root}args=(--unattended --url \"$GRIDOPS_REGISTRATION_URL\" --token \"$S\" --name \"$GRIDOPS_RUNNER_NAME\" --labels \"$GRIDOPS_RUNNER_LABELS\" --work \"${{GRIDOPS_RUNNER_WORK:-_work}}\" --replace --disableupdate)\nif [ -n \"${{GRIDOPS_RUNNER_GROUP:-}}\" ]; then args+=(--runnergroup \"$GRIDOPS_RUNNER_GROUP\"); fi\n./config.sh \"${{args[@]}}\"\nunset S"
+            ),
+            "./run.sh",
+        ),
+    }
+}
+
+/// The memory peak of this process's own cgroup, where the machine has one: what a runner's script
+/// run by the test finds.
+fn own_memory_peak() -> Option<u64> {
+    let cgroup = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let peak = fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.peak")).ok()?;
+    peak.trim().parse().ok()
+}
+
+/// Only the script of a runner whose work folder is in memory records its memory peak: every other
+/// one is byte for byte what it was, that of a folder that went on disk after all included. The
+/// recording never changes how the runner's container exits, whether it can write or not.
+#[tokio::test]
+async fn only_a_runner_with_its_folder_in_memory_records_its_memory_peak_as_it_exits() -> Result<()>
+{
+    let Some(directory) = rerun(
+        "only_a_runner_with_its_folder_in_memory_records_its_memory_peak_as_it_exits",
+        STAND_IN,
+    )?
+    else {
+        return Ok(());
+    };
+    let script = |stand_in: &StandIn, runner: &Runner| -> Result<String> {
+        stand_in.created(runner)?.pop().context("a script")
+    };
+    let ephemeral = Runner::named("merge-queue-1a2b3c4d")?;
+    let persistent = Runner {
+        mode: RunnerMode::Persistent,
+        material: registration("merge-queue-1a2b3c4d"),
+        ..Runner::named("merge-queue-1a2b3c4d")?
+    };
+    let alone = Runner {
+        socket: false,
+        ..Runner::named("merge-queue-1a2b3c4d")?
+    };
+    let listed = Some("merge-queue=2560");
+    for (case, runner, setting, fail) in [
+        ("off", &ephemeral, None, ""),
+        ("off, persistent", &persistent, None, ""),
+        ("no socket", &alone, listed, ""),
+        ("another pool", &ephemeral, Some("linux-x=2560"), ""),
+        ("on disk after all", &ephemeral, listed, "create-volume"),
+    ] {
+        let stand_in = StandIn::fresh(&directory)?;
+        stand_in.set("fail", fail)?;
+        runner.started(&stand_in.runtime(setting)).await?;
+        assert_eq!(
+            script(&stand_in, runner)?,
+            script_before_418(runner),
+            "{case}: the script changed"
+        );
+    }
+
+    for (case, runner, exits) in [
+        ("ephemeral", &ephemeral, 7),
+        ("persistent", &persistent, 7),
+        // Under `set -e`, before the runner runs.
+        ("a registration that fails", &persistent, 3),
+    ] {
+        for writable in [true, false] {
+            let case = format!("{case}, writable {writable}");
+            let stand_in = StandIn::fresh(&directory)?;
+            runner.started(&stand_in.runtime(listed)).await?;
+            ensure!(stand_in.in_memory(runner)?, "not in memory\n{}", log());
+            let script = script(&stand_in, runner)?;
+            ensure!(
+                script.contains("memory.peak") && script.contains(PEAK_FILE),
+                "{case}: the script does not record memory.peak in {PEAK_FILE}"
+            );
+            let image = tempfile::Builder::new()
+                .prefix("gridops-work-image-")
+                .tempdir()?;
+            for (name, status) in [("run.sh", 7), ("config.sh", if exits == 3 { 3 } else { 0 })] {
+                let path = image.path().join(name);
+                fs::write(&path, format!("#!/bin/bash\nexit {status}\n"))?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+            }
+            let peak = stand_in.runner_root(runner).join(PEAK_FILE);
+            if !writable {
+                // Even root cannot write a file where a folder is.
+                fs::create_dir(&peak)?;
+            }
+            let args = stand_in.created(runner)?;
+            let mut command = Command::new("bash");
+            command
+                .args(["-c", &script])
+                .current_dir(image.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            for variable in pairs(&args, "-e") {
+                let (name, value) = variable.split_once('=').context("a variable")?;
+                command.env(name, value);
+            }
+            let mut child = command.spawn()?;
+            child
+                .stdin
+                .take()
+                .context("no stdin")?
+                .write_all(b"fake-secret\n")?;
+            let output = child.wait_with_output()?;
+            ensure!(
+                output.status.code() == Some(exits),
+                "{case}: the container would exit {:?}, not {exits}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let Some(most) = writable.then(own_memory_peak).flatten() else {
+                continue;
+            };
+            let recorded = fs::read_to_string(&peak)
+                .with_context(|| format!("{case}: nothing is recorded in {PEAK_FILE}"))?;
+            let bytes: u64 = recorded
+                .trim_end_matches('\n')
+                .parse()
+                .with_context(|| format!("{case}: not a number of bytes: {recorded:?}"))?;
+            // The peak only grows, and the script ran in this cgroup before it was read here.
+            ensure!(
+                bytes > 0 && bytes <= most,
+                "{case}: recorded {bytes}, and the cgroup's peak is {most}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
 // On a real Docker daemon
 // ---------------------------------------------------------------------------------------------
 
@@ -2470,4 +2805,42 @@ async fn the_use_of_the_folder_is_logged_once_with_its_cap_and_warned_of_over_80
         );
     }
     Ok(())
+}
+
+/// #418: a job that fills its folder and then empties it ends with a low figure, and would fail
+/// unannounced once it needs a little more. Its runner's memory peak still shows it.
+#[tokio::test]
+#[ignore = "needs a real Docker daemon and a local Debian image"]
+async fn a_job_that_filled_its_folder_and_emptied_it_is_warned_of() -> Result<()> {
+    let Some(directory) = rerun(
+        "a_job_that_filled_its_folder_and_emptied_it_is_warned_of",
+        REAL,
+    )?
+    else {
+        return Ok(());
+    };
+    let machine = Machine::new(&directory)?;
+    let runtime = machine.runtime("agent", Some(SMALL))?;
+    let runner = machine.runner(POOL)?;
+    runner.started(&runtime).await?;
+    let work = machine.work("agent", &runner).display().to_string();
+    let kind = runner.step(&format!("stat -f -c %T {work}"))?;
+    ensure!(kind == "tmpfs", "on {kind}, not in memory\n{}", log());
+    runner.step(&format!(
+        "dd if=/dev/zero of={work}/build bs=1M count=58 status=none && rm {work}/build"
+    ))?;
+    runner.finish().await?;
+    clear_log();
+    runner.clean(&runtime).await?;
+    let log = log();
+    let lines = use_lines(&log);
+    ensure!(
+        lines.len() == 1
+            && lines[0].contains("WARN")
+            && lines[0].contains(" 0 MiB in its work folder")
+            && lines[0].contains("64 MiB")
+            && !lines[0].contains("could not be read"),
+        "expected one WARN line with \" 0 MiB in its work folder\", the peak and \"64 MiB\", got {lines:#?} in:\n{log}"
+    );
+    machine.nothing_left("agent", &runner, "after Cleanup")
 }

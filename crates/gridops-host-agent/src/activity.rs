@@ -294,3 +294,6 @@ fn job_name(line: &str) -> Option<&str> {
     let (_, job) = line.trim_end().split_once("Z Complete job name: ")?;
     (!job.is_empty()).then_some(job)
 }
+
+#[cfg(test)]
+pub(crate) mod starts_tests;
