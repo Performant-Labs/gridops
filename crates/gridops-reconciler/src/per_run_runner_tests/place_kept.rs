@@ -1,0 +1,379 @@
+//! The place a pool keeps for a waiting run (#409). A runner nobody can prove
+//! gone holds a place against a run and, if it was plain, none against a plain
+//! start. While a run waits, that difference must not hand its place to a plain
+//! runner, nor leave the run waiting in a pool that could make a place.
+//!
+//! Whole reconciler passes on the real database file, on the fleet machine of
+//! the parent module.
+
+use gridops_core::fleet::{PlacementId, placement};
+
+use super::blocked_starts::{
+    SECOND_HOST, heard, job_on, last_heard, number, removed, rows_in_service, two_provider_pool,
+    warm_fleet,
+};
+use super::silent_machines::{add_a_way_out, another_run, one_place};
+use super::*;
+
+/// The row of plain runner `runner` went eleven minutes ago and its machine has
+/// not proved it gone: it holds its place, and never comes back by itself.
+async fn stuck(database: &SqlitePool, runner: &str) -> Result<()> {
+    let then = now_millis() - 11 * MINUTE;
+    sql(
+        database,
+        &format!(
+            "UPDATE runners SET status='deleted',deleted_at={then},updated_at={then} WHERE id='{runner}'"
+        ),
+    )
+    .await
+}
+
+async fn placement_of(database: &SqlitePool, runner: &str) -> Result<PlacementId> {
+    let id: String = sqlx::query_scalar("SELECT id FROM workload_placements WHERE workload_id=?")
+        .bind(runner)
+        .fetch_one(database)
+        .await?;
+    Ok(id.parse()?)
+}
+
+/// The runners of `run` that a machine has taken.
+async fn placed(database: &SqlitePool, run: i64) -> Result<i64> {
+    number(
+        database,
+        &format!(
+            "SELECT COUNT(*) FROM runners r JOIN workload_placements p ON p.workload_id=r.id
+              WHERE r.target_run_id={run} AND r.deleted_at IS NULL"
+        ),
+    )
+    .await
+}
+
+/// `pool-gh`'s start requests for plain runners that wait for a machine.
+async fn plain_requests(database: &SqlitePool) -> Result<i64> {
+    number(
+        database,
+        "SELECT COUNT(*) FROM workload_intents i JOIN runners r ON r.id=i.workload_id
+          WHERE i.pool_id='pool-gh' AND i.status='queued' AND r.target_run_id IS NULL",
+    )
+    .await
+}
+
+/// Passes until the warm runner `runner`, given up for run 100, has been asked
+/// to clean up; then its machine proves it gone.
+async fn proven_gone(fleet: &Fleet, runner: &str) -> Result<()> {
+    let database = &fleet.setup.app.database;
+    let placement = placement_of(database, runner).await?;
+    fleet.pass().await?;
+    fleet.cleaned(placement).await?;
+    for _ in 0..3 {
+        fleet.pass().await?;
+    }
+    Ok(())
+}
+
+/// Minimum 1, maximum 2: one place is stuck, the other has a warm runner that is
+/// given up for the run. The pool is then short of its minimum, but the place
+/// that comes free is the run's.
+#[tokio::test]
+async fn a_run_gets_the_place_of_the_warm_runner_though_the_minimum_is_then_short() -> Result<()> {
+    let (fleet, first) = warm_fleet(1, 2, 1).await?;
+    let database = &fleet.setup.app.database;
+    switch(database, true).await?;
+    stuck(database, &first[0]).await?;
+    let (warm_runner, _) = fleet.running().await?;
+    later(database, 5).await?;
+    another_run(database, 100, 1).await?;
+    fleet.pass().await?;
+    assert!(removed(database, &warm_runner).await?, "the setup");
+    proven_gone(&fleet, &warm_runner).await?;
+    assert_eq!(
+        placed(database, 100).await?,
+        1,
+        "the run has no runner on a machine"
+    );
+    fleet.finish().await
+}
+
+/// Minimum 2, maximum 2: the replacement of the stuck runner already waits for a
+/// machine when the run arrives. The place the warm runner leaves is the run's,
+/// not the earlier request's.
+#[tokio::test]
+async fn a_plain_request_queued_before_the_run_does_not_take_the_place_kept_for_it() -> Result<()> {
+    let (fleet, runners) = warm_fleet(2, 2, 2).await?;
+    let database = &fleet.setup.app.database;
+    switch(database, true).await?;
+    stuck(database, &runners[0]).await?;
+    fleet.pass().await?;
+    assert_eq!(plain_requests(database).await?, 1, "the setup");
+    later(database, 5).await?;
+    another_run(database, 100, 1).await?;
+    fleet.pass().await?;
+    assert!(removed(database, &runners[1]).await?, "the setup");
+    proven_gone(&fleet, &runners[1]).await?;
+    assert_eq!(
+        placed(database, 100).await?,
+        1,
+        "the run has no runner on a machine"
+    );
+    fleet.finish().await
+}
+
+/// One place is stuck and the other runner is busy, so there is none to give up.
+/// Plain jobs younger than the run must not be asked for ahead of it: when the
+/// busy runner is gone, its place is the run's.
+#[tokio::test]
+async fn younger_plain_jobs_do_not_take_the_place_an_older_run_waits_for() -> Result<()> {
+    let (fleet, runners) = warm_fleet(2, 2, 2).await?;
+    let database = &fleet.setup.app.database;
+    switch(database, true).await?;
+    stuck(database, &runners[0]).await?;
+    sql(
+        database,
+        &format!(
+            "UPDATE runners SET status='busy',busy=1 WHERE id='{}';
+             UPDATE runner_pools SET min_count=0 WHERE id='pool-gh';
+             {}{}{}",
+            runners[1],
+            run(200, "pull_request", "topic"),
+            job(2000, 200, 1, LABEL),
+            job(2001, 200, 1, LABEL),
+        ),
+    )
+    .await?;
+    another_run(database, 100, 6).await?;
+    for _ in 0..2 {
+        fleet.pass().await?;
+    }
+    sql(
+        database,
+        &format!(
+            "UPDATE runners SET status='failed',busy=0,updated_at={} WHERE id='{}'",
+            now_millis(),
+            runners[1]
+        ),
+    )
+    .await?;
+    fleet.pass().await?;
+    proven_gone(&fleet, &runners[1]).await?;
+    assert_eq!(
+        placed(database, 100).await?,
+        1,
+        "the older run has no runner on a machine"
+    );
+    fleet.finish().await
+}
+
+/// A plain start on the first machine was never confirmed and the built-in host
+/// replaced it, so the pool holds one more than its maximum for a run. It still
+/// gives up its warm runners for the run, one at a time, until the run has a
+/// place: no other pool gets the job while this one has room.
+#[tokio::test]
+async fn a_pool_below_zero_still_gives_up_warm_runners_for_a_run_one_at_a_time() -> Result<()> {
+    let fleet = Fleet::github_autoscaling(&format!(
+        "{REPOSITORIES} UPDATE runner_pools SET min_count=1,desired_count=1,max_count=2 WHERE id='pool-gh';
+         UPDATE pool_execution_profiles SET placement='machines_first' WHERE pool_id='pool-gh';"
+    ))
+    .await?;
+    let database = &fleet.setup.app.database;
+    switch(database, true).await?;
+    let (_, unconfirmed) = fleet.registered().await?;
+    placement::set_state(database, unconfirmed, "starting", "uncertain").await?;
+    sql(
+        database,
+        "UPDATE runner_pools SET min_count=2,desired_count=2 WHERE id='pool-gh'",
+    )
+    .await?;
+    let quiet_pass = async || -> Result<()> {
+        last_heard(database, HOST, 11).await?;
+        pass(&fleet.setup).await
+    };
+    for _ in 0..3 {
+        quiet_pass().await?;
+    }
+    let warm_runners =
+        "SELECT COUNT(*) FROM runners r WHERE r.pool_id='pool-gh' AND r.target_run_id IS NULL
+           AND r.deleted_at IS NULL AND r.status IN ('online','idle') AND r.busy=0
+           AND NOT EXISTS (SELECT 1 FROM workload_placements p WHERE p.workload_id=r.id)";
+    assert_eq!(
+        number(database, warm_runners).await?,
+        2,
+        "the setup: two idle runners on the built-in host"
+    );
+    later(database, 5).await?;
+    sql(database, &pool("ci", 5, 99)).await?;
+    switch(database, true).await?;
+    another_run(database, 100, 1).await?;
+    quiet_pass().await?;
+    assert_eq!(
+        number(database, warm_runners).await?,
+        1,
+        "warm runners left after the first pass"
+    );
+    for _ in 0..3 {
+        quiet_pass().await?;
+    }
+    assert_eq!(
+        (
+            rows_in_service(database, "pool-gh", Some(100)).await?,
+            rows_in_service(database, "ci", Some(100)).await?
+        ),
+        (1, 0),
+        "the run's runners (this pool, the other pool)"
+    );
+    fleet.finish().await
+}
+
+/// A paused machine still sends heartbeats but has no work authority, so it
+/// refuses the cleanup: giving up its warm runner would free nothing.
+#[tokio::test]
+async fn a_warm_runner_on_a_paused_machine_is_not_given_up_for_a_run() -> Result<()> {
+    for paused in [false, true] {
+        let what = format!("paused: {paused}");
+        let fleet = one_place(true).await?;
+        let database = &fleet.setup.app.database;
+        let (warm_runner, _) = fleet.running().await?;
+        add_a_way_out(database).await?;
+        sql(
+            database,
+            "UPDATE runner_pools SET min_count=0 WHERE id='pool-gh'",
+        )
+        .await?;
+        later(database, 5).await?;
+        another_run(database, 100, 1).await?;
+        for _ in 0..3 {
+            heard(database, HOST).await?;
+            if paused {
+                sql(
+                    database,
+                    &format!(
+                        "UPDATE fleet_hosts SET lifecycle_state='paused',authority_expires_at=NULL WHERE id='{HOST}'"
+                    ),
+                )
+                .await?;
+            }
+            heard(database, SECOND_HOST).await?;
+            pass(&fleet.setup).await?;
+        }
+        assert_eq!(
+            removed(database, &warm_runner).await?,
+            !paused,
+            "{what}: the warm runner removed"
+        );
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
+/// While a run waits, a pool asks a platform for one plain runner at a time:
+/// each time the run is placed, all the plain requests behind it are withdrawn.
+#[tokio::test]
+async fn while_runs_wait_a_pool_asks_a_platform_for_one_plain_runner_at_a_time() -> Result<()> {
+    let fleet = fleet(1).await?;
+    let database = &fleet.setup.app.database;
+    sql(
+        database,
+        "UPDATE host_resource_domains SET cpu_millis=0;
+         UPDATE runner_pools SET min_count=3,desired_count=3 WHERE id='pool-gh'",
+    )
+    .await?;
+    for round in 1..=3 {
+        fleet.pass().await?;
+        assert_eq!(
+            number(
+                database,
+                "SELECT COUNT(*) FROM runners r JOIN workload_intents i ON i.workload_id=r.id
+                  WHERE r.target_run_id=100 AND i.status='queued'"
+            )
+            .await?,
+            1,
+            "pass {round}: the setup, the run waits for a machine"
+        );
+        let plain = plain_requests(database).await?;
+        assert!(plain <= 1, "pass {round}: {plain} plain requests wait");
+    }
+    fleet.finish().await
+}
+
+/// The eviction's read asks which machines still have a place coming back. It
+/// finds those placements through the partial indexes of migration 0059 and
+/// walks neither a pool's runners of the past nor every placement.
+#[tokio::test]
+async fn the_eviction_reads_live_placements_and_walks_no_pools_history() -> Result<()> {
+    let setup = setup("").await?;
+    let database = &setup.app.database;
+    sql(
+        database,
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5000)
+         INSERT INTO runners (id,pool_id,name,status,busy,created_at,updated_at,deleted_at)
+           SELECT 'gone-'||i,'pool-linux','gone-'||i,'deleted',0,i,i,i FROM n;
+         ANALYZE;",
+    )
+    .await?;
+    let steps: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN QUERY PLAN {IDLE_FLEET_RUNNER_TO_EVICT}"
+    )))
+    .fetch_all(database)
+    .await?
+    .iter()
+    .map(|row| row.get("detail"))
+    .collect();
+    for index in [
+        "workload_placements_unsettled_idx",
+        "capacity_allocations_held_idx",
+    ] {
+        assert!(
+            steps.iter().any(|step| step.contains(index)),
+            "no step reads {index}: {steps:#?}"
+        );
+    }
+    let walks = steps.iter().any(|step| {
+        ["r", "gone", "asking"]
+            .iter()
+            .any(|table| format!("{step} ").starts_with(&format!("SCAN {table} ")))
+            || (step.starts_with("SEARCH r ") && step.ends_with("(pool_id=?)"))
+    });
+    assert!(!walks, "a pool's history is walked: {steps:#?}");
+    setup.finish().await
+}
+
+/// The older run's start is deferred and the younger one's then fails: the pool
+/// still says that it waits for what was deferred.
+#[tokio::test]
+async fn a_later_start_that_fails_does_not_lose_the_deferral_of_the_same_pass() -> Result<()> {
+    let setup = setup(&format!(
+        "{}{}{}{}{}",
+        two_provider_pool("ci", 5, 9),
+        run(100, "pull_request", "topic"),
+        job_on(1000, 100, 5, "macos"),
+        run(101, "pull_request", "topic"),
+        job_on(1010, 101, 3, "linux"),
+    ))
+    .await?;
+    let database = &setup.app.database;
+    switch(database, true).await?;
+    setup.manager.refuse_tart.store(true, Ordering::SeqCst);
+    setup
+        .github_registrations
+        .conflict
+        .store(true, Ordering::SeqCst);
+    pass(&setup).await?;
+    assert_eq!(
+        number(
+            database,
+            "SELECT COUNT(*) FROM runners WHERE target_run_id=101 AND status='failed'"
+        )
+        .await?,
+        1,
+        "the setup: the Docker start failed"
+    );
+    assert_eq!(
+        number(
+            database,
+            "SELECT COUNT(*) FROM runner_events WHERE pool_id='ci' AND event='Runner provisioning waiting'"
+        )
+        .await?,
+        1,
+        "the deferred macOS start left no word"
+    );
+    setup.finish().await
+}

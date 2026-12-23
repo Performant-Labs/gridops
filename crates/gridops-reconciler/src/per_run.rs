@@ -68,7 +68,8 @@ pub(super) struct Starting<'a> {
     pub(super) done: Vec<RunnerPurpose>,
     /// How many warm runners it has given up for a run.
     pub(super) made_places: i64,
-    /// Set once a run found no free place: how many are on their way back.
+    /// Set once a run that could start waits for a place: how many are on their
+    /// way back.
     coming_back: Option<i64>,
     /// How many of those are kept for the runs that wait for them.
     kept: i64,
@@ -274,6 +275,24 @@ pub(super) async fn clean_up(
     Ok(removed)
 }
 
+/// Where `run` stands among the jobs the pool still starts runners for.
+fn turn(demand: &PoolDemand, run: &RunTarget) -> Option<usize> {
+    demand
+        .wanted
+        .iter()
+        .position(|purpose| matches!(purpose, RunnerPurpose::Run(wanted) if wanted == run))
+}
+
+/// How many of those the pool serves before the job that the start request of
+/// `runner` is for. `None` for a request made since the demand was read.
+fn after(demand: &PoolDemand, runner: &str) -> Option<usize> {
+    demand
+        .queued_starts
+        .iter()
+        .find(|start| start.runner == runner)
+        .map(|start| start.after)
+}
+
 /// The start requests to withdraw so that `run`'s is the next one a machine of
 /// `platform` takes: those whose turn comes after the run's, and those of
 /// runners already gone. `None` when the run has to wait: no machine of the
@@ -290,10 +309,7 @@ pub(super) async fn requests_behind(
     if !targets::platform_eligible(&app.database, platform).await? {
         return Ok(None);
     }
-    let turn = demand
-        .wanted
-        .iter()
-        .position(|purpose| matches!(purpose, RunnerPurpose::Run(wanted) if wanted == run));
+    let turn = turn(demand, run);
     let waiting: Vec<(String, String, bool)> = sqlx::query_as(
         "SELECT request.id,request.workload_id,
                 COALESCE(runner.status='starting' AND runner.deleted_at IS NULL,0)
@@ -307,10 +323,8 @@ pub(super) async fn requests_behind(
     .await?;
     let mut behind = Vec::with_capacity(waiting.len());
     for (request, runner, wanted) in waiting {
-        let comes_later = demand
-            .queued_starts
-            .iter()
-            .any(|start| start.runner == runner && turn.is_some_and(|turn| start.after > turn));
+        let comes_later =
+            matches!((after(demand, &runner), turn), (Some(after), Some(turn)) if after > turn);
         if wanted && !comes_later {
             return Ok(None);
         }
@@ -328,11 +342,58 @@ pub(super) async fn give_way(app: &Reconciler, behind: &[String]) -> Result<()> 
             .withdraw_queued(
                 request,
                 "earlier_run_first",
-                "A workflow run with an earlier turn needed the machine first.",
+                "A workflow run with an earlier turn goes first.",
             )
             .await?;
     }
     Ok(())
+}
+
+/// The pool's start requests for plain runners that wait for a machine, the last
+/// first, each with its platform and its runner.
+const QUEUED_PLAIN_STARTS: &str = "SELECT request.id,request.profile_id,request.workload_id
+   FROM workload_intents request JOIN runners asking ON asking.id=request.workload_id
+  WHERE request.status='queued' AND request.pool_id=?
+    AND asking.target_run_id IS NULL AND asking.status='starting' AND asking.deleted_at IS NULL
+  ORDER BY request.created_at DESC,request.id DESC";
+
+async fn queued_plain_starts(
+    app: &Reconciler,
+    pool: &Pool,
+) -> Result<Vec<(String, String, String)>> {
+    Ok(sqlx::query_as(QUEUED_PLAIN_STARTS)
+        .bind(&pool.id)
+        .fetch_all(&app.database)
+        .await?)
+}
+
+/// Whether a run waits for the pool: for a place, or for a machine to take the
+/// start request it has.
+async fn a_run_waits(app: &Reconciler, pool: &Pool, starting: &Starting<'_>) -> Result<bool> {
+    Ok(starting.coming_back.is_some()
+        || sqlx::query(QUEUED_RUN_STARTS)
+            .bind(&pool.id)
+            .fetch_optional(&app.database)
+            .await?
+            .is_some())
+}
+
+/// The platforms the pool asks for no further plain runner now: while a run
+/// waits it has at most one such request waiting per platform, since the run's
+/// own start withdraws all of them behind it.
+pub(super) async fn platforms_asked(
+    app: &Reconciler,
+    pool: &Pool,
+    starting: &Starting<'_>,
+) -> Result<HashSet<String>> {
+    if !a_run_waits(app, pool, starting).await? {
+        return Ok(HashSet::new());
+    }
+    Ok(queued_plain_starts(app, pool)
+        .await?
+        .into_iter()
+        .map(|(_, platform, _)| platform)
+        .collect())
 }
 
 /// Which idle plain runners can make room for a run's runner.
@@ -354,10 +415,13 @@ pub(super) enum Room<'a> {
 /// place is free at once on the built-in host, but on a machine only when the
 /// machine has proved the runner gone. Until then, as after every job, the place
 /// is on its way back: nothing more is given up, and no run starts, since
-/// admission would refuse it. The place is kept for the run that waits for it,
-/// so a plain start behind it has to find another. Below zero no run starts and
-/// no warm runner is given up: the pool holds more than its maximum, since an
-/// operator lowered it or a runner nobody could prove gone was replaced.
+/// admission would refuse it. A pool that replaced a runner nobody could prove
+/// gone may have to give up several, one at a time.
+///
+/// While a run waits for a place, a plain runner behind it starts only where one
+/// is left besides ([`PoolPlaces::left_behind_runs`](gridops_core::PoolPlaces)):
+/// a plain start counts no plain runner that is not proven gone, so by its own
+/// count alone it would take the place the run waits for.
 pub(super) async fn has_place(
     app: &Reconciler,
     view: &ManagerView,
@@ -373,42 +437,98 @@ pub(super) async fn has_place(
         RunnerPurpose::Plain => None,
         RunnerPurpose::Run(run) => Some(run),
     };
-    // Once a run found no place, the runs after it find none either.
-    if run.is_none() || starting.coming_back.is_none() {
-        let mut places = pool_places(&app.database, &pool.id).await?;
-        let full = places.for_a_run == 0 && (run.is_some() || places.plain == 0);
-        if full
-            && places.coming_back == 0
-            && make_place(app, view, pool, builtin_enabled, starts, starting).await?
-        {
-            starting.made_places += 1;
-            places = pool_places(&app.database, &pool.id).await?;
+    // Once a run waits for a place, the runs after it find none either.
+    if let (Some(run), Some(coming_back)) = (run, starting.coming_back) {
+        if starting.kept < coming_back {
+            wait_for_place(app, view, pool, builtin_enabled, run, coming_back, starting).await?;
         }
-        if starting.done.contains(purpose) {
-            return Ok(false);
-        }
-        if run.is_none() {
-            let free = places.plain > starting.kept;
-            if !free {
-                starting.done.push(RunnerPurpose::Plain);
-            }
-            return Ok(free);
-        }
-        if places.for_a_run > 0 {
-            return Ok(true);
-        }
-        starting.coming_back = Some(places.coming_back);
+        return Ok(false);
     }
-    if let Some(run) = run
-        && starting.kept < starting.coming_back.unwrap_or_default()
+    let mut places = pool_places(&app.database, &pool.id).await?;
+    if places.full_for_a_run()
+        && places.coming_back == 0
+        && (run.is_some() || places.plain <= 0)
+        && starting.coming_back.is_none()
+        && make_place(app, view, pool, builtin_enabled, starts, starting).await?
     {
-        // One that can't start now holds no place.
-        match run_start(app, view, pool, builtin_enabled, run, starting).await? {
-            RunStart::Impossible => starting.done.push(purpose.clone()),
-            RunStart::Possible | RunStart::PossibleOn(_) => starting.kept += 1,
+        starting.made_places += 1;
+        places = pool_places(&app.database, &pool.id).await?;
+    }
+    if starting.done.contains(purpose) {
+        return Ok(false);
+    }
+    let Some(run) = run else {
+        let free = places.plain > 0
+            && (places.left_behind_runs(starting.kept) > 0
+                || !a_run_waits(app, pool, starting).await?);
+        if !free {
+            starting.done.push(RunnerPurpose::Plain);
+        }
+        return Ok(free);
+    };
+    if places.for_a_run > 0 {
+        return Ok(true);
+    }
+    wait_for_place(
+        app,
+        view,
+        pool,
+        builtin_enabled,
+        run,
+        places.coming_back,
+        starting,
+    )
+    .await?;
+    Ok(false)
+}
+
+/// Notes that `run` waits for a place, and keeps the next one that comes back
+/// for it, if there is one. The plain requests behind the run that would take a
+/// place from it are withdrawn, the last first: a machine takes requests before
+/// a pass gets to ask for the run. No new ones are made while it waits
+/// ([`has_place`]). A run that can't start now holds no place.
+async fn wait_for_place(
+    app: &Reconciler,
+    view: &ManagerView,
+    pool: &Pool,
+    builtin_enabled: bool,
+    run: &RunTarget,
+    coming_back: i64,
+    starting: &mut Starting<'_>,
+) -> Result<()> {
+    match run_start(app, view, pool, builtin_enabled, run, starting).await? {
+        RunStart::Impossible => {
+            starting.done.push(RunnerPurpose::Run(run.clone()));
+            return Ok(());
+        }
+        RunStart::Possible | RunStart::PossibleOn(_) => {}
+    }
+    starting.coming_back = Some(coming_back);
+    starting.kept = coming_back.min(starting.kept + 1);
+    let left = pool_places(&app.database, &pool.id)
+        .await?
+        .left_behind_runs(starting.kept);
+    let too_many = usize::try_from(-left).unwrap_or_default();
+    if too_many == 0 {
+        return Ok(());
+    }
+    let demand = starting.demand;
+    let mut behind = Vec::new();
+    for (request, _, runner) in queued_plain_starts(app, pool).await? {
+        if let (Some(after), Some(turn)) = (after(demand, &runner), turn(demand, run))
+            && after > turn
+        {
+            behind.push((after, request));
         }
     }
-    Ok(false)
+    // Stable, so requests for one turn stay the last first.
+    behind.sort_by_key(|(after, _)| std::cmp::Reverse(*after));
+    let behind: Vec<String> = behind
+        .into_iter()
+        .take(too_many)
+        .map(|(_, request)| request)
+        .collect();
+    give_way(app, &behind).await
 }
 
 /// Makes one place in a full pool for the next of `starts`, and answers whether

@@ -11,7 +11,7 @@ Facts in unchanged code that the change relies on.
   >                 Ok(false)
   >             }
 - **Fact:** A runner GitHub refuses to remove is kept and marked busy, unless its container is already known to be gone: the last line behind the clean-up's own test.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3503`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3581`
   **Verbatim excerpt:**
   >                     Ok(false) if runner.status != "failed" => {
 - **Fact:** A run known only from a job event has the event `unknown`, so it is an ordinary run until GitHub's own run event arrives.
@@ -48,7 +48,7 @@ Facts in unchanged code that the change relies on.
   >         if let Some(container_id) = &runner.container_id {
   >             let docker_state = view
 - **Fact:** Only stopped containers without a runner row are swept as orphans, so a lost start's container has to be looked for by the runner's id.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3724`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3802`
   **Verbatim excerpt:**
   >             matches!(runner.state.as_str(), "created" | "exited" | "dead")
 - **Fact:** A run's jobs are read by an index that starts with the run id.
@@ -77,7 +77,7 @@ Facts in unchanged code that the change relies on.
   **Verbatim excerpt:**
   >         WHERE p.autoscaling_enabled=1 AND p.paused=0 AND (
 - **Fact:** The scaler counts a job for an autoscaling pool only, so nothing is started for a job that only a manual-mode pool matches.
-  **Source:** `crates/gridops-core/src/autoscaling.rs:666-668`
+  **Source:** `crates/gridops-core/src/autoscaling.rs:709-711`
   **Verbatim excerpt:**
   >     fn scaler_counts(self) -> bool {
   >         matches!(self, Self::Scales | Self::CircuitOpen)
@@ -155,14 +155,14 @@ Facts in unchanged code that the change relies on.
   **Verbatim excerpt:**
   > pub const DEFAULT_MAX_PENDING_PREPARES: i64 = 1;
 - **Fact:** A refused admission names the full provider only for `host_capacity_exhausted`, so a `vm_slot_busy` refusal of Tart has no `full_provider`; the pass blocks by the new `provider` instead.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3023-3026`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3101-3104`
   **Verbatim excerpt:**
   >             full_provider: host_capacity_exhausted(admission.reason.as_deref())
   >                 .then(|| provider.clone()),
   >             reason: admission.reason,
   >             provider: Some(provider),
 - **Fact:** An unreachable Tart agent defers a start and is not a failure; the background-start test uses it.
-  **Source:** `crates/gridops-reconciler/src/main.rs:4240-4243`
+  **Source:** `crates/gridops-reconciler/src/main.rs:4318-4321`
   **Verbatim excerpt:**
   >         // The Mac went to sleep, or its agent stopped, during the admission
   >         // or the start: the Mac is away, the pool's start is not broken
@@ -175,7 +175,7 @@ Facts in unchanged code that the change relies on.
   >         < max_count)
   > }
 - **Fact:** A start that waits for one of the Mac's slots leaves no time to ask again, also while the circuit is open: such a pool is `waiting` and asks on every pass.
-  **Source:** `crates/gridops-reconciler/src/main.rs:4288-4292`
+  **Source:** `crates/gridops-reconciler/src/main.rs:4366-4370`
   **Verbatim excerpt:**
   >     let retry_after_ms = if in_tart_line(reason, full_provider) {
   >         None
@@ -214,7 +214,7 @@ Facts in unchanged code that the change relies on.
   >     for runner in &failed {
   >         delete_runner(app, view, pool, runner).await?;
   >     }
-- **Fact:** Recovering a machine gives it a new epoch and leaves it paused. The earlier-epoch tests change the epoch alone.
+- **Fact:** Recovering a machine gives it a new epoch and leaves it paused. The earlier-epoch test of a silent machine changes the epoch and clears the authority, then either leaves it so or delivers the inventory.
   **Source:** `crates/gridops-core/src/fleet/registry/mod.rs:601-602`
   **Verbatim excerpt:**
   >                 "UPDATE fleet_hosts SET epoch=?,revision=revision+1,enrollment_state='pending',
@@ -232,7 +232,7 @@ Facts in unchanged code that the change relies on.
   >     inventory_epoch=NULL,inventory_session_id=NULL,inventory_boot_id=NULL
   >   WHERE id=NEW.id;
   > END;
-- **Fact:** The server gives a machine work authority only with a complete inventory of its current session, so an active machine with authority and no inventory does not occur. The earlier-epoch test's machine is in that state.
+- **Fact:** The server gives a machine work authority only with a complete inventory of its current session, so an active machine with authority and no inventory does not occur. The earlier-epoch test covers the two states that do.
   **Source:** `crates/gridops-core/src/fleet/registry/inventory.rs:1148-1151`
   **Verbatim excerpt:**
   >             "UPDATE fleet_hosts SET authority_expires_at=CASE WHEN ? THEN ? ELSE NULL END
@@ -243,3 +243,30 @@ Facts in unchanged code that the change relies on.
   **Source:** `crates/gridops-core/src/fleet/admission.rs:789-789`
   **Verbatim excerpt:**
   >             AND h.inventory_epoch=h.epoch
+- **Fact:** Pausing a machine clears its work authority and leaves its heartbeat alone. The paused-machine test sets the same two columns.
+  **Source:** `crates/gridops-core/src/fleet/registry/mod.rs:935-938`
+  **Verbatim excerpt:**
+  >         sqlx::query(
+  >             "UPDATE fleet_hosts SET lifecycle_state=?,revision=revision+1,updated_at=?,
+  >                authority_expires_at=CASE WHEN ? IN ('active','draining') THEN authority_expires_at ELSE NULL END
+  >              WHERE id=? AND revision=?",
+- **Fact:** A pass admits waiting requests before it reconciles any pool, so a request left in the queue takes a place that came free before the pass can ask for a run. This is why the requests behind a waiting run are withdrawn as soon as it waits.
+  **Source:** `crates/gridops-reconciler/src/fleet.rs:441-443`
+  **Verbatim excerpt:**
+  > pub(super) async fn tick(app: &Reconciler) -> Result<()> {
+  >     let service = FleetService::new(app.database.clone());
+  >     service.admit_queued(&Principal::Reconciler, 100).await?;
+- **Fact:** A machine without live work authority is issued no command, a cleanup included, so a runner removed there frees nothing.
+  **Source:** `crates/gridops-core/src/fleet/placement.rs:551`
+  **Verbatim excerpt:**
+  >         Some(row) if !row.get::<bool, _>("authorized") => Err(IssueRefusal::NoAuthority),
+- **Fact:** Waiting requests of a pool are found by an index on the status and the pool, which the new reads of plain requests use.
+  **Source:** `migrations/0022_fleet_foundation.sql:234`
+  **Verbatim excerpt:**
+  > CREATE INDEX workload_intents_queue_idx ON workload_intents(status,pool_id,profile_id,created_at,id);
+- **Fact:** A start that failed sets the pool's own pause and ends the wait shown before it, so a deferral of the same pass is only told of beside it.
+  **Source:** `crates/gridops-reconciler/src/main.rs:4521-4523`
+  **Verbatim excerpt:**
+  >     // A start that failed ends any wait before it: the pause now is the
+  >     // failure's, and the pool is shown backing off or blocked.
+  >     set_pool_wait_reason(database, &pool.id, None).await?;

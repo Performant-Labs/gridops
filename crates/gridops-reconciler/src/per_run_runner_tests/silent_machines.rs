@@ -17,7 +17,7 @@ use super::*;
 
 /// `pool-gh` with one place and run 100 waiting for it (`plain`: with one
 /// plain runner to fill the place instead, and no job yet).
-async fn one_place(plain: bool) -> Result<Fleet> {
+pub(super) async fn one_place(plain: bool) -> Result<Fleet> {
     if !plain {
         let fleet = fleet(1).await?;
         sql(
@@ -48,7 +48,7 @@ async fn bring(fleet: &Fleet, state: &str) -> Result<(String, gridops_core::flee
 }
 
 /// The second machine of `pool-gh`, and the pool `ci` for the same label.
-async fn add_a_way_out(database: &SqlitePool) -> Result<()> {
+pub(super) async fn add_a_way_out(database: &SqlitePool) -> Result<()> {
     add_platform(database, false, 8000).await?;
     sql(database, &pool("ci", 5, 99)).await?;
     switch(database, true).await
@@ -84,7 +84,7 @@ async fn unproven(database: &SqlitePool) -> Result<i64> {
 }
 
 /// Starts a new run with one job for its own label.
-async fn another_run(database: &SqlitePool, run_id: i64, minutes: i64) -> Result<()> {
+pub(super) async fn another_run(database: &SqlitePool, run_id: i64, minutes: i64) -> Result<()> {
     sql(
         database,
         &format!(
@@ -366,11 +366,6 @@ async fn one_place_costs_one_warm_runner() -> Result<()> {
     let (fleet, runners) = warm_fleet(3, 3, 3).await?;
     let database = &fleet.setup.app.database;
     switch(database, true).await?;
-    sql(
-        database,
-        "UPDATE runner_pools SET min_count=0 WHERE id='pool-gh'",
-    )
-    .await?;
     later(database, 5).await?;
     another_run(database, 101, 6).await?;
     another_run(database, 100, 1).await?;
@@ -565,13 +560,18 @@ async fn a_returned_machine_leaves_one_runner_per_job_and_every_place_is_account
     Ok(())
 }
 
-/// A machine that was recovered or enrolled again starts a new epoch: nothing
-/// of the earlier one can be inspected, so its runner covers no run although
-/// the machine's heartbeats are fresh, and its row goes.
+/// A runner placed before its machine was recovered or enrolled again can't be
+/// inspected any more, so it covers no run: the job gets another runner though
+/// the machine's heartbeats are fresh, and the old row goes. A recovered machine
+/// has no work authority until it has delivered its inventory; with it, the
+/// pool may use the machine again if it has a place besides the old runner's.
 #[tokio::test]
 async fn a_runner_of_an_earlier_epoch_never_covers_its_run() -> Result<()> {
-    for first_max in [5, 1] {
-        let what = format!("the first pool's maximum {first_max}");
+    for (delivered, first_max, first_pool) in
+        [(false, 5, 0), (false, 1, 0), (true, 5, 1), (true, 1, 0)]
+    {
+        let what =
+            format!("inventory delivered: {delivered}, the first pool's maximum {first_max}");
         let fleet = fleet(1).await?;
         let database = &fleet.setup.app.database;
         sql(
@@ -582,21 +582,25 @@ async fn a_runner_of_an_earlier_epoch_never_covers_its_run() -> Result<()> {
         let (runner, _) = fleet.running().await?;
         sql(database, &pool("ci", 5, 99)).await?;
         switch(database, true).await?;
-        sql(
+        recovered(database, delivered).await?;
+        for _ in 0..2 {
+            recovered_pass(&fleet, delivered).await?;
+        }
+        let old = number(
             database,
-            &format!("UPDATE fleet_hosts SET epoch=epoch+1 WHERE id='{HOST}'"),
+            &format!("SELECT COUNT(*) FROM runners WHERE id='{runner}' AND deleted_at IS NULL"),
         )
         .await?;
-        for _ in 0..2 {
-            fleet.pass().await?;
-        }
         assert_eq!(
-            rows_in_service(database, "ci", Some(100)).await?,
-            1,
-            "{what}: the job still waits for the earlier epoch's runner"
+            (
+                rows_in_service(database, "pool-gh", Some(100)).await? - old,
+                rows_in_service(database, "ci", Some(100)).await?
+            ),
+            (first_pool, 1 - first_pool),
+            "{what}: new runners for the job (first pool, other pool)"
         );
         later(database, PAST_GRACE).await?;
-        fleet.pass().await?;
+        recovered_pass(&fleet, delivered).await?;
         assert!(
             removed(database, &runner).await?,
             "{what}: the runner's row stays"
@@ -604,6 +608,51 @@ async fn a_runner_of_an_earlier_epoch_never_covers_its_run() -> Result<()> {
         fleet.finish().await?;
     }
     Ok(())
+}
+
+/// The first machine starts a new epoch, as a recovery does: its inventory and
+/// work authority are gone until, with `delivered`, its agent has sent the new
+/// inventory and probed its backends again.
+async fn recovered(database: &SqlitePool, delivered: bool) -> Result<()> {
+    sql(
+        database,
+        &format!(
+            "UPDATE fleet_hosts SET epoch=epoch+1,authority_expires_at=NULL WHERE id='{HOST}'"
+        ),
+    )
+    .await?;
+    if delivered {
+        let now = now_millis();
+        sql(
+            database,
+            &format!(
+                "UPDATE fleet_hosts SET inventory_complete=1,last_inventory_at={now},inventory_epoch=epoch,
+                     inventory_session_id=agent_session_id,inventory_boot_id=boot_id WHERE id='{HOST}';
+                 UPDATE host_backends SET probe_epoch=(SELECT epoch FROM fleet_hosts WHERE id='{HOST}')
+                   WHERE host_id='{HOST}';"
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// A pass while the recovered machine sends heartbeats, with work authority
+/// only once its inventory is in.
+async fn recovered_pass(fleet: &Fleet, delivered: bool) -> Result<()> {
+    if delivered {
+        return fleet.pass().await;
+    }
+    let database = &fleet.setup.app.database;
+    sql(
+        database,
+        &format!(
+            "UPDATE fleet_hosts SET last_heartbeat_at={},authority_expires_at=NULL WHERE id='{HOST}'",
+            now_millis()
+        ),
+    )
+    .await?;
+    pass(&fleet.setup).await
 }
 
 /// Silence changes nothing for plain jobs: the pool with the warm runner still
@@ -679,13 +728,15 @@ async fn plain_jobs_and_pools_without_run_labels_ignore_silence() -> Result<()> 
     Ok(())
 }
 
-/// Whatever state the pool's one runner is in, the pool records a start for a
-/// run exactly when admission's count of the pool would take it: none while
-/// the runner is not proven gone, one once it is.
+/// Whatever state one of the pool's runners is in, the pool records a start for
+/// a run exactly when admission's count of the pool would take it: none while
+/// the runner is not proven gone, one once it is, and never one that admission
+/// then refuses. The runner is either the only one of a pool of one, started for
+/// a run, or a plain one of a pool of two with a warm runner beside it.
 #[tokio::test]
 async fn the_place_count_agrees_with_admission() -> Result<()> {
     let mut wrong = Vec::new();
-    for state in [
+    let per_run_states = [
         "preparing",
         "connecting",
         "idle",
@@ -695,15 +746,49 @@ async fn the_place_count_agrees_with_admission() -> Result<()> {
         "row removed",
         "earlier epoch",
         "proven gone",
-    ] {
-        let fleet = one_place(false).await?;
+    ];
+    let plain_states = [
+        "preparing",
+        "connecting",
+        "idle",
+        "busy",
+        "uncertain",
+        "row failed",
+        "row removed",
+        "row long removed",
+        "proven gone",
+    ];
+    let cases = per_run_states
+        .into_iter()
+        .map(|state| (false, state))
+        .chain(plain_states.into_iter().map(|state| (true, state)));
+    for (plain, state) in cases {
+        let (fleet, runner, placed) = if plain {
+            let (fleet, _) = warm_fleet(1, 2, 1).await?;
+            let database = &fleet.setup.app.database;
+            switch(database, true).await?;
+            sql(
+                database,
+                "UPDATE runner_pools SET min_count=2,desired_count=2 WHERE id='pool-gh'",
+            )
+            .await?;
+            let (runner, placed) = bring(&fleet, state).await?;
+            later(database, 5).await?;
+            (fleet, runner, placed)
+        } else {
+            let fleet = one_place(false).await?;
+            let (runner, placed) = bring(&fleet, state).await?;
+            (fleet, runner, placed)
+        };
         let database = &fleet.setup.app.database;
-        let (runner, placed) = bring(&fleet, state).await?;
         add_platform(database, false, 8000).await?;
         let change = match state {
             "busy" => Some("status='busy',busy=1"),
             "row failed" => Some("status='failed'"),
             "row removed" | "proven gone" => Some("status='deleted',deleted_at=unixepoch()*1000"),
+            "row long removed" => Some(
+                "status='deleted',deleted_at=unixepoch()*1000-660000,updated_at=unixepoch()*1000-660000",
+            ),
             _ => None,
         };
         if let Some(change) = change {
@@ -725,6 +810,15 @@ async fn the_place_count_agrees_with_admission() -> Result<()> {
                 .await?;
             }
             "proven gone" => {
+                // No plain replacement is asked for before the run arrives:
+                // one queued first may rightly take the place.
+                if plain {
+                    sql(
+                        database,
+                        "UPDATE runner_pools SET min_count=1,desired_count=1 WHERE id='pool-gh'",
+                    )
+                    .await?;
+                }
                 fleet.pass().await?;
                 fleet.cleaned(placed).await?;
             }
@@ -753,7 +847,7 @@ async fn the_place_count_agrees_with_admission() -> Result<()> {
         .await?;
         if (recorded, refused) != (i64::from(state == "proven gone"), 0) {
             wrong.push(format!(
-                "{state}: {recorded} starts recorded, {refused} refused by admission"
+                "a plain holder: {plain}, {state}: {recorded} starts recorded for the run, {refused} starts refused by admission"
             ));
         }
         fleet.finish().await?;

@@ -136,8 +136,12 @@ macro_rules! github_platform_runs_job {
 /// ([`runner_out_of_sight!`](crate::runner_out_of_sight)) and of placements that
 /// are [`stuck!`](crate::stuck) (#409). A plain job (`$for_a_run`, an SQL
 /// condition, is false) loses only those of runners for one run, so that a pool
-/// without such runners has the room it always had. The placements are read
-/// only for a run, or once there has been a runner for one. Binds nothing.
+/// without such runners has the room it always had. A run also loses those of
+/// plain runners on a machine that can't clean up
+/// ([`on_a_machine_that_only_answers!`](crate::on_a_machine_that_only_answers)):
+/// only another runner can take its jobs, and theirs can't make way for it. The
+/// placements are read only for a run, or once there has been a runner for one.
+/// Binds nothing.
 macro_rules! pool_room {
     ($pool:literal, $for_a_run:literal) => {
         concat!(
@@ -151,6 +155,10 @@ macro_rules! pool_room {
             $for_a_run,
             " OR runner.target_run_id IS NOT NULL) AND ",
             crate::runner_out_of_sight!("runner"),
+            ") OR (",
+            $for_a_run,
+            " AND runner.target_run_id IS NULL AND ",
+            crate::on_a_machine_that_only_answers!("runner"),
             ")))-CASE WHEN ",
             $for_a_run,
             " OR EXISTS (SELECT 1 FROM runners once WHERE once.target_run_id IS NOT NULL) THEN ",
@@ -221,7 +229,9 @@ macro_rules! pool_takes_a_runner {
 }
 
 /// A pool's places, for a pass that starts runners; see
-/// [`pool_places!`](crate::pool_places). Below zero in a pool above its maximum.
+/// [`pool_places!`](crate::pool_places). Below zero in a pool that holds more
+/// than its maximum: because that was lowered, or because a plain runner nobody
+/// could prove gone was replaced.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PoolPlaces {
     /// Free for a plain runner.
@@ -231,6 +241,28 @@ pub struct PoolPlaces {
     /// Not free yet, but on their way back: their runners have left, and the
     /// machine has still to prove it.
     pub coming_back: i64,
+    /// Held by runners that have left and are [`stuck!`](crate::stuck).
+    pub stuck: i64,
+    /// Start requests for plain runners that wait for a machine.
+    pub plain_requests: i64,
+}
+
+impl PoolPlaces {
+    /// Whether the pool has no free place for a run and is not above its maximum
+    /// but for its stuck runners: then a warm runner that leaves brings a place
+    /// closer. In a pool above its maximum the runners in excess leave first.
+    #[must_use]
+    pub fn full_for_a_run(&self) -> bool {
+        self.for_a_run <= 0 && self.for_a_run + self.stuck >= 0
+    }
+
+    /// The places, free or on their way back, that are left for plain runners
+    /// behind waiting runs that `kept` of them are kept for. Below zero that many
+    /// of the plain requests would take a place from a run.
+    #[must_use]
+    pub fn left_behind_runs(&self, kept: i64) -> i64 {
+        self.for_a_run + self.coming_back - kept - self.plain_requests
+    }
 }
 
 /// The [`PoolPlaces`] of pool `pool_id`: none for one that is gone.
@@ -238,24 +270,35 @@ pub struct PoolPlaces {
 /// # Errors
 /// The read failed.
 pub async fn pool_places(database: &SqlitePool, pool_id: &str) -> Result<PoolPlaces, sqlx::Error> {
-    let places: Option<(i64, i64, i64)> = sqlx::query_as(concat!(
+    let places: Option<(i64, i64, i64, i64, i64)> = sqlx::query_as(concat!(
         "SELECT ",
         crate::pool_places!("pool", "0"),
         ",",
         crate::pool_places!("pool", "1"),
         ",",
         crate::unsettled_without_row!("pool.id", concat!("NOT ", crate::stuck!())),
-        " FROM runner_pools pool WHERE pool.id=?"
+        ",",
+        crate::unsettled_without_row!("pool.id", crate::stuck!()),
+        ",(SELECT COUNT(*) FROM workload_intents request
+             JOIN runners asking ON asking.id=request.workload_id
+            WHERE request.status='queued' AND request.pool_id=pool.id
+              AND asking.target_run_id IS NULL AND ",
+        crate::runner_in_service!("asking"),
+        ") FROM runner_pools pool WHERE pool.id=?"
     ))
     .bind(pool_id)
     .fetch_optional(database)
     .await?;
     Ok(places
-        .map(|(plain, for_a_run, coming_back)| PoolPlaces {
-            plain,
-            for_a_run,
-            coming_back,
-        })
+        .map(
+            |(plain, for_a_run, coming_back, stuck, plain_requests)| PoolPlaces {
+                plain,
+                for_a_run,
+                coming_back,
+                stuck,
+                plain_requests,
+            },
+        )
         .unwrap_or_default())
 }
 
@@ -3105,3 +3148,7 @@ mod tests {
 #[cfg(test)]
 #[path = "autoscaling_gitlab_tests.rs"]
 mod gitlab_tests;
+
+#[cfg(test)]
+#[path = "autoscaling_per_run_plan_tests.rs"]
+mod per_run_plan_tests;

@@ -202,13 +202,53 @@ macro_rules! on_a_silent_machine {
     };
 }
 
-/// SQL: `runners` row `$runner` is placed on a machine that takes no new work
-/// because it has not been heard from for 45 seconds. Removing the runner frees
-/// nothing until the machine answers. Binds nothing.
+/// SQL: `fleet_hosts` row `$host` has no live work authority, so it is given no
+/// command, not even a cleanup. A paused machine is one, though it still sends
+/// heartbeats. Binds nothing.
+#[macro_export]
+macro_rules! machine_takes_no_command {
+    ($host:literal) => {
+        concat!(
+            "COALESCE(",
+            $host,
+            ".authority_expires_at,0)<=unixepoch()*1000"
+        )
+    };
+}
+
+/// SQL: `runners` row `$runner` is placed on a machine that can't clean up now:
+/// it has not been heard from for 45 seconds, or it takes no command
+/// ([`machine_takes_no_command!`](crate::machine_takes_no_command)). Removing
+/// the runner frees nothing until it can. Binds nothing.
 #[macro_export]
 macro_rules! on_a_machine_out_of_reach {
     ($runner:literal) => {
-        $crate::placed_where!($runner, $crate::machine_unheard_for!("seen_on", 45_000))
+        $crate::placed_where!(
+            $runner,
+            concat!(
+                $crate::machine_unheard_for!("seen_on", 45_000),
+                " OR ",
+                $crate::machine_takes_no_command!("seen_on")
+            )
+        )
+    };
+}
+
+/// SQL: `runners` row `$runner` is placed on a machine that is heard from but
+/// takes no command, as a paused one. That can last for as long as it is paused,
+/// and no clock ends it. Binds nothing.
+#[macro_export]
+macro_rules! on_a_machine_that_only_answers {
+    ($runner:literal) => {
+        $crate::placed_where!(
+            $runner,
+            concat!(
+                "NOT ",
+                $crate::machine_unheard_for!("seen_on", 45_000),
+                " AND ",
+                $crate::machine_takes_no_command!("seen_on")
+            )
+        )
     };
 }
 
@@ -494,7 +534,8 @@ pub const QUEUED_RUN_STARTS: &str =
 
 /// Those of the plain runners in the JSON array `?1` that are idle for certain
 /// and connected by `?2`, and whose place comes free once they are removed: not
-/// those on a machine out of reach.
+/// those on a machine out of reach
+/// ([`on_a_machine_out_of_reach!`](crate::on_a_machine_out_of_reach)).
 pub const SETTLED_RUNNERS: &str = concat!(
     "SELECT runner.id FROM runners runner
       WHERE runner.id IN (SELECT value FROM json_each(?1)) AND NOT ",

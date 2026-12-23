@@ -346,7 +346,7 @@ async fn the_sql_and_the_rust_parser_name_the_same_labels_as_a_runs_own() -> Res
 async fn a_per_run_job_passes_over_a_pool_whose_circuit_is_open() -> Result<()> {
     const LABEL: &str = "self-hosted-linux-fast";
     let db = Db::new(&format!(
-        "{}{}{}{} UPDATE runner_pools SET provision_circuit_open=1 WHERE id='old';",
+        "{}{}{}{} UPDATE runner_pools SET provision_circuit_open=1,provision_retry_at=unixepoch()*1000+600000 WHERE id='old';",
         pool("old", LABEL, 1, 9),
         pool("new", LABEL, 2, 9),
         run_with_job(100, 10, "push", 100, &format!("{LABEL}--run-100")),

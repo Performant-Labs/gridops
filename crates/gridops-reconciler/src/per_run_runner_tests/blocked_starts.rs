@@ -61,7 +61,7 @@ async fn written(database: &SqlitePool) -> Result<[i64; 4]> {
 }
 
 /// A job of `run`, waiting `minutes` for its run's label on `os`.
-fn job_on(id: i64, run: i64, minutes: i64, os: &str) -> String {
+pub(super) fn job_on(id: i64, run: i64, minutes: i64, os: &str) -> String {
     job(id, run, minutes, &format!("{}\",\"{os}", per_run(run)))
 }
 
@@ -154,7 +154,7 @@ async fn add_platform_profile(
 }
 
 /// A pool of Docker and Tart runners on the built-in host.
-fn two_provider_pool(id: &str, max: i64, created_at: i64) -> String {
+pub(super) fn two_provider_pool(id: &str, max: i64, created_at: i64) -> String {
     format!(
         "{} UPDATE runner_pools SET providers='[\"docker\",\"tart\"]',tart_image='base' WHERE id='{id}';",
         pool(id, max, created_at)
