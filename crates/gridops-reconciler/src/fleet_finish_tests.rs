@@ -757,6 +757,27 @@ mod uncertain {
         fleet.finish().await
     }
 
+    /// The exemption does not reach a runner that was not reported gone: with
+    /// an inspect that reported it gone it is cleaned up even while uncertain
+    /// (the placement state the issue is about), and without one it waits.
+    #[tokio::test]
+    async fn only_a_runner_reported_gone_is_cleaned_up_while_its_job_shows_open() -> Result<()> {
+        let fleet = Fleet::github().await?;
+        let (runner, placement) = fleet.running().await?;
+        job_of(&fleet, &runner, "in_progress", Names::Name).await?;
+        set_state(&fleet, placement, "uncertain").await?;
+        let (logs, _guard) = Logs::capture();
+        fleet::tick(&fleet.setup.app).await?;
+        nothing_released(&fleet, &logs, placement, "uncertain").await?;
+
+        fleet
+            .failed(placement, "inspect", FailureCode::ResourceUnavailable, None)
+            .await?;
+        fleet::tick(&fleet.setup.app).await?;
+        assert_eq!(fleet.commands(placement, "cleanup").await?, 1);
+        fleet.finish().await
+    }
+
     /// The command itself, called as a worker other than the pass would
     /// call it: withheld while a job names the runner, whatever the
     /// machine's authority (nothing is asked of it, so nothing is refused or
