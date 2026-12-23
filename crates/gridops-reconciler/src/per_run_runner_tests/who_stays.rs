@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use gridops_core::idle_runner::{LastShown, runners_jobs_need};
 
 use super::blocked_starts::{job_on, removed, two_provider_pool};
-use super::queued_jobs::{BOTH, full, left, plain_job};
+use super::queued_jobs::{self, BOTH, full, left, plain_job};
 use super::silent_machines::another_run;
 use super::*;
 
@@ -211,20 +211,43 @@ async fn needed(database: &SqlitePool, pool: &str) -> Result<BTreeSet<String>> {
     Ok(needed.await?.iter().cloned().collect())
 }
 
-/// The runners of a machine that a new job keeps from a run are those that the
-/// pick for any other work holds back for it
-/// ([`gridops_core::queued_jobs_runner_could_take!`]): the two reads say the same
-/// of every runner and job.
-#[tokio::test]
-async fn a_run_and_other_work_agree_on_the_jobs_a_runner_could_take() -> Result<()> {
-    const COULD_TAKE: &str = concat!(
-        "SELECT r.id FROM runners r WHERE r.pool_id='pool-gh' AND r.status='online' AND EXISTS (SELECT 1 FROM ",
-        gridops_core::queued_jobs_runner_could_take!(),
-        ")"
-    );
-    let (fleet, runners) = full(BOTH[0], 4).await?;
+/// Jobs that ask for all sorts of labels, in every repository and state: the
+/// labels, the repository, the job's status and its run's.
+fn all_sorts_of_jobs() -> impl Iterator<Item = (&'static str, i64, &'static str, &'static str)> {
+    [
+        r#"["self-hosted-linux-fast"]"#,
+        r#"["Self-Hosted","Linux","SHARED"]"#,
+        r#"["self-hosted"]"#,
+        r#"["self-hosted-linux"]"#,
+        r#"["self-hosted","linux","x64"]"#,
+        r#"["self-hosted","linux","ARM64"]"#,
+        r#"["self-hosted","macos"]"#,
+        r#"["ubuntu-latest"]"#,
+        r#"["shared","gpu"]"#,
+        r#"["self-hosted-linux-fast--run-200"]"#,
+        r#"["linux","self-hosted-linux-fast--run-200"]"#,
+        r#"["self-hosted-linux-fast--run-201"]"#,
+        "[]",
+    ]
+    .into_iter()
+    .flat_map(|labels| [10, 11, 20].map(|repository| (labels, repository)))
+    .flat_map(|(labels, repository)| {
+        [
+            ("queued", "in_progress"),
+            ("waiting", "in_progress"),
+            ("in_progress", "in_progress"),
+            ("queued", "completed"),
+        ]
+        .map(|(job, run)| (labels, repository, job, run))
+    })
+}
+
+/// `pool-gh` with `count` runners: the second is registered in repository 10,
+/// the third runs on arm64, the fourth is registered in a repository of another
+/// organization. Run 200 has plain job 2000, queued just now.
+async fn all_sorts_of_runners(count: usize) -> Result<(Fleet, Vec<String>)> {
+    let (fleet, runners) = full(BOTH[0], count).await?;
     let database = &fleet.setup.app.database;
-    // A platform on arm64 too, which the third runner is one of.
     super::blocked_starts::add_platform(database, false, 8000).await?;
     let arm: String = sqlx::query_scalar(
         "SELECT id FROM pool_execution_profiles WHERE pool_id='pool-gh' AND architecture='arm64'",
@@ -247,57 +270,238 @@ async fn a_run_and_other_work_agree_on_the_jobs_a_runner_could_take() -> Result<
     )
     .await?;
     plain_job(database, 2000, 0, LABEL).await?;
+    Ok((fleet, runners))
+}
+
+async fn set_job(
+    database: &SqlitePool,
+    (labels, repository, job, run): (&str, i64, &str, &str),
+) -> Result<()> {
+    sql(
+        database,
+        &format!(
+            "UPDATE workflow_runs SET repository_id={repository},status='{run}' WHERE id=200;
+             UPDATE workflow_jobs SET labels='{labels}',status='{job}' WHERE id=2000"
+        ),
+    )
+    .await
+}
+
+/// The runners of a machine that a new job keeps from a run are those that the
+/// claim for any other work holds back for it
+/// ([`gridops_core::queued_jobs_runner_could_take!`]): the two reads say the same
+/// of every runner and job.
+#[tokio::test]
+async fn a_run_and_other_work_agree_on_the_jobs_a_runner_could_take() -> Result<()> {
+    const COULD_TAKE: &str = concat!(
+        "SELECT r.id FROM runners r WHERE r.pool_id='pool-gh' AND r.status='online' AND EXISTS (SELECT 1 FROM ",
+        gridops_core::queued_jobs_runner_could_take!(),
+        ")"
+    );
+    let (fleet, _) = all_sorts_of_runners(4).await?;
+    let database = &fleet.setup.app.database;
     let (mut wrong, mut seen) = (Vec::new(), BTreeSet::new());
-    for repository in [10, 11, 20] {
-        for labels in [
-            r#"["self-hosted-linux-fast"]"#,
-            r#"["Self-Hosted","Linux","SHARED"]"#,
-            r#"["self-hosted"]"#,
-            r#"["self-hosted-linux"]"#,
-            r#"["self-hosted","linux","x64"]"#,
-            r#"["self-hosted","linux","ARM64"]"#,
-            r#"["self-hosted","macos"]"#,
-            r#"["ubuntu-latest"]"#,
-            r#"["shared","gpu"]"#,
-            r#"["self-hosted-linux-fast--run-200"]"#,
-            r#"["linux","self-hosted-linux-fast--run-200"]"#,
-            r#"["self-hosted-linux-fast--run-201"]"#,
-            "[]",
-        ] {
-            for (job_status, run_status) in [
-                ("queued", "in_progress"),
-                ("waiting", "in_progress"),
-                ("in_progress", "in_progress"),
-                ("queued", "completed"),
-            ] {
+    for sort in all_sorts_of_jobs() {
+        set_job(database, sort).await?;
+        let (arch, cutoff, now) = label_binds();
+        let could: BTreeSet<String> = sqlx::query_scalar(COULD_TAKE)
+            .bind(arch)
+            .bind(cutoff)
+            .bind(now)
+            .fetch_all(database)
+            .await?
+            .into_iter()
+            .collect();
+        let needed = needed(database, "pool-gh").await?;
+        if needed != could {
+            wrong.push(format!(
+                "{sort:?}: {needed:?} are kept, and {could:?} could take it"
+            ));
+        }
+        seen.insert(could);
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    assert!(seen.len() > 4, "the setup: the jobs differ: {seen:?}");
+    fleet.finish().await
+}
+
+/// The pick for waiting work reads many runners at once, the claim one by its own
+/// statement. The pick finds exactly the runners the claim would take, longest
+/// unchanged first: for runners of all sorts, some of them busy, just changed,
+/// still connecting or named by a job, whatever the queued job asks for, new or
+/// old, and whether a plain start request waits, a run's, both or none.
+#[tokio::test]
+async fn the_pick_finds_exactly_the_runners_the_claim_takes() -> Result<()> {
+    let (fleet, runners) = all_sorts_of_runners(10).await?;
+    let database = &fleet.setup.app.database;
+    let [plain_request, run_request] = [&runners[8], &runners[9]];
+    // Each has been unchanged for a time of its own, the last for the longest.
+    for (age, runner) in runners.iter().enumerate() {
+        let at = now_millis() - i64::try_from(age + 3)? * MINUTE;
+        sql(
+            database,
+            &format!("UPDATE runners SET registered_at={at},updated_at={at} WHERE id='{runner}'"),
+        )
+        .await?;
+    }
+    let now = now_millis();
+    sql(
+        database,
+        &format!(
+            "UPDATE runners SET busy=1 WHERE id='{}';
+             UPDATE runners SET updated_at={now} WHERE id='{}';
+             UPDATE runners SET registered_at={now} WHERE id='{}';
+             UPDATE runners SET status='starting' WHERE id IN ('{plain_request}','{run_request}');
+             {}{}
+             UPDATE workflow_jobs SET status='in_progress',runner_name=(SELECT name FROM runners WHERE id='{}') WHERE id=3000;",
+            runners[4],
+            runners[5],
+            runners[6],
+            run(300, "pull_request", "topic"),
+            job(3000, 300, 5, LABEL),
+            runners[7],
+        ),
+    )
+    .await?;
+    let shown = LastShown {
+        listening: runners.iter().cloned().collect(),
+        ..LastShown::default()
+    };
+    let (mut wrong, mut seen) = (Vec::new(), BTreeSet::new());
+    for (plain_waits, run_waits) in [(false, false), (true, false), (false, true), (true, true)] {
+        let status = |waits| if waits { "queued" } else { "admitted" };
+        sql(
+            database,
+            &format!(
+                "UPDATE runners SET target_run_id={} WHERE id='{run_request}';
+                 UPDATE workload_intents SET status='{}' WHERE workload_id='{plain_request}';
+                 UPDATE workload_intents SET status='{}' WHERE workload_id='{run_request}';",
+                if run_waits { "100" } else { "NULL" },
+                status(plain_waits),
+                status(run_waits),
+            ),
+        )
+        .await?;
+        for sort in all_sorts_of_jobs() {
+            set_job(database, sort).await?;
+            for minutes in [0, 60] {
+                let now = now_millis();
                 sql(
                     database,
                     &format!(
-                        "UPDATE workflow_runs SET repository_id={repository},status='{run_status}' WHERE id=200;
-                         UPDATE workflow_jobs SET labels='{labels}',status='{job_status}' WHERE id=2000"
+                        "UPDATE workflow_jobs SET updated_at={} WHERE id=2000",
+                        now - minutes * MINUTE
                     ),
                 )
                 .await?;
-                let (arch, cutoff, now) = label_binds();
-                let could: BTreeSet<String> = sqlx::query_scalar(COULD_TAKE)
-                    .bind(arch)
-                    .bind(cutoff)
-                    .bind(now)
-                    .fetch_all(database)
-                    .await?
-                    .into_iter()
-                    .collect();
-                let needed = needed(database, "pool-gh").await?;
-                if needed != could {
+                let (picked, _) = idle_fleet_runners(database, "pool-gh", now, &shown).await?;
+                let picked = picked.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+                let mut taken = Vec::new();
+                for runner in runners.iter().rev() {
+                    let mut transaction = database.begin_with("BEGIN IMMEDIATE").await?;
+                    let claim =
+                        claim_for_waiting_work(&mut transaction, "pool-gh", runner, &shown).await?;
+                    transaction.rollback().await?;
+                    if claim == per_run::Claim::Taken {
+                        taken.push(runner.clone());
+                    }
+                }
+                if picked != taken {
                     wrong.push(format!(
-                        "{job_status} in a run {run_status} of {repository}, {labels}: {needed:?} are kept, and {could:?} could take it"
+                        "a plain request waits: {plain_waits}, a run's: {run_waits}, {sort:?} for {minutes} minutes: picked {picked:?}, not {taken:?}"
                     ));
                 }
-                seen.insert(could);
+                seen.insert(taken);
             }
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
-    assert!(seen.len() > 4, "the setup: the jobs differ: {seen:?}");
+    assert!(seen.len() > 6, "the setup: the answers differ: {seen:?}");
+    fleet.finish().await
+}
+
+/// Both runners were seen listening an hour ago, and nobody has asked GitHub
+/// since. One has lost its connection meanwhile. It is not the one that stays for
+/// the job because of what GitHub showed then: the other one stays.
+#[tokio::test]
+async fn a_sighting_of_an_hour_ago_lets_no_runner_stand_in() -> Result<()> {
+    let mut wrong = Vec::new();
+    for what in BOTH {
+        for (listening, lost) in [(0, 1), (1, 0)] {
+            let (fleet, runners) = full(what, 2).await?;
+            let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+            seen_listening(setup).await?;
+            the_clock_moves(60).await;
+            for _ in 0..2 {
+                fleet.pass().await?;
+                the_clock_moves(1).await;
+            }
+            answers(setup, &runners[lost], 200, "offline").await?;
+            plain_job(database, 2000, 3, LABEL).await?;
+            another_run(database, 100, 1).await?;
+            for round in 1..=3 {
+                fleet.pass().await?;
+                if removed(database, &runners[listening]).await? {
+                    wrong.push(format!(
+                        "full {what:?}, runner {listening} listens: removed in pass {round}"
+                    ));
+                    break;
+                }
+                the_clock_moves(2).await;
+            }
+            fleet.finish().await?;
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// Two processes at once, as during a deploy, want room on a full machine for the
+/// one request of a run. The first has claimed a runner and still asks GitHub to
+/// remove it, so its row is in service. The second takes no other runner for the
+/// same request. When the first is done, one runner is gone.
+#[tokio::test]
+async fn two_processes_give_up_one_runner_for_a_request_on_a_full_machine() -> Result<()> {
+    let (fleet, runners) = full(queued_jobs::Full::Machine, 2).await?;
+    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+    let other = setup.second_reconciler().await?;
+    github_shows(setup, "online", false).await?;
+    another_run(database, 100, 1).await?;
+    // The run's request is made, and both runners are first seen listening.
+    fleet.pass().await?;
+    assert_eq!(left(database, &runners).await?, [0, 1], "the setup");
+    for runner in &runners {
+        other.sightings.note(runner, sightings::Shown::Listening);
+    }
+    the_clock_moves(3).await;
+
+    let pool = load_pool(database, "pool-gh").await?.context("the pool")?;
+    let claim = claim_idle_fleet_runner(&setup.app, &pool, &runners[0]).await?;
+    assert_eq!(claim, per_run::Claim::Taken, "the setup");
+    fleet.fresh().await?;
+    tokio::time::timeout(PASS_LIMIT, run_pass(&other)).await?;
+    assert_eq!(
+        left(database, &runners).await?,
+        [0, 1],
+        "the second process gave up another runner"
+    );
+
+    // The first process ends its work. The place is on its way back then.
+    let now = now_millis();
+    sql(
+        database,
+        &format!(
+            "UPDATE runners SET status='deleted',deleted_at={now},updated_at={now} WHERE id='{}'",
+            runners[0]
+        ),
+    )
+    .await?;
+    for reconciler in [&other, &setup.app] {
+        the_clock_moves(2).await;
+        fleet.fresh().await?;
+        tokio::time::timeout(PASS_LIMIT, run_pass(reconciler)).await?;
+    }
+    assert_eq!(left(database, &runners).await?, [1]);
+    other.database.close().await;
     fleet.finish().await
 }

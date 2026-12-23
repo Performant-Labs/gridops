@@ -168,6 +168,7 @@ impl Read {
                 .to_string(),
             Self::Pick => {
                 let (arch, cutoff, now) = label_binds();
+                let needed = runners_jobs_need(connection, "pool-gh", grace, &shown).await?;
                 sqlx::query(IDLE_FLEET_RUNNERS)
                     .bind("pool-gh")
                     .bind(grace)
@@ -179,7 +180,7 @@ impl Read {
                     .bind(now)
                     .bind(cutoff)
                     .bind(now)
-                    .bind("[]")
+                    .bind(serde_json::to_string(&needed.iter().collect::<Vec<_>>())?)
                     .fetch_all(connection)
                     .await?
                     .len()
@@ -224,51 +225,57 @@ async fn instructions(database: &SqlitePool, read: Read) -> Result<(u64, String)
 }
 
 /// A runner more costs less than a look at each open job, and a job more costs
-/// the same whether ten runners could take it or sixty: for the read, and for
-/// all that either claim does under the write lock.
+/// the same with ten runners as with sixty: for the reads outside the lock, and
+/// for all that either claim does under it. With jobs that every runner could
+/// take, so that a claim ends because the runner is needed, and with jobs that
+/// none could take, so that it succeeds.
 #[tokio::test]
 async fn the_open_jobs_are_not_read_again_for_every_runner() -> Result<()> {
     const JOBS: usize = 300;
-    const READS: [Read; 3] = [
+    const READS: [Read; 4] = [
         Read::Needed,
+        Read::Pick,
         Read::ClaimForAPlace,
         Read::ClaimForWaitingWork,
     ];
-    let mut costs = Vec::new();
-    for runners in [10, 60] {
-        let fleet = idle_runners(runners).await?;
-        let database = &fleet.setup.app.database;
-        open_jobs(database, 0, JOBS, JOBS).await?;
-        let mut some = Vec::new();
-        for read in READS {
-            some.push(instructions(database, read).await?.0);
-        }
-        open_jobs(database, JOBS, JOBS, JOBS).await?;
-        for (read, some) in READS.into_iter().zip(some) {
-            let (many, answer) = instructions(database, read).await?;
-            let expected = if read == Read::Needed {
-                runners.to_string()
-            } else {
-                "Needed".to_owned()
-            };
-            assert_eq!(answer, expected, "the setup, {read:?}");
-            costs.push((some, many));
-        }
-        fleet.finish().await?;
-    }
-    let jobs = JOBS as u64;
     let mut wrong = Vec::new();
-    let (few, more) = costs.split_at(READS.len());
-    for ((read, few), more) in READS.iter().zip(few).zip(more) {
-        let per_runner = more.1.saturating_sub(few.1) / 50;
-        let per_job = [few, more].map(|(some, many)| many.saturating_sub(*some) / jobs);
-        if per_runner >= 2 * jobs || per_job[1] > per_job[0] + per_job[0] / 10 + 1 {
-            wrong.push(format!(
-                "{read:?}: {per_runner} instructions for a runner more beside {} jobs, and for a job more {} with 10 runners, {} with 60",
-                2 * JOBS,
-                per_job[0],
-                per_job[1]
-            ));
+    for takeable in [JOBS, 0] {
+        let mut costs = Vec::new();
+        for runners in [10, 60] {
+            let fleet = idle_runners(runners).await?;
+            let database = &fleet.setup.app.database;
+            open_jobs(database, 0, JOBS, takeable).await?;
+            let mut some = Vec::new();
+            for read in READS {
+                some.push(instructions(database, read).await?.0);
+            }
+            open_jobs(database, JOBS, JOBS, takeable).await?;
+            for (read, some) in READS.into_iter().zip(some) {
+                let (many, answer) = instructions(database, read).await?;
+                let expected = match read {
+                    Read::Needed => runners.min(takeable).to_string(),
+                    Read::Pick => (if takeable == 0 { runners } else { 0 }).to_string(),
+                    _ if takeable == 0 => "Taken".to_owned(),
+                    _ => "Needed".to_owned(),
+                };
+                assert_eq!(answer, expected, "the setup, {read:?}, {takeable} takeable");
+                costs.push((some, many));
+            }
+            fleet.finish().await?;
+        }
+        let jobs = JOBS as u64;
+        let (few, more) = costs.split_at(READS.len());
+        for ((read, few), more) in READS.iter().zip(few).zip(more) {
+            let per_runner = more.1.saturating_sub(few.1) / 50;
+            let per_job = [few, more].map(|(some, many)| many.saturating_sub(*some) / jobs);
+            if per_runner >= 2 * jobs || per_job[1] > per_job[0] + per_job[0] / 10 + 1 {
+                wrong.push(format!(
+                    "{read:?}, {takeable} of {JOBS} takeable: {per_runner} instructions for a runner more beside {} jobs, and for a job more {} with 10 runners, {} with 60",
+                    2 * JOBS,
+                    per_job[0],
+                    per_job[1]
+                ));
+            }
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));

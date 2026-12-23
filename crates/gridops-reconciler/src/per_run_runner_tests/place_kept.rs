@@ -742,6 +742,68 @@ async fn a_place_held_by_a_job_of_a_failed_runner_is_not_on_its_way_back() -> Re
     Ok(())
 }
 
+/// The pool's one place is held by a runner that left service eleven minutes ago
+/// and whose job still runs. The job ends some time, so the place is still one to
+/// come: the older run waits for it, and the younger plain job doesn't get it,
+/// neither while the job runs nor when it ends.
+#[tokio::test]
+async fn a_place_held_by_a_long_job_is_still_the_waiting_runs() -> Result<()> {
+    let mut wrong = Vec::new();
+    for status in ["failed", "deleted"] {
+        let (fleet, runners) = warm_fleet(1, 1, 1).await?;
+        let database = &fleet.setup.app.database;
+        switch(database, true).await?;
+        let working = &runners[0];
+        let then = now_millis() - 11 * MINUTE;
+        let deleted_at = if status == "deleted" {
+            "updated_at"
+        } else {
+            "NULL"
+        };
+        sql(
+            database,
+            &format!(
+                "UPDATE runner_pools SET min_count=0,desired_count=0 WHERE id='pool-gh';
+                 {}{} UPDATE workflow_jobs SET status='in_progress',started_at=updated_at,
+                   runner_name=(SELECT name FROM runners WHERE id='{working}') WHERE id=2000;
+                 UPDATE runners SET status='{status}',updated_at={then} WHERE id='{working}';
+                 UPDATE runners SET deleted_at={deleted_at} WHERE id='{working}';
+                 {}{}",
+                run(200, "pull_request", "topic"),
+                job(2000, 200, 30, LABEL),
+                run(300, "pull_request", "topic"),
+                job(3000, 300, 1, LABEL),
+            ),
+        )
+        .await?;
+        another_run(database, 100, 5).await?;
+        for round in 1..=2 {
+            fleet.pass().await?;
+            let plain = rows_in_service(database, "pool-gh", None).await?;
+            if plain != 0 {
+                wrong.push(format!(
+                    "{status}, pass {round} while the job runs: {plain} plain starts"
+                ));
+                break;
+            }
+        }
+        cancel(database, 2000).await?;
+        proven_gone(&fleet, working).await?;
+        let served = (
+            placed(database, 100).await?,
+            rows_in_service(database, "pool-gh", None).await?,
+        );
+        if served != (1, 0) {
+            wrong.push(format!(
+                "{status}, the job ended: (runners for the run, plain runners) is {served:?}"
+            ));
+        }
+        fleet.finish().await?;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
 /// The run can only go on a machine that is full, whose warm runner GitHub has
 /// not shown idle for long enough yet. The run waits for that place like any
 /// other: a younger plain start, which could go on another machine, doesn't take
