@@ -67,6 +67,91 @@ pub(crate) struct ManagerLog {
     /// for as the barrier counts (or after two seconds), so that many passes
     /// are between their decision and their runner's row at once (#409).
     pub(crate) admissions_meet: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// While set, Tart admissions are decided as the real manager does, by one
+    /// line for the Mac's slots (#432), and not by `refuse_tart`.
+    pub(crate) mac_line: Mutex<Option<MacLine>>,
+}
+
+/// The Mac's VM slots and the line for them, by the rules of the manager's
+/// `vm_slots`: a pool that misses a whole pass leaves the line, and a slot goes to
+/// the pool that has waited longest.
+pub(crate) struct MacLine {
+    free: usize,
+    round: u64,
+    last_pass: Option<i64>,
+    waiters: Vec<(String, u64)>,
+    /// The admissions not used yet: lease and pool.
+    leases: Vec<(String, String)>,
+    returned: Vec<String>,
+}
+
+impl MacLine {
+    pub(crate) fn new(free: usize) -> Self {
+        Self {
+            free,
+            round: 0,
+            last_pass: None,
+            waiters: Vec::new(),
+            leases: Vec::new(),
+            returned: Vec::new(),
+        }
+    }
+
+    /// A VM ended.
+    pub(crate) fn freed(&mut self) {
+        self.free += 1;
+    }
+
+    /// How many admissions `pool` gave back without starting a VM.
+    pub(crate) fn returned(&self, pool: &str) -> usize {
+        self.returned.iter().filter(|gave| *gave == pool).count()
+    }
+
+    /// The pools in line, first to last.
+    pub(crate) fn pools(&self) -> Vec<String> {
+        self.waiters.iter().map(|(pool, _)| pool.clone()).collect()
+    }
+
+    /// The lease `pool` gets for a slot, or `None`: it waits.
+    fn ask(&mut self, pool: &str, pass: i64) -> Option<String> {
+        if self.last_pass != Some(pass) {
+            self.last_pass = Some(pass);
+            self.round += 1;
+        }
+        let round = self.round;
+        self.waiters.retain(|(_, asked)| round - asked < 2);
+        let at = self
+            .waiters
+            .iter()
+            .position(|(waits, _)| waits == pool)
+            .unwrap_or_else(|| {
+                self.waiters.push((pool.to_owned(), round));
+                self.waiters.len() - 1
+            });
+        self.waiters[at].1 = round;
+        if at >= self.free {
+            return None;
+        }
+        self.waiters.remove(at);
+        self.free -= 1;
+        let lease = uuid::Uuid::new_v4().to_string();
+        self.leases.push((lease.clone(), pool.to_owned()));
+        Some(lease)
+    }
+
+    /// A VM starts with one of `pool`'s admissions.
+    fn used(&mut self, pool: &str) {
+        if let Some(at) = self.leases.iter().position(|(_, of)| of == pool) {
+            self.leases.remove(at);
+        }
+    }
+
+    fn gave_back(&mut self, lease: &str) {
+        if let Some(at) = self.leases.iter().position(|(id, _)| id == lease) {
+            self.returned.push(self.leases.remove(at).1);
+            self.free += 1;
+        }
+    }
 }
 
 impl Default for ManagerLog {
@@ -92,6 +177,7 @@ impl Default for ManagerLog {
             removal_fails: AtomicBool::default(),
             other_requests: Mutex::default(),
             admissions_meet: Mutex::default(),
+            mac_line: Mutex::default(),
         }
     }
 }
@@ -282,6 +368,15 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
                             body["poolId"].as_str().unwrap_or_default().to_owned(),
                             provider.clone(),
                         ));
+                    if provider == "tart"
+                        && let Some(line) = log
+                            .mac_line
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_mut()
+                    {
+                        line.used(body["poolId"].as_str().unwrap_or_default());
+                    }
                     if provider == "docker" && log.docker_fails.load(Ordering::SeqCst) {
                         return (
                             Status::INTERNAL_SERVER_ERROR,
@@ -355,7 +450,24 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
                     if provider == "tart" && log.tart_down.load(Ordering::SeqCst) {
                         return tart_agent_unavailable();
                     }
-                    if provider == "tart" && log.every_slot_taken() {
+                    let line = (provider == "tart")
+                        .then(|| {
+                            log.mac_line
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .as_mut()
+                                .map(|line| {
+                                    line.ask(
+                                        body["poolId"].as_str().unwrap_or_default(),
+                                        body["reconcilePass"].as_i64().unwrap_or_default(),
+                                    )
+                                })
+                        })
+                        .flatten();
+                    if let Some(Some(lease)) = &line {
+                        return (Status::OK, Json(json!({ "leaseId": lease })));
+                    }
+                    if line.is_some() || (provider == "tart" && log.every_slot_taken()) {
                         return (
                             Status::TOO_MANY_REQUESTS,
                             Json(json!({
@@ -428,6 +540,15 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
             move |method: axum::http::Method, uri: axum::http::Uri| {
                 let log = Arc::clone(&others);
                 async move {
+                    if let Some(lease) = uri.path().strip_prefix("/v1/admissions/")
+                        && let Some(line) = log
+                            .mac_line
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_mut()
+                    {
+                        line.gave_back(lease);
+                    }
                     log.other_requests
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
