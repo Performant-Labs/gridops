@@ -12,8 +12,9 @@
 //! needs it ([`PassDemands::forget`]): otherwise a job whose request was made just
 //! now would wait a pass longer for its place.
 //!
-//! A pass that evicts nothing asks for no other pool's demand, so it costs
-//! nothing more than before.
+//! Another pool's demand is asked for only once GitHub has shown an idle runner
+//! listening for the grace period while a request waits on its machine, so any
+//! other pass costs nothing more than before.
 
 use std::collections::HashMap;
 

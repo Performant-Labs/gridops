@@ -1590,7 +1590,8 @@ pub struct QueuedStart {
     /// request is for: all of them when it is for none.
     pub after: usize,
     /// A job waits for this runner. `false` for a pool's own replacement of a
-    /// runner that finished, or one that no job wants (#405).
+    /// runner that finished, one that no job wants, and the further runners a
+    /// `queue_scale_factor` above one asks for besides the job's own (#405).
     pub for_a_job: bool,
 }
 
@@ -1630,7 +1631,10 @@ pub async fn pool_demand(
         })
         .collect::<Vec<_>>();
     if owned.is_empty() {
-        return Ok(PoolDemand::default());
+        return Ok(PoolDemand {
+            queued_starts: manual_starts(database, &candidates, pool_id).await?,
+            ..PoolDemand::default()
+        });
     }
     // Stable, so jobs with one turn stay oldest first.
     owned.sort_by_key(|owner| owner.turn);
@@ -1738,14 +1742,14 @@ pub async fn pool_demand(
             }
             continue;
         }
-        for _ in 0..factor {
+        for nth in 0..factor {
             if let Some(at) = spare.iter().position(|runner| runner.takes(github)) {
                 let runner = spare.remove(at);
                 if runner.queued {
                     demand.queued_starts.push(QueuedStart {
                         runner: runner.id,
                         after: demand.wanted.len(),
-                        for_a_job: true,
+                        for_a_job: nth == 0,
                     });
                 }
             } else {
@@ -1783,6 +1787,49 @@ pub async fn pool_demand(
     Ok(demand)
 }
 
+/// The start requests of a manual pool `pool_id` that a job waits behind (#405).
+/// Nothing scales such a pool, so its jobs are not in its demand, but `GitHub`
+/// gives them to its runners all the same. A job that a scaling pool counts too
+/// is that pool's, and one that several manual pools could run is the first's.
+/// Empty for any other pool.
+async fn manual_starts(
+    database: &SqlitePool,
+    candidates: &[QueuedJobCandidate],
+    pool_id: &str,
+) -> Result<Vec<QueuedStart>, sqlx::Error> {
+    let mut taken = candidates
+        .iter()
+        .filter(|candidate| candidate.standing.scaler_counts())
+        .map(|candidate| &candidate.job)
+        .collect::<std::collections::HashSet<_>>();
+    let jobs = candidates
+        .iter()
+        .filter(|candidate| candidate.standing == PoolStanding::Manual && !candidate.per_run())
+        .filter(|candidate| taken.insert(&candidate.job) && candidate.pool == pool_id)
+        .collect::<Vec<_>>();
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut spare = idle_plain_runners(database, pool_id).await?;
+    let mut starts = Vec::new();
+    for job in jobs {
+        if let Some(at) = spare
+            .iter()
+            .position(|runner| runner.takes(job.github.as_ref()))
+        {
+            let runner = spare.remove(at);
+            if runner.queued {
+                starts.push(QueuedStart {
+                    runner: runner.id,
+                    after: 0,
+                    for_a_job: true,
+                });
+            }
+        }
+    }
+    Ok(starts)
+}
+
 /// A plain runner of a pool with no job yet, on its way or up.
 #[derive(sqlx::FromRow)]
 struct IdlePlainRunner {
@@ -1797,13 +1844,24 @@ struct IdlePlainRunner {
 
 impl IdlePlainRunner {
     /// Whether it can take a plain job its pool owns: it is registered where
-    /// the job is, and runs on a platform the job asks for. `None` is a GitLab
-    /// job, which a runner registered to no repository takes.
+    /// the job is, and runs on a platform the job asks for. A job that names
+    /// another architecture than the runner's own is for another platform, as in
+    /// [`runner_takes_the_labels!`](crate::runner_takes_the_labels). `None` is a
+    /// GitLab job, which a runner registered to no repository takes.
     fn takes(&self, job: Option<&GithubCandidate>) -> bool {
         let Some(job) = job else {
             return self.target_repository_id.is_none();
         };
         let labels = &job.labels.pool_labels;
+        let another_architecture = labels.iter().any(|label| {
+            ["x64", "arm64", "arm", "x86"]
+                .iter()
+                .any(|known| label.eq_ignore_ascii_case(known))
+                && !label.eq_ignore_ascii_case(&self.architecture)
+        });
+        if another_architecture {
+            return false;
+        }
         self.target_repository_id
             .is_none_or(|repository| repository == job.repository_id)
             && labels.iter().all(|label| {
@@ -1823,7 +1881,10 @@ impl IdlePlainRunner {
 /// The pool's plain runners with no job yet: those that still wait for a machine
 /// last, since the first jobs go to runners that exist, then the newest first,
 /// so that those a waiting job doesn't need have been idle longest.
-const IDLE_PLAIN_RUNNERS: &str = "SELECT id,provider,os,architecture,target_repository_id,
+const IDLE_PLAIN_RUNNERS: &str = "SELECT id,provider,os,target_repository_id,
+            COALESCE((SELECT profile.architecture FROM workload_intents mine
+                        JOIN pool_execution_profiles profile ON profile.id=mine.profile_id
+                       WHERE mine.workload_id=runners.id),architecture) AS architecture,
             EXISTS (SELECT 1 FROM workload_intents request
               WHERE request.workload_id=runners.id AND request.status='queued') AS queued
        FROM runners
@@ -2217,6 +2278,41 @@ mod tests {
 
     fn github(id: i64) -> QueuedJobKey {
         QueuedJobKey::Github(id)
+    }
+
+    /// A runner takes no job that asks for another architecture than its own,
+    /// whichever one this server has (#405).
+    #[test]
+    fn a_runner_takes_no_job_for_another_architecture() {
+        let job = |architecture: &str| GithubCandidate {
+            run_id: 1,
+            repository_id: 10,
+            labels: crate::per_run::RequestedLabels {
+                pool_labels: vec!["self-hosted".into(), "linux".into(), architecture.into()],
+                run_label: None,
+            },
+            merge_queue: false,
+            per_run_order: false,
+            window_millis: 0,
+            circuit_waits: false,
+        };
+        for own in ["x64", "arm64"] {
+            let runner = IdlePlainRunner {
+                id: "runner".into(),
+                provider: "docker".into(),
+                os: "linux".into(),
+                architecture: own.into(),
+                target_repository_id: None,
+                queued: false,
+            };
+            for asked in ["x64", "arm64", "X64", "ARM64"] {
+                assert_eq!(
+                    runner.takes(Some(&job(asked))),
+                    asked.eq_ignore_ascii_case(own),
+                    "a runner for {own}, a job for {asked}"
+                );
+            }
+        }
     }
 
     /// #409: a pass reads a pool's idle plain runners, never every runner.

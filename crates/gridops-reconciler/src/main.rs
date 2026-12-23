@@ -1626,6 +1626,17 @@ const FLEET_EVICTION_LOOKUP_GAP: Duration = Duration::from_secs(60);
 /// answer cannot hold up the pass.
 const FLEET_EVICTION_LOOKUP_LIMIT: Duration = Duration::from_secs(10);
 
+/// What GitHub's word lets waiting work have of a runner ([`gives_up_its_place`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GivesUp {
+    /// The runner keeps its place.
+    Nothing,
+    /// The place of a runner that listens for jobs.
+    AWarmRunner,
+    /// The place of one that is offline and takes no job any more.
+    ADeadRunner,
+}
+
 /// What a pass may still ask GitHub about a pool's fleet runners, whoever wants
 /// the place of one: fleet work that waits ([`evict_idle_fleet_runner`]) or a run
 /// that waits in a full pool (`per_run::make_room`, #409).
@@ -1642,15 +1653,6 @@ impl Lookups {
         }
     }
 
-    /// Whether this pass may ask about `runner` now: it has questions left, and
-    /// nobody asked about it a moment ago.
-    fn may_ask(&self, app: &Reconciler, runner: &str) -> bool {
-        self.left > 0
-            && !app
-                .sightings
-                .asked_within(runner, FLEET_EVICTION_LOOKUP_GAP)
-    }
-
     /// Whether `runner`, running since `running_since`, may lose its place by
     /// GitHub's word ([`gives_up_its_place`]). Without an answer it keeps it. A
     /// runner asked about a moment ago is not asked about again, and does not
@@ -1661,9 +1663,13 @@ impl Lookups {
         pool: &Pool,
         runner: &Runner,
         running_since: i64,
-    ) -> bool {
-        if !self.may_ask(app, &runner.id) {
-            return false;
+    ) -> GivesUp {
+        if self.left == 0
+            || app
+                .sightings
+                .asked_within(&runner.id, FLEET_EVICTION_LOOKUP_GAP)
+        {
+            return GivesUp::Nothing;
         }
         self.left -= 1;
         app.sightings.asking(&runner.id);
@@ -1675,12 +1681,12 @@ impl Lookups {
             Ok(Ok(gives_up)) => gives_up,
             Ok(Err(error)) => {
                 tracing::warn!(runner_id = %runner.id, error = ?error, "could not ask GitHub whether a fleet runner is idle; keeping it");
-                false
+                GivesUp::Nothing
             }
             Err(_) => {
                 tracing::warn!(pool = %pool.id, runner_id = %runner.id, "GitHub did not say in time which fleet runners are idle; keeping them");
                 self.left = 0;
-                false
+                GivesUp::Nothing
             }
         }
     }
@@ -1709,14 +1715,14 @@ impl Lookups {
 /// queues rather than reporting a full host, so without this idle runners hold
 /// a machine indefinitely.
 ///
-/// A GitHub runner is only given up for a job that waits behind a start
-/// request, and that it cannot take itself (#405). A request with no job behind
-/// it is the pool's own replacement of a runner that finished: giving up a warm
-/// runner for it only gets a cold one of the same kind. A job the runner could
-/// take keeps it.
+/// A GitHub runner that listens is only given up for a job that waits behind a
+/// start request ([`a_waiting_job_wants_its_place`]), and that it cannot take
+/// itself: a job it could take keeps it (#405). A request with no job behind it is
+/// the pool's own replacement of a runner that finished: giving up a warm runner
+/// for it only gets a cold one of the same kind. One that is offline for good is
+/// no warm runner, and goes for any request.
 ///
-/// The database says which runners may be idle ([`idle_fleet_runners`]), and
-/// which of them a waiting job wants the place of ([`a_waiting_job_wants_its_place`]).
+/// The database says which runners may be idle ([`idle_fleet_runners`]).
 /// GitHub says whether one is ([`gives_up_its_place`]). Asking takes time, so the
 /// database is asked again in the statement that claims the runner: a job that
 /// arrived meanwhile keeps it, and of two passes or processes that chose the same
@@ -1760,15 +1766,23 @@ async fn evict_idle_fleet_runner(
         let Some(runner) = current.iter().find(|runner| runner.id == *id) else {
             continue;
         };
-        // The cheap questions first, so that GitHub is asked about nothing that
-        // stays anyway, and no pool's demand is read for nothing.
-        if !lookups.may_ask(app, &runner.id)
-            || !a_waiting_job_wants_its_place(app, &runner.id, &mut requests).await?
-        {
-            continue;
-        }
-        if !lookups.give_up(app, pool, runner, *running_since).await {
-            continue;
+        // GitHub first: how long it has shown the runner listening counts from
+        // the first time it is asked, and a job that comes later must not have
+        // to wait for that.
+        match lookups.give_up(app, pool, runner, *running_since).await {
+            GivesUp::Nothing => continue,
+            GivesUp::ADeadRunner => {}
+            GivesUp::AWarmRunner => {
+                match a_waiting_job_wants_its_place(app, &pool.id, &runner.id, &mut requests).await
+                {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        tracing::warn!(runner_id = %runner.id, error = ?error, "could not read whether a job waits for an idle runner's place; keeping it");
+                        continue;
+                    }
+                }
+            }
         }
         match claim_idle_fleet_runner(app, pool, &runner.id, a_run_waits).await? {
             per_run::Claim::Taken => {}
@@ -1861,13 +1875,16 @@ async fn a_run_start_waits(connection: &mut SqliteConnection, pool_id: &str) -> 
         .is_some())
 }
 
-/// Whether a job waits that the idle runner `runner_id` cannot take itself and
-/// that a queued start request would serve on its place: some request, of any
-/// pool, could be placed on the runner's machine, and has a job behind it. What
-/// is in `requests` (by machine) is read once per pass of the eviction, and each
+/// Whether a job waits that a queued start request would serve on the place of
+/// the idle runner `runner_id` of `pool_id`: some request, of any pool, could be
+/// placed on the runner's machine, and has a job behind it. That the runner cannot take the job itself
+/// is known already: else it would be none of [`idle_fleet_runners`]. A request
+/// that waits because its own pool is full is helped only by a runner of that
+/// pool. What is in `requests` (by machine) is read once per pass of the eviction, and each
 /// pool's demand once per pass of the reconciler ([`demands::PassDemands`]).
 async fn a_waiting_job_wants_its_place(
     app: &Reconciler,
+    pool_id: &str,
     runner_id: &str,
     requests: &mut std::collections::HashMap<String, Vec<warm_runner::QueuedRequest>>,
 ) -> Result<bool> {
@@ -1875,7 +1892,11 @@ async fn a_waiting_job_wants_its_place(
         return Ok(false);
     };
     if !requests.contains_key(&machine) {
-        let queued = warm_runner::queued_requests_on(&app.database, &machine).await?;
+        let mut queued = warm_runner::queued_requests_on(&app.database, &machine).await?;
+        queued.retain(|request| {
+            request.pool_id == pool_id
+                || request.reason.as_deref() != Some("pool_capacity_exhausted")
+        });
         requests.insert(machine.clone(), queued);
     }
     let on_machine = &requests[&machine];
@@ -1925,7 +1946,7 @@ async fn gives_up_its_place(
     pool: &Pool,
     runner: &Runner,
     running_since: i64,
-) -> Result<bool> {
+) -> Result<GivesUp> {
     use sightings::Shown;
 
     let token = installation_token(app, runner.installation_id)
@@ -1950,7 +1971,7 @@ async fn gives_up_its_place(
         Some((status, false)) => bail!("GitHub shows the runner as {status:?}"),
     };
     let noted = app.sightings.note(&runner.id, shown);
-    Ok(match shown {
+    let gives_up = match shown {
         Shown::Busy => false,
         Shown::Listening => noted.for_millis >= FLEET_IDLE_EVICTION_GRACE_MS,
         Shown::Offline if noted.connected => noted.for_millis >= fleet::REGISTRATION_TIMEOUT_MILLIS,
@@ -1958,6 +1979,11 @@ async fn gives_up_its_place(
             now_millis() - running_since >= fleet::REGISTRATION_TIMEOUT_MILLIS
                 && noted.for_millis >= FLEET_IDLE_EVICTION_GRACE_MS
         }
+    };
+    Ok(match shown {
+        _ if !gives_up => GivesUp::Nothing,
+        Shown::Offline => GivesUp::ADeadRunner,
+        Shown::Listening | Shown::Busy => GivesUp::AWarmRunner,
     })
 }
 

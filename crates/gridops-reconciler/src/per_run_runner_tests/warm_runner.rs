@@ -52,28 +52,131 @@ async fn a_queued_replacement_with_no_waiting_job_removes_no_idle_runner() -> Re
     fleet.finish().await
 }
 
-/// The same while the replacement waits only because the machine already
-/// prepares as many runners as it may.
+/// A job of another pool waits, but only because the machine already prepares as
+/// many runners as it may: the place of the idle runner would not help it.
 #[tokio::test]
-async fn a_replacement_waiting_only_for_the_machines_prepare_limit_removes_no_idle_runner()
--> Result<()> {
-    let (fleet, runners) = warm_fleet(3, 5, 1).await?;
+async fn a_job_waiting_only_for_the_machines_prepare_limit_removes_no_idle_runner() -> Result<()> {
+    let (fleet, runners) = warm_fleet(2, 5, 1).await?;
     let database = &fleet.setup.app.database;
-    assert_eq!(
-        waiting_for(database, "pool-gh").await?,
-        [Some("machines_busy_preparing".to_owned())],
-        "the setup: one runner up, one preparing, one waiting"
-    );
-    later(database, 5).await?;
+    a_job_of_another_pool_waits(database).await?;
+    fleet.pass().await?;
+    stays_while_the_prepare_limit_holds(&fleet, &runners[0]).await?;
+    fleet.finish().await
+}
+
+/// The same with a second machine, which has room but is at its limit, while the
+/// idle runner's own machine is full. The job waits for the first, so the full
+/// one gives up nothing.
+#[tokio::test]
+async fn a_job_waiting_for_one_machines_prepare_limit_removes_no_idle_runner_of_a_full_one()
+-> Result<()> {
+    let (mut fleet, runners) = warm_fleet(1, 5, 1).await?;
+    sql(
+        &fleet.setup.app.database,
+        "UPDATE host_resource_domains SET cpu_millis=1000",
+    )
+    .await?;
+    fleet.add_machine(2, 8_000).await?;
+    let database = &fleet.setup.app.database;
+    sql(
+        database,
+        "UPDATE runner_pools SET min_count=2,desired_count=2 WHERE id='pool-gh'",
+    )
+    .await?;
+    fleet.pass().await?;
+    a_job_of_another_pool_waits(database).await?;
+    fleet.pass().await?;
+    stays_while_the_prepare_limit_holds(&fleet, &runners[0]).await?;
+    fleet.finish().await
+}
+
+/// The job of `pool-two` waits for a prepare to end, and `idle` stays as long as
+/// it does: past the grace period of a runner that listens.
+async fn stays_while_the_prepare_limit_holds(fleet: &Fleet, idle: &str) -> Result<()> {
+    let database = &fleet.setup.app.database;
     seen_listening(&fleet.setup).await?;
-    for round in 1..=10 {
-        pass_after(&fleet, 3).await?;
+    for round in 1..=3 {
+        assert_eq!(
+            waiting_for(database, "pool-two").await?,
+            [Some("machines_busy_preparing".to_owned())],
+            "round {round}: why the job's start request waits"
+        );
+        pass_after(fleet, 2).await?;
         assert!(
-            !removed(database, &runners[0]).await?,
+            !removed(database, idle).await?,
             "pass {round}: the idle runner was removed"
         );
     }
+    Ok(())
+}
+
+/// A runner GitHub shows offline is not a warm one: past the limits for its
+/// connection it leaves for the pool's own replacement too, though no job waits.
+/// Else dead runners would hold a full machine for ever.
+#[tokio::test]
+async fn an_offline_runner_leaves_for_a_replacement_though_no_job_waits() -> Result<()> {
+    let (fleet, runners) = warm_fleet(2, 2, 2).await?;
+    let database = &fleet.setup.app.database;
+    later(database, 11).await?;
+    sql(
+        database,
+        &format!(
+            "UPDATE runners SET status='failed' WHERE id='{}'",
+            runners[0]
+        ),
+    )
+    .await?;
+    github_shows(&fleet.setup, "offline", false).await?;
+    pass_after(&fleet, 1).await?;
+    assert!(
+        !removed(database, &runners[1]).await?,
+        "it was first seen offline just now"
+    );
+    pass_after(&fleet, 3).await?;
+    assert!(
+        removed(database, &runners[1]).await?,
+        "a dead runner held the machine"
+    );
     fleet.finish().await
+}
+
+/// Nothing scales a manual pool for a job, but GitHub gives its runners jobs all
+/// the same: one that waits behind the pool's own start request counts, and a
+/// request without one does not.
+#[tokio::test]
+async fn an_idle_runner_leaves_for_a_manual_pools_request_only_with_a_job_behind_it() -> Result<()>
+{
+    for job_waits in [false, true] {
+        let (fleet, runners) = warm_fleet(1, 5, 1).await?;
+        let database = &fleet.setup.app.database;
+        sql(database, "UPDATE host_resource_domains SET cpu_millis=1000").await?;
+        a_job_of_another_pool_waits(database).await?;
+        sql(
+            database,
+            "UPDATE runner_pools SET autoscaling_enabled=0,min_count=1,desired_count=1 WHERE id='pool-two';
+             UPDATE runner_pools SET min_count=2,desired_count=2 WHERE id='pool-gh';",
+        )
+        .await?;
+        if !job_waits {
+            sql(
+                database,
+                "UPDATE workflow_jobs SET status='completed' WHERE id=9000",
+            )
+            .await?;
+        }
+        fleet.pass().await?;
+        assert_eq!(waiting_for(database, "pool-two").await?.len(), 1);
+        github_shows(&fleet.setup, "online", false).await?;
+        pass_after(&fleet, 5).await?;
+        pass_after(&fleet, 5).await?;
+        assert_eq!(
+            removed(database, &runners[0]).await?,
+            job_waits,
+            "a job waits in the manual pool: {job_waits}"
+        );
+        fleet.finish().await?;
+    }
+    Ok(())
 }
 
 /// Two pools on a full machine wait for it, and only the other one has a job.

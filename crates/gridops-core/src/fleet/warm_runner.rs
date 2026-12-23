@@ -19,6 +19,8 @@ pub struct QueuedRequest {
     pub pool_id: String,
     /// The pool's `queue_scale_factor`, as [`crate::pool_demand`] takes it.
     pub queue_scale_factor: i64,
+    /// Why it waits, as admission last recorded it.
+    pub reason: Option<String>,
 }
 
 /// The machine the runner `runner_id` is placed on now.
@@ -36,8 +38,9 @@ pub async fn machine_of(pool: &SqlitePool, runner_id: &str) -> Result<Option<Str
 
 /// The start requests, of any pool, that a machine `host_id` could take once it
 /// has room: queued, for a CI runner, whose platform selects it and which it
-/// authorizes. One that waits only because the machine already prepares as many
-/// runners as it may is left out: another runner's place would not help it.
+/// authorizes. Left out are those that another runner's place would not help: one
+/// that waits only because a machine with room already prepares as many runners
+/// as it may, or because every machine that could take it keeps failing starts.
 ///
 /// # Errors
 /// The read failed.
@@ -47,10 +50,10 @@ pub async fn queued_requests_on(
 ) -> Result<Vec<QueuedRequest>, FleetError> {
     let now = crate::now_millis();
     Ok(sqlx::query_as(concat!(
-        "SELECT i.workload_id AS runner,i.pool_id,rp.queue_scale_factor
+        "SELECT i.workload_id AS runner,i.pool_id,rp.queue_scale_factor,i.reason_code AS reason
            FROM workload_intents i JOIN runner_pools rp ON rp.id=i.pool_id
           WHERE i.status='queued' AND i.kind='ci_runner'
-            AND COALESCE(i.reason_code,'')!='machines_busy_preparing' AND EXISTS (",
+            AND COALESCE(i.reason_code,'') NOT IN ('machines_busy_preparing','machines_failing_starts') AND EXISTS (",
         crate::fleet_authorized_backends!("i.profile_id"),
         " AND ",
         crate::fleet_profile_selects_host!("p", "b"),

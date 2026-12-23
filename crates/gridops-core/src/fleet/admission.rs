@@ -334,6 +334,7 @@ async fn evaluate(
     // When the only machines that could take it are failing their starts,
     // say so rather than "no eligible host".
     let mut last_reason = set_aside.then_some("machines_failing_starts");
+    let mut waits_for_a_prepare = false;
     for candidate in candidates {
         if let Some(reason) = candidate_compatible(tx, &intent, &candidate).await? {
             last_reason = Some(reason);
@@ -352,7 +353,7 @@ async fn evaluate(
             continue;
         }
         if busy_preparing(tx, &candidate.host_id).await? {
-            last_reason = Some("machines_busy_preparing");
+            waits_for_a_prepare = true;
             continue;
         }
         if pass == Pass::Probe {
@@ -360,6 +361,11 @@ async fn evaluate(
         }
         insert_admission(tx, &intent, &candidate, now).await?;
         return Ok(Some(AdmissionOutcome::Admitted));
+    }
+    // A machine with room that only prepares too many runners takes it soon,
+    // whatever stands in the way on the others.
+    if waits_for_a_prepare {
+        last_reason = Some("machines_busy_preparing");
     }
     let reason = match last_reason {
         Some(reason) => reason,

@@ -1445,7 +1445,8 @@ async fn the_eviction_adds_little_to_a_pass_on_a_large_database() -> Result<()> 
         let mut requests = std::collections::HashMap::new();
         let mut wanted = 0;
         for (id, _) in &candidates {
-            wanted += i32::from(a_waiting_job_wants_its_place(app, id, &mut requests).await?);
+            wanted +=
+                i32::from(a_waiting_job_wants_its_place(app, "pool-gh", id, &mut requests).await?);
         }
         eprintln!(
             "MEASURE {what}: {} candidates in {found:?}; {wanted} wanted; all in {:?}; pool-two demand read {} time(s)",
