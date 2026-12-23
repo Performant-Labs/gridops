@@ -817,6 +817,26 @@ its retention cleanup on each pass.
   with it. The first attempt is made within about a second of the prepare's
   result; after a failed attempt the reconciler waits 15 seconds before the
   next, and also retries on every pass (about every 30 seconds).
+- An idle fleet runner gives up its place for waiting work only when it is
+  idle for certain (#405). While a machine has no room, a runner of a GitHub
+  pool may be removed so that a queued start request can take its place, and
+  only when all of this holds:
+  - GitHub has shown it online and not busy for 2 minutes in a row, as the
+    reconciler's passes saw it; the time it needed to connect does not count.
+    A runner GitHub shows offline is only removed after 10 minutes without
+    having connected. A restart of the reconciler restarts the wait. GridOps
+    asks GitHub about at most 8 runners per pool and pass, about one runner
+    at most once a minute, and waits at most 10 seconds for the answers;
+    any error keeps the runner;
+  - no open job names it (by runner name, GitHub runner id or current job)
+    and no queued job that it can take waits in a repository it serves (for
+    an organization's runner: any repository of the organization). A job held
+    for an approval, or one that asks only for a GitHub-hosted label, does not
+    keep it.
+
+  The removal is claimed in the database again after GitHub answers, so a job
+  that arrived meanwhile keeps the runner. GitLab and Bitbucket fleet runners
+  are decided from the database alone, as before.
 - Commands go to the agent earliest deadline first, then oldest, one at a
   time; a machine holds at most `maxPendingPrepares` runners prepared but not
   yet started (1 unless set with its budget), and a runner beyond it waits
