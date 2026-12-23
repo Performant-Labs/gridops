@@ -205,18 +205,6 @@ Known problems in the current release are in the README's
   30-second passes. Capacity is still released only by `Cleaned`; the pass
   remains the fallback. A pool with no request waiting still asks for its
   replacement on the next pass. No migration, no agent change. (#410)
-- **A warm runner on a machine gives way only to a job it can't take.** GridOps
-  removes a runner idle for two minutes when a start request waits for its
-  machine. That request now has to have a waiting job behind it which this runner
-  can't take itself. A pool's own replacement for a runner that just finished no
-  longer costs it a warm one. This is for every pool, also without per-run
-  labels. (#409)
-- **A pool's maximum also holds when two passes run at once.** The statement that
-  records a runner checks it. A pool action that finds the last place just taken
-  answers `409`. (#409)
-- **A pool's desired count means its plain runners.** Runners for one run come on
-  top, within the pool's maximum, so a pool that serves such runs can show more
-  runners than its desired count. Nothing changes for other pools. (#409)
 
 ### Fixed
 
