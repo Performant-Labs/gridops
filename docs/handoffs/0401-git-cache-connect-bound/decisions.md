@@ -15,3 +15,12 @@
 - **Hedged:** A git that traces nothing is never cut. The trace is dropped line by line and reaches no log.
 - **Evidence:** `cargo test -p gridops-host-agent --test git_cache`: 65 passed, 0 failed; the 13 git cache unit tests passed;
   `evidence.md`.
+
+## T (Phase 7, GREEN) — 2026-12-22T18:59:29-07:00
+- **Decided:** PASS. Added tests for a later connection of one `git fetch` and for a pushed body whose connection hangs,
+  and an assertion that the given-up fetch's helper lets go of the hung connection. Removed the `ConnectBound` trait.
+- **Assumed:** The 14 `gridops-manager` failures under the leak check are this machine's socket path length: the crate is
+  untouched and passes 117 of 117 with the run's `TMPDIR` alone.
+- **Hedged:** git 2.43 untried; the host measurement needs a deployment; the leak check did not cover the three packages
+  run without it.
+- **Evidence:** `git_cache` 67 passed; Clippy with CI's flags clean; three mutations each failed their own test.

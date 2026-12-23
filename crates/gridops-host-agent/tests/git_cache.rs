@@ -57,7 +57,7 @@ use std::{
     process::Output,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::Poll,
     time::{Duration, Instant},
@@ -179,21 +179,6 @@ const SLOW_TRANSFER: Duration = Duration::from_secs(4);
 /// #401: the stand-in's listen backlog, few enough to fill
 /// ([`Door::shut`]), and far more than any test connects at once.
 const BACKLOG: u32 = 64;
-
-/// #401: lets this file compile, and its tests fail on what they assert,
-/// before `Config::with_connect_bound` exists. The method of that name the
-/// change adds to `Config` is the one called from then on: an inherent method
-/// is taken before a trait's.
-#[allow(dead_code)]
-trait ConnectBound {
-    fn with_connect_bound(self, bound: Duration) -> Self;
-}
-
-impl ConnectBound for git_cache::Config {
-    fn with_connect_bound(self, _: Duration) -> Self {
-        self
-    }
-}
 
 /// `actions/checkout`'s fetch for `fetch-depth: 0`, after `fetch`.
 const FULL: [&str; 5] = [
@@ -486,6 +471,8 @@ struct Door {
     /// While set, a connection left hanging is sent the start of the
     /// server's side of the handshake ([`HALF_HELLO`]) first.
     half_hello: AtomicBool,
+    /// How many connections left hanging the other side has closed.
+    given_up: AtomicUsize,
     /// While set, a new connection takes one request, then is closed, so
     /// each request needs a connection of its own.
     single_use: AtomicBool,
@@ -1334,6 +1321,7 @@ fn serve(github: Arc<GitHub>, acceptor: TlsAcceptor) -> Result<String> {
                     // Takes what it is sent and answers no more, until the
                     // other side gives up.
                     let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+                    github.door.given_up.fetch_add(1, Ordering::AcqRel);
                     return;
                 }
                 let Ok(stream) = acceptor.accept(stream).await else {
@@ -6010,7 +5998,8 @@ async fn a_refresh_whose_tls_handshake_hangs_is_served_on_a_new_connection_after
 /// #401: the bound covers the whole TLS handshake, not only the wait for
 /// GitHub's first byte: a refresh's connection whose handshake GitHub starts
 /// to answer and never finishes is given up at the bound as well, and the job
-/// is served from the mirror over a new one.
+/// is served from the mirror over a new one. The `git fetch` given up leaves no
+/// helper behind that holds the hung connection open.
 #[tokio::test]
 async fn a_refresh_whose_tls_handshake_stops_halfway_is_served_on_a_new_connection() -> Result<()> {
     let Some(run) =
@@ -6041,6 +6030,59 @@ async fn a_refresh_whose_tls_handshake_stops_halfway_is_served_on_a_new_connecti
     ensure!(
         opened.len() == 2,
         "expected the hung connection and one more, got {opened:?}"
+    );
+    let deadline = Instant::now() + SLACK;
+    while fixture.github.door.given_up.load(Ordering::Acquire) == 0 {
+        ensure!(
+            Instant::now() < deadline,
+            "the hung connection is still open after its `git fetch` was given up"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    served_after_one_fetch(&fixture, &job, &sha, passed).await
+}
+
+/// #401: the bound holds for every connection of a `git fetch`, not only its
+/// first: when GitHub closes the one that answered and the next hangs while it
+/// is set up, that one is given up too, and the refresh starts again.
+#[tokio::test]
+async fn a_later_connection_of_one_git_fetch_that_hangs_is_replaced_as_well() -> Result<()> {
+    let Some(run) = rerun("a_later_connection_of_one_git_fetch_that_hangs_is_replaced_as_well")?
+    else {
+        return Ok(());
+    };
+    let fixture = fixture_with(run, |config| {
+        config
+            .with_connect_bound(BOUND)
+            .with_retry_waits(QUICK_RETRIES.to_vec())
+    })
+    .await?;
+    let sha = fixture.commits[1].clone();
+    let (job, mark) = connected(&fixture).await?;
+    let passed = fixture.github.job_fetch_calls();
+    // Every request of the refresh's `git fetch` needs a connection of its own.
+    fixture
+        .github
+        .door
+        .single_use
+        .store(true, Ordering::Release);
+    fixture.github.door.hang(&[false, true]);
+    let answered = fixture.fetched_within(&job, &sha, SOON).await;
+    let opened = fixture.github.door.since(mark);
+    answered.context(format!(
+        "the second connection of a `git fetch` hung and was not replaced; the connections GitHub was opened: {opened:?}"
+    ))?;
+    let [first, hung, next, ..] = opened.as_slice() else {
+        anyhow::bail!("expected an answered, a hung and a new connection, got {opened:?}");
+    };
+    ensure!(
+        !first.hung && hung.hung && opened.iter().filter(|one| one.hung).count() == 1,
+        "not the second connection alone that hung: {opened:?}"
+    );
+    let gap = next.at.duration_since(hung.at);
+    ensure!(
+        gap + SLACK / 4 >= BOUND && gap <= BOUND + SLACK,
+        "the hung connection was given up after {gap:?}, not {BOUND:?}"
     );
     served_after_one_fetch(&fixture, &job, &sha, passed).await
 }
@@ -6377,6 +6419,63 @@ async fn a_request_github_got_is_not_sent_again_by_the_connection_retry() -> Res
         got == 1 && opened.len() == 2,
         "a fetch GitHub took 2 s over: GitHub got it {got} time(s), not once; connections: {opened:?}"
     );
+    Ok(())
+}
+
+/// #401: a request whose body the cache passes on as it comes, a push, keeps
+/// the whole of it when its connection hangs: GitHub gets it once, complete, on
+/// the next connection, and the job gets GitHub's answer.
+#[tokio::test]
+async fn a_push_whose_connection_hangs_reaches_github_whole_and_once() -> Result<()> {
+    let Some(run) = rerun("a_push_whose_connection_hangs_reaches_github_whole_and_once")? else {
+        return Ok(());
+    };
+    let fixture = fixture_with(run, |config| config.with_connect_bound(BOUND)).await?;
+    let ca = fs::read(fixture.root.join("ca.pem"))?;
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::https(format!(
+            "http://{}",
+            fixture.cache.listen_addr()
+        ))?)
+        .tls_certs_only([reqwest::Certificate::from_pem(&ca)?])
+        .timeout(SOON)
+        .build()?;
+    // Far more than a socket holds, and not the same all through.
+    let pushed: Vec<u8> = (0..=250_u8).cycle().take(1 << 20).collect();
+    fixture.github.door.hang(&[true]);
+    let response = client
+        .post(format!(
+            "https://github.com/{OWNER}/{WIDGETS}/git-receive-pack"
+        ))
+        .header("content-type", "application/x-git-receive-pack-request")
+        .header("user-agent", JOB_AGENT)
+        .header("authorization", format!("basic {}", credential(ADMIN)))
+        .body(pushed.clone())
+        .send()
+        .await
+        .context(format!(
+            "the push got no answer; the connections GitHub was opened: {:?}",
+            fixture.github.door.since(0)
+        ))?;
+    let status = response.status().as_u16();
+    let got: Vec<Vec<u8>> = lock(&fixture.github.seen)
+        .iter()
+        .filter(|seen| seen.path.ends_with("/git-receive-pack"))
+        .map(|seen| seen.body.clone())
+        .collect();
+    let opened = fixture.github.door.since(0);
+    ensure!(
+        got.len() == 1 && opened.len() == 2,
+        "the push reached GitHub {} time(s), not once; status {status}; connections: {opened:?}",
+        got.len()
+    );
+    ensure!(
+        got[0] == pushed,
+        "GitHub got {} byte(s) of the push's {}, or other ones",
+        got[0].len(),
+        pushed.len()
+    );
+    ensure!(status != 502, "the job did not get GitHub's answer");
     Ok(())
 }
 

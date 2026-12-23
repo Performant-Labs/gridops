@@ -28,3 +28,12 @@
   >             return Ok(done);
   >         }
   >         let limit = self.request_limit;
+
+- **Fact:** Only a `POST` of an upload-pack request in protocol v2 is read by the cache; any other request, a
+  `git-receive-pack` push among them, is passed through with its body as it comes (the case T's push test takes).
+  **Source:** `crates/gridops-host-agent/src/git_cache/proxy.rs:261-264`
+  **Verbatim excerpt:**
+  >         if parts.method != Method::POST || !version_2 || !request {
+  >             return None;
+  >         }
+  >         self.repository(parts.uri.path(), "git-upload-pack")
