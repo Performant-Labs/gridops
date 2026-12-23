@@ -202,8 +202,9 @@ pub(super) async fn save_capacity(
     if scope == "repository" && repositories > body.max {
         return Err(context.error(ErrorCode::InvalidRequest));
     }
-    sqlx::query(
-        "UPDATE runner_pools SET min_count=?,desired_count=?,max_count=?,updated_at=? WHERE id=?",
+    let saved = sqlx::query(
+        "UPDATE runner_pools SET min_count=?,desired_count=?,max_count=?,updated_at=?
+          WHERE id=? AND state!='deleting'",
     )
     .bind(body.min)
     .bind(body.desired)
@@ -213,6 +214,10 @@ pub(super) async fn save_capacity(
     .execute(&state.database)
     .await
     .map_err(database_down)?;
+    // The pool was there a moment ago: it is being deleted, or just was.
+    if saved.rows_affected() == 0 {
+        return Err(context.error(ErrorCode::RevisionConflict));
+    }
     record_capacity_saved(
         &state,
         context,
@@ -383,9 +388,9 @@ fn fleet_error(context: RequestContext, error: &FleetError) -> FleetApiError {
         FleetError::InvalidRequest(_) | FleetError::InvalidIdentifier(_) => {
             ErrorCode::InvalidRequest
         }
-        FleetError::IdempotencyConflict | FleetError::StaleProfileRevision => {
-            ErrorCode::RevisionConflict
-        }
+        FleetError::IdempotencyConflict
+        | FleetError::StaleProfileRevision
+        | FleetError::PoolDeleting => ErrorCode::RevisionConflict,
         _ => {
             tracing::error!(request_id = %context.id(), "fleet profile dependency failed");
             ErrorCode::DependencyUnavailable

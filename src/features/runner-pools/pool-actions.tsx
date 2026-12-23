@@ -72,7 +72,7 @@ export function PoolActionsMenu({ pool, showOpen = true, triggerVariant = "ghost
             action: () => control({ data: { action: "delete", poolId: pool.id } }),
             after: () => navigate({ to: "/runner-pools" }),
             confirm: `Delete ${pool.name} and every runner it manages? This cannot be undone.`,
-            success: `${pool.name} deleted.`,
+            success: (result) => (result as { deleting?: true }).deleting ? `${pool.name} is being deleted. Its history can take a few minutes.` : `${pool.name} deleted.`,
           })}
         >
           Delete pool

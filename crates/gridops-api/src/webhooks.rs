@@ -409,7 +409,7 @@ async fn process_installation(
             .await?;
         sqlx::query(
             r#"UPDATE runner_pools SET paused=1,state='draining',updated_at=?
-              WHERE EXISTS (SELECT 1 FROM runner_pool_installations mapped
+              WHERE state!='deleting' AND EXISTS (SELECT 1 FROM runner_pool_installations mapped
                 WHERE mapped.pool_id=runner_pools.id AND mapped.installation_id=?)"#,
         )
         .bind(now)
@@ -461,7 +461,7 @@ async fn process_installation(
     if date_value(installation, "suspended_at").is_some() {
         sqlx::query(
             r#"UPDATE runner_pools SET paused=1,state='draining',updated_at=?
-              WHERE EXISTS (SELECT 1 FROM runner_pool_installations mapped
+              WHERE state!='deleting' AND EXISTS (SELECT 1 FROM runner_pool_installations mapped
                 WHERE mapped.pool_id=runner_pools.id AND mapped.installation_id=?)"#,
         )
         .bind(now)
@@ -540,7 +540,7 @@ async fn process_installation_repositories(
                      WHERE membership.pool_id=runner_pools.id ORDER BY membership.created_at,repo.id LIMIT 1),installation_id),
                    paused=CASE WHEN NOT EXISTS (SELECT 1 FROM runner_pool_repositories membership
                      WHERE membership.pool_id=runner_pools.id) THEN 1 ELSE paused END,
-                   state=CASE WHEN NOT EXISTS (SELECT 1 FROM runner_pool_repositories membership
+                   state=CASE WHEN state='deleting' THEN state WHEN NOT EXISTS (SELECT 1 FROM runner_pool_repositories membership
                      WHERE membership.pool_id=runner_pools.id) THEN 'draining' ELSE 'updating' END,
                    configuration_version=configuration_version+1,updated_at=?
                    WHERE scope='repository' AND (repository_id=? OR EXISTS (
@@ -986,7 +986,7 @@ async fn scale_for_queued_job(
             return Ok(());
         }
         sqlx::query(
-            "UPDATE runner_pools SET desired_count=?,state='scaling',updated_at=? WHERE id=?",
+            "UPDATE runner_pools SET desired_count=?,state='scaling',updated_at=? WHERE id=? AND state!='deleting'",
         )
         .bind(target)
         .bind(now)

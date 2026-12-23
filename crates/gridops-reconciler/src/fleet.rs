@@ -306,10 +306,13 @@ pub(super) async fn provision(
     let docker = profile.input.runtime_kind == gridops_core::fleet::RuntimeKind::Docker;
     let ephemeral = profile.input.mode == RunnerMode::Ephemeral;
     let now = now_millis();
-    sqlx::query(
+    // As on the built-in host: the pass loaded the pool earlier, so the insert
+    // asks whether it is being deleted by now (#402).
+    let recorded = sqlx::query(
         "INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,gitlab_connection_id,
            os,architecture,status,ephemeral,configuration_version,runtime,created_at,updated_at)
-         VALUES (?,?,?,?,?,?,?,?,?,'starting',?,?,?,?,?)",
+         SELECT ?,?,?,?,?,?,?,?,?,'starting',?,?,?,?,?
+          WHERE EXISTS (SELECT 1 FROM runner_pools WHERE id=? AND state!='deleting')",
     )
     .bind(runner_id.to_string())
     .bind(&pool.id)
@@ -340,8 +343,12 @@ pub(super) async fn provision(
     .bind(if docker { "vm" } else { "native" })
     .bind(now)
     .bind(now)
+    .bind(&pool.id)
     .execute(&app.database)
     .await?;
+    if recorded.rows_affected() == 0 {
+        return Ok(ProvisionAttempt::PoolDeleting);
+    }
     let service = FleetService::new(app.database.clone());
     let submitted = service
         .submit_intent(

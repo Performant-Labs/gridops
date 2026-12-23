@@ -458,6 +458,9 @@ enum ProvisionAttempt {
     HeldBack,
     /// No queued job needs another runner, so none was started.
     NoDemand,
+    /// The pool was deleted, or marked `deleting`, after this pass loaded it,
+    /// so no runner was recorded or started (#402).
+    PoolDeleting,
     /// The host had no safe capacity. `full_provider` names the provider whose
     /// runner budget is exhausted, so idle runners of that provider could make
     /// room.
@@ -749,11 +752,7 @@ async fn reconcile(app: &Reconciler) -> Result<()> {
         }
     }
     cleanup_retention(app).await?;
-    // Agent logs are kept for a day, including for machines that went quiet.
-    sqlx::query("DELETE FROM fleet_agent_logs WHERE received_at < ?")
-        .bind(now_millis() - gridops_core::fleet::registry::logs::AGENT_LOG_RETENTION_MILLIS)
-        .execute(&app.database)
-        .await?;
+    prune_agent_logs(app).await;
     sqlx::query("DELETE FROM oauth_states WHERE expires_at < ?")
         .bind(now_millis())
         .execute(&app.database)
@@ -878,12 +877,14 @@ async fn show_provider_unavailable(
         return Ok(());
     }
     if pool.state != PROVIDER_UNAVAILABLE_STATE {
-        sqlx::query("UPDATE runner_pools SET state=?,updated_at=? WHERE id=?")
-            .bind(PROVIDER_UNAVAILABLE_STATE)
-            .bind(now_millis())
-            .bind(&pool.id)
-            .execute(database)
-            .await?;
+        sqlx::query(
+            "UPDATE runner_pools SET state=?,updated_at=? WHERE id=? AND state!='deleting'",
+        )
+        .bind(PROVIDER_UNAVAILABLE_STATE)
+        .bind(now_millis())
+        .bind(&pool.id)
+        .execute(database)
+        .await?;
     }
     let mut providers = pool_providers(pool);
     providers.sort();
@@ -1168,6 +1169,11 @@ async fn reconcile_pool(
                     break;
                 }
                 ProvisionAttempt::NoDemand => break,
+                // What is left of the pool belongs to its deletion.
+                ProvisionAttempt::PoolDeleting => {
+                    tracing::info!(pool_id = %pool.id, "started no runner: the pool is being deleted");
+                    return Ok(());
+                }
                 ProvisionAttempt::Deferred {
                     reason,
                     full_provider,
@@ -1330,7 +1336,7 @@ fn pool_state(outcome: &PassOutcome) -> &'static str {
 /// Stores the state the pass ended in; the wait reason is kept only while
 /// the pool is waiting.
 async fn finish_pool_pass(database: &SqlitePool, pool_id: &str, state: &str) -> Result<()> {
-    sqlx::query("UPDATE runner_pools SET state=?,updated_at=? WHERE id=?")
+    sqlx::query("UPDATE runner_pools SET state=?,updated_at=? WHERE id=? AND state!='deleting'")
         .bind(state)
         .bind(now_millis())
         .bind(pool_id)
@@ -1396,7 +1402,7 @@ async fn maybe_scale_up(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> Re
         return Ok(());
     }
     let now = now_millis();
-    sqlx::query("UPDATE runner_pools SET desired_count=?,state='scaling',updated_at=? WHERE id=?")
+    sqlx::query("UPDATE runner_pools SET desired_count=?,state='scaling',updated_at=? WHERE id=? AND state!='deleting'")
         .bind(target)
         .bind(now)
         .bind(&pool.id)
@@ -1651,7 +1657,7 @@ async fn maybe_scale_down(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> 
     if target >= pool.desired_count {
         return Ok(());
     }
-    sqlx::query("UPDATE runner_pools SET desired_count=?,state='scaling',updated_at=? WHERE id=?")
+    sqlx::query("UPDATE runner_pools SET desired_count=?,state='scaling',updated_at=? WHERE id=? AND state!='deleting'")
         .bind(target)
         .bind(now_millis())
         .bind(&pool.id)
@@ -2724,7 +2730,10 @@ async fn provision_on_host(
     } else {
         ("linux", gridops_core::runner_arch_label())
     };
-    if let Err(error) = sqlx::query("INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,bitbucket_connection_id,gitlab_connection_id,os,architecture,status,ephemeral,configuration_version,runtime,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'starting',?,?,?,?,?)")
+    // The pass loaded the pool earlier, so the insert itself asks whether it
+    // may still get a runner: one recorded after the pool was marked would
+    // start for a pool whose deletion no longer looks for it (#402).
+    let recorded = sqlx::query("INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,bitbucket_connection_id,gitlab_connection_id,os,architecture,status,ephemeral,configuration_version,runtime,created_at,updated_at) SELECT ?,?,?,?,?,?,?,?,?,?,'starting',?,?,?,?,? WHERE EXISTS (SELECT 1 FROM runner_pools WHERE id=? AND state!='deleting')")
         .bind(&runner_id)
         .bind(&pool.id)
         .bind((platform == "github").then(|| target_repository.as_ref().map(|repository| repository.repository_id)).flatten())
@@ -2740,13 +2749,17 @@ async fn provision_on_host(
         .bind(&plan.runtime)
         .bind(now)
         .bind(now)
+        .bind(&pool.id)
         .execute(&app.database)
         .await
+        .map(|inserted| inserted.rows_affected() > 0);
+    if !matches!(recorded, Ok(true))
+        && gridops_core::failure_cleanup(true, false, false).release_capacity
     {
-        if gridops_core::failure_cleanup(true, false, false).release_capacity {
-            release_runner_capacity(app, &capacity_lease).await;
-        }
-        return Err(error.into());
+        release_runner_capacity(app, &capacity_lease).await;
+    }
+    if !recorded? {
+        return Ok(ProvisionAttempt::PoolDeleting);
     }
     let start = AdmittedStart {
         runner_id,
@@ -3562,6 +3575,26 @@ async fn prune_inventory_snapshots(app: &Reconciler, now: i64) {
     }
 }
 
+/// Deletes the agent log lines older than a day, including those of machines
+/// that went quiet, in bounded batches (#402). A failure is logged and does
+/// not fail the pass: what is left goes on the next pass, as does anything
+/// past the per-pass cap.
+async fn prune_agent_logs(app: &Reconciler) {
+    use gridops_core::fleet::registry::logs;
+    match logs::prune_agent_logs(
+        &app.database,
+        now_millis() - logs::AGENT_LOG_RETENTION_MILLIS,
+        retention::BATCH_SIZE,
+        retention::MAX_BATCHES,
+    )
+    .await
+    {
+        Ok(0) => {}
+        Ok(deleted) => tracing::info!(deleted, "pruned old agent log lines"),
+        Err(error) => tracing::warn!(error = ?error, "could not prune old agent log lines"),
+    }
+}
+
 async fn enforce_log_storage_budget(app: &Reconciler) -> Result<()> {
     let budget_bytes = setting_i64(&app.database, "logStorageBudgetMb", 4_096)
         .await
@@ -3949,7 +3982,7 @@ async fn defer_pool_capacity(
         .retry_after_ms
         .map(|delay| now_millis().saturating_add(delay));
     sqlx::query(
-        "UPDATE runner_pools SET state='waiting',provision_retry_at=?,updated_at=? WHERE id=?",
+        "UPDATE runner_pools SET state='waiting',provision_retry_at=?,updated_at=? WHERE id=? AND state!='deleting'",
     )
     .bind(retry_at)
     .bind(now_millis())
@@ -4022,7 +4055,7 @@ async fn record_provision_failure(database: &SqlitePool, pool: &Pool) -> Result<
     let (circuit_open, delay_ms) = provision_failure_policy(attempts);
     let retry_at = now_millis().saturating_add(delay_ms);
     sqlx::query(
-        "UPDATE runner_pools SET provision_failure_count=?,provision_retry_at=?,provision_circuit_open=?,state=?,updated_at=? WHERE id=?",
+        "UPDATE runner_pools SET provision_failure_count=?,provision_retry_at=?,provision_circuit_open=?,state=?,updated_at=? WHERE id=? AND state!='deleting'",
     )
     .bind(attempts)
     .bind(retry_at)
@@ -5999,6 +6032,53 @@ mod tests {
         );
 
         database.close().await;
+        Ok(())
+    }
+
+    /// #402: a pass can have loaded a pool before its delete request. Nothing
+    /// it stores afterwards takes the pool out of `deleting`, which would put
+    /// a half-deleted pool back to work.
+    #[tokio::test]
+    async fn a_pass_that_loaded_a_pool_before_its_deletion_leaves_it_deleting() -> Result<()> {
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-reconciler-deleting-test-")
+            .tempdir()?;
+        let database = connect_database_path(&directory_temp.path().join("gridops.sqlite")).await?;
+        seed_macos_pool(&database, 0, false).await?;
+        let loaded = load_pools(&database).await?.remove(0);
+        let view = ManagerView {
+            container_states: HashMap::new(),
+            exit_reasons: HashMap::new(),
+            unavailable_providers: HashSet::from(["docker".to_owned()]),
+            provider_errors: HashMap::new(),
+        };
+        let mut states = Vec::new();
+        for write in ["finish", "provider unavailable", "deferred", "failed"] {
+            // Each write is judged on its own.
+            sqlx::query("UPDATE runner_pools SET paused=1,state='deleting' WHERE id='pool-1'")
+                .execute(&database)
+                .await?;
+            match write {
+                "finish" => finish_pool_pass(&database, &loaded.id, "active").await?,
+                "provider unavailable" => {
+                    show_provider_unavailable(&database, &view, &loaded).await?;
+                }
+                "deferred" => defer_pool_capacity(&database, &loaded, None, None).await?,
+                _ => record_provision_failure(&database, &loaded).await?,
+            }
+            let state: String =
+                sqlx::query_scalar("SELECT state FROM runner_pools WHERE id='pool-1'")
+                    .fetch_one(&database)
+                    .await?;
+            states.push((write, state));
+        }
+        assert_eq!(
+            states,
+            ["finish", "provider unavailable", "deferred", "failed"]
+                .map(|write| (write, "deleting".to_owned()))
+        );
+        database.close().await;
+        directory_temp.close()?;
         Ok(())
     }
 }
