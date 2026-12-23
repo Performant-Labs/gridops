@@ -36,7 +36,8 @@
 //! [`DEFAULT_CONNECT_BOUND`] is given up for a new one ([`connect`], #401).
 //!
 //! Mirrors are configured at start, tidied hourly and evicted, least
-//! recently used first, above the size limit ([`maintenance`]). The mirrors
+//! recently used first, above the size limit; `git gc` runs on one only when
+//! it is due, at a quiet moment ([`maintenance`]). The mirrors
 //! jobs used recently are warmed every few minutes, so a job's wait finds
 //! little to fetch ([`warm`]): with no credential (public repositories
 //! only), or, with the App, with its token.

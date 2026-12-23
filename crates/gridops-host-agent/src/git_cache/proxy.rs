@@ -306,6 +306,8 @@ impl Proxy {
             )),
             None => None,
         };
+        // The job is at its checkout, normally its first step (#413).
+        crate::activity::starts().happened();
         let held = self
             .store
             .ready(mirror, &fetch.wants, fetch.history, credential.as_ref())

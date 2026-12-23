@@ -3,64 +3,129 @@
 //! As the cache starts, every mirror an earlier run left is configured
 //! ([`configure_all`]): its config is the cache's own and it holds no
 //! reachability bitmap (#315). A job's first use of it does the same.
-//! Every hour, each mirror drops the want refs not served for a week and,
-//! when that or a refresh changed it, runs `git gc --prune=now` (writing no
-//! bitmap) under its exclusive lock. Then, while the mirrors together are
-//! over the size limit, the least recently used is removed whole; it fills
-//! again on demand. What a crash left beside the mirrors (a new mirror half
-//! made, a check's scratch repository, a replaced mirror) is removed once it
-//! is [`LEFTOVER_AFTER`] old. The upkeep fetches nothing: the mirrors jobs
-//! used recently are warmed by a task of their own, every few minutes
-//! ([`super::warm`]), so a warm-up never waits on a `git gc` here.
+//! Every hour, each mirror drops the want refs not served for a week under
+//! its exclusive lock. Then, while the mirrors together are over the size
+//! limit, the least recently used is removed whole; it fills again on demand.
+//! What a crash left beside the mirrors (a new mirror half made, a check's
+//! scratch repository, a replaced mirror) is removed once it is
+//! [`LEFTOVER_AFTER`] old. The upkeep fetches nothing: the mirrors jobs used
+//! recently are warmed by a task of their own, every few minutes
+//! ([`super::warm`]).
+//!
+//! `git gc --prune=now` rewrites a whole mirror, so it runs last, and only on
+//! a mirror that is due ([`due`], #413): one with as many loose objects or
+//! packs as git itself would collect at, or one not collected for a day that
+//! has anything to collect. When its last `gc` finished is the time of a file
+//! in the mirror ([`GC_MARKER`]), so a restart does not begin the day again.
+//! It waits for a quiet moment, when no runner or job is starting
+//! ([`Starts`]), up to a bound for the whole pass. While it waits it holds no
+//! lock, and it takes a mirror's lock only when it is free, never by queueing
+//! for it, so it delays no fetch. It writes no reachability bitmap.
 //!
 //! A mirror whose shared lock a runner keeps (one that stopped reading a
-//! pack, say) is skipped for the pass after `LOCK_TIMEOUT`, so it can't stall
+//! pack, say) is skipped for the pass after the lock timeout, so it can't stall
 //! the upkeep of the others.
 
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
+use anyhow::Context as _;
 use tokio::sync::OwnedRwLockWriteGuard;
 
 use super::store::{Store, USED_MARKER, WANT_REFS, WORK_PREFIXES, configure, git};
+use crate::{
+    activity::{self, Starts},
+    tree::touch,
+};
 
 const EVERY: Duration = Duration::from_hours(1);
 /// A want ref not served for this long is dropped.
 const UNSERVED_FOR: Duration = Duration::from_hours(7 * 24);
 const GC_TIMEOUT: Duration = Duration::from_mins(30);
 const GIT_TIMEOUT: Duration = Duration::from_mins(2);
-/// How long a pass waits for a mirror's exclusive lock before it skips it.
-const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// What the store keeps beside the mirrors while it works is this old only
 /// when a crash left it: a rebuild, the longest such work, is bounded by its
 /// fetch's hour, its check's four half hours (two in memory, then two on disk
 /// when the first did not finish) and its swap's wait.
 const LEFTOVER_AFTER: Duration = Duration::from_hours(6);
+/// An empty file in a mirror, dated when its last `git gc` finished, or when
+/// a pass first saw the mirror.
+const GC_MARKER: &str = "gridops-gc";
+/// An empty file in a mirror that has dropped want refs since its last
+/// `git gc`: their objects may be in its one pack, where nothing else shows
+/// that there is something to collect.
+const DROPPED_MARKER: &str = "gridops-dropped";
+
+/// When a pass runs `git gc` on a mirror, and how long it waits.
+struct Policy {
+    /// How long a pass waits for a mirror's exclusive lock, to drop its want
+    /// refs or to evict it, before it skips it.
+    lock_timeout: Duration,
+    /// A mirror with this many loose objects is due.
+    loose_objects: u64,
+    /// A mirror with this many packs is due.
+    packs: u64,
+    /// A mirror with anything to collect is due this long after its last
+    /// `git gc`.
+    longest: Duration,
+    /// How long nothing may have started before a moment counts as quiet.
+    quiet: Duration,
+    /// The longest a pass waits in all, for quiet moments and for mirrors in
+    /// use, from its first wait.
+    bound: Duration,
+    /// How long until a pass tries again to lock a mirror in use.
+    retry: Duration,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            lock_timeout: Duration::from_secs(30),
+            // git's own limits for `git gc --auto`, `gc.auto` and
+            // `gc.autoPackLimit`, which the mirrors turn off only so that git
+            // never starts one itself. They bound what a fetch searches.
+            loose_objects: 6_700,
+            packs: 50,
+            longest: Duration::from_hours(24),
+            // A job's checkout and installs.
+            quiet: Duration::from_mins(5),
+            // Leaves a long `git gc` room within the pass's hour.
+            bound: Duration::from_mins(30),
+            retry: Duration::from_secs(5),
+        }
+    }
+}
 
 pub(super) async fn run(store: Arc<Store>, max_bytes: u64) {
     let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + EVERY, EVERY);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        pass(&store, max_bytes, LOCK_TIMEOUT).await;
+        upkeep(&store, max_bytes, &Policy::default(), activity::starts()).await;
     }
 }
 
-/// One pass: tidies every mirror, then evicts down to `max_bytes`, waiting at
-/// most `lock_timeout` for each mirror's exclusive lock.
-async fn pass(store: &Store, max_bytes: u64, lock_timeout: Duration) {
+/// One pass: tidies every mirror, evicts down to `max_bytes`, then collects
+/// the garbage of the mirrors due for it, at quiet moments by `starts`.
+async fn upkeep(store: &Store, max_bytes: u64, policy: &Policy, starts: &Starts) {
     remove_leftovers(&store.root, SystemTime::now()).await;
     let mirrors = mirrors(&store.root);
+    let mut to_collect = Vec::new();
     for mirror in &mirrors {
-        if let Err(error) = tidy(store, mirror, lock_timeout).await {
-            tracing::warn!("Git cache: tidying {} failed: {error:#}", mirror.display());
+        match tidy(store, mirror, policy).await {
+            Ok(true) => to_collect.push(mirror.clone()),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!("Git cache: tidying {} failed: {error:#}", mirror.display());
+            }
         }
     }
-    evict(store, mirrors, max_bytes, lock_timeout).await;
+    evict(store, mirrors, max_bytes, policy.lock_timeout).await;
+    collect(store, to_collect, policy, starts).await;
 }
 
 /// `mirror`'s exclusive lock, or `None` when a holder of its shared lock
@@ -159,12 +224,12 @@ fn mirrors(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Drops the mirror's stale want refs, then collects its garbage if anything
-/// changed, while nothing else uses it; nothing, if it stays in use for
-/// `lock_timeout`.
-async fn tidy(store: &Store, mirror: &Path, lock_timeout: Duration) -> anyhow::Result<()> {
-    let Some(_exclusive) = exclusive(store, mirror, lock_timeout).await else {
-        return Ok(());
+/// Drops the mirror's stale want refs while nothing else uses it, and answers
+/// whether it is due for `git gc`; neither, if it stays in use for the lock
+/// timeout.
+async fn tidy(store: &Store, mirror: &Path, policy: &Policy) -> anyhow::Result<bool> {
+    let Some(_exclusive) = exclusive(store, mirror, policy.lock_timeout).await else {
+        return Ok(false);
     };
     let git_dir = ["--git-dir".as_ref(), mirror.as_os_str()];
     let refs = git(
@@ -194,6 +259,8 @@ async fn tidy(store: &Store, mirror: &Path, lock_timeout: Duration) -> anyhow::R
             lines.push('\n');
             lines
         });
+        // First, so a crash between the two leaves it known.
+        touch(&mirror.join(DROPPED_MARKER)).context("cannot record that want refs are dropped")?;
         git(
             &[
                 git_dir[0],
@@ -207,28 +274,205 @@ async fn tidy(store: &Store, mirror: &Path, lock_timeout: Duration) -> anyhow::R
         )
         .await?;
         store.forget(mirror, Some(&stale));
-    }
-    if store.take_refreshed(mirror) || !stale.is_empty() {
-        git(
-            &[
-                git_dir[0],
-                git_dir[1],
-                "gc".as_ref(),
-                "--quiet".as_ref(),
-                "--prune=now".as_ref(),
-            ],
-            // Whatever the mirror's own config says (#315).
-            &[("repack.writeBitmaps", "false".to_owned())],
-            None,
-            GC_TIMEOUT,
-        )
-        .await?;
         tracing::info!(
-            "Git cache: collected the garbage of {} ({} unserved commit(s) dropped)",
-            mirror.display(),
-            stale.len()
+            "Git cache: dropped {} unserved commit(s) of {}; its next `git gc` removes them",
+            stale.len(),
+            mirror.display()
         );
     }
+    Ok(due(mirror, policy).await?.is_some())
+}
+
+/// Why a mirror is due for `git gc`.
+enum Due {
+    /// It has as many loose objects or packs as the policy allows.
+    Size { loose_objects: u64, packs: u64 },
+    /// Its last `git gc` was this long ago, longer than the policy allows, or
+    /// its marker is in the future, and it has something to collect.
+    Interval(Option<Duration>),
+}
+
+impl std::fmt::Display for Due {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Size {
+                loose_objects,
+                packs,
+            } => write!(f, "it had {loose_objects} loose objects and {packs} packs"),
+            Self::Interval(Some(age)) => {
+                write!(f, "its last was {} h ago", age.as_secs() / 3600)
+            }
+            Self::Interval(None) => f.write_str("its last is dated in the future"),
+        }
+    }
+}
+
+/// Whether the mirror is due for `git gc`, and why. Its caller holds its
+/// exclusive lock. A mirror without a marker gets one: its interval starts
+/// now.
+async fn due(mirror: &Path, policy: &Policy) -> anyhow::Result<Option<Due>> {
+    let counted = git(
+        &[
+            "--git-dir".as_ref(),
+            mirror.as_os_str(),
+            "count-objects".as_ref(),
+            "-v".as_ref(),
+        ],
+        &[],
+        None,
+        GIT_TIMEOUT,
+    )
+    .await?;
+    let figure = |name: &str| {
+        counted
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, value)| value.parse::<u64>().ok())
+            .with_context(|| format!("`git count-objects` gave no {name}"))
+    };
+    let (loose_objects, packs) = (figure("count")?, figure("packs")?);
+    let marker = mirror.join(GC_MARKER);
+    let last = match std::fs::metadata(&marker) {
+        Ok(metadata) => Some(metadata.modified()?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            touch(&marker).context("cannot start the interval of its `git gc`")?;
+            None
+        }
+        Err(error) => return Err(error).context("cannot read when its last `git gc` was"),
+    };
+    if loose_objects >= policy.loose_objects || packs >= policy.packs {
+        return Ok(Some(Due::Size {
+            loose_objects,
+            packs,
+        }));
+    }
+    let something = loose_objects > 0 || packs > 1 || mirror.join(DROPPED_MARKER).exists();
+    let Some(last) = last.filter(|_| something) else {
+        return Ok(None);
+    };
+    // An error: a marker in the future, from a clock that was set back.
+    let age = SystemTime::now().duration_since(last).ok();
+    Ok(age
+        .is_none_or(|age| age >= policy.longest)
+        .then_some(Due::Interval(age)))
+}
+
+/// Collects the garbage of `mirrors`, one at a time, each at a quiet moment
+/// or once the pass has waited for the policy's bound. One still in use then
+/// is left for the next pass.
+async fn collect(store: &Store, mirrors: Vec<PathBuf>, policy: &Policy, starts: &Starts) {
+    // When the pass stops waiting: set by its first wait, for all of them.
+    let mut until = None;
+    for mirror in mirrors {
+        let began = Instant::now();
+        let Some(_exclusive) = at_quiet_moment(store, &mirror, policy, starts, &mut until).await
+        else {
+            tracing::debug!(
+                "Git cache: {} was still in use when the pass's {} min for waiting had passed; its `git gc` is left for the next pass",
+                mirror.display(),
+                policy.bound.as_secs() / 60
+            );
+            continue;
+        };
+        let waited = if passed(until) {
+            format!(
+                "without a quiet moment, since the pass's {} min for waiting had passed",
+                policy.bound.as_secs() / 60
+            )
+        } else {
+            format!(
+                "after waiting {} s for a quiet moment",
+                began.elapsed().as_secs()
+            )
+        };
+        if let Err(error) = collect_garbage(&mirror, policy, &waited).await {
+            tracing::warn!(
+                "Git cache: collecting the garbage of {} failed: {error:#}",
+                mirror.display()
+            );
+        }
+    }
+}
+
+/// Whether the pass has waited for as long as it may.
+fn passed(until: Option<Instant>) -> bool {
+    until.is_some_and(|until| Instant::now() >= until)
+}
+
+/// The mirror's exclusive lock, taken at a quiet moment or, once `until` has
+/// passed, at any; `None` when the mirror is in use then. The first wait sets
+/// `until`. Nothing is held while it waits, and the lock is only ever taken
+/// when it is free: a writer that queued for it would hold up every new fetch
+/// of the mirror.
+async fn at_quiet_moment(
+    store: &Store,
+    mirror: &Path,
+    policy: &Policy,
+    starts: &Starts,
+    until: &mut Option<Instant>,
+) -> Option<OwnedRwLockWriteGuard<()>> {
+    let access = Arc::clone(&store.locks(mirror).access);
+    loop {
+        let late = passed(*until);
+        let ready = || late || starts.quiet(policy.quiet);
+        // Asked again with the lock in hand: a job may have started.
+        if ready()
+            && let Ok(held) = Arc::clone(&access).try_write_owned()
+            && ready()
+        {
+            return Some(held);
+        }
+        if late {
+            return None;
+        }
+        let now = Instant::now();
+        let until = *until.get_or_insert(now + policy.bound);
+        if starts.quiet(policy.quiet) {
+            tokio::time::sleep_until(until.min(now + policy.retry).into()).await;
+        } else {
+            starts.wait_for_quiet(policy.quiet, until).await;
+        }
+    }
+}
+
+/// Runs `git gc` on the mirror and dates its marker, if it is still there (it
+/// may have been evicted) and still due (it may have been rebuilt). Its
+/// caller holds its exclusive lock and says how it `waited`.
+async fn collect_garbage(mirror: &Path, policy: &Policy, waited: &str) -> anyhow::Result<()> {
+    if !mirror.join("HEAD").is_file() {
+        return Ok(());
+    }
+    let Some(why) = due(mirror, policy).await? else {
+        return Ok(());
+    };
+    let began = Instant::now();
+    git(
+        &[
+            "--git-dir".as_ref(),
+            mirror.as_os_str(),
+            "gc".as_ref(),
+            "--quiet".as_ref(),
+            "--prune=now".as_ref(),
+        ],
+        // Whatever the mirror's own config says (#315).
+        &[("repack.writeBitmaps", "false".to_owned())],
+        None,
+        GC_TIMEOUT,
+    )
+    .await?;
+    touch(&mirror.join(GC_MARKER)).context("cannot record its `git gc`")?;
+    match std::fs::remove_file(mirror.join(DROPPED_MARKER)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).context("cannot forget its dropped want refs");
+        }
+        _ => {}
+    }
+    tracing::info!(
+        "Git cache: collected the garbage of {} in {:.1}s ({why}), {waited}",
+        mirror.display(),
+        began.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 

@@ -139,7 +139,9 @@ impl<H: RuntimeHelper> Dispatcher<H> {
             Receipt::New => {
                 let started = std::time::Instant::now();
                 activity::starting(&envelope, registration.bootstrap());
+                let under_way = activity::under_way(&envelope.operation);
                 let outcome = self.execute(&envelope, registration).await?;
+                drop(under_way);
                 activity::finished(&envelope, &outcome, started.elapsed());
                 outcome
             }

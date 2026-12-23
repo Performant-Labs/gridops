@@ -477,8 +477,6 @@ pub(super) struct Store {
     locks: Mutex<HashMap<PathBuf, Arc<Locks>>>,
     /// When each want ref of each mirror was last served or fetched.
     served: Mutex<HashMap<PathBuf, HashMap<String, Instant>>>,
-    /// Mirrors refreshed since the last maintenance.
-    refreshed: Mutex<HashSet<PathBuf>>,
     /// Whether each mirror's history may be served.
     verifications: Mutex<HashMap<PathBuf, Verification>>,
     /// The memory the checks' copies may go in; `None`: they go on disk
@@ -512,7 +510,6 @@ impl Store {
             tallies: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             served: Mutex::new(HashMap::new()),
-            refreshed: Mutex::new(HashSet::new()),
             verifications: Mutex::new(HashMap::new()),
             check_memory: None,
             started: Instant::now(),
@@ -1202,7 +1199,6 @@ impl Store {
             .entry(path.to_path_buf())
             .or_default()
             .extend(wants.iter().map(|sha| (sha.clone(), now)));
-        lock(&self.refreshed).insert(path.to_path_buf());
         touch(path);
         if let Ok(fingerprint) = fingerprint(path).await {
             self.mark(path, 1, &fingerprint).await;
@@ -1377,7 +1373,6 @@ impl Store {
             .entry(mirror.path.clone())
             .or_default()
             .extend(objects.iter().map(|sha| (sha.clone(), now)));
-        lock(&self.refreshed).insert(mirror.path.clone());
         self.unverify(&mirror.path);
         if by == By::Job {
             touch(&mirror.path);
@@ -1591,11 +1586,6 @@ impl Store {
             lock(&self.jobs).remove(path);
             lock(&self.tallies).remove(path);
         }
-    }
-
-    /// Whether the mirror at `path` was refreshed since this was last asked.
-    pub(super) fn take_refreshed(&self, path: &Path) -> bool {
-        lock(&self.refreshed).remove(path)
     }
 }
 

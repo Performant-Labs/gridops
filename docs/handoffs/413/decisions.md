@@ -18,3 +18,16 @@
     (GREEN or YELLOW, load under 40), and the runs after that used those, the final one included.
 - **Evidence:**
   - 16 new tests fail on behavior; a scratch prototype passes them; 14 single faults were each caught (`handoff-T-red.md`).
+
+## F (Phase 6) - 2026-12-23T10:00:00-07:00
+- **Decided:**
+  - "Want refs dropped since the last `gc`" is an empty file in the mirror, `gridops-dropped`, so it survives a restart too.
+  - The bound counts from the pass's first wait, and is set only when the pass has to wait.
+  - A mirror is asked again whether it is due once its lock is held, so an evicted or rebuilt one is not collected.
+  - The runner's script removes what is at the peak file's path before it writes, since the folder is the job's too.
+- **Assumed:**
+  - A fetch the proxy hands to GitHub before it asks the mirror does not count as a job's fetch through the cache.
+- **Hedged:**
+  - The real-Docker tests were not run. One existing one may need a new figure (`handoff-F.md`, "Tests that look wrong").
+- **Evidence:**
+  - `cargo test -p gridops-host-agent`: every test passes, T's 16 included. Clippy and fmt are clean.
