@@ -22,7 +22,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const parts = {
   // 863 s
   1: ["bin gridops-reconciler" /* 863 */],
-  // about 640 s: gridops-api, and the test files of gridops-core
+  // about 660 s: gridops-api, and the test files of gridops-core
   2: [
     "bin gridops-api" /* 120 */,
     "test control_plane_contracts" /* 39 */,
@@ -59,7 +59,7 @@ export const parts = {
     "test retention",
     "test unused_provider_images",
   ],
-  // about 670 s: gridops-host-agent, the small crates, every library and the doc tests
+  // about 660 s: gridops-host-agent, the small crates, every library and the doc tests
   3: [
     "bin gridops-host-agent",
     "bin gridops-manager" /* 16 */,
@@ -131,6 +131,8 @@ export function problems(parts, programs) {
 /**
  * The cargo commands that run `names`. Each is on the whole workspace, as the single job was, so that every crate is built with the same features.
  * Cargo has no option to name one library, and `--lib` also tests a library that switches testing off, so the other libraries are excluded.
+ * That takes those crates out of the feature choice too. It changes nothing today: `cargo tree -e features` is the same with and without
+ * gridops-reconciler, the one crate excluded. It would if an excluded crate ever asked a tested one for an optional feature.
  */
 export function commands(names, packages) {
   const of = (kind) => names.filter((n) => n.startsWith(`${kind} `)).map((n) => n.slice(kind.length + 1));

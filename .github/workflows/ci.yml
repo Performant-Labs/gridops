@@ -286,7 +286,9 @@ jobs:
     name: Rust format, lint, and tests
     needs: [rust-checks, rust-tests]
     if: always()
-    runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.TRUSTED_CI_AUTHORS || '[]'), github.event.pull_request.user.login))) && 'self-hosted-linux' || 'ubuntu-latest' }}
+    # Always hosted (free for this public repo): `always()` also runs this job after a new push
+    # cancelled the run, and waiting for a self-hosted runner then would hold up the new run.
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Check that every Rust job passed

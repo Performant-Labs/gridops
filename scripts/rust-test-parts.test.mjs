@@ -75,8 +75,12 @@ describe("the CI workflow", () => {
   const workflow = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
   const job = (id) => new RegExp(`^  ${id}:\\n((?:    .*\\n|\\n|  *#.*\\n)+)`, "m").exec(workflow)?.[1] ?? "";
 
-  it("runs every part", () => {
-    assert.deepEqual(/^ +part: \[(.*)\]$/m.exec(job("rust-tests"))?.[1].split(", "), Object.keys(parts));
+  it("runs every part, and nothing in it can skip one or let it fail unseen", () => {
+    const matrix = `    strategy:\n      fail-fast: false\n      matrix:\n        part: [${Object.keys(parts).join(", ")}]\n    runs-on: `;
+    assert.ok(job("rust-tests").includes(matrix), "the matrix holds every part and nothing else");
+    assert.doesNotMatch(job("rust-tests"), /^    if:/m);
+    assert.match(job("rust-tests"), /- name: Run Rust tests\n        env:\n          GRIDOPS_TEST_REQUIRE_TMPFS: "1"\n        run: /);
+    for (const id of ["rust-checks", "rust-tests", "rust"]) assert.doesNotMatch(job(id), /continue-on-error/, id);
     assert.match(job("rust-tests"), /check-temp-leaks\.sh node scripts\/rust-test-parts\.mjs run \$\{\{ matrix\.part \}\}/);
     assert.match(job("rust-tests"), /GRIDOPS_TEST_REQUIRE_TMPFS: "1"/);
   });
@@ -87,5 +91,7 @@ describe("the CI workflow", () => {
     assert.match(summary, /^    name: Rust format, lint, and tests$/m);
     assert.match(summary, /^    needs: \[rust-checks, rust-tests\]$/m);
     assert.match(summary, /^    if: always\(\)$/m);
+    assert.ok(summary.includes("CHECKS: ${{ needs.rust-checks.result }}\n          TESTS: ${{ needs.rust-tests.result }}\n"));
+    assert.match(summary, /^          \[ "\$CHECKS" = success \] && \[ "\$TESTS" = success \]$/m);
   });
 });
