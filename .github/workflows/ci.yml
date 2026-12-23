@@ -148,16 +148,15 @@ jobs:
           GUARD_SCRIPT: ${{ steps.base-guard.outputs.script }}
         run: node "$GUARD_SCRIPT"
 
-  rust:
-    name: Rust format, lint, and tests
+  # The Rust job runs as four jobs at the same time: these checks, and the tests in three parts
+  # (scripts/rust-test-parts.mjs). As one job it took 55 minutes. The job `rust` below sums them up.
+  rust-checks:
+    name: Rust format and lint
     # The same runner rule as the web job, but the trusted label is
-    # self-hosted-linux-fast: the full Rust build takes about 28 minutes on the
-    # slow light pool and hits the 30 minute timeout (#134). Even on the fast
-    # pool, several PRs at once pushed it past 30 minutes (PR #188, 2026-11-22),
-    # and a busy runner host pushed it past 45 with every test passing (PR #403,
-    # 2026-12-22), so the limit is 75.
+    # self-hosted-linux-fast: the Rust builds are too slow on the light pool (#134).
+    # It takes about 8 minutes; a busy runner host can double that.
     runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.TRUSTED_CI_AUTHORS || '[]'), github.event.pull_request.user.login))) && 'self-hosted-linux-fast' || 'ubuntu-latest' }}
-    timeout-minutes: 75
+    timeout-minutes: 30
     # A fresh checkout builds everything once, so incremental compilation only
     # adds writes it never reuses, and full debug info is most of what lands in
     # target/. Line tables keep test backtraces' file and line. Together they
@@ -170,6 +169,12 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v5
         timeout-minutes: 5
+
+      - name: Set up Node.js (hosted runner only)
+        if: runner.environment == 'github-hosted'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
       # A hosted runner gets the Rust the self-hosted image carries (1.98.1,
       # printed by the step below on that image), not the newest stable: a
@@ -188,6 +193,12 @@ jobs:
           cargo fmt --version
           cargo clippy --version
 
+      # Every test program must be in exactly one part, or CI would skip it without a word.
+      - name: Check that every Rust test program is in one part
+        run: |
+          node scripts/rust-test-parts.mjs check
+          node --test scripts/rust-test-parts.test.mjs
+
       - name: Test the installer
         run: sh scripts/test-install.sh
 
@@ -203,6 +214,53 @@ jobs:
       - name: Test the temporary-folder leak check
         run: sh scripts/test-check-temp-leaks.sh
 
+  rust-tests:
+    name: Rust tests (part ${{ matrix.part }} of 3)
+    # One failing part must not hide what the others would find.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.TRUSTED_CI_AUTHORS || '[]'), github.event.pull_request.user.login))) && 'self-hosted-linux-fast' || 'ubuntu-latest' }}
+    # A part takes about 25 minutes, 11 of them to compile. A busy runner host pushed the
+    # single job past 45 minutes, 1.5 times its usual time (PR #403, 2026-12-22).
+    timeout-minutes: 50
+    # A fresh checkout builds everything once, so incremental compilation only
+    # adds writes it never reuses, and full debug info is most of what lands in
+    # target/. Line tables keep test backtraces' file and line. Together they
+    # cut the job's disk writes on a runner host whose disk is shared by every
+    # runner on it (#358).
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        timeout-minutes: 5
+
+      - name: Set up Node.js (hosted runner only)
+        if: runner.environment == 'github-hosted'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # A hosted runner gets the Rust the self-hosted image carries (1.98.1,
+      # printed by the step below on that image), not the newest stable: a
+      # newer clippy brings new lints that fail `-D warnings` on code the
+      # fleet passes. Move this with the image.
+      - name: Set up Rust (hosted runner only)
+        if: runner.environment == 'github-hosted'
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt,clippy
+          rustup default 1.98.1
+
+      - name: Verify Rust toolchain
+        run: |
+          rustc --version
+          cargo --version
+          cargo fmt --version
+          cargo clippy --version
+
       # #370: the tests run with TMPDIR set to a fresh, empty directory, and
       # the step fails if they leave anything in it (a test temporary folder
       # that is never removed fills the runner host over time).
@@ -211,11 +269,33 @@ jobs:
       - name: Run Rust tests
         env:
           GRIDOPS_TEST_REQUIRE_TMPFS: "1"
-        run: sh scripts/check-temp-leaks.sh cargo test --workspace --locked
+        run: sh scripts/check-temp-leaks.sh node scripts/rust-test-parts.mjs run ${{ matrix.part }}
 
       # The Rust tests build without a number. This checks the path a numbered build takes: the environment reaches the binary.
+      # Part 3 has built the agent.
       - name: Check the build number reaches the agent
+        if: matrix.part == 3
         run: |
           out="$(GRIDOPS_BUILD_NUMBER=4242 GRIDOPS_COMMIT=abcdef0 cargo run --quiet --locked -p gridops-host-agent -- --version)"
           echo "$out"
           case "$out" in *"+build.4242 (abcdef0)") ;; *) echo "the agent does not report the build number"; exit 1 ;; esac
+
+  # The name the single job had: merge rules and people look for it. It passes only when every Rust job
+  # passed; one that failed, was cancelled, timed out or was skipped fails it.
+  rust:
+    name: Rust format, lint, and tests
+    needs: [rust-checks, rust-tests]
+    if: always()
+    # The same runner rule as the web job, but the trusted label is the light pool's: this job runs
+    # one `echo`. `always()` also runs it after a new push cancelled the run, and the new run waits
+    # for it, so it must not queue behind the builds.
+    runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.TRUSTED_CI_AUTHORS || '[]'), github.event.pull_request.user.login))) && (vars.CI_RUNNER_LIGHT || 'self-hosted-linux') || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: Check that every Rust job passed
+        env:
+          CHECKS: ${{ needs.rust-checks.result }}
+          TESTS: ${{ needs.rust-tests.result }}
+        run: |
+          echo "format and lint: $CHECKS; tests: $TESTS"
+          [ "$CHECKS" = success ] && [ "$TESTS" = success ]
