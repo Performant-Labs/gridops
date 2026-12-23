@@ -1611,10 +1611,14 @@ async fn evict_idle_fleet_runner(
             }
         }
         let now = now_millis();
+        let (arch, cutoff, heartbeat_now) = label_binds();
         let claimed = sqlx::query(CLAIM_IDLE_FLEET_RUNNER)
             .bind(&runner.id)
             .bind(now - FLEET_IDLE_EVICTION_GRACE_MS)
             .bind(now)
+            .bind(arch)
+            .bind(cutoff)
+            .bind(heartbeat_now)
             .execute(&app.database)
             .await?
             .rows_affected()
@@ -1672,6 +1676,13 @@ async fn gives_up_its_place(
     })
 }
 
+/// The binds of [`gridops_core::pool_runs_job_on_runners_system!`]: the
+/// architecture label, then the heartbeat cutoff and now.
+fn label_binds() -> (&'static str, i64, i64) {
+    let (cutoff, now) = gridops_core::platform_eligibility();
+    (gridops_core::runner_arch_label(), cutoff, now)
+}
+
 /// The fleet runners of `pool_id` that may be idle, as far as the database
 /// knows, while fleet work in the pool waits: longest unchanged first, each with
 /// when it was first seen running.
@@ -1680,9 +1691,13 @@ async fn idle_fleet_runners(
     pool_id: &str,
     now: i64,
 ) -> Result<Vec<(String, i64)>> {
+    let (arch, cutoff, heartbeat_now) = label_binds();
     Ok(sqlx::query_as(IDLE_FLEET_RUNNERS)
         .bind(pool_id)
         .bind(now - FLEET_IDLE_EVICTION_GRACE_MS)
+        .bind(arch)
+        .bind(cutoff)
+        .bind(heartbeat_now)
         .fetch_all(database)
         .await?)
 }
@@ -1702,16 +1717,20 @@ async fn idle_fleet_runner_to_evict(
 }
 
 /// SQL: fleet runner `r` may be idle, and fleet work of its pool waits. `?2` is
-/// the end of the grace period.
+/// the end of the grace period. The anonymous `?` that follow the numbered ones
+/// are those of [`gridops_core::pool_runs_job_on_runners_system!`]: bind
+/// [`label_binds`] after them.
 ///
 /// - It is idle for certain, as far as jobs that name a runner tell.
 /// - Its status has not changed in the grace period: it may just have finished
 ///   a job.
-/// - No job for its OS waits in a repository it serves: its own or, for an
-///   organization's runner, any of the pool's installation. GitHub may have given
-///   it that job already, and show it as queued still. A job that only a run's
-///   own runner can take does not count, and such a runner is left to its own
-///   clean-up (#409).
+/// - No job waits in a repository it serves (its own or, for an organization's
+///   runner, any of the pool's installation) that its pool runs on the runner's
+///   system, by the labels the pool is given jobs by. GitHub may have given it
+///   that job already, and show it as queued still. A job held for an approval
+///   (`waiting`), one that asks only for a label the pool does not carry (a
+///   GitHub-hosted one), and one that only a run's own runner can take do not
+///   count; such a runner is left to its own clean-up (#409).
 ///
 /// The open jobs lead (`CROSS JOIN` keeps that order), through their partial
 /// index: they are few, while an organization's runs are not.
@@ -1723,19 +1742,19 @@ macro_rules! fleet_runner_may_be_idle {
             AND EXISTS (SELECT 1 FROM workload_intents own WHERE own.workload_id=r.id)
             AND EXISTS (SELECT 1 FROM workload_intents waiting
                          WHERE waiting.pool_id=r.pool_id AND waiting.status='queued')
-            AND NOT EXISTS (SELECT 1 FROM workflow_jobs job INDEXED BY workflow_jobs_open_created_idx
-                             CROSS JOIN workflow_runs run ON run.id=job.run_id
+            AND NOT EXISTS (SELECT 1 FROM workflow_jobs wj INDEXED BY workflow_jobs_open_created_idx
+                             CROSS JOIN workflow_runs run ON run.id=wj.run_id
                              CROSS JOIN repositories repo ON repo.id=run.repository_id
-                             WHERE job.status<>'completed' AND job.status IN ('queued','waiting')
+                             WHERE wj.status<>'completed' AND wj.status='queued'
                                AND run.status!='completed'
                                AND CASE WHEN r.target_repository_id IS NULL
                                      THEN repo.installation_id=(SELECT pool.installation_id FROM runner_pools pool WHERE pool.id=r.pool_id)
                                      ELSE repo.id=r.target_repository_id END
-                               AND (instr(lower(job.labels),'"'||lower(r.os)||'"')>0
-                                    OR (instr(lower(job.labels),'"linux"')=0 AND instr(lower(job.labels),'"windows"')=0
-                                        AND instr(lower(job.labels),'"macos"')=0))
-                               AND NOT EXISTS (SELECT 1 FROM json_each(job.labels) asked WHERE "#,
-            gridops_core::own_run_label!("job", "CAST(asked.value AS TEXT)"),
+                               AND "#,
+            gridops_core::pool_runs_job_on_runners_system!("r"),
+            r#"
+                               AND NOT EXISTS (SELECT 1 FROM json_each(wj.labels) asked WHERE "#,
+            gridops_core::own_run_label!("wj", "CAST(asked.value AS TEXT)"),
             "))"
         )
     };

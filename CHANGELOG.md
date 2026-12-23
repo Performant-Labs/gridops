@@ -193,6 +193,20 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **A fleet runner that is still connecting, or has accepted a job, is no longer
+  removed to make room for waiting work (#405).** The wait before a runner may
+  give up its place now starts when GitHub first shows it online, not when its
+  container started, so a runner that needs minutes to connect keeps its place.
+  A runner a job names, or that a queued job it could take (in any repository of
+  its organization, for an organization's runner) is waiting for, is kept. A job
+  held for an approval, or one that asks only for a GitHub-hosted label, does
+  not keep it. A runner that never shows online is still removed after 10
+  minutes. As a result an idle runner now frees its place about 2 minutes later
+  than before, GridOps asks GitHub about at most 8 runners per pass (and waits at
+  most 10 seconds for the answers), and a GitLab fleet runner is no longer
+  removed this way; it leaves by its pool's wait timeout. Rebalancing takes only
+  `online` or `idle` runners. A restart of the reconciler restarts the wait. No
+  migration and no agent change.
 - **Deleting a runner pool with a long history no longer locks the database.**
   The whole history went in one transaction whose foreign-key checks read every
   event and command of the pool's machines once per placement, so every other

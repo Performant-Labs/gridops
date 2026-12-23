@@ -788,7 +788,7 @@ async fn the_pick_and_the_claim_read_runners_and_jobs_through_indexes() -> Resul
         for (table, indexes) in [
             ("r", &[runner_index][..]),
             ("taken", &["workflow_jobs_run_status_idx", OPEN]),
-            ("job", &[OPEN]),
+            ("wj", &[OPEN]),
             ("run", &["INTEGER PRIMARY KEY"]),
         ] {
             let steps = plan
@@ -816,4 +816,138 @@ async fn the_pick_and_the_claim_read_runners_and_jobs_through_indexes() -> Resul
     database.close().await;
     directory.close()?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// What counts as a job it could take, and how long GitHub may take to answer
+// ---------------------------------------------------------------------------
+
+/// Only a job that is `queued`, in a repository the runner serves, and that
+/// the runner's pool runs by its labels keeps an idle runner. One held for a
+/// deployment approval (`waiting`) or asking only for a GitHub-hosted label may
+/// wait for ever, and would keep every idle runner of an organization for as
+/// long, while the work that waits for a place gets none.
+#[tokio::test]
+async fn only_a_queued_job_the_pool_runs_keeps_an_idle_runner() -> Result<()> {
+    for (what, labels, status, kept) in [
+        (
+            "a job held for an approval",
+            r#"["self-hosted","linux-large"]"#,
+            "waiting",
+            false,
+        ),
+        (
+            "a job for a GitHub-hosted label",
+            r#"["ubuntu-latest"]"#,
+            "queued",
+            false,
+        ),
+        (
+            "a job for a GitHub-hosted label and one the pool has",
+            r#"["ubuntu-latest","linux-large"]"#,
+            "queued",
+            false,
+        ),
+        (
+            "a job for a system the pool does not run",
+            r#"["self-hosted","macos"]"#,
+            "queued",
+            false,
+        ),
+        (
+            "a queued job the pool runs",
+            r#"["self-hosted","linux-large"]"#,
+            "queued",
+            true,
+        ),
+        (
+            "a queued job asking for the system labels only",
+            r#"["self-hosted","linux"]"#,
+            "queued",
+            true,
+        ),
+    ] {
+        let full = Full::new(1).await?;
+        let database = full.database();
+        sql(
+            database,
+            &format!(
+                "{} UPDATE workflow_jobs SET status='{status}' WHERE id=40;",
+                queued_job(40, 11, labels)
+            ),
+        )
+        .await?;
+        shows(full.github(), &full.runners[0], "online", false);
+        full.let_work_wait().await?;
+        assert_eq!(
+            full.after_a_pass().await?,
+            [0],
+            "first seen listening; {what}"
+        );
+        wait(database, 3).await?;
+        let left = full.after_a_pass().await?;
+        assert_eq!(
+            left,
+            if kept { vec![0] } else { Vec::new() },
+            "idle for the grace period; {what}"
+        );
+        full.finish().await?;
+    }
+    Ok(())
+}
+
+/// GitHub does not answer: the pass stops waiting after ten seconds and takes
+/// no runner of the pool, however many it had still to ask about. Once GitHub
+/// answers again the idle runner is found.
+#[tokio::test]
+async fn a_github_that_does_not_answer_holds_a_pass_for_ten_seconds_at_most() -> Result<()> {
+    let full = Full::new(2).await?;
+    let database = full.database();
+    for runner in &full.runners {
+        shows(full.github(), runner, "online", false);
+    }
+    full.let_work_wait().await?;
+    assert_eq!(full.after_a_pass().await?, [0, 1], "first seen listening");
+    wait(database, 3).await?;
+
+    *locked(&full.github().lookups_hang) = true;
+    let asked = || locked(&full.github().runners_asked).len();
+    let asked_before = asked();
+    let stuck = async {
+        full.fleet.fresh().await?;
+        let elapsed = tokio::time::Instant::now();
+        run_pass(&full.fleet.setup.app).await;
+        anyhow::Ok(elapsed.elapsed())
+    };
+    let clock = async {
+        while asked() == asked_before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        // Not yet: the limit is ten seconds from the first question.
+        assert_eq!(asked(), asked_before + 1);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+    };
+    let (elapsed, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(stuck, clock)
+    })
+    .await?;
+    let elapsed = elapsed?;
+    assert!(
+        elapsed >= Duration::from_secs(10) && elapsed < Duration::from_secs(12),
+        "the pass waited {elapsed:?}"
+    );
+    assert_eq!(
+        asked(),
+        asked_before + 1,
+        "it asked about one runner and gave up on the rest"
+    );
+    assert_eq!(full.in_service().await?, [0, 1]);
+    assert_eq!(full.removals(), Vec::<String>::new());
+
+    *locked(&full.github().lookups_hang) = false;
+    assert_eq!(full.after_a_pass().await?, [1], "GitHub answers again");
+    full.finish().await
 }

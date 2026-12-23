@@ -1925,7 +1925,7 @@ impl Fleet {
 
     /// The machine keeps its heartbeat, inventory, authority and probe
     /// current, as its agent does.
-    async fn fresh(&self) -> Result<()> {
+    pub(crate) async fn fresh(&self) -> Result<()> {
         let now = now_millis();
         sqlx::query(
             "UPDATE fleet_hosts SET last_heartbeat_at=?1,last_inventory_at=?1,authority_expires_at=?1+90000 WHERE id=?2",

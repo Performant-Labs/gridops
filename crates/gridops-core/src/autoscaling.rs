@@ -65,6 +65,7 @@ macro_rules! prioritised_job {
 /// ([`runner_arch_label`]), then [`platform_eligibility`]'s heartbeat cutoff
 /// and now. Queue ownership and [`pool_platform_labels`] both read this, so a
 /// label counts as offered exactly when some pool could run it.
+#[macro_export]
 macro_rules! pool_platforms {
     () => {
         concat!(
@@ -81,7 +82,7 @@ macro_rules! pool_platforms {
                 UNION ALL
                 -- Each fleet platform the pool runs on.
                 SELECT profile.execution_os,profile.architecture,",
-            crate::fleet_platform_eligible!("profile.id"),
+            $crate::fleet_platform_eligible!("profile.id"),
             " FROM pool_execution_profiles profile
                 WHERE profile.pool_id=candidate.id AND profile.enabled=1 AND profile.archived_at IS NULL
               "
@@ -92,7 +93,7 @@ macro_rules! pool_platforms {
 /// The binds of [`pool_platforms!`] after the architecture label: the
 /// heartbeat cutoff and now, as `fleet::targets` binds them for its machine
 /// checks.
-fn platform_eligibility() -> (i64, i64) {
+pub fn platform_eligibility() -> (i64, i64) {
     let now = crate::now_millis();
     (now - 45_000, now)
 }
@@ -100,13 +101,14 @@ fn platform_eligibility() -> (i64, i64) {
 /// Whether the `platform` row of [`pool_platforms!`] runs GitHub job `wj`'s
 /// labels in pool `candidate`. The label of the job's own run (#409) is matched
 /// by the pool label in it. Binds nothing.
+#[macro_export]
 macro_rules! github_platform_runs_job {
     () => {
         concat!(
             r#"NOT EXISTS (
                 SELECT 1 FROM (
                   SELECT CASE WHEN "#,
-            crate::own_run_label!("wj", "CAST(asked.value AS TEXT)"),
+            $crate::own_run_label!("wj", "CAST(asked.value AS TEXT)"),
             r#"
                     THEN lower(substr(CAST(asked.value AS TEXT),1,length(CAST(asked.value AS TEXT))-length('--run-'||wj.run_id)))
                     ELSE lower(CAST(asked.value AS TEXT)) END AS label
@@ -126,6 +128,31 @@ macro_rules! github_platform_runs_job {
                   (NOT EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=candidate.id) AND requested.label='self-hosted-macos' AND platform.os='macos')
                 )
               )"#
+        )
+    };
+}
+
+/// SQL: the pool of `runners` row `$runner` runs the labels of the job `wj` on
+/// the runner's own system, as it would for that job's queue ownership
+/// ([`github_platform_runs_job!`], the one label matcher): a job that asks only
+/// for a label no platform of the pool has, such as a GitHub-hosted one, is not
+/// one the runner could take. Whether a machine could start a runner now does
+/// not matter here, since the runner exists. Binds, in this order, the
+/// architecture label ([`runner_arch_label`]), then [`platform_eligibility`]'s
+/// heartbeat cutoff and now: [`pool_platforms!`] needs them.
+#[macro_export]
+macro_rules! pool_runs_job_on_runners_system {
+    ($runner:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM runner_pools candidate WHERE candidate.id=",
+            $runner,
+            ".pool_id AND EXISTS (SELECT 1 FROM (",
+            $crate::pool_platforms!(),
+            ") platform WHERE platform.os=lower(",
+            $runner,
+            ".os) AND ",
+            $crate::github_platform_runs_job!(),
+            "))"
         )
     };
 }

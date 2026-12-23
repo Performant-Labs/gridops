@@ -449,6 +449,9 @@ pub(crate) struct GitHubRegistrations {
     /// being asked for as the barrier counts (or after two seconds), so that
     /// many passes decide about the same runner at once (#405).
     pub(crate) lookups_meet: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// While set, an answer about one runner never comes (within an hour on
+    /// `tokio`'s clock), as when GitHub hangs (#405).
+    pub(crate) lookups_hang: Mutex<bool>,
 }
 
 impl GitHubRegistrations {
@@ -465,6 +468,13 @@ impl GitHubRegistrations {
             .clone();
         if let Some(meet) = meet {
             let _ = tokio::time::timeout(Duration::from_secs(2), meet.wait()).await;
+        }
+        let hang = *self
+            .lookups_hang
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if hang {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
         }
         let (status, body) = self
             .runner_answers
