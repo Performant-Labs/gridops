@@ -362,7 +362,7 @@ pub(crate) fn runner(bootstrap: &Bootstrap) -> Option<Runner> {
 
 /// Picks the job a runner took out of its console output. The runner names
 /// the job in its set-up step, which is mirrored into more than one page, so
-/// each name is logged once.
+/// each name is logged once. Every such line is a start.
 #[derive(Default)]
 pub(crate) struct JobLines {
     partial: Vec<u8>,
@@ -382,12 +382,13 @@ impl JobLines {
                 continue;
             }
             let line = std::mem::take(&mut self.partial);
-            if let Some(job) = job_name(&String::from_utf8_lossy(&line))
-                && self.job.as_deref() != Some(job)
-            {
-                tracing::info!(placement = %placement, "runner picked up job \"{job}\"");
+            if let Some(job) = job_name(&String::from_utf8_lossy(&line)) {
+                // A runner's next job may have the name of its last one.
                 starts().happened();
-                self.job = Some(job.to_owned());
+                if self.job.as_deref() != Some(job) {
+                    tracing::info!(placement = %placement, "runner picked up job \"{job}\"");
+                    self.job = Some(job.to_owned());
+                }
             }
         }
     }

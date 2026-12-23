@@ -60,3 +60,18 @@
   - The exposure of finding 1 is small: only a runner that shares the Docker socket gets the script that writes the file.
 - **Evidence:**
   - `open_regular` opens before it compares inodes (`crates/gridops-host-agent/src/package_cache/cargo.rs`).
+
+## Finished outside the pipeline - 2026-12-23 12:41 MST
+
+The operator stopped the pipeline run after the review (R, verdict REWORK) and finished #413 and #418 by the lighter route
+for small DevOps fixes: fix, all checks on the final commit, one independent review, pull request.
+
+- **Stages that ran:** plan and its review, T-red, F, T-green, R.
+- **Stages that did not run:** F's rework round was not finished (its fix for finding 1 was written, its checks never ran), and
+  no T-green or R followed it.
+- **R's finding 1 (block), fixed:** `memory_peak` returns `None` for what is not a regular file before it opens anything. No test
+  tells "opened and refused" from "never opened"; the order in the source shows it.
+- **R's finding 2 (warn), fixed:** every "Complete job name" line starts the quiet window, also when the name is the last job's.
+  The name is still logged once. Test: `a_second_job_of_the_same_name_starts_the_window_again`.
+- **R's findings 3 and 4 (warn), left as follow-ups:** moving `open_regular` to `tree.rs`, and the copied script in
+  `script_before_418`. Neither changes what the agent does.

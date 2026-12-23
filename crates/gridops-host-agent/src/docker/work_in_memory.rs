@@ -125,6 +125,9 @@ trap gridops_record_memory_peak EXIT
 fn memory_peak(runner_root: &Path) -> Option<u64> {
     let path = runner_root.join(MEMORY_PEAK_FILE);
     let checked = fs::symlink_metadata(&path).ok()?;
+    if !checked.is_file() {
+        return None;
+    }
     let mut recorded = String::new();
     open_regular(&path, Some(&checked))?
         .take(64)

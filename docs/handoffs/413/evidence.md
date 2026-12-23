@@ -60,7 +60,7 @@
   >             return Authorization::Allowed;
   >         }
 - **Fact:** the end figure is read from the last line of `df -Pk` (total, then used), which the stand-in `docker` prints.
-  **Source:** `crates/gridops-host-agent/src/docker/work_in_memory.rs:899-904`
+  **Source:** `crates/gridops-host-agent/src/docker/work_in_memory.rs:902-907`
   **Verbatim excerpt:**
   > fn used_and_size(df: &str) -> Option<(u64, u64)> {
   >     let mut fields = df.lines().last()?.split_whitespace().skip(1);
