@@ -2,8 +2,11 @@
 //! the platform adapters; until then the agent reports only its physical root
 //! domain, and unknown values stay unknown rather than zero.
 
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::{
     collections::HashMap,
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -465,7 +468,7 @@ impl DiskIoReader {
     /// A reader of the disks behind Docker's data root and the runner
     /// workspaces on this host (Linux); of none elsewhere.
     pub fn for_host() -> Self {
-        Self::new(workspace_disks())
+        Self::new(workspace_disks(Path::new("/")))
     }
 
     /// The rates since the baseline, given `diskstats` (the text of
@@ -557,12 +560,13 @@ const DOCKER_DATA_ROOT: &str = "/var/lib/docker";
 /// The whole disks behind Docker's data root and the runner workspaces
 /// (`SHARED_WORK_ROOT`), each once, as `/proc/diskstats` names them. A path
 /// that is missing or not on a block device (an overlay, a tmpfs, a btrfs
-/// subvolume) adds none.
+/// subvolume) adds none. Every host file is read under `root`: `/`, or a
+/// test's folder.
 #[cfg(target_os = "linux")]
-fn workspace_disks() -> Vec<String> {
+pub fn workspace_disks(root: &Path) -> Vec<String> {
     let mut disks = Vec::new();
     for path in [DOCKER_DATA_ROOT, gridops_core::fleet::SHARED_WORK_ROOT] {
-        if let Some(disk) = backing_disk(std::path::Path::new(path)) {
+        if let Some(disk) = backing_disk(root, Path::new(path)) {
             if !disks.contains(&disk) {
                 disks.push(disk);
             }
@@ -573,21 +577,27 @@ fn workspace_disks() -> Vec<String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn workspace_disks() -> Vec<String> {
+pub fn workspace_disks(_root: &Path) -> Vec<String> {
     Vec::new()
+}
+
+/// The host's absolute `path` under `root`.
+#[cfg(target_os = "linux")]
+fn under(root: &Path, path: &Path) -> PathBuf {
+    root.join(path.strip_prefix("/").unwrap_or(path))
 }
 
 /// The whole disk behind `path`: its filesystem's device, found through
 /// `/sys/dev/block/MAJOR:MINOR`, or the disk a partition is on (util is a
 /// whole-disk measure).
 #[cfg(target_os = "linux")]
-fn backing_disk(path: &std::path::Path) -> Option<String> {
+fn backing_disk(root: &Path, path: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt as _;
-    let device = std::fs::metadata(path).ok()?.dev();
+    let device = std::fs::metadata(under(root, path)).ok()?.dev();
     // glibc's `major` and `minor` of a `dev_t`.
     let major = ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0x0000_0fff);
     let minor = ((device >> 12) & 0xffff_ff00) | (device & 0x0000_00ff);
-    let block = std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok()?;
+    let block = std::fs::canonicalize(root.join(format!("sys/dev/block/{major}:{minor}"))).ok()?;
     let disk = if block.join("partition").exists() {
         block.parent()?.to_path_buf()
     } else {
