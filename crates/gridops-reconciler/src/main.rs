@@ -1534,10 +1534,6 @@ async fn evict_idle_fleet_runner(
         let Some(runner) = current.iter().find(|runner| runner.id == *id) else {
             continue;
         };
-        // Without its GitHub id nobody can say what it does, so it stays.
-        let Some(github_runner_id) = runner.github_runner_id else {
-            continue;
-        };
         if lookups.len() == FLEET_EVICTION_LOOKUPS {
             break;
         }
@@ -1547,12 +1543,12 @@ async fn evict_idle_fleet_runner(
         {
             continue;
         }
-        lookups.push((runner, github_runner_id, *running_since));
+        lookups.push((runner, *running_since));
     }
     let deadline = tokio::time::Instant::now() + FLEET_EVICTION_LOOKUP_LIMIT;
-    for (runner, github_runner_id, running_since) in lookups {
+    for (runner, running_since) in lookups {
         app.sightings.asking(&runner.id);
-        let answer = gives_up_its_place(app, pool, runner, github_runner_id, running_since);
+        let answer = gives_up_its_place(app, pool, runner, running_since);
         match tokio::time::timeout_at(deadline, answer).await {
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => continue,
@@ -1593,16 +1589,19 @@ async fn evict_idle_fleet_runner(
 ///
 /// - it has been online without a job for the whole grace period, as far as
 ///   passes have seen. What it needed to connect does not count;
-/// - or it is offline and has been for the registration limit: since it
-///   started, or since a pass that had seen it online found it offline. Then it
-///   is not connecting any more.
+/// - or it is offline, and it is not connecting any more: it was seen online
+///   and has been offline for the registration limit, or it was never seen
+///   online, has run for the registration limit and has been seen offline for
+///   the grace period (a first sighting after a restart of the reconciler, which
+///   has forgotten what it saw, is not enough). GitHub not knowing the runner
+///   (404) counts as offline.
 ///
-/// Any other answer keeps it, and so does none.
+/// A runner without a GitHub id, as a persistent one is before its first job, is
+/// looked up by name. Any other answer keeps the runner, and so does none.
 async fn gives_up_its_place(
     app: &Reconciler,
     pool: &Pool,
     runner: &Runner,
-    github_runner_id: i64,
     running_since: i64,
 ) -> Result<bool> {
     use sightings::Shown;
@@ -1610,23 +1609,32 @@ async fn gives_up_its_place(
     let token = installation_token(app, runner.installation_id)
         .await?
         .context("GitHub App credentials are unavailable")?;
-    let answer = app
-        .github
-        .runner(registration_target(pool, runner), &token, github_runner_id)
-        .await?;
-    let shown = match (answer.status.as_str(), answer.busy) {
-        (_, true) => Shown::Busy,
-        ("online", false) => Shown::Listening,
-        ("offline", false) => Shown::Offline,
-        (status, false) => bail!("GitHub shows the runner as {status:?}"),
+    let target = registration_target(pool, runner);
+    let answer = match runner.github_runner_id {
+        Some(id) => app.github.runner(target, &token, id).await?,
+        None => {
+            app.github
+                .runner_by_name(target, &token, &runner.name)
+                .await?
+        }
     };
-    let shown_for = app.sightings.note(&runner.id, shown);
+    let shown = match answer
+        .as_ref()
+        .map(|answer| (answer.status.as_str(), answer.busy))
+    {
+        Some((_, true)) => Shown::Busy,
+        Some(("online", false)) => Shown::Listening,
+        Some(("offline", false)) | None => Shown::Offline,
+        Some((status, false)) => bail!("GitHub shows the runner as {status:?}"),
+    };
+    let noted = app.sightings.note(&runner.id, shown);
     Ok(match shown {
         Shown::Busy => false,
-        Shown::Listening => shown_for.is_some_and(|time| time >= FLEET_IDLE_EVICTION_GRACE_MS),
+        Shown::Listening => noted.for_millis >= FLEET_IDLE_EVICTION_GRACE_MS,
+        Shown::Offline if noted.connected => noted.for_millis >= fleet::REGISTRATION_TIMEOUT_MILLIS,
         Shown::Offline => {
-            shown_for.unwrap_or_else(|| now_millis() - running_since)
-                >= fleet::REGISTRATION_TIMEOUT_MILLIS
+            now_millis() - running_since >= fleet::REGISTRATION_TIMEOUT_MILLIS
+                && noted.for_millis >= FLEET_IDLE_EVICTION_GRACE_MS
         }
     })
 }
@@ -1716,7 +1724,9 @@ async fn idle_other_fleet_runner(
 ///   system, by the labels the pool is given jobs by. GitHub may have given it
 ///   that job already, and show it as queued still. A job held for an approval
 ///   (`waiting`), one that asks only for a label the pool does not carry (a
-///   GitHub-hosted one) do not count.
+///   GitHub-hosted one) do not count, nor does one that asks for an
+///   architecture other than the runner's own (`x64`, `arm64`): a pool with
+///   both runs it on its other platform.
 ///
 /// The open jobs lead (`CROSS JOIN` keeps that order), through their partial
 /// index: they are few, while an organization's runs are not.
@@ -1738,6 +1748,14 @@ macro_rules! fleet_runner_may_be_idle {
                                      ELSE repo.id=r.target_repository_id END
                                AND "#,
             gridops_core::pool_runs_job_on_runners_system!("r"),
+            r#"
+                               AND NOT EXISTS (SELECT 1 FROM json_each(wj.labels) asked
+                                    WHERE lower(CAST(asked.value AS TEXT)) IN ('x64','arm64','arm','x86')
+                                      AND lower(CAST(asked.value AS TEXT))<>COALESCE((
+                                          SELECT lower(profile.architecture)
+                                            FROM workload_intents mine
+                                            JOIN pool_execution_profiles profile ON profile.id=mine.profile_id
+                                           WHERE mine.workload_id=r.id),lower(CAST(asked.value AS TEXT))))"#,
             ")"
         )
     };

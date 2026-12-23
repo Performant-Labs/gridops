@@ -8,7 +8,9 @@
 //! equal answers.
 //!
 //! Kept in memory only. A reconciler that restarts has seen nothing yet, so every
-//! grace period starts again, which keeps runners rather than removing them.
+//! grace period starts again, which keeps runners rather than removing them: a
+//! runner first seen offline is also only taken once it has been seen offline
+//! for the grace period, however long it has run.
 
 use std::{
     collections::HashMap,
@@ -37,6 +39,19 @@ struct Sighting {
     shown: Shown,
     since: Instant,
     last: Instant,
+    /// GitHub has shown it online or busy at some time.
+    connected: bool,
+}
+
+/// How long GitHub has shown a runner the way it does now.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Noted {
+    /// Milliseconds, counted from the first of an unbroken row of equal
+    /// answers (or from the first answer).
+    pub(super) for_millis: i64,
+    /// It was shown online or busy at some time, here or before the answers
+    /// stopped being equal.
+    pub(super) connected: bool,
 }
 
 /// By runner id. Shared by every pass of this process.
@@ -52,29 +67,31 @@ impl Sightings {
         self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Notes that GitHub shows the runner as `shown` now, and answers for how
-    /// many milliseconds it has. `None` for a runner that is offline and was
-    /// never seen otherwise: it has not connected yet, and how long that has
-    /// taken counts from its start, not from here.
-    pub(super) fn note(&self, runner_id: &str, shown: Shown) -> Option<i64> {
+    /// Notes that GitHub shows the runner as `shown` now, and says for how long
+    /// it has, and whether it was ever shown connected. A first answer counts
+    /// from now: how long a runner has run says nothing about how long GitHub
+    /// has shown it this way, which is all that this process knows.
+    pub(super) fn note(&self, runner_id: &str, shown: Shown) -> Noted {
         let now = Instant::now();
         let mut seen = self.seen();
         seen.retain(|_, sighting| now.duration_since(sighting.last) < LIFETIME);
-        if shown == Shown::Offline && !seen.contains_key(runner_id) {
-            return None;
-        }
         let sighting = seen.entry(runner_id.to_owned()).or_insert(Sighting {
             shown,
             since: now,
             last: now,
+            connected: false,
         });
         if sighting.shown != shown {
             sighting.shown = shown;
             sighting.since = now;
         }
         sighting.last = now;
+        sighting.connected |= shown != Shown::Offline;
         let elapsed = now.duration_since(sighting.since).as_millis();
-        Some(i64::try_from(elapsed).unwrap_or(i64::MAX))
+        Noted {
+            for_millis: i64::try_from(elapsed).unwrap_or(i64::MAX),
+            connected: sighting.connected,
+        }
     }
 
     fn attempts(&self) -> MutexGuard<'_, HashMap<String, Instant>> {

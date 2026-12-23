@@ -391,14 +391,15 @@ impl GitHubClient {
         self.post(&path, token, json!({})).await
     }
 
-    /// One self-hosted runner, by its GitHub id. Any answer but the runner,
-    /// "not found" included, is an error.
+    /// One self-hosted runner, by its GitHub id. `Ok(None)` when GitHub answers
+    /// 404: it does not know the runner. Any other answer but the runner, a
+    /// rate limit included, is an error.
     pub async fn runner(
         &self,
         target: RunnerTarget<'_>,
         token: &str,
         runner_id: i64,
-    ) -> Result<JitRunner> {
+    ) -> Result<Option<JitRunner>> {
         let path = match target {
             RunnerTarget::Repository { owner, repository } => {
                 format!("/repos/{owner}/{repository}/actions/runners/{runner_id}")
@@ -407,7 +408,14 @@ impl GitHubClient {
                 format!("/orgs/{organization}/actions/runners/{runner_id}")
             }
         };
-        self.get(&path, token).await
+        let answer = self.try_get(&path, token).await?;
+        if answer.status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !answer.status.is_success() {
+            bail!("{}", answer.reason());
+        }
+        Ok(Some(answer.json()?))
     }
 
     pub async fn runner_by_name(

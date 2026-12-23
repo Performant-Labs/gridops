@@ -206,6 +206,22 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **A fleet runner that is still connecting, or has accepted a job, is no longer
+  removed to make room for waiting work (#405).** The wait before a runner may
+  give up its place now starts when GitHub first shows it online, not when its
+  container started, so a runner that needs minutes to connect keeps its place.
+  A runner a job names, or that a queued job it could take (in any repository of
+  its organization, for an organization's runner) is waiting for, is kept. A job
+  held for an approval, or one that asks only for a GitHub-hosted label, does
+  not keep it. A runner that never shows online is still removed after 10
+  minutes. As a result an idle runner now frees its place about 2 minutes later
+  than before. GridOps asks GitHub about at most 8 runners per pool and pass
+  (and waits at most 10 seconds for the answers), and about the same runner at
+  most once a minute. Rebalancing takes only `online` or `idle` runners (no
+  longer a `paused` or `stopped` one) that have listened for 2 minutes and that
+  no open job names. A restart of the reconciler restarts the wait. GitLab and
+  Bitbucket fleet runners are removed as before. No migration and no agent
+  change.
 - A runner that took a job is no longer cleaned up while the job runs. When a
   runner's start was never confirmed (the machine went silent just then), its
   placement went uncertain and its row failed; if the runner had really started
@@ -218,15 +234,6 @@ Known problems in the current release are in the README's
   jobs of GitHub runners, in every pool. A runner that exited, and one that
   somebody deletes, is cleaned up at once as before. No migration, no agent
   change. (#421)
-- **A runner that is still connecting, or has just taken a job, is no longer
-  removed as idle.** When start requests wait for a machine, GridOps gives up an
-  idle GitHub runner only after GitHub has shown it online and free for two
-  minutes, and while no queued job that its pool runs waits in a repository it
-  serves. For an organization's runner that is every repository. A runner that
-  never connects is removed after ten minutes, as a start that never registers
-  is. GridOps asks GitHub about at most eight runners per pool and pass, each at
-  most once a minute. GitLab and Bitbucket runners are chosen as before. No
-  migration, no agent change. (#405)
 - **An administrator can release a runner that was lost with its machine.** When
   a machine goes silent for ten minutes, or comes back without its data, a
   runner that was running there held its pool's place and the machine's budget
