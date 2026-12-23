@@ -17,3 +17,9 @@
 - **Assumed:** F's offline rule, which keeps more runners than the brief's, is wanted: a test now pins it. GitLab fleet runners no longer being evicted is what the brief's rule for a runner without a GitHub id asks.
 - **Hedged:** Left for the PR or the merge: the later #409 commits widen the same macro in another form; GitLab runners; paused or stopped runners no longer moved by rebalancing; more than 8 kept runners hide an idle one. The 10 second lookup limit has no test.
 - **Evidence:** fmt and workspace clippy clean; workspace tests pass, except 14 `gridops-manager` socket tests that failed on a too long temporary directory and pass (117) with a short one; each of the injected faults failed its test. See `handoff-T-green.md`.
+
+## R (Phase 8, combined review) — 2026-12-23T03:22:42-07:00
+- **Decided:** PASS, no blocking finding and no duplication: F widened and extended the existing check and query. Five warnings for the PR or a follow-up.
+- **Assumed:** The brief's "keep the runner" for a missing GitHub id is meant for GitLab fleet runners too, and its OS-only rule over a whole installation is intended.
+- **Hedged:** GitLab runners not evicted; paused or stopped runners not taken by rebalancing; GitHub-hosted or approval-waiting jobs keep idle organization runners; the 10 second limit untested; no changelog entry.
+- **Evidence:** Read the #405 diff, the changed code and the tests against the brief and the issue; T's runs were not repeated. See `handoff-R.md`.
