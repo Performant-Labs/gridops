@@ -104,6 +104,13 @@ impl Sightings {
             .collect()
     }
 
+    /// Whether GitHub last showed the runner listening for jobs.
+    pub(super) fn listens(&self, runner_id: &str) -> bool {
+        self.seen()
+            .get(runner_id)
+            .is_some_and(|sighting| sighting.shown == Shown::Listening)
+    }
+
     fn attempts(&self) -> MutexGuard<'_, HashMap<String, Instant>> {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner)
     }

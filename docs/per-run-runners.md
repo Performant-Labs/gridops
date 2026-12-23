@@ -167,6 +167,8 @@ The words:
   and can't start later. A runner may exist, whatever GridOps shows for it.
 - **Leaving:** the runner is out of service but not proven gone, for less than
   10 minutes, and its machine is not silent. This is normal after every job.
+  A runner that a job still holds is not leaving, though its row is out of
+  service: its place counts like that of a busy runner until the job ends.
 - **Stuck:** the same, but for 10 minutes or more, or the machine is silent. The
   10 minutes also cover a machine that answers but can't clean up: one that is
   paused, or whose agent is old.
@@ -185,7 +187,7 @@ What each state counts for. "Before / after" is the 10-minute limit:
 | Running, idle | yes / no | yes | yes | yes / no |
 | Running, with a job | no, the job no longer waits | yes | yes | no |
 | Start not confirmed within 5 minutes | no | yes | yes | yes / no |
-| Out of service, not proven gone | no | yes | yes | yes (leaving) / no (stuck) |
+| Out of service, not proven gone | no | yes | yes | yes (leaving) / no (stuck, or held by a job) |
 | Proven gone | no | no | no | yes |
 | Earlier epoch | no, at once | yes | yes | no, at once; once out of service, as in that row |
 
@@ -217,7 +219,7 @@ machine out of reach. It leaves the idle runner of a silent machine alone.
 | A runner that took the job itself | It is kept. The other pool's runner is the one too many |
 | A runner still connecting | It is not removed. Once connected it is like the first row |
 | A preparation that failed, or a start that never arrived | It is given up, and its place is free |
-| A start that succeeded after GridOps gave it up | The runner is cleaned up, and its place is free after that |
+| A start that succeeded after GridOps gave it up | The runner is cleaned up, and its place is free after that. If it has taken a job, it stays until the job ends (#421) |
 | A new epoch, with its data | The runner covers nothing. Its row goes and the machine cleans it up |
 
 **Two cases are accepted as they are:**
@@ -230,8 +232,10 @@ machine out of reach. It leaves the idle runner of a silent machine alone.
   runner lives but can't reach GitHub, its run waits as long as this lasts.
 
 A machine that never comes back, or comes back without its data, can't prove a
-running runner gone. That costs its pool one place until an administrator deals
-with the machine. It holds up no run elsewhere.
+running runner gone. That costs its pool one place until an administrator
+releases the runner: the machine's page lists it once the machine has been silent
+for 10 minutes or has a new epoch, and **Repair** frees its place and its budget
+(#422). Nothing is released by itself. It holds up no run elsewhere.
 
 ## Switch it on
 

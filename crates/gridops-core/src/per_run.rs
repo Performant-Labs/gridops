@@ -335,6 +335,38 @@ macro_rules! stuck {
     };
 }
 
+/// SQL: a placement of [`unsettled_without_row!`](crate::unsettled_without_row)
+/// is not on its way back soon: it is [`stuck!`](crate::stuck), or a job holds
+/// its runner, so that `GridOps` has not asked the machine to clean it up
+/// ([`open_job_keeps_runner!`](crate::open_job_keeps_runner), #421). A cleanup
+/// that was asked for counts whatever the job's row says: the machine reported
+/// the runner gone, and the end of the job is late. Binds nothing.
+#[macro_export]
+macro_rules! not_coming_back {
+    () => {
+        concat!(
+            "(",
+            $crate::stuck!(),
+            " OR (NOT EXISTS (SELECT 1 FROM host_commands asked_for
+                    WHERE asked_for.placement_id=left_over.id AND asked_for.kind='cleanup') AND ",
+            $crate::open_job_keeps_runner!("gone"),
+            "))"
+        )
+    };
+}
+
+/// SQL: another plain runner of a pool has just been claimed to make room and is
+/// still in service, since its removal asks GitHub first: idle, connected before
+/// the grace period, and its row changed within it although no job of it ended.
+/// Its place is on its way. Binds the pool, the runner that is wanted now, and
+/// the end of the grace period.
+pub const ANOTHER_RUNNER_IS_CLAIMED: &str = "SELECT EXISTS (SELECT 1 FROM runners claimed
+      WHERE claimed.pool_id=?1 AND claimed.id!=?2 AND claimed.status IN ('online','idle')
+        AND claimed.busy=0 AND claimed.deleted_at IS NULL AND claimed.target_run_id IS NULL
+        AND claimed.registered_at<=?3 AND claimed.updated_at>?3
+        AND NOT EXISTS (SELECT 1 FROM workflow_jobs last
+                         WHERE last.id=claimed.last_job_id AND last.updated_at>?3))";
+
 /// SQL: `runners` row `$runner`, registered for one run, is on the way for a job
 /// of it: recorded, not deleted, without a job yet, and not out of sight
 /// ([`runner_out_of_sight!`](crate::runner_out_of_sight)). Everything that asks

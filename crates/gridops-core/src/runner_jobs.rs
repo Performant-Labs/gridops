@@ -28,6 +28,34 @@ macro_rules! open_job_names_runner {
     };
 }
 
+/// SQL: an open job names the `runners` row `$runner`
+/// ([`open_job_names_runner!`](crate::open_job_names_runner)), and nobody ordered
+/// the runner to stop, so its machine is not asked to clean it up (#421).
+///
+/// Somebody who deletes or rebuilds a runner in the console or through the API,
+/// or deletes its pool, orders it to stop, job or no job. The API marks the
+/// runner's `Runner deleted` event `ordered` for these, and only these; pausing,
+/// scaling or reconciling a pool removes runners too, without the mark. Found by
+/// `runner_events_runner_idx (runner_id,event,…)`. Binds nothing.
+#[macro_export]
+macro_rules! open_job_keeps_runner {
+    ($runner:literal) => {
+        concat!(
+            "(NOT EXISTS (SELECT 1 FROM runner_events told
+                WHERE told.runner_id=",
+            $runner,
+            ".id AND told.event='Runner deleted'
+                  AND json_extract(told.metadata,'$.ordered')=1) AND ",
+            $crate::open_job_names_runner!(
+                " INDEXED BY workflow_jobs_open_created_idx",
+                "",
+                $runner
+            ),
+            ")"
+        )
+    };
+}
+
 /// SQL: what an update of `workflow_jobs` from GitHub's word sets `updated_at`
 /// to, for a statement `INSERT … ON CONFLICT(id) DO UPDATE SET …`. For a queued
 /// job that is when `GridOps` learned that it is queued, whatever GitHub's own

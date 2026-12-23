@@ -1918,7 +1918,7 @@ macro_rules! fleet_work_waits {
                 "r.pool_id",
                 concat!(
                     "left_over.host_id=b.host_id AND NOT ",
-                    gridops_core::stuck!()
+                    gridops_core::not_coming_back!()
                 )
             ),
             "=0)))"
@@ -3099,8 +3099,11 @@ async fn start_next(
             evict_surplus_runner(app, view, pool, &current, Some(provider)).await? > 0
         } else {
             let room = per_run::Room::Provider(provider);
+            // Only the host is full, unless the pool has no place either.
+            let for_place = starting.makes_way.then_some(purpose);
             let lookups = &mut starting.lookups;
-            per_run::make_room(app, view, pool, starting.demand, room, lookups).await?
+            per_run::make_room(app, view, pool, starting.demand, room, for_place, lookups).await?
+                == per_run::Freed::One
         };
         if made_room {
             if starting.makes_way {

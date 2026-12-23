@@ -164,7 +164,7 @@ macro_rules! pool_runs_job_on_runners_system {
 /// less its busy runners, counted as the reconciler counts them, and less the
 /// places that take no job, those of runners out of sight
 /// ([`runner_out_of_sight!`](crate::runner_out_of_sight)) and of placements that
-/// are [`stuck!`](crate::stuck) (#409). A plain job (`$for_a_run`, an SQL
+/// are [`not_coming_back!`](crate::not_coming_back) (#409). A plain job (`$for_a_run`, an SQL
 /// condition, is false) loses only those of runners for one run, so that a pool
 /// without such runners has the room it always had. A run also loses those of
 /// plain runners on a machine that can't clean up
@@ -174,9 +174,9 @@ macro_rules! pool_runs_job_on_runners_system {
 /// Binds nothing.
 macro_rules! pool_room {
     ($pool:literal, $for_a_run:literal) => {
-        pool_room!(@without "runner.busy=1", $pool, $for_a_run)
+        pool_room!(@without "runner.busy=1", crate::not_coming_back!(), $pool, $for_a_run)
     };
-    (@without $busy:literal, $pool:literal, $for_a_run:literal) => {
+    (@without $busy:literal, $gone:expr, $pool:literal, $for_a_run:literal) => {
         concat!(
             "(",
             $pool,
@@ -203,7 +203,7 @@ macro_rules! pool_room {
                     "(",
                     $for_a_run,
                     " OR gone.target_run_id IS NOT NULL) AND ",
-                    crate::stuck!()
+                    $gone
                 )
             ),
             " ELSE 0 END)"
@@ -213,10 +213,11 @@ macro_rules! pool_room {
 
 /// SQL: how many places of `runner_pools` row `$pool` are free for a run or can
 /// still come free: [`pool_room!`] for a run, but with the places of busy runners,
-/// which end. At zero a run that waits here waits for nothing. Binds nothing.
+/// which end, also when the runner's row has left service and only its job keeps
+/// it. At zero a run that waits here waits for nothing. Binds nothing.
 macro_rules! pool_places_to_come {
     ($pool:literal) => {
-        pool_room!(@without "0", $pool, "1")
+        pool_room!(@without "0", crate::stuck!(), $pool, "1")
     };
 }
 
@@ -285,7 +286,8 @@ pub struct PoolPlaces {
     /// Not free yet, but on their way back: their runners have left, and the
     /// machine has still to prove it.
     pub coming_back: i64,
-    /// Held by runners that have left and are [`stuck!`](crate::stuck).
+    /// Held by runners that have left and are
+    /// [`not_coming_back!`](crate::not_coming_back): stuck, or kept by a job.
     pub stuck: i64,
     /// Free for a run now or once their runners leave: the maximum less what
     /// holds a place that nothing gives back, stuck, out of sight or idle on a
@@ -305,6 +307,13 @@ impl PoolPlaces {
         self.for_a_run <= 0 && self.for_a_run + self.stuck >= 0 && self.to_come > 0
     }
 
+    /// Whether a start, for a run or a plain one, may cost a warm runner: the pool
+    /// has no place for it and none is on its way back. One place costs one.
+    #[must_use]
+    pub fn cost_a_warm_runner(&self, for_a_run: bool) -> bool {
+        self.full_for_a_run() && self.coming_back == 0 && (for_a_run || self.plain <= 0)
+    }
+
     /// The places, free or on their way back, that are left for plain runners
     /// behind waiting runs that `kept` of them are kept for. Below zero that many
     /// of the plain requests would take a place from a run.
@@ -318,16 +327,19 @@ impl PoolPlaces {
 ///
 /// # Errors
 /// The read failed.
-pub async fn pool_places(database: &SqlitePool, pool_id: &str) -> Result<PoolPlaces, sqlx::Error> {
+pub async fn pool_places<'e, E>(database: E, pool_id: &str) -> Result<PoolPlaces, sqlx::Error>
+where
+    E: sqlx::SqliteExecutor<'e>,
+{
     let places: Option<(i64, i64, i64, i64, i64, i64)> = sqlx::query_as(concat!(
         "SELECT ",
         crate::pool_places!("pool", "0"),
         ",",
         crate::pool_places!("pool", "1"),
         ",",
-        crate::unsettled_without_row!("pool.id", concat!("NOT ", crate::stuck!())),
+        crate::unsettled_without_row!("pool.id", concat!("NOT ", crate::not_coming_back!())),
         ",",
-        crate::unsettled_without_row!("pool.id", crate::stuck!()),
+        crate::unsettled_without_row!("pool.id", crate::not_coming_back!()),
         ",",
         pool_places_to_come!("pool"),
         ",(SELECT COUNT(*) FROM workload_intents request
