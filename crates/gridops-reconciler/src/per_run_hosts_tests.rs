@@ -13,6 +13,7 @@ const LABEL: &str = "self-hosted-linux-fast";
 const SECOND_HOST: &str = "b1000000-0000-4000-8000-000000000002";
 
 /// Run 100 with `jobs` jobs waiting for its own label, in repository 10.
+#[allow(clippy::format_collect)]
 fn waiting_run(jobs: i64) -> String {
     let queued = now_millis() - 60_000;
     let jobs = (0..jobs)

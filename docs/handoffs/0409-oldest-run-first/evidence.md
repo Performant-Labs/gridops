@@ -11,7 +11,7 @@ Facts in unchanged code that the change relies on.
   >                 Ok(false)
   >             }
 - **Fact:** A runner GitHub refuses to remove is kept and marked busy, unless its container is already known to be gone: the last line behind the clean-up's own test.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3380`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3477`
   **Verbatim excerpt:**
   >                     Ok(false) if runner.status != "failed" => {
 - **Fact:** A run known only from a job event has the event `unknown`, so it is an ordinary run until GitHub's own run event arrives.
@@ -35,11 +35,11 @@ Facts in unchanged code that the change relies on.
   **Verbatim excerpt:**
   >                 r#"UPDATE runners SET busy=1,status='busy',current_job_id=?,last_job_id=?,
 - **Fact:** A machine's runner gets `registered_at` when its start is confirmed, not when it was asked for.
-  **Source:** `crates/gridops-reconciler/src/fleet.rs:860`
+  **Source:** `crates/gridops-reconciler/src/fleet.rs:864`
   **Verbatim excerpt:**
   >             "UPDATE runners SET status='online',container_name=?,registered_at=?,last_heartbeat_at=?,updated_at=? WHERE id=? AND status='starting'",
 - **Fact:** A start request no machine takes within 10 minutes is given up, for a per-run runner too.
-  **Source:** `crates/gridops-reconciler/src/fleet.rs:552`
+  **Source:** `crates/gridops-reconciler/src/fleet.rs:556`
   **Verbatim excerpt:**
   >           WHERE i.status='queued' AND i.created_at<? AND r.status='starting'",
 - **Fact:** The built-in host's status sync only looks at runners with a container, so a `starting` row without one is never ended by it. This is why the clean-up ends a lost start.
@@ -48,7 +48,7 @@ Facts in unchanged code that the change relies on.
   >         if let Some(container_id) = &runner.container_id {
   >             let docker_state = view
 - **Fact:** Only stopped containers without a runner row are swept as orphans, so a lost start's container has to be looked for by the runner's id.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3601`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3698`
   **Verbatim excerpt:**
   >             matches!(runner.state.as_str(), "created" | "exited" | "dead")
 - **Fact:** A run's jobs are read by an index that starts with the run id.
@@ -111,10 +111,61 @@ Facts in unchanged code that the change relies on.
   >             continue;
   >         }
 - **Fact:** A pass removes the idle plain runners above the pool's desired count, which the maximum caps, so a pool above its maximum comes down without `make_room`.
-  **Source:** `crates/gridops-reconciler/src/main.rs:1295`
+  **Source:** `crates/gridops-reconciler/src/main.rs:1308`
   **Verbatim excerpt:**
   >     if active.len() > desired as usize {
-- **Fact:** The web app scales a pool from the stored desired count it shows, so `scale` takes a count of all the pool's runners.
+- **Fact:** The web app scales a pool from the stored desired count it shows, so `scale` takes a number with the same meaning as that count (plain runners only, by the brief's decision 1).
   **Source:** `src/features/runner-pools/pool-actions.tsx:38`
   **Verbatim excerpt:**
   >           onSelect={() => void run({ action: () => control({ data: { action: "scale", poolId: pool.id, desiredCount: pool.desiredCount + 1 } }), success: `${pool.name} target raised to ${pool.desiredCount + 1}.` })}
+- **Fact:** With the built-in host off, a pass retires only its Docker runners that have a container and are not busy, which the draining test's host-off case relies on.
+  **Source:** `crates/gridops-reconciler/src/builtin_host.rs:50-55`
+  **Verbatim excerpt:**
+  >     !builtin_enabled
+  >         && !runner.fleet
+  >         && !runner.busy
+  >         && runner.provider == "docker"
+  >         && runner.container_id.is_some()
+- **Fact:** The API's `reconcile` action marks a runner whose container the manager does not list as failed, and removes the failed ones, which the per-run `reconcile` test relies on.
+  **Source:** `crates/gridops-api/src/resources.rs:4747`
+  **Verbatim excerpt:**
+  >                 "exited" | "dead" | "missing" => "failed",
+- **Fact:** A pool that runs on machines only offers no built-in host platform, so it never owns a job that none of its machine platforms runs.
+  **Source:** `crates/gridops-core/src/autoscaling.rs:78-80`
+  **Verbatim excerpt:**
+  >                   AND NOT EXISTS (SELECT 1 FROM pool_execution_profiles machines_only
+  >                     WHERE machines_only.pool_id=candidate.id AND machines_only.enabled=1
+  >                       AND machines_only.archived_at IS NULL AND machines_only.placement='machines')
+- **Fact:** A machine counts as available only with a heartbeat in the last 45 seconds, so job ownership passes a silent machine's job on well before the ten-minute limit. The silent-machine tests assume it.
+  **Source:** `crates/gridops-core/src/fleet/targets.rs:1740-1746`
+  **Verbatim excerpt:**
+  > pub async fn machine_available(pool: &SqlitePool, profile_id: &str) -> Result<bool, FleetError> {
+  >     let now = crate::now_millis();
+  >     Ok(
+  >         sqlx::query_scalar(concat!("SELECT ", authorized_machine!()))
+  >             .bind(profile_id)
+  >             .bind(now - 45_000)
+  >             .bind(now)
+- **Fact:** The queue timeout is ten minutes, the one source the silent-machine limit is to share.
+  **Source:** `crates/gridops-reconciler/src/fleet.rs:41-42`
+  **Verbatim excerpt:**
+  > /// A queued intent that no host could take within this long is given up.
+  > const QUEUE_TIMEOUT_MILLIS: i64 = 10 * 60_000;
+- **Fact:** A machine holds one runner prepared and not started at a time unless set otherwise. The merge-queue test relies on it.
+  **Source:** `crates/gridops-core/src/fleet/admission.rs:54`
+  **Verbatim excerpt:**
+  > pub const DEFAULT_MAX_PENDING_PREPARES: i64 = 1;
+- **Fact:** A refused admission names the full provider only for `host_capacity_exhausted`, so a `vm_slot_busy` refusal of Tart has no `full_provider`.
+  **Source:** `crates/gridops-reconciler/src/main.rs:3005-3008`
+  **Verbatim excerpt:**
+  >         return Ok(ProvisionAttempt::Deferred {
+  >             full_provider: host_capacity_exhausted(admission.reason.as_deref()).then_some(provider),
+  >             reason: admission.reason,
+  >         });
+- **Fact:** An unreachable Tart agent defers a start and is not a failure; the background-start test uses it.
+  **Source:** `crates/gridops-reconciler/src/main.rs:4218-4221`
+  **Verbatim excerpt:**
+  >         // The Mac went to sleep, or its agent stopped, during the admission
+  >         // or the start: the Mac is away, the pool's start is not broken
+  >         // (#122). Counting it opened the pool's circuit after a few nights.
+  >         "[tart_agent_unavailable]",

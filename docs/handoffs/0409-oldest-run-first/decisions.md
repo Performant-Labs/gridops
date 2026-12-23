@@ -41,3 +41,33 @@
 - **Assumed:** A rise of the plain share that leaves the whole count as it was needs no record.
 - **Hedged:** The new behaviour has no committed test yet: T adds them. My throwaway tests passed on the new code and were not run on the old. The local run was not repeated.
 - **Evidence:** 1326 passed, 0 failed in the core, reconciler and API suites, fmt and workspace clippy clean. See `handoff-F.md`.
+
+## T (Phase 7, verify, round 3) — 2026-12-23T04:58:00-07:00
+- **Decided:** PASS. R's two blocking findings are fixed. Added the tests F listed, a cross-host count test and a draining test, and tightened the plan test so a per-run runner's job check must search its run's jobs. No production code changed.
+- **Assumed:** One machine beside the built-in host is enough for "several hosts", since the count has no host dimension.
+- **Hedged:** The web job and the OpenAPI lint were not run (no `node_modules`). The 14 manager tests that fail under the leak check, on a socket path too long, were rerun without it.
+- **Evidence:** Core, reconciler and API: 1332 passed, 0 failed. Workspace: 1770 passed under the leak check, the other 14 in the manager's 117 without it. fmt and clippy clean; `local-run.py` 23 runners, 0 problems; every new test failed with its behaviour removed. See `handoff-T-green.md`.
+
+## R (Phase 8, combined review, round 2) — 2026-12-23T05:12:00-07:00
+- **Decided:** REWORK (production). Both earlier blocking findings are fixed. One new blocking finding: the start list is cut to the free places before the starts are tried, so a run the pool can't serve for now keeps younger jobs, plain ones too, from starting. Two warnings, both already answered on `issue-409-prep`.
+- **Assumed:** A Tart agent out of reach on a pool with both providers is a case the pool has to serve through, as the pass code says.
+- **Hedged:** The same fault for a pool with a machines platform comes from reading the code. The whole suite was not rerun.
+- **Evidence:** Probes on a scratch copy: no Linux runner behind an older macOS per-run job (one with a plain macOS job); a warm pool left at 0 for four passes; the prepared four-pool autoscale tests pass; the prepared plan test fails with `SCAN taken` under contrived statistics. A prototype fix passed the 230 reconciler tests. See `handoff-R.md`.
+
+## F (Phase 6, rework after R, round 2) — 2026-12-23T05:37:34-07:00
+- **Decided:** The pass counts places down as runners start instead of cutting the start list. A full pool gives up a warm runner only for a run whose runner can start now, one place at a time. A run whose only host provider is out of reach no longer defers its pool. The index fix of `issue-409-prep` is taken word for word. The six requirements added to the brief during this round are left for the next one, since T writes their failing tests first.
+- **Assumed:** A machine that is online but full can still be worth a warm runner's place, because that runner may be on it.
+- **Hedged:** The new behaviour has no committed test yet. A refused or held-back start still ends the pass for the whole pool. The local run was not repeated.
+- **Evidence:** 1332 passed, 0 failed in the core, reconciler and API suites; fmt and workspace clippy clean. Four throwaway probes pass on the new code and fail on the old; the prepared tests pass. See `handoff-F.md`.
+
+## T (Phase 7, verify, round 4) — 2026-12-23T06:49:54-07:00
+- **Decided:** BLOCK. F's round-4 fix holds and has tests; the requirements added to the brief (six faults, two named conditions, the warm-runner rule) are not implemented and now have failing tests. Two existing tests keep their request queued on a full machine, not a draining one. Two tests now state that the desired count means plain runners. A queued request with no placement is not counted as a runner in the maximum condition. The full-machine eviction test holds only the release, since the freed place goes to the pool's own earlier request.
+- **Assumed:** Ten minutes is tested as 9 minutes held and 11 given up. A machine's runner limit is its resource domains; no other per-machine runner count was found in the migrations.
+- **Hedged:** The warm-runner tests were not checked against a prototype. That plain runners exceed a maximum under two passes without this change is from reading the code. The local run's `lost` scenario, the web job and the OpenAPI lint were not run.
+- **Evidence:** 20 tests fail, each on its own behaviour; workspace 1792 passed and 18 failed before the warm-runner tests, reconciler 237 passed and 17 failed after; fmt and clippy clean; `local-run.py` five scenarios, 22 runners, 0 problems; the four probe tests fail without round 4. See `handoff-T-green.md`.
+
+## T (Phase 7, verify, round 4, repeated stage) — 2026-12-23T07:11:00-07:00
+- **Decided:** BLOCK, the same as the run before. The tests and their scope stand; none was rewritten. One sentence of `evidence.md` about what `scale` counts was corrected for decision 1.
+- **Assumed:** Production code is as the previous run of this stage saw it, so its workspace run, local run and round-4 revert checks still hold.
+- **Hedged:** Those three were not repeated, nor was the prototype; the warm-runner tests were never checked against one.
+- **Evidence:** Core, reconciler and API: 1342 passed, 20 failed (the intended ones), 8 ignored; fmt, clippy and the OpenAPI parse clean. No test log was kept. See `handoff-T-green.md`.

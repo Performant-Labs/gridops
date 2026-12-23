@@ -169,7 +169,7 @@ impl TartLane {
             .retain(|pool_id, _| pool_ids.contains(&pool_id.as_str()));
     }
 
-    #[cfg(test)]
+    /// Whether a Tart start is claimed, so that none other can be now.
     pub(crate) fn claimed(&self) -> bool {
         self.state().claimed
     }

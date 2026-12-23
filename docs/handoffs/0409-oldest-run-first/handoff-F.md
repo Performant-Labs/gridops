@@ -4,21 +4,25 @@
 **Branch:** issue-409-oldest-run-first
 **Issue:** #409
 
-**Round 3, after R's REWORK.** Both blocking findings are fixed. Of the six warnings, three are fixed, two documented
-and one is a test. The new tests are for T to add: see "Tests that look wrong". The sections below describe the whole change; this table is what round 3 changed.
+**Round 4, after R's second REWORK.** The blocking finding is fixed, and the index warning with it. No test was
+written: see "Tests that look wrong". The sections below describe the whole change; this table is what round 4 changed.
 
 | R's finding | Change |
 |---|---|
-| 1 (block). A pool exceeds its maximum | `reconcile_pool` in `crates/gridops-reconciler/src/main.rs`: with more runners in service than the maximum, it makes no room and starts nothing. The existing removal of excess plain runners brings the pool down, and the next pass makes room again |
-| 2 (block). An autoscale event and audit on every pass | `maybe_scale_up` still raises the count but no longer records it. `reconcile_pool` calls the new `record_scale_up` only if the pool's whole stored count is higher than when the pass began. The numbers in the event and audit are now those of the whole count; without per-run runners they are the same as before |
-| 3 (warn). Mixed system labels in one run | Documented: jobs with one run label must ask for the same system labels. No code change |
-| 4 (warn). Prioritised repositories | Documented: no effect on the order of runs |
-| 5 (warn). The manual-pool text | Corrected on the run's page (`diagnose_queued_job`). The hint in Queued jobs is web text and stays; the document says it is wrong for this case |
-| 6 (warn). The API's `reconcile` and `scale` | `reconcile` takes the per-run runners out of the count, so it no longer starts a plain runner for one that has finished, and stays within the maximum. `scale` still takes a count of all the pool's runners, because that is what the web app shows and sends; documented |
-| 7 (warn). The job check walks every open job | `runner_is_settled_idle!` has a `plain` and a `for_a_run` form. The second searches the run's index again |
-| 8 (warn). No test for several hosts | Test only: for T |
+| 1 (block). A start that can't be made uses up a place | `reconcile_pool` in `crates/gridops-reconciler/src/main.rs` no longer cuts the list. It counts the pool's free places down as runners start, so a `NoDemand` leaves its place to the next job |
+| 1, second half. A warm runner given up for a run that can't start | The new `per_run::make_place` makes one place at a time, and only if `run_start` says a run in the list can have its runner now. A busy Tart lane counts as "not now" |
+| 1, the same fault elsewhere (found here) | A pool whose only host provider is a Mac out of reach, with a machine platform for Linux: the older macOS run deferred the whole pool. For a run that is now `NoDemand`; for plain runners nothing changes |
+| 2 (warn). The idle check doesn't name the open-job index | Taken from `issue-409-prep` (52d2ff9), production part only, word for word, so the later merge has no conflict |
+| 3 (warn). The four-pool autoscale tests | Tests only: for T |
 
-I did not stop on the scope cap: the brief fixes one PR, and T's suite needs all of it.
+R suspected the same fault, from the code, in a pool that runs on machines only. It can't occur there: such a pool never
+owns a job that none of its platforms runs (see `evidence.md`).
+
+**The brief grew while this round ran.** An uncommitted section, "Added requirements: starts that cannot be made",
+asks for six more fixes, each with T's failing test first. **None of the six is done here**, except the parts named
+under "Known issues". I did not touch or stage `brief.md`.
+
+I did not stop on the scope cap: this round fixes one fault in one pass.
 
 ## What was done
 
@@ -65,7 +69,16 @@ runners as today, and puts the share back. So nothing is kept warm for a run, an
 pick a per-run runner. The API's own shrink rules skip them too.
 
 **No starving by idle runners.** A plain runner can't take a per-run job, so a pool full of idle plain runners would
-strand it. When there is no room, an idle plain runner that no job needs is removed first, even one of the minimum.
+strand it. When there is no room, an idle plain runner that no job needs is removed first, even one of the minimum,
+but only for a run whose runner can start now.
+
+**Places are counted, not cut.** The start list keeps every waiting job, and the pass stops when the places are used up.
+In a full pool the place made goes to the first job in the list that can start, which may be an older plain job. I kept
+that from round 3, so that a younger run never passes an older plain job.
+
+**`run_start` beside `provision`.** It answers what `provision` would do for a run without asking the manager for
+capacity. The two share `reachable_providers`, `machines_only` and `run_profile`, so they can't drift on those. It is
+asked only when a pool is full and has an idle plain runner to give up.
 
 **The safety test** (`runner_is_settled_idle!`):
 
@@ -101,6 +114,7 @@ is new because the brief asks for it. The reconciler's `per_run.rs` only holds w
 
 ## Architecture notes for A
 
+- Round 4 changes no public interface and no module boundary. `run_start`, `reachable_providers` and `machines_only` are private to the reconciler; `TartLane::claimed` was test-only and is now used by the pass.
 - New public API in `gridops-core`: module `per_run`, `pool_demand`, `plain_queued_jobs`, `RunTarget`, `RunnerPurpose`, `PoolDemand`, `targets::run_platform`, `FleetService::withdraw_queued`, and three exported SQL macros.
 - `repository_capacities`, `provider_capacities`, `next_runner_*` and `queued_job_assignments` now count plain jobs and plain runners only.
 - `assign_queued_jobs` takes anything that converts to an `Offer`. A `#[cfg(test)]` conversion keeps the existing unit test's tuples working unedited.
@@ -116,17 +130,28 @@ is new because the brief asks for it. The reconciler's `per_run.rs` only holds w
 
 ```
 cargo test -p gridops-core -p gridops-reconciler -p gridops-api --locked --no-fail-fast
-    exit 0: 1326 passed, 0 failed, 8 ignored
+    exit 0: 1332 passed, 0 failed, 8 ignored
 cargo fmt --all -- --check        clean
 cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl   clean
 ```
 
-A first run of the suite was thrown away: Cargo had reused the binaries of my scratch copy, which shares the run's
-target directory. I cleaned the workspace crates' output there and ran everything again; the result above is that run.
+**Throwaway probes**, on a copy of the tree, now removed. All four pass on the new code and fail on the old:
+
+| Probe | Old code |
+|---|---|
+| Docker and Tart pool, maximum 1, Mac out of reach, older macOS run, younger Linux job (plain or per-run, setting on or off) | No runner in 3 passes |
+| The same pool with a warm runner (minimum 1): it stays for 4 passes, then goes for a younger Linux run | Removed in the first pass |
+| A warm runner stays while another Tart start runs, and goes once the Mac is free | Removed while the lane was busy |
+| Mac out of reach as the only host provider, Linux on machines first | No runner |
+
+The prepared tests of `issue-409-prep` (four pools over 20 passes, a real rise recorded once, two machines, the plan
+under contrived statistics) also pass on this code.
+
+The copy shared the run's target directory, so I cleaned the workspace crates' output there afterwards, then ran
+workspace clippy and the reconciler's tests again (226 passed).
 
 In this round I did not run the other crates' tests, `local-run.py`, the web job or the OpenAPI lint; no web or
-OpenAPI file changed. What follows is from round 1, except the changed predicate, whose plan I read again: for a
-per-run runner it searches `workflow_jobs_run_status_idx`, for a plain one it walks the partial index of open jobs.
+OpenAPI file changed. What follows is from round 1.
 
 **Query plans.** `EXPLAIN QUERY PLAN` on a migrated schema: every new query on `workflow_jobs` or `runners` searches an index.
 
@@ -158,22 +183,21 @@ rolled-back database.
 
 ## Tests that look wrong (for T)
 
-None. I added the new fields' lines to the literals in `models.rs`, `main.rs` and `builtin_host.rs`, as T allowed.
+None.
 
-**Tests T has to add** (F writes none). I tried the first three as throwaway tests on a copy of the tree, and they
-passed; the copy is gone. R's probes showed the first two faults on the old code. I did not run mine against it.
-- Finding 1: three idle plain runners (`min_count` 3), then `min_count` 0, `max_count` 0, 1 or 2 and three per-run jobs waiting. In service never exceeds the maximum in any pass, and with 1 and 2 the run has all the places from the second pass on.
-- Finding 2: over six passes, the autoscale audits and events in a full pool. With 2 per-run jobs and 1 plain job in a pool of 2: one of each in the first pass and no more. With no plain job: none.
-- Finding 6: `reconcile` on a pool with a plain runner, a per-run runner whose container is gone, and a desired count of 2 leaves only the plain runner.
-- Finding 5: the run's page for a per-run job only a manual pool matches. I only read the text the API returned.
-- Finding 8: a run's jobs over several machines.
+**Tests T has to add** (F writes none):
+- The four probes above.
+- From `issue-409-prep`: `per_run_autoscale_tests.rs`, `per_run_hosts_tests.rs` (both need their `mod` lines in `main.rs`) and `crates/gridops-core/tests/per_run_settled_plan.rs`.
+- The tests for the brief's six added requirements, before F's next round.
 
-Still without a test from round 1: a paused pool, and the built-in host once off, remove settled per-run runners only;
-a fleet pool of repositories; token registration on a machine.
+Still without a test from round 1: a fleet pool of repositories, and token registration on a machine.
 
 ## Known issues
 
-- The hint in Queued jobs gives the wrong reason for a per-run job that only a manual pool matches (see the top).
+- **The six added requirements are open.** What this round covers of them: in number 4, only a provider that is out of reach, for a run. A refused or held-back start still ends the pass for the whole pool, so with the Mac's slots taken an older macOS run still keeps younger Linux jobs waiting. In number 5, a run that can't start costs no warm runner in a full pool.
+- **`run_start` counts a machine that is online but full as possible**, because the runner given up may be on it. If it is not, a warm runner goes for a request that only queues (number 5).
+- A run whose machines are all offline still gets a queued request, which holds a place for up to 10 minutes (number 5). `a_cancelled_runs_queued_start_request_is_withdrawn` expects such a request today, so T has to decide on that test first.
+- The hint in Queued jobs gives the wrong reason for a per-run job that only a manual pool matches. It is web text and stays; the document says it is wrong for this case.
 - One run whose jobs mix system labels under one run label can leave a job waiting for ever. The label contract excludes it, and the document says so.
 - T's advisory: while per-run jobs want a runner, `plain_share` takes them off the plain runners the pool asked for but has not started. From the code, plain runners in service stay counted, and the minimum holds. A webhook's raise and an earlier plain surplus look the same in the stored count, so keeping the surplus would turn per-run demand into plain runners.
 - A webhook raises the desired count for a per-run job. If the job is cancelled before the next pass, that count can become one plain runner, which goes at the idle timeout.
@@ -183,7 +207,7 @@ a fleet pool of repositories; token registration on a machine.
 - The web app has no switch and doesn't show the setting (uiSurface false).
 
 **For the PR body:** the switch-on and switch-off steps, the table of ways a job can wait and the rollback are in
-`docs/per-run-runners.md`. Copy them from there again, as rounds 2 and 3 changed them. Say too that
+`docs/per-run-runners.md`. Copy them from there again, as rounds 2 to 4 changed them. Say too that
 prioritised repositories have no effect on the order of runs. The #402 note goes on top; #409 starts after `158b5c1`.
 
 ## Files changed
@@ -203,6 +227,7 @@ prioritised repositories have no effect on the order of runs. The #402 note goes
 - `crates/gridops-reconciler/src/fleet.rs`
 - `crates/gridops-reconciler/src/main.rs`
 - `crates/gridops-reconciler/src/per_run.rs` (new)
+- `crates/gridops-reconciler/src/tart_lane.rs`
 - `docs/disaster-recovery.md`
 - `docs/fleet-api.md`
 - `docs/fleet-automation.md`
@@ -211,5 +236,5 @@ prioritised repositories have no effect on the order of runs. The #402 note goes
 - `docs/handoffs/0409-oldest-run-first/local-run.py` (new)
 - `migrations/0068_per_run_runners.sql` (new)
 
-Round 3 touched only `crates/gridops-reconciler/src/main.rs`, `crates/gridops-core/src/per_run.rs`,
-`crates/gridops-api/src/resources.rs` and `docs/per-run-runners.md`, besides this directory's handoff files.
+Round 4 touched only `crates/gridops-reconciler/src/main.rs`, `per_run.rs`, `fleet.rs` and `tart_lane.rs` there,
+`crates/gridops-core/src/per_run.rs` and `docs/per-run-runners.md`, besides this directory's handoff files.

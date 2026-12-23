@@ -401,9 +401,12 @@ async fn the_count_and_the_clean_up_scan_neither_runners_nor_workflow_jobs() -> 
         .collect();
         for table in tables {
             // Walking the partial index of the open jobs reads no finished one.
+            // A per-run runner takes its own run's jobs only, so its job
+            // check searches that run's and walks nothing.
             let bounded = |step: &String| {
                 step.starts_with(&format!("SEARCH {table} "))
-                    || step.contains("workflow_jobs_open_created_idx")
+                    || (step.contains("workflow_jobs_open_created_idx")
+                        && (name, *table) != ("SETTLED_RUN_RUNNERS", "taken"))
             };
             let steps = plan
                 .iter()

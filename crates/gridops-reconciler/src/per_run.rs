@@ -17,8 +17,8 @@ use gridops_core::{
 use serde_json::json;
 
 use super::{
-    ManagerView, Pool, ProvisionAttempt, Reconciler, Runner, active_status, builtin_host,
-    cleanup_unrecorded_manager_runner, delete_runner, runners, system_event,
+    ManagerView, Pool, ProvisionAttempt, Reconciler, RunStart, Runner, active_status, builtin_host,
+    cleanup_unrecorded_manager_runner, delete_runner, run_start, runners, system_event,
 };
 
 /// How long a runner must have been connected, and its run without a waiting
@@ -262,6 +262,42 @@ pub(super) async fn clean_up(
         }
     }
     Ok(removed)
+}
+
+/// Makes one place in a full pool for the next of `starts`, and answers whether
+/// it did. A warm plain runner is given up only while a run among them can get
+/// its runner now ([`make_room`]): one that can't would leave the place empty,
+/// and the warm runner would come back only to be given up again. The runs that
+/// can't are added to `done`, what this pass starts no more of.
+pub(super) async fn make_place(
+    app: &Reconciler,
+    view: &ManagerView,
+    pool: &Pool,
+    builtin_enabled: bool,
+    demand: &PoolDemand,
+    starts: &[RunnerPurpose],
+    done: &mut Vec<RunnerPurpose>,
+) -> Result<bool> {
+    if demand.spare_plain.is_empty() {
+        return Ok(false);
+    }
+    for purpose in starts {
+        let RunnerPurpose::Run(run) = purpose else {
+            continue;
+        };
+        if done.contains(purpose) {
+            continue;
+        }
+        match run_start(app, view, pool, builtin_enabled, run).await? {
+            RunStart::Possible => {
+                return Ok(make_room(app, view, pool, demand, None, 1).await? > 0);
+            }
+            // The pass starts nothing after it, so a place would stay empty.
+            RunStart::HeldBack => return Ok(false),
+            RunStart::Impossible => done.push(purpose.clone()),
+        }
+    }
+    Ok(false)
 }
 
 /// Removes up to `wanted` idle plain runners that no waiting job needs, so that

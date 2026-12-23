@@ -1,7 +1,8 @@
-//! A `workflow_job` event for a job that asks for `<pool label>--run-<run id>`
-//! (#409) scales the pool that serves it, and no pool when none does: the
-//! webhook's own matcher against the label table every other matcher is held
-//! to (`testdata/per-run-labels.json`). Mounted from `webhooks.rs`.
+//! A `workflow_job` event raises a pool's desired count, which means its plain
+//! runners, only for a plain label the pool serves. A job that asks for
+//! `<pool label>--run-<run id>` (#409) raises no count: the next pass starts
+//! its run's runner. Both over the label table every matcher is held to
+//! (`testdata/per-run-labels.json`). Mounted from `webhooks.rs`.
 
 use anyhow::{Context as _, Result};
 use gridops_core::connect_database_path;
@@ -22,7 +23,7 @@ struct LabelCase {
 }
 
 #[tokio::test]
-async fn a_queued_job_scales_a_pool_exactly_when_the_label_table_says_it_serves_it() -> Result<()> {
+async fn a_queued_job_raises_a_pools_count_only_for_a_plain_label_it_serves() -> Result<()> {
     let directory = tempfile::Builder::new()
         .prefix("gridops-webhook-per-run-")
         .tempdir()?;
@@ -70,7 +71,11 @@ async fn a_queued_job_scales_a_pool_exactly_when_the_label_table_says_it_serves_
         let desired: i64 = sqlx::query_scalar("SELECT desired_count FROM runner_pools")
             .fetch_one(&database)
             .await?;
-        if desired != i64::from(case.served) {
+        let for_a_run =
+            gridops_core::per_run::requested_labels(std::slice::from_ref(&case.label), case.run)
+                .run_label
+                .is_some();
+        if desired != i64::from(case.served && !for_a_run) {
             wrong.push(format!(
                 "{} ({} on {}): {desired} runners wanted",
                 case.name, case.label, case.pool
