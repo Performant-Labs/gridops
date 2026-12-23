@@ -32,3 +32,15 @@
   - Checked on a rootless daemon only.
 - **Evidence:**
   - All 13 tests of `work_in_memory.rs` pass, six of them on a real Docker 29.1; the crate's other tests pass (handoff-F.md, evidence.md).
+
+## T (Phase 6, GREEN) - 2026-12-23
+- **Decided:**
+  - PASS: no production code must change.
+  - Added three stand-in tests for F's untested behaviour (mount points that cannot be made, a runner container already gone, a volume still in use); removed the temporary `Contract` trait.
+  - The broken settings-table row in `docs/fleet-agent.md` is advisory: it is a one-line documentation fix, not a production code change.
+- **Assumed:**
+  - The host agent's crate is the full impacted suite; no other crate's code changed.
+- **Hedged:**
+  - Rootless daemon only. A second Start for a live environment was read in the code, not exercised.
+- **Evidence:**
+  - 16 of 16 tests in `work_in_memory.rs`; the crate's suite under the temp-leak check; eight single breaks each caught (handoff-T-green.md).

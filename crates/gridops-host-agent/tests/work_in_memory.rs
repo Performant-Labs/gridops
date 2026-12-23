@@ -50,7 +50,7 @@ use gridops_core::{
 };
 use gridops_host_agent::{
     docker::DockerRuntime,
-    helper::{Bootstrap, HelperRequest, HelperResponse, RuntimeHelper as _},
+    helper::{Bootstrap, HelperRequest, HelperResponse, RuntimeHelper as _, StartRemains},
     runner_cache::{BYTES_PER_GB, RunnerCache},
 };
 use serde_json::json;
@@ -72,47 +72,6 @@ const PROCESSES_MIB: u64 = 1536;
 /// in memory (1,280 MiB) and the Git cache's memory (1 GiB, #406), which come on top of the limit.
 const RESERVE_MIB: u64 = 2304;
 const PLENTY_MIB: u64 = 1_000_000;
-
-// ---------------------------------------------------------------------------------------------
-// What these tests need of `DockerRuntime`
-// ---------------------------------------------------------------------------------------------
-
-/// The methods #414 adds to `DockerRuntime`. An inherent method wins over a trait's, so as soon as
-/// `DockerRuntime` has one of these, the tests use it; until then the test that needs it fails
-/// here, by name.
-#[allow(
-    dead_code,
-    reason = "#414: each is unused once DockerRuntime has its own"
-)]
-trait Contract: Sized {
-    /// Turns the work folder in memory on for the pools `setting` names: the value of
-    /// `GRIDOPS_AGENT_WORK_IN_MEMORY`, `<pool>=<cap MiB>[,…]`. Logs one line per refused entry.
-    fn with_work_in_memory(self, _setting: &str) -> Self {
-        unimplemented!("#414: DockerRuntime cannot keep a work folder in memory yet")
-    }
-
-    /// For tests: `work/`, `runners/` and `externals/` under `root` instead of the agent's
-    /// `/var/lib/gridops-agent`.
-    fn with_shared_roots(self, _root: &Path) -> Self {
-        unimplemented!("#414: DockerRuntime cannot take a test-owned state folder yet")
-    }
-
-    /// For tests: where the host's available memory, in MiB, is read, instead of `/proc/meminfo`.
-    fn with_available_memory(
-        self,
-        _read: impl Fn() -> Option<u64> + Send + Sync + 'static,
-    ) -> Self {
-        unimplemented!("#414: DockerRuntime does not read the available memory yet")
-    }
-
-    /// The sweep at agent start: removes the work-folder volumes and links of this agent (of its
-    /// work root) whose runner has no container, in any state. Needs no setting.
-    async fn sweep_work_in_memory(&self) {
-        unimplemented!("#414: DockerRuntime has no sweep of work-folder volumes yet")
-    }
-}
-
-impl Contract for DockerRuntime {}
 
 // ---------------------------------------------------------------------------------------------
 // Runners
@@ -394,8 +353,8 @@ fn first_on_path(directory: &Path) -> Result<String> {
 /// - `calls`: one line per call. `creates/<n>`: the arguments of each runner's `create`,
 ///   NUL-separated.
 /// - `fail`: one word, naming what fails: `volume-create`, `volume-inspect`, `create` (a runner's),
-///   `create-volume` or `start-volume` (a runner's with a volume at its work folder), or `read`
-///   (`run`, `exec` and `cp`).
+///   `create-volume` or `start-volume` (a runner's with a volume at its work folder), `read`
+///   (`run`, `exec` and `cp`), or `mount-points` (an `exec` that makes folders).
 /// - `hang-create`: while it exists, a runner's `create` with a volume never answers.
 /// - `barrier`: a runner's `start` waits (10 s at most) until that many were created.
 const STAND_IN: &str = r#"#!/usr/bin/env bash
@@ -652,7 +611,9 @@ case "$cmd" in
   create) create_cmd "$@" ;;
   run) run_cmd "$@" ;;
   start) start_cmd "$@" ;;
-  exec) fails read && die "stand-in: cannot exec"; exit 0 ;;
+  exec) fails read && die "stand-in: cannot exec"
+    case "$*" in *'mkdir -p "$folder"'*) fails mount-points && die "stand-in: cannot make a folder" ;; esac
+    exit 0 ;;
   cp) fails read && die "stand-in: cannot copy"; die "Could not find the file in container" ;;
   stop|kill|wait) ;;
   logs) cat "$d/marker" ;;
@@ -1474,6 +1435,132 @@ async fn cleanup_removes_the_folder_in_memory_even_when_nothing_can_be_read_from
         stand_in.nothing_left(&runner, &format!("Cleanup, failing {fail:?}"))?;
     }
     Ok(())
+}
+
+/// With a runner cache, the tool cache's mount points are made in the volume. Where they cannot
+/// be, the folder is on disk, where the cache works as before.
+#[tokio::test]
+async fn a_tool_cache_that_cannot_be_prepared_in_memory_puts_the_folder_on_disk() -> Result<()> {
+    let Some(directory) = rerun(
+        "a_tool_cache_that_cannot_be_prepared_in_memory_puts_the_folder_on_disk",
+        STAND_IN,
+    )?
+    else {
+        return Ok(());
+    };
+    let stand_in = StandIn::fresh(&directory)?;
+    let runtime = stand_in
+        .runtime(Some("merge-queue=2560"))
+        .with_runner_cache(RunnerCache::new(stand_in.root(), BYTES_PER_GB));
+    stand_in.set("fail", "mount-points")?;
+    let runner = Runner::named("merge-queue-1a2b3c4d")?;
+    runner.started(&runtime).await?;
+    ensure!(
+        stand_in.calls().contains("volume create"),
+        "the folder was never in memory, so this shows nothing: {}",
+        stand_in.calls()
+    );
+    ensure!(!stand_in.in_memory(&runner)?, "in memory\n{}", log());
+    says_why("no mount points", "mount points")?;
+    ensure!(
+        stand_in.work(&runner).join("_tool").is_dir(),
+        "the tool cache was not set up on disk"
+    );
+    Ok(())
+}
+
+/// A runner container that something else removed leaves a folder that still holds memory. Its
+/// Cleanup removes it, and so does the recovery of a Start an agent restart cut short.
+#[tokio::test]
+async fn a_folder_in_memory_goes_with_a_runner_container_that_is_already_gone() -> Result<()> {
+    let Some(directory) = rerun(
+        "a_folder_in_memory_goes_with_a_runner_container_that_is_already_gone",
+        STAND_IN,
+    )?
+    else {
+        return Ok(());
+    };
+    for recovery in [false, true] {
+        let stand_in = StandIn::fresh(&directory)?;
+        let runtime = stand_in.runtime(Some("merge-queue=2560"));
+        let runner = Runner::named("merge-queue-1a2b3c4d")?;
+        runner.started(&runtime).await?;
+        ensure!(stand_in.in_memory(&runner)?, "not in memory\n{}", log());
+        let id = docker(&["inspect", "-f", "{{.Id}}", &runner.container()])?;
+        docker(&["rm", "-f", &id])?;
+        let request = |operation| -> Result<HelperRequest> {
+            Ok(HelperRequest {
+                environment_id: Some(runner.environment),
+                docker_socket: true,
+                prepared: Some(runner.prepared()?),
+                bootstrap: None,
+                operation,
+            })
+        };
+        if recovery {
+            let remains = runtime
+                .interrupted_start(request(AgentOperation::CleanupPlacement)?, false)
+                .await;
+            ensure!(matches!(remains, StartRemains::Nothing), "{remains:?}");
+        } else {
+            let response = runtime
+                .call(request(AgentOperation::Cleanup {
+                    expected_resource: LocalResourceIdentity::Docker {
+                        object_id: UpstreamText::new(id)?,
+                    },
+                })?)
+                .await;
+            ensure!(
+                matches!(response, HelperResponse::Succeeded { .. }),
+                "{response:?}"
+            );
+        }
+        stand_in.nothing_left(&runner, &format!("container gone, recovery {recovery}"))?;
+    }
+    Ok(())
+}
+
+/// Docker will not remove a volume that a container the job left behind still mounts. Cleanup
+/// succeeds all the same, says so, and removes the link; the next agent start removes the volume.
+#[tokio::test]
+async fn a_volume_still_in_use_does_not_fail_cleanup_and_goes_at_the_next_start() -> Result<()> {
+    let Some(directory) = rerun(
+        "a_volume_still_in_use_does_not_fail_cleanup_and_goes_at_the_next_start",
+        STAND_IN,
+    )?
+    else {
+        return Ok(());
+    };
+    let stand_in = StandIn::fresh(&directory)?;
+    let runtime = stand_in.runtime(Some("merge-queue=2560"));
+    let runner = Runner::named("merge-queue-1a2b3c4d")?;
+    runner.started(&runtime).await?;
+    ensure!(stand_in.in_memory(&runner)?, "not in memory\n{}", log());
+    let volume = stand_in.volumes()?.remove(0);
+    let left_by_the_job = docker(&[
+        "run",
+        "--detach",
+        "--mount",
+        &format!("type=volume,src={volume},dst=/there"),
+        IMAGE,
+    ])?;
+    clear_log();
+    runner.clean(&runtime).await?;
+    ensure!(
+        fs::symlink_metadata(stand_in.work(&runner)).is_err(),
+        "the link stayed"
+    );
+    ensure!(
+        log()
+            .lines()
+            .any(|line| line.contains("WARN") && line.contains(&volume)),
+        "nothing said the volume stayed:\n{}",
+        log()
+    );
+
+    docker(&["rm", "-f", &left_by_the_job])?;
+    stand_in.runtime(None).sweep_work_in_memory().await;
+    stand_in.nothing_left(&runner, "after the next start's sweep")
 }
 
 /// `gridops-host-agent run` reads the setting, names each refused entry once, goes on, and sweeps

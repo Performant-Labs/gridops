@@ -66,3 +66,18 @@
   >                                 .bind_local_identity(environment.id, &identity)
   >                                 .await?;
   >                             identity
+
+- **Fact:** A cleanup by placement, for a Start that bound no runner, asks the runtime through `interrupted_start` with the placement operation (the recovery of a cut-short Start asks the same method).
+  **Source:** `crates/gridops-host-agent/src/dispatch.rs:400-402`
+  **Verbatim excerpt:**
+  >             let rebooted = self.journal.rebooted_since_start(environment.id).await?;
+  >             let request = self.request(Some(&environment), &envelope.operation, None);
+  >             match self.helper.interrupted_start(request, rebooted).await {
+
+- **Fact:** The test's copy of today's `docker create` arguments takes memory from the runner's limit and sets no swap option.
+  **Source:** `crates/gridops-host-agent/src/docker.rs:425-428`
+  **Verbatim excerpt:**
+  >             "--memory".into(),
+  >             format!("{}m", resources.memory_mib()),
+  >             "--pids-limit".into(),
+  >             "4096".into(),
