@@ -234,15 +234,6 @@ Known problems in the current release are in the README's
   jobs of GitHub runners, in every pool. A runner that exited, and one that
   somebody deletes, is cleaned up at once as before. No migration, no agent
   change. (#421)
-- **A runner that is still connecting, or has just taken a job, is no longer
-  removed as idle.** When start requests wait for a machine, GridOps gives up an
-  idle GitHub runner only after GitHub has shown it online and free for two
-  minutes, and while no queued job that its pool runs waits in a repository it
-  serves. For an organization's runner that is every repository. A runner that
-  never connects is removed after ten minutes, as a start that never registers
-  is. GridOps asks GitHub about at most eight runners per pool and pass, each at
-  most once a minute. GitLab and Bitbucket runners are chosen as before. No
-  migration, no agent change. (#405)
 - **An administrator can release a runner that was lost with its machine.** When
   a machine goes silent for ten minutes, or comes back without its data, a
   runner that was running there held its pool's place and the machine's budget
