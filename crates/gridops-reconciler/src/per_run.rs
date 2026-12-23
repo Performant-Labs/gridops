@@ -264,6 +264,16 @@ pub(super) async fn clean_up(
     Ok(removed)
 }
 
+/// Those of the runners `ids` that are idle for certain
+/// (`runner_is_settled_idle!`) and have been connected for [`GRACE_MILLIS`].
+pub(super) async fn settled(app: &Reconciler, ids: &[String]) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(SETTLED_RUNNERS)
+        .bind(serde_json::to_string(ids)?)
+        .bind(now_millis() - GRACE_MILLIS)
+        .fetch_all(&app.database)
+        .await?)
+}
+
 /// Removes up to `wanted` idle plain runners that no waiting job needs, so that
 /// a run's runner can have the place, and answers how many. Only a run's own
 /// runner can take its jobs, so without this a pool full of idle plain runners
@@ -280,11 +290,7 @@ pub(super) async fn make_room(
     if wanted == 0 || demand.spare_plain.is_empty() {
         return Ok(0);
     }
-    let settled: Vec<String> = sqlx::query_scalar(SETTLED_RUNNERS)
-        .bind(serde_json::to_string(&demand.spare_plain)?)
-        .bind(now_millis() - GRACE_MILLIS)
-        .fetch_all(&app.database)
-        .await?;
+    let settled = settled(app, &demand.spare_plain).await?;
     let mut removed = 0;
     for runner in runners(app, &pool.id).await?.iter().filter(|runner| {
         settled.contains(&runner.id)

@@ -729,6 +729,7 @@ impl Setup {
             http: reqwest::Client::new(),
             pass: Arc::default(),
             tart: Arc::new(tart_lane::TartLane::new(Arc::default(), watch_interval)),
+            sightings: Arc::default(),
         };
         Ok(Self {
             app,
@@ -784,6 +785,7 @@ impl Setup {
                 Arc::default(),
                 tart_lane::SLOT_WATCH_INTERVAL,
             )),
+            sightings: Arc::default(),
             ..self.app.clone()
         })
     }

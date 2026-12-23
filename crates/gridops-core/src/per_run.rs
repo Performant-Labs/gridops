@@ -160,6 +160,39 @@ macro_rules! run_needs_runner {
     };
 }
 
+/// SQL: a job that is not finished names `runners` row `$runner`, by name, GitHub
+/// id or `current_job_id`, whatever the runner's own row says (#405). A runner
+/// registered for one run can only have that run's jobs, which are read by run.
+/// Any other runner may have a job of any run: no index covers `runner_name`, so
+/// the open jobs are read, through their partial index and never the finished
+/// ones. Binds nothing.
+#[macro_export]
+macro_rules! open_job_names_runner {
+    ($runner:literal) => {
+        concat!(
+            "(EXISTS (SELECT 1 FROM workflow_jobs taken WHERE taken.run_id=",
+            $runner,
+            ".target_run_id AND taken.status<>'completed' AND (taken.runner_name=",
+            $runner,
+            ".name OR taken.runner_id=",
+            $runner,
+            ".github_runner_id OR taken.id=",
+            $runner,
+            ".current_job_id)) OR (",
+            $runner,
+            ".target_run_id IS NULL AND EXISTS (SELECT 1
+                FROM workflow_jobs taken INDEXED BY workflow_jobs_open_created_idx
+               WHERE taken.status<>'completed' AND (taken.runner_name=",
+            $runner,
+            ".name OR taken.runner_id=",
+            $runner,
+            ".github_runner_id OR taken.id=",
+            $runner,
+            ".current_job_id))))"
+        )
+    };
+}
+
 /// SQL: `runners` row `$runner` is idle for certain, so removing it kills no
 /// job and interrupts no start. Every condition is needed, because GitHub may
 /// show a runner as not busy for a while after it accepted a job (#405):
@@ -168,7 +201,7 @@ macro_rules! run_needs_runner {
 /// - it connected before `$before`, whenever it was started. `registered_at`
 ///   is when its container or process was first seen running, the closest
 ///   `GridOps` knows to when it began to listen;
-/// - no open job of its run names it, by name, GitHub id or `current_job_id`.
+/// - no open job names it ([`open_job_names_runner!`](crate::open_job_names_runner)).
 ///
 /// What none of these can show is a job GitHub gave the runner that `GridOps`
 /// has not heard of. GitHub then refuses to remove the runner, and it is kept.
@@ -189,15 +222,9 @@ macro_rules! runner_is_settled_idle {
             $runner,
             ".updated_at)<=",
             $before,
-            " AND NOT EXISTS (SELECT 1 FROM workflow_jobs taken WHERE taken.run_id=",
-            $runner,
-            ".target_run_id AND taken.status<>'completed' AND (taken.runner_name=",
-            $runner,
-            ".name OR taken.runner_id=",
-            $runner,
-            ".github_runner_id OR taken.id=",
-            $runner,
-            ".current_job_id)))"
+            " AND NOT ",
+            $crate::open_job_names_runner!($runner),
+            ")"
         )
     };
 }
@@ -272,6 +299,14 @@ pub const SETTLED_RUNNERS: &str = concat!(
     "SELECT runner.id FROM runners runner
       WHERE runner.id IN (SELECT value FROM json_each(?1)) AND ",
     crate::runner_is_settled_idle!("runner", "?2")
+);
+
+/// Those of the runners in the JSON array `?1` that an open job names, though
+/// their own rows may not say they are busy yet.
+pub const RUNNERS_WITH_AN_OPEN_JOB: &str = concat!(
+    "SELECT runner.id FROM runners runner
+      WHERE runner.id IN (SELECT value FROM json_each(?1)) AND ",
+    crate::open_job_names_runner!("runner")
 );
 
 /// Whether run `run_id` has more jobs waiting for `label` than runners with it
