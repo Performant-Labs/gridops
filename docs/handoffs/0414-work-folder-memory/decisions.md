@@ -17,3 +17,18 @@
 - **Evidence:**
   - By hand on Docker 29.1: a tmpfs volume is empty again once its last container exits, and keeps its files while another running container mounts it.
   - 13 failing tests; all pass on a scratch prototype; ten single breaks were each caught (handoff-T-red.md).
+
+## F (Phase 5, implementation) - 2026-12-23
+- **Decided:**
+  - A second small container per runner (the holder) keeps the volume mounted from Start to Cleanup and does what the agent cannot do in a volume.
+  - Everything Docker-side is in one new submodule of `docker.rs`; the runner cache still knows nothing of Docker.
+  - Cleanup copies out only finished tools the store lacks and the files that name Go versions, frees the memory, then harvests from the copy.
+  - The setting is also read by the separate helper process, since that is where the containers are made.
+- **Assumed:**
+  - Runner images have a shell with `stat`, `find`, `head`, `df` and `sleep`. Without them the folder is on disk.
+  - A volume name with the environment's id is never taken: the id is a fresh random UUID.
+- **Hedged:**
+  - A volume that a leftover container of the job still mounts cannot be removed at Cleanup. It is logged, and the sweep at the next agent start tries again.
+  - Checked on a rootless daemon only.
+- **Evidence:**
+  - All 13 tests of `work_in_memory.rs` pass, six of them on a real Docker 29.1; the crate's other tests pass (handoff-F.md, evidence.md).

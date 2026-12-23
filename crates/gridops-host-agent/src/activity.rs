@@ -208,8 +208,8 @@ pub(crate) fn snake(value: &impl Serialize) -> String {
     }
 }
 
-struct Runner {
-    name: String,
+pub(crate) struct Runner {
+    pub(crate) name: String,
     url: String,
 }
 
@@ -231,7 +231,7 @@ enum Material {
 /// Who a start registers. A JIT config is GitHub's runner files, base64
 /// encoded; its `.runner` file names the runner and its repository, and holds
 /// no secret.
-fn runner(bootstrap: &Bootstrap) -> Option<Runner> {
+pub(crate) fn runner(bootstrap: &Bootstrap) -> Option<Runner> {
     match serde_json::from_str(&bootstrap.0).ok()? {
         Material::GithubRegistration { name, url } => Some(Runner { name, url }),
         Material::GithubJit { jit_config } => {

@@ -67,6 +67,15 @@ Known problems in the current release are in the README's
   migration. (#394)
 
 ### Added
+- **A pool can keep its jobs' work folder in memory.** With
+  `GRIDOPS_AGENT_WORK_IN_MEMORY=<pool>=<cap MiB>[,…]` on a machine's agent (off
+  by default), the checkout and build output of those pools' GitHub runners that
+  share the Docker socket stay off the disk. The folder counts toward the
+  runner's memory limit, without swap, and a job that outgrows the cap gets "No
+  space left on device". Where the memory or Docker does not allow it, the folder
+  is on disk as before and the agent logs why. Turn it off before rolling the
+  agent back. See
+  [Work folder in memory](docs/fleet-agent.md#work-folder-in-memory). (#414)
 - **A pool can keep its runners' `/tmp` in memory.** With `inMemoryTmp` on the
   pool's fleet profile (API only, off by default), its Docker runners on fleet
   machines get a `/tmp` of at most 1 GiB in memory, so throwaway test files

@@ -58,7 +58,9 @@ const MAX_CHECKOUTS: usize = 16;
 /// The most workflow files read from one checkout.
 const MAX_WORKFLOWS: usize = 64;
 /// The most of one `go.mod` or workflow file that is read.
-const MAX_FILE_BYTES: u64 = 256 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 256 * 1024;
+/// The most files [`requested_specs`] reads of one work folder.
+pub(crate) const MAX_FILES: usize = MAX_CHECKOUTS * (1 + MAX_WORKFLOWS);
 /// The most of the release list that is read. The real one is a few MB.
 const MAX_LIST_BYTES: usize = 32 * 1024 * 1024;
 /// The largest archive downloaded. Go's are about 70 MB.
@@ -444,6 +446,11 @@ impl RunnerCache {
     pub fn with_go_prefetch(mut self, on: bool) -> Self {
         self.go_prefetch = on;
         self
+    }
+
+    /// Whether [`Self::record_go_requests`] reads anything.
+    pub(crate) fn reads_go_versions(&self) -> bool {
+        self.go_prefetch
     }
 
     /// Records the Go versions the checkouts in a cleaned-up runner's work folder ask for
