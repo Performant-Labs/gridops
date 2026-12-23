@@ -1173,7 +1173,7 @@ async fn start_with_material(
 
 /// Tracks a started runner: mark it online, check it's still running, and
 /// clean it up once it exits or its runner row is deleted.
-async fn follow(app: &Reconciler, placement: &Placement) -> Result<()> {
+pub(super) async fn follow(app: &Reconciler, placement: &Placement) -> Result<()> {
     let runner_status: Option<String> = sqlx::query_scalar("SELECT status FROM runners WHERE id=?")
         .bind(&placement.workload_id)
         .fetch_optional(&app.database)
@@ -1222,9 +1222,33 @@ async fn follow(app: &Reconciler, placement: &Placement) -> Result<()> {
         let Some(_claim) = EndClaim::take(placement) else {
             return Ok(());
         };
-        let _ = end_and_clean(app, placement, identity, deleted, exited).await?;
+        // Read again under the claim: the pass listed it a while ago, and the
+        // worker may have cleaned and finished it since. A second cleanup that
+        // got no answer would make a finished placement uncertain.
+        if !matches!(
+            placement_state(app, placement).await?.as_deref(),
+            Some("running" | "stopped")
+        ) {
+            return Ok(());
+        }
+        if end_and_clean(app, placement, identity.clone(), deleted, exited).await?
+            == placement::IssuedCommand::Withheld
+        {
+            inspect(app, placement, identity).await?;
+        }
         return Ok(());
     }
+    inspect(app, placement, identity).await
+}
+
+/// Asks the placement's machine whether its runner is still there, once per
+/// [`INSPECT_INTERVAL_MILLIS`]. Also while a cleanup is withheld for an open
+/// job (#421): "gone" is what ends that wait when the job's end was never heard.
+async fn inspect(
+    app: &Reconciler,
+    placement: &Placement,
+    identity: LocalResourceIdentity,
+) -> Result<()> {
     let bucket = now_millis() / INSPECT_INTERVAL_MILLIS;
     let _ = placement::issue_command(
         &app.database,
@@ -1335,9 +1359,13 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
                 _ => None,
             };
         if let Some(cleanup) = cleanup {
+            let known = match &cleanup {
+                AgentOperation::Cleanup { expected_resource } => Some(expected_resource.clone()),
+                _ => None,
+            };
             // Issued, a duplicate of this minute's, or refused (logged and
             // counted inside); the next pass issues it again either way.
-            let _ = placement::issue_command(
+            let answer = placement::issue_command(
                 &app.database,
                 placement.id,
                 cleanup,
@@ -1345,6 +1373,9 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
                 55_000,
             )
             .await?;
+            if let (placement::IssuedCommand::Withheld, Some(identity)) = (answer, known) {
+                inspect(app, placement, identity).await?;
+            }
         }
     }
     let left = sqlx::query(

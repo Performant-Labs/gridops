@@ -193,8 +193,6 @@ Known problems in the current release are in the README's
   concern naming the machine and its busiest disk. See
   [Fleet machines](docs/fleet-agent.md#io-pressure). (#352, #363)
 
-
-
 ### Changed
 
 - **A finished runner's slot is refilled within seconds when a request is
@@ -216,10 +214,16 @@ Known problems in the current release are in the README's
   an open job names the placement's runner. The placement keeps its place and
   its machine's budget until the job has ended. A cleanup held back this way
   is neither logged as a warning nor counted as refused. Its machine takes no
-  new work meanwhile, since the placement is still uncertain. It applies to
-  every pool, except a runner whose last inspect reported it gone: that one has
-  exited, so it is cleaned up at once as before. No migration, no agent
+  new work meanwhile, since the placement is still uncertain. It covers the
+  jobs of GitHub runners, in every pool. A runner that exited, and one that
+  somebody deletes, is cleaned up at once as before. No migration, no agent
   change. (#421)
+- **An administrator can release a runner that was lost with its machine.** When
+  a machine goes silent for ten minutes, or comes back without its data, a
+  runner that was running there held its pool's place and the machine's budget
+  for ever. The machine page now lists such a placement, and Repair frees its
+  capacity. Nothing is released by itself. The API's `repair` value for it is
+  `release_lost`. No migration, no agent change. (#422)
 
 - **Deleting a runner pool with a long history no longer locks the database.**
   The whole history went in one transaction whose foreign-key checks read every

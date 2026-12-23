@@ -33,6 +33,12 @@ async fn check_plan(pool: &SqlitePool, when: &str) -> Result<()> {
                 .all(|step| step.contains("workflow_jobs_open_created_idx")),
         "the jobs are read through the open index ({when}): {steps:#?}"
     );
+    assert!(
+        steps
+            .iter()
+            .any(|step| step.contains("runner_events_runner_idx")),
+        "an operator's delete is found through the runner's events ({when}): {steps:#?}"
+    );
     // The placement and its runner are found by their keys.
     assert!(
         steps
