@@ -47,3 +47,14 @@
 - **Evidence:**
   - Workspace tests, clippy, format, the real-container test, the web job and the compat gate (handoff-T-green.md).
   - Five temporary breaks of the production code each failed their own test; the old API binary refused the agent with stripping removed. All breaks were reverted.
+
+## R (combined review) - 2026-12-22
+- **Decided:**
+  - PASS: no drift or duplication, and the work matches the brief. Two `warn` findings: the runner's diagnostics log is lost with a stopped runner (docs), and the web form's refusal does not name the setting.
+- **Assumed:**
+  - The brief's "Work" section serves as the Reuse map; it has no separate table.
+  - T's test and compat-gate results stand.
+- **Hedged:**
+  - No test or container was run in this phase. The API rollback behavior was read from code only.
+- **Evidence:**
+  - The diff 872975e..c4c824d, the changed source around it, and handoff-R.md.
