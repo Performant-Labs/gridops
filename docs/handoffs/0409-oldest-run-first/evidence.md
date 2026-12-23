@@ -11,7 +11,7 @@ Facts in unchanged code that the change relies on.
   >                 Ok(false)
   >             }
 - **Fact:** A runner GitHub refuses to remove is kept and marked busy, unless its container is already known to be gone: the last line behind the clean-up's own test.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3354`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3380`
   **Verbatim excerpt:**
   >                     Ok(false) if runner.status != "failed" => {
 - **Fact:** A run known only from a job event has the event `unknown`, so it is an ordinary run until GitHub's own run event arrives.
@@ -48,7 +48,7 @@ Facts in unchanged code that the change relies on.
   >         if let Some(container_id) = &runner.container_id {
   >             let docker_state = view
 - **Fact:** Only stopped containers without a runner row are swept as orphans, so a lost start's container has to be looked for by the runner's id.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3575`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3601`
   **Verbatim excerpt:**
   >             matches!(runner.state.as_str(), "created" | "exited" | "dead")
 - **Fact:** A run's jobs are read by an index that starts with the run id.
@@ -110,3 +110,11 @@ Facts in unchanged code that the change relies on.
   >             *breakdown.by_pool.entry(pool.clone()).or_default() += 1;
   >             continue;
   >         }
+- **Fact:** A pass removes the idle plain runners above the pool's desired count, which the maximum caps, so a pool above its maximum comes down without `make_room`.
+  **Source:** `crates/gridops-reconciler/src/main.rs:1295`
+  **Verbatim excerpt:**
+  >     if active.len() > desired as usize {
+- **Fact:** The web app scales a pool from the stored desired count it shows, so `scale` takes a count of all the pool's runners.
+  **Source:** `src/features/runner-pools/pool-actions.tsx:38`
+  **Verbatim excerpt:**
+  >           onSelect={() => void run({ action: () => control({ data: { action: "scale", poolId: pool.id, desiredCount: pool.desiredCount + 1 } }), success: `${pool.name} target raised to ${pool.desiredCount + 1}.` })}

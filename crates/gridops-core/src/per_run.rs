@@ -169,15 +169,26 @@ macro_rules! run_needs_runner {
 ///   is when its container or process was first seen running, the closest
 ///   `GridOps` knows to when it began to listen;
 /// - no open job names it, by name, GitHub id or `current_job_id`. For a runner
-///   of one run only that run's jobs count, since it can take no other; for a
-///   plain runner every open job does. Finished jobs are never read.
+///   of one run (`for_a_run`) only that run's jobs count, since it can take no
+///   other, and they are found by the run's index; for a `plain` runner every
+///   open job does. Finished jobs are never read.
 ///
 /// What none of these can show is a job GitHub gave the runner that `GridOps`
 /// has not heard of. GitHub then refuses to remove the runner, and it is kept.
 /// `$before` is a bind or an expression.
 #[macro_export]
 macro_rules! runner_is_settled_idle {
-    ($runner:literal, $before:literal) => {
+    (plain $runner:literal, $before:literal) => {
+        $crate::runner_is_settled_idle!(@jobs "", $runner, $before)
+    };
+    (for_a_run $runner:literal, $before:literal) => {
+        $crate::runner_is_settled_idle!(
+            @jobs concat!("taken.run_id=", $runner, ".target_run_id AND "),
+            $runner,
+            $before
+        )
+    };
+    (@jobs $of_its_run:expr, $runner:literal, $before:literal) => {
         concat!(
             "(",
             $runner,
@@ -191,11 +202,9 @@ macro_rules! runner_is_settled_idle {
             $runner,
             ".updated_at)<=",
             $before,
-            " AND NOT EXISTS (SELECT 1 FROM workflow_jobs taken WHERE (",
-            $runner,
-            ".target_run_id IS NULL OR taken.run_id=",
-            $runner,
-            ".target_run_id) AND taken.status<>'completed' AND (taken.runner_name=",
+            " AND NOT EXISTS (SELECT 1 FROM workflow_jobs taken WHERE ",
+            $of_its_run,
+            "taken.status<>'completed' AND (taken.runner_name=",
             $runner,
             ".name OR taken.runner_id=",
             $runner,
@@ -256,7 +265,7 @@ pub const SETTLED_RUN_RUNNERS: &str = concat!(
     run_wants_runner!("?3"),
     ") AS wanted FROM runners runner
       WHERE runner.pool_id=?1 AND runner.target_run_id IS NOT NULL AND ",
-    crate::runner_is_settled_idle!("runner", "?2")
+    crate::runner_is_settled_idle!(for_a_run "runner", "?2")
 );
 
 /// The start requests of pool `?1` that wait for a machine, for a run with no
@@ -270,12 +279,12 @@ pub const UNWANTED_RUN_STARTS: &str = concat!(
     run_wants_runner!("?2")
 );
 
-/// Those of the runners in the JSON array `?1` that are idle for certain and
-/// connected by `?2`.
+/// Those of the plain runners in the JSON array `?1` that are idle for certain
+/// and connected by `?2`.
 pub const SETTLED_RUNNERS: &str = concat!(
     "SELECT runner.id FROM runners runner
       WHERE runner.id IN (SELECT value FROM json_each(?1)) AND ",
-    crate::runner_is_settled_idle!("runner", "?2")
+    crate::runner_is_settled_idle!(plain "runner", "?2")
 );
 
 /// Whether run `run_id` has more jobs waiting for `label` than runners with it

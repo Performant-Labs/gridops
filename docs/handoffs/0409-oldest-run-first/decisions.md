@@ -35,3 +35,9 @@
 - **Assumed:** More runners in service than the maximum happens when an operator lowers it; that case is in the brief's "keeps each maximum".
 - **Hedged:** The suites were not rerun. The warnings on mixed system labels and on recorded machine starts come from reading the code.
 - **Evidence:** Throwaway probes on a copy of the tree, removed afterwards: three per-run runners in service with `max_count` 0 and 1; one more autoscale audit on each of six passes. See `handoff-R.md`.
+
+## F (Phase 6, rework after R) — 2026-12-23T04:00:45-07:00
+- **Decided:** A pool above its maximum makes no room and starts nothing until the existing removal has brought it down. An autoscale event and audit are written only when the pool's whole stored count rose in the pass, with that count's numbers. The API's `reconcile` leaves per-run runners out of the count it fills; `scale` keeps meaning all the pool's runners, as the web app shows and sends it. The run's page gives the true reason for a per-run job only a manual pool matches. The safety predicate has one form per kind of runner. Mixed system labels and prioritised repositories are documented, not changed.
+- **Assumed:** A rise of the plain share that leaves the whole count as it was needs no record.
+- **Hedged:** The new behaviour has no committed test yet: T adds them. My throwaway tests passed on the new code and were not run on the old. The local run was not repeated.
+- **Evidence:** 1326 passed, 0 failed in the core, reconciler and API suites, fmt and workspace clippy clean. See `handoff-F.md`.

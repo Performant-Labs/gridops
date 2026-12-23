@@ -1098,12 +1098,15 @@ async fn reconcile_pool(
 
     // Per-run runners share the pool's room but not its desired count, which
     // sizes the plain runners from here on (#409).
+    let stored_before = pool.desired_count;
     let current = per_run::plain(&runners(app, &pool.id).await?);
     let demand = pool_demand(&app.database, &pool.id, pool.queue_scale_factor).await?;
     let pool = &per_run::plain_share(app, pool, for_runs_before, &demand, &current).await?;
-    if !provisioning_blocked {
-        maybe_scale_up(app, pool, &current).await?;
-    }
+    let raised_for = if provisioning_blocked {
+        None
+    } else {
+        maybe_scale_up(app, pool, &current).await?
+    };
     maybe_scale_down(app, pool, &current).await?;
     let Some(plain_count) =
         sqlx::query_scalar::<_, i64>("SELECT desired_count FROM runner_pools WHERE id=?")
@@ -1131,9 +1134,16 @@ async fn reconcile_pool(
         let total = with_runs(per_run::active_for_runs(runners));
         per_run::store_desired_count(app, &pool.id, stored_count, total).await?;
         stored_count = total;
-        anyhow::Ok(())
+        anyhow::Ok(total)
     };
-    store_count(&runners(app, &pool.id).await?).await?;
+    let total = store_count(&runners(app, &pool.id).await?).await?;
+    // In a full pool the count cannot hold both shares, so every pass takes the
+    // plain one out and raises it again. That is not news: the count is the same.
+    if let Some(queued) = raised_for
+        && total > stored_before
+    {
+        record_scale_up(app, &pool.id, queued, stored_before, total).await?;
+    }
     let mut rebalanced = if provisioning_blocked {
         0
     } else {
@@ -1154,12 +1164,19 @@ async fn reconcile_pool(
             .iter()
             .filter(|runner| active_status(&runner.status))
             .count();
-        let room = usize::try_from(pool.max_count)?.saturating_sub(in_service);
-        let without_room = starts
-            .iter()
-            .skip(room)
-            .filter(|purpose| **purpose != RunnerPurpose::Plain)
-            .count();
+        let maximum = usize::try_from(pool.max_count)?;
+        let room = maximum.saturating_sub(in_service);
+        // A pool above its maximum (an operator lowered it) has to come down
+        // first: a place given up there is not one to fill again.
+        let without_room = if in_service > maximum {
+            0
+        } else {
+            starts
+                .iter()
+                .skip(room)
+                .filter(|purpose| **purpose != RunnerPurpose::Plain)
+                .count()
+        };
         let made = per_run::make_room(app, view, pool, &demand, None, without_room).await?;
         if made > 0 {
             rebalanced += i64::try_from(made)?;
@@ -1431,15 +1448,17 @@ async fn finish_pool_pass(database: &SqlitePool, pool_id: &str, state: &str) -> 
     Ok(())
 }
 
-/// Raises the pool's desired count for the plain jobs it owns. `runners` are
-/// its plain runners; those for one run are started besides (#409).
-async fn maybe_scale_up(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> Result<()> {
+/// Raises the pool's desired count for the plain jobs it owns, and answers how
+/// many those are if it did. `runners` are its plain runners; those for one run
+/// are started besides (#409), so whether the pool's whole count rose is the
+/// caller's to see and record ([`record_scale_up`]).
+async fn maybe_scale_up(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> Result<Option<i64>> {
     if !pool.autoscaling_enabled || pool.paused {
-        return Ok(());
+        return Ok(None);
     }
     let queued = plain_queued_jobs(&app.database, &pool.id).await?;
     if queued == 0 {
-        return Ok(());
+        return Ok(None);
     }
     let busy = i64::try_from(
         runners
@@ -1484,36 +1503,43 @@ async fn maybe_scale_up(app: &Reconciler, pool: &Pool, runners: &[Runner]) -> Re
         .max(active.saturating_add(provider_placement_needed))
         .min(pool.max_count);
     if target <= pool.desired_count {
-        return Ok(());
+        return Ok(None);
     }
-    let now = now_millis();
     sqlx::query("UPDATE runner_pools SET desired_count=?,state='scaling',updated_at=? WHERE id=? AND state!='deleting'")
         .bind(target)
-        .bind(now)
+        .bind(now_millis())
         .bind(&pool.id)
         .execute(&app.database)
         .await?;
+    Ok(Some(queued))
+}
+
+/// Records that `queued` plain jobs raised a pool's desired count, which covers
+/// all its runners, `from` one value to another.
+async fn record_scale_up(
+    app: &Reconciler,
+    pool_id: &str,
+    queued: i64,
+    from: i64,
+    desired: i64,
+) -> Result<()> {
     system_event(
         app,
-        Some(&pool.id),
+        Some(pool_id),
         "info",
         "Autoscale requested",
-        &format!(
-            "{queued} queued jobs raised desired capacity from {} to {target}",
-            pool.desired_count
-        ),
-        json!({ "queuedJobs": queued, "desiredCount": target }),
+        &format!("{queued} queued jobs raised desired capacity from {from} to {desired}"),
+        json!({ "queuedJobs": queued, "desiredCount": desired }),
     )
     .await?;
     system_audit(
         app,
         "runner_pool.autoscaled",
         "runner_pool",
-        &pool.id,
-        json!({ "queuedJobs": queued, "desiredCount": target, "source": "polling" }),
+        pool_id,
+        json!({ "queuedJobs": queued, "desiredCount": desired, "source": "polling" }),
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 async fn rebalance_repository_capacity(

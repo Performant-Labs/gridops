@@ -18,6 +18,10 @@ runs-on: ${{ format('self-hosted-linux-fast--run-{0}', github.run_id) }}
 - It must be the job's only label, apart from GitHub's system labels
   (`self-hosted`, `linux`, `macos`, `windows`, `x64`, `arm64`, `arm`, `x86`): the
   runner has no other.
+- Jobs of one run that ask for the same run label must ask for the same system
+  labels, best none. GridOps counts a run's jobs and runners by the run label
+  alone, so an idle `x64` runner would count for a job that also asks for
+  `arm64`, and that job could wait for ever.
 - The pool label is matched as if the job had asked for it: the same pools
   serve the job, with the same host pins, maximums, repository access and
   choose-first or choose-last order.
@@ -50,13 +54,20 @@ gets all its runners before the next run gets one. A job that asks for the
 plain label takes its turn by its own age, so neither kind starves the other.
 What makes a merge queue run is the event GitHub records, `merge_group`: a
 branch named like the queue's gains nothing. The jobs of a re-run are new, so
-a re-run counts from when it was started again.
+a re-run counts from when it was started again. The pool's prioritised
+repositories have no effect on this order: they only decide which repository
+the next plain runner is for.
 
 A run never gets more runners than it has waiting jobs, over all pools and
 machines. A pool's minimum stays plain runners, and no runner is kept warm for
 a run. When a pool is at its maximum, an idle plain runner that no job needs
 makes room for a waiting run, even one of the minimum; the minimum comes back
-when there is room.
+when there is room. A pool with more runners than its maximum, because that was
+lowered, starts none until enough of them are gone.
+
+The pool's desired count covers all its runners, those for one run too. So does
+the number you give when you scale a pool: with two per-run runners in service,
+a pool scaled to five keeps three plain ones.
 
 A runner that is still connecting, or that a job names, is never removed by the
 clean-up or to make room, even while it is not shown as busy yet.
@@ -145,7 +156,7 @@ wait. An older version starts nothing for them, and GitHub fails them after
 |---|---|---|
 | The setting is off | As any waiting job | Nothing to do: it is served in the order jobs were queued |
 | Every pool with the label is paused, or its provisioning circuit is open | "… no available pool" on the Overview | Resuming the pool. A pool with an open circuit tries again every 15 minutes; meanwhile the job goes to another pool that has the label and room |
-| Only pools with autoscaling off (manual mode) have the label | `manual_pool` in Queued jobs, "Manual pool, no runner started". The text there and on the run's page says the job waits for one of the pool's runners to be free. **That is not true for a per-run job:** those runners have the plain label | Turning autoscaling on for one of them. A higher desired count does not help. Otherwise GitHub fails the job after 24 hours |
+| Only pools with autoscaling off (manual mode) have the label | `manual_pool` in Queued jobs, "Manual pool, no runner started". The run's page says why. The hint in Queued jobs says the job waits for one of the pool's runners to be free; **that is not true for a per-run job:** those runners have the plain label | Turning autoscaling on for one of them. A higher desired count does not help. Otherwise GitHub fails the job after 24 hours |
 | The pool is full, or its maximum is 0 | `pool_at_capacity` in Queued jobs | A finished job, or a higher maximum |
 | No room on the machine or the built-in host | The pool is `waiting`, with the reason | Room on it. A start no machine took is given up after 10 minutes and asked for again |
 | The label's pool part is wrong, or the number is another run's | "… no pool has it", with the label | A corrected workflow. GridOps never starts a runner for it |
