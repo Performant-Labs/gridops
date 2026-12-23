@@ -537,3 +537,446 @@ async fn twenty_quiet_rounds_write_nothing() -> Result<()> {
     assert_eq!(fleet.commands(placement, "cleanup").await?, 0);
     fleet.finish().await
 }
+
+// ---------------------------------------------------------------------------
+// A burst: twelve short jobs end within a few seconds.
+// ---------------------------------------------------------------------------
+
+use std::collections::BTreeMap;
+
+/// How the burst's agent works through a machine's queue, one command at a
+/// time (#318), and how long each takes, in modelled milliseconds. The
+/// prepare is the model's, not a measurement: the real one is a pull and a
+/// container create.
+const INSPECT_TAKES: i64 = 300;
+const CLEANUP_TAKES: i64 = 2_000;
+const PREPARE_TAKES: i64 = 5_000;
+const START_TAKES: i64 = 1_000;
+/// Each job ends this long after the one before.
+const SPACING: i64 = 500;
+const JOBS: usize = 12;
+/// A machine prepares this many runners at a time.
+const PREPARE_LIMIT: i64 = 3;
+/// The pass's schedule in the model: every 30 s, the first one this long
+/// after the first job ends.
+const PASS_EVERY: i64 = 30_000;
+const PASS_PHASE: i64 = 15_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    /// Passes only, as before #410.
+    Before,
+    /// Passes and the end worker.
+    After,
+}
+
+struct Burst {
+    mode: Mode,
+    /// Modelled milliseconds at which each job ended and each replacement
+    /// came online, both in order.
+    ended: Vec<i64>,
+    online: Vec<i64>,
+    /// Commands the machines were sent during the burst, by machine and kind.
+    commands: BTreeMap<String, BTreeMap<String, i64>>,
+    /// The most quick inspects open on one machine at any moment.
+    peak_quick_open: i64,
+    /// Registrations GitHub was asked for during the burst, and starts issued.
+    registrations: u64,
+    starts: i64,
+}
+
+impl Burst {
+    /// Per slot: how long it stood empty, the job's end to its replacement.
+    fn empty(&self) -> Vec<i64> {
+        self.ended
+            .iter()
+            .zip(&self.online)
+            .map(|(ended, online)| online - ended)
+            .collect()
+    }
+
+    fn median(&self) -> i64 {
+        let mut empty = self.empty();
+        empty.sort_unstable();
+        i64::midpoint(empty[JOBS / 2 - 1], empty[JOBS / 2])
+    }
+
+    fn longest(&self) -> i64 {
+        self.empty().into_iter().max().unwrap_or_default()
+    }
+
+    fn count(&self, kind: &str) -> i64 {
+        self.commands
+            .values()
+            .map(|kinds| kinds.get(kind).copied().unwrap_or_default())
+            .sum()
+    }
+
+    fn report(&self, machines: u32) -> String {
+        format!(
+            "{machines} machine(s), {:?}: slot empty median {:.1} s, longest {:.1} s; commands {:?}; peak quick inspects open on one machine {}; registrations {}",
+            self.mode,
+            self.median() as f64 / 1_000.0,
+            self.longest() as f64 / 1_000.0,
+            self.commands,
+            self.peak_quick_open,
+            self.registrations,
+        )
+    }
+}
+
+/// The ids and placements of the commands of `kind` waiting for their machine.
+async fn pending(fleet: &Fleet, kind: &str) -> Result<Vec<(String, PlacementId)>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id,placement_id FROM host_commands WHERE kind=? AND state='pending' ORDER BY cursor",
+    )
+    .bind(kind)
+    .fetch_all(database(fleet))
+    .await?;
+    rows.into_iter()
+        .map(|(id, placement)| Ok((id, placement.parse()?)))
+        .collect()
+}
+
+/// Twelve runners running on `machines` machines (twelve slots, four each
+/// on three machines), with twelve more requests queued for room, as a pool
+/// whose maximum is above what its machines hold always has.
+async fn twelve_running(machines: u32) -> Result<(Fleet, Vec<(String, PlacementId)>)> {
+    let mut fleet = github_fleet().await?;
+    let cpu = if machines == 1 { 12_500 } else { 4_500 };
+    sqlx::query("UPDATE host_resource_domains SET cpu_millis=?")
+        .bind(cpu)
+        .execute(database(&fleet))
+        .await?;
+    for index in 1..machines {
+        fleet.add_machine(index, cpu).await?;
+    }
+    sqlx::query("UPDATE fleet_hosts SET max_pending_prepares=?")
+        .bind(PREPARE_LIMIT)
+        .execute(database(&fleet))
+        .await?;
+    sqlx::query(
+        "UPDATE runner_pools SET min_count=24,desired_count=24,max_count=24 WHERE id='pool-gh'",
+    )
+    .execute(database(&fleet))
+    .await?;
+    for _ in 0..40 {
+        fleet.pass().await?;
+        for (id, placement) in pending(&fleet, "prepare_environment").await? {
+            fleet.pin(Some(id));
+            fleet.prepared(placement).await?;
+            fleet.pin(None);
+        }
+        fleet.pass().await?;
+        for (id, placement) in pending(&fleet, "start_runner").await? {
+            fleet.pin(Some(id));
+            fleet.started(placement).await?;
+            fleet.pin(None);
+        }
+        let running: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM workload_placements WHERE state='running'")
+                .fetch_one(database(&fleet))
+                .await?;
+        if running == i64::try_from(JOBS)? {
+            break;
+        }
+    }
+    fleet.pass().await?;
+    for (id, placement) in pending(&fleet, "inspect").await? {
+        fleet.pin(Some(id));
+        still_there(&fleet, placement).await?;
+        fleet.pin(None);
+    }
+    let running: Vec<(String, String)> = sqlx::query_as(
+        "SELECT r.id,p.id FROM workload_placements p JOIN runners r ON r.id=p.workload_id
+          WHERE p.state='running' ORDER BY p.created_at,p.id",
+    )
+    .fetch_all(database(&fleet))
+    .await?;
+    assert_eq!(running.len(), JOBS, "twelve runners are running");
+    let running = running
+        .into_iter()
+        .map(|(runner, placement)| Ok((runner, placement.parse()?)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((fleet, running))
+}
+
+/// One command a modelled agent is working on.
+struct Working {
+    id: String,
+    placement: PlacementId,
+    kind: String,
+    done_at: i64,
+}
+
+/// Runs the burst: the jobs end at `SPACING` apart, and the machines, the
+/// start worker, the passes and (in `After`) the end worker run on their
+/// schedules in modelled time, until twelve replacements are online.
+///
+/// The pass is the real pass. Its inspect key is the time bucket of the real
+/// clock, which does not move here, so before each pass the finished inspects
+/// are counted and removed: as if the half minute had gone by.
+async fn burst(machines: u32, mode: Mode) -> Result<Burst> {
+    let (fleet, running) = twelve_running(machines).await?;
+    let database = database(&fleet);
+    let app = &fleet.setup.app;
+    let hosts: Vec<String> = sqlx::query_scalar("SELECT id FROM fleet_hosts ORDER BY id")
+        .fetch_all(database)
+        .await?;
+    let first_cursor: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(cursor),0) FROM host_commands")
+        .fetch_one(database)
+        .await?;
+    let real_start = now_millis();
+    let registrations_before = fleet
+        .setup
+        .github_registrations
+        .asked
+        .load(Ordering::SeqCst);
+    let ended_at = (0..JOBS)
+        .map(|job| i64::try_from(job).map(|job| job * SPACING))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut ended = [false; JOBS];
+    let mut agents: BTreeMap<String, Option<Working>> =
+        hosts.iter().map(|host| (host.clone(), None)).collect();
+    let mut online = Vec::new();
+    let mut set_aside: BTreeMap<String, i64> = BTreeMap::new();
+    let mut peak_quick_open = 0;
+    let mut t = 0;
+    while online.len() < JOBS && t < 400_000 {
+        for job in 0..JOBS {
+            if !ended[job] && ended_at[job] <= t {
+                ended[job] = true;
+                job_ended(&fleet, &running[job].0, i64::try_from(job)? + 1).await?;
+            }
+        }
+        // The machines: one command at a time, the earliest deadline first.
+        for host in &hosts {
+            let slot = agents.get_mut(host).context("an agent")?;
+            if let Some(work) = slot.take_if(|work| work.done_at <= t) {
+                fleet.pin(Some(work.id.clone()));
+                let placement = work.placement;
+                match work.kind.as_str() {
+                    "inspect" => {
+                        let job = running.iter().position(|(_, id)| *id == placement);
+                        if job.is_some_and(|job| ended[job] && ended_at[job] <= t) {
+                            gone(&fleet, placement).await?;
+                        } else {
+                            still_there(&fleet, placement).await?;
+                        }
+                    }
+                    "cleanup" => fleet.cleaned(placement).await?,
+                    "prepare_environment" => fleet.prepared(placement).await?,
+                    "start_runner" => fleet.started(placement).await?,
+                    other => bail!("the model has no answer for a {other}"),
+                }
+                fleet.pin(None);
+            }
+            if slot.is_none() {
+                let next: Option<(String, String, String)> = sqlx::query_as(
+                    "SELECT id,placement_id,kind FROM host_commands
+                      WHERE host_id=? AND state='pending' ORDER BY deadline_at,cursor LIMIT 1",
+                )
+                .bind(host)
+                .fetch_optional(database)
+                .await?;
+                if let Some((id, placement, kind)) = next {
+                    let takes = match kind.as_str() {
+                        "inspect" => INSPECT_TAKES,
+                        "cleanup" => CLEANUP_TAKES,
+                        "prepare_environment" => PREPARE_TAKES,
+                        _ => START_TAKES,
+                    };
+                    sqlx::query("UPDATE host_commands SET state='delivered' WHERE id=?")
+                        .bind(&id)
+                        .execute(database)
+                        .await?;
+                    *slot = Some(Working {
+                        id,
+                        placement: placement.parse()?,
+                        kind,
+                        done_at: t + takes,
+                    });
+                }
+            }
+        }
+        if t % 1_000 == 0 {
+            // The machines' agents renew their authority as they do.
+            sqlx::query("UPDATE fleet_hosts SET authority_expires_at=?")
+                .bind(real_start + t + 90_000)
+                .execute(database)
+                .await?;
+            fleet::start_prepared(app).await?;
+            if mode == Mode::After {
+                fleet::end_tick(app, real_start + t).await?;
+            }
+        }
+        if t % PASS_EVERY == PASS_PHASE {
+            // Counted, then removed: a command's key cannot be changed. An
+            // inspect that found its runner gone stays until the placement has
+            // its cleanup: the pass has still to read it.
+            const SETTLED: &str =
+                "kind='inspect' AND state IN ('succeeded','failed','cancelled','uncertain')
+                AND NOT (state='failed' AND NOT EXISTS (SELECT 1 FROM host_commands c
+                          WHERE c.placement_id=host_commands.placement_id AND c.kind='cleanup'))";
+            let finished: Vec<(String, i64)> = sqlx::query_as(
+                sqlx::AssertSqlSafe(format!(
+                    "SELECT host_id,COUNT(*) FROM host_commands WHERE cursor>? AND {SETTLED} GROUP BY host_id"
+                )),
+            )
+            .bind(first_cursor)
+            .fetch_all(database)
+            .await?;
+            for (host, count) in finished {
+                *set_aside.entry(host).or_default() += count;
+            }
+            for table in ["host_command_results", "host_command_attempts"] {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM {table} WHERE command_id IN
+                       (SELECT id FROM host_commands WHERE {SETTLED})"
+                )))
+                .execute(database)
+                .await?;
+            }
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM host_commands WHERE {SETTLED}"
+            )))
+            .execute(database)
+            .await?;
+            fleet.pass().await?;
+        }
+        for host in &hosts {
+            let open: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM host_commands WHERE host_id=? AND kind='inspect'
+                  AND state IN ('pending','delivered','accepted','running') AND idempotency_key LIKE 'quick-inspect:%'",
+            )
+            .bind(host)
+            .fetch_one(database)
+            .await?;
+            peak_quick_open = peak_quick_open.max(open);
+        }
+        let now_online: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM workload_placements WHERE state='running' AND created_at>=?",
+        )
+        .bind(real_start)
+        .fetch_one(database)
+        .await?;
+        while i64::try_from(online.len())? < now_online {
+            online.push(t);
+        }
+        t += 100;
+    }
+    if online.len() != JOBS {
+        let states: Vec<(String, i64)> =
+            sqlx::query_as("SELECT state,COUNT(*) FROM workload_placements GROUP BY state")
+                .fetch_all(database)
+                .await?;
+        let commands: Vec<(String, String, i64)> =
+            sqlx::query_as("SELECT kind,state,COUNT(*) FROM host_commands GROUP BY kind,state")
+                .fetch_all(database)
+                .await?;
+        let intents: Vec<(String, i64)> =
+            sqlx::query_as("SELECT status,COUNT(*) FROM workload_intents GROUP BY status")
+                .fetch_all(database)
+                .await?;
+        bail!(
+            "{mode:?}: {} of {JOBS} slots refilled at {t}; placements {states:?}; commands {commands:?}; intents {intents:?}",
+            online.len()
+        );
+    }
+    let mut commands: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT host_id,kind,COUNT(*) FROM host_commands WHERE cursor>? GROUP BY host_id,kind",
+    )
+    .bind(first_cursor)
+    .fetch_all(database)
+    .await?;
+    for (host, kind, count) in rows {
+        let name = hosts
+            .iter()
+            .position(|id| *id == host)
+            .map_or(host, |index| format!("machine-{}", index + 1));
+        commands.entry(name).or_default().insert(kind, count);
+    }
+    for (host, count) in set_aside {
+        let name = hosts
+            .iter()
+            .position(|id| *id == host)
+            .map_or(host, |index| format!("machine-{}", index + 1));
+        *commands
+            .entry(name)
+            .or_default()
+            .entry("inspect".to_owned())
+            .or_default() += count;
+    }
+    let starts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM host_commands WHERE cursor>? AND kind='start_runner'",
+    )
+    .bind(first_cursor)
+    .fetch_one(database)
+    .await?;
+    let burst = Burst {
+        mode,
+        ended: ended_at,
+        online,
+        commands,
+        peak_quick_open,
+        registrations: fleet
+            .setup
+            .github_registrations
+            .asked
+            .load(Ordering::SeqCst)
+            - registrations_before,
+        starts,
+    };
+    fleet.finish().await?;
+    Ok(burst)
+}
+
+/// Twelve jobs end within six seconds, on one machine and on three: what the
+/// machines are sent, what GitHub is asked, and how long each slot stands
+/// empty, before and after (modelled time; the pass and the worker are the
+/// real code).
+#[tokio::test]
+async fn a_burst_of_twelve_endings_is_refilled_sooner_for_a_bounded_number_of_commands()
+-> Result<()> {
+    for machines in [1, 3] {
+        let before = burst(machines, Mode::Before).await?;
+        let after = burst(machines, Mode::After).await?;
+        eprintln!("{}", before.report(machines));
+        eprintln!("{}", after.report(machines));
+        eprintln!(
+            "{machines} machine(s): the last of the twelve slots stands empty {:.1} s before, {:.1} s after",
+            before.longest() as f64 / 1_000.0,
+            after.longest() as f64 / 1_000.0
+        );
+        assert!(
+            after.median() + 20_000 <= before.median(),
+            "the median slot is empty at least 20 s less: before {}, after {}",
+            before.median(),
+            after.median()
+        );
+        assert!(after.longest() <= before.longest());
+        // What the machines are sent: one cleanup per ended runner, one
+        // prepare and one start per replacement, at most two more inspects
+        // for each ended runner than the passes alone send, and no more than
+        // two quick looks open on a machine at any moment.
+        let jobs = i64::try_from(JOBS)?;
+        assert_eq!(after.count("cleanup"), jobs, "{}", after.report(machines));
+        assert_eq!(after.count("prepare_environment"), jobs);
+        assert_eq!(after.count("start_runner"), jobs);
+        assert!(
+            after.count("inspect") <= before.count("inspect") + 2 * jobs,
+            "{}",
+            after.report(machines)
+        );
+        assert!(after.peak_quick_open <= 2, "{}", after.report(machines));
+        // GitHub is asked once for each runner started, nothing more.
+        assert_eq!(
+            i64::try_from(after.registrations)?,
+            after.starts,
+            "{}",
+            after.report(machines)
+        );
+    }
+    Ok(())
+}
