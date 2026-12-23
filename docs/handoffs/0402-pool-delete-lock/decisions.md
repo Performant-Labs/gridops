@@ -23,3 +23,9 @@
 - **Assumed:** The `202` answer and "the deletion goes on without its client" are now contract, since the docs state them. The manager failures under the long `TMPDIR` are the environment's, not the change's.
 - **Hedged:** The `202` and client-gone assertions rely on the deletion of the long history lasting over a second, which its pauses between batches ensure. The 20 s timeout, the `oauth.rs` guards, the web toast and the rollback are untested.
 - **Evidence:** Every workspace crate green (by crate), web build, lint, 776 Vitest and 243 Playwright tests; the four new tests fail with their guards removed. See `handoff-T-green.md`.
+
+## R (combined review) — 2026-12-22T22:46:00-07:00
+- **Decided:** REWORK (`production`). One blocking finding: a reconciler pass that loaded a pool before its delete request can still start a runner for it. Three warnings. No parallel path was built.
+- **Assumed:** The criterion "nothing may start new work for a pool in `deleting`" covers a pass already under way, although that race predates this change. `uiSurface: false` means no visual audit.
+- **Hedged:** The finding comes from reading the code; it was not reproduced, and no build or test was run here.
+- **Evidence:** The diff against 872975e, the two reconciler runner inserts, and the foreign keys of a schema built from the migrations in memory. See `handoff-R.md`.
