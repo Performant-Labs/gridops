@@ -166,6 +166,10 @@ async fn an_edit_that_gives_a_pool_both_is_refused() -> Result<()> {
 async fn the_setting_is_refused_on_a_pool_whose_platforms_are_persistent() -> Result<()> {
     let f = Fixture::new().await?;
     seed_pool(&f).await?;
+    // Only with the built-in host on may a pool's platforms be off.
+    sqlx::query("INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES ('builtinRunnerHostEnabled','true',1)")
+        .execute(&f.database)
+        .await?;
     let on = json!({"perRunRunners": true});
     let id = create(&f, "machines", &docker(&json!({}))?).await?;
     let platform = platforms_are_saved(&f, &id, &platforms("persistent", true, None)).await?;

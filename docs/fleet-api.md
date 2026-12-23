@@ -987,6 +987,13 @@ idle runners once the run has no job waiting. With it off such jobs still get
 their runners, in the order they were queued. Either way the pool needs
 `autoscalingEnabled`: a pool in manual mode starts no runner for them.
 
+The setting needs ephemeral runners. A `POST` or `PUT` of a pool that would
+have it on together with a persistent `mode`, its own or that of a machine
+platform that is on, answers `400` with the reason in `error`. So does `PUT
+/api/v1/fleet/pools/{pool_id}/profile` with `mode` `persistent` and `enabled`
+`true` while the pool has the setting on: `invalid_request`, with the reason in
+`message`. A pool that already has both is refused no other change.
+
 `desiredCount`, here and in the pool action `scale`, means the pool's plain
 runners. Runners for one run are never counted in it; all of a pool's runners
 together stay within `maxCount`. A `reconcile` or `scale` that finds the last

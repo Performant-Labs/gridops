@@ -12,15 +12,17 @@ use sqlx::{Row as _, SqliteConnection, SqliteExecutor, SqlitePool};
 use uuid::Uuid;
 
 use crate::{
+    PerRunModes,
     autoscaling::FleetQueuedJob,
     now_millis,
     retention::{BATCH_PAUSE, BATCH_SIZE},
+    validate_per_run_mode,
 };
 
 use super::{
     FleetError,
     domain::{CiTarget, ExternalId},
-    protocol::agent::{IN_MEMORY_TMP_MIB, in_memory_tmp_fits},
+    protocol::agent::{IN_MEMORY_TMP_MIB, RunnerMode, in_memory_tmp_fits},
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -597,6 +599,35 @@ async fn pool_docker_image(pool: &SqlitePool, pool_id: &str) -> Result<String, F
 pub const NO_ROOM_FOR_IN_MEMORY_TMP: &str =
     "an in-memory /tmp takes 1024 MiB, at most half of the runner's memory";
 
+/// The pool's per-run setting and its modes (#420). A platform that is off or
+/// archived starts no runner, so it doesn't count.
+pub const PER_RUN_MODES: &str = "SELECT pool.per_run_runners,pool.mode='persistent',
+       EXISTS (SELECT 1 FROM pool_execution_profiles platform
+                WHERE platform.pool_id=pool.id AND platform.enabled=1
+                  AND platform.archived_at IS NULL AND platform.mode='persistent')
+  FROM runner_pools pool WHERE pool.id=?";
+
+/// Reads [`PER_RUN_MODES`]; all off for a pool that doesn't exist. A save
+/// reads it inside its own write transaction, so that no other save can change
+/// what it judged.
+pub async fn per_run_modes(
+    executor: impl SqliteExecutor<'_>,
+    pool_id: &str,
+) -> Result<PerRunModes, sqlx::Error> {
+    let stored: Option<(bool, bool, bool)> = sqlx::query_as(PER_RUN_MODES)
+        .bind(pool_id)
+        .fetch_optional(executor)
+        .await?;
+    Ok(stored.map_or_else(
+        PerRunModes::default,
+        |(per_run, pool_persistent, platforms_persistent)| PerRunModes {
+            per_run,
+            pool_persistent,
+            platforms_persistent,
+        },
+    ))
+}
+
 /// Saves the pool's fleet settings: updates the platforms that are kept,
 /// adds new ones and archives the ones left out. A platform's revision only
 /// moves when it actually changes, so runners already waiting for it stay
@@ -675,6 +706,15 @@ pub async fn save_pool_fleet(
     if deleting {
         return Err(FleetError::PoolDeleting);
     }
+    let modes = per_run_modes(&mut *tx, pool_id).await?;
+    validate_per_run_mode(
+        modes,
+        PerRunModes {
+            platforms_persistent: input.enabled && input.mode == RunnerMode::Persistent,
+            ..modes
+        },
+    )
+    .map_err(FleetError::InvalidRequest)?;
     let now = crate::now_millis();
     let existing: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM pool_execution_profiles WHERE pool_id=? AND archived_at IS NULL",

@@ -164,6 +164,38 @@ GridOps with new workflows both change nothing.
 are the system labels and `<pool label>--run-<run id>`. In GridOps the waiting
 job is under its pool on the Overview and in Queued jobs, as any job is.
 
+### The pool must be ephemeral
+
+A runner for one run is meant to take one job and go, so the setting can't be
+on in a pool with a persistent mode. Two places hold a mode: the pool itself,
+and its machine platforms (fleet execution). Each way to save a pool answers
+`400` and stores nothing when it would bring the two together:
+
+- creating a pool with the setting on and `mode` `persistent`;
+- turning the setting on while the pool's mode, or that of its machine
+  platforms, is persistent;
+- making a pool, or its machine platforms, persistent while the setting is on.
+  Platforms that are switched off don't count until they are switched on.
+
+> Per-run runners must be ephemeral: set the pool's mode and its platforms' to
+> ephemeral, or turn `perRunRunners` off.
+
+A pool that had both before this was refused keeps working, and its other
+settings can still be changed. Set its modes to ephemeral, or turn the setting
+off; after that the combination is refused there too. This finds such pools:
+
+```sh
+sqlite3 -readonly gridops.sqlite "
+  SELECT id, name FROM runner_pools pool
+   WHERE per_run_runners=1 AND (mode='persistent' OR EXISTS (
+     SELECT 1 FROM pool_execution_profiles platform
+      WHERE platform.pool_id=pool.id AND platform.enabled=1
+        AND platform.archived_at IS NULL AND platform.mode='persistent'));"
+```
+
+With the setting **off** nothing changes: a job that asks for its run's label
+in a persistent pool still gets a persistent runner registered for that run.
+
 ## Switch it off
 
 Exactly the reverse, for one label at a time:
