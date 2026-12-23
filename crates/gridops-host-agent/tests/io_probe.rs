@@ -189,3 +189,287 @@ fn a_disk_busier_than_the_interval_reads_as_one_hundred_percent() -> Result<()> 
     );
     Ok(())
 }
+
+/// #374: which disks the agent tracks, from a host's files laid out in a
+/// temporary folder: `/etc/docker/daemon.json`, `/proc/self/mountinfo`,
+/// `/sys` and `/dev`. Every folder in it is really on the test machine's own
+/// filesystem, so a device number tells nothing apart until
+/// [`Host::numbered`] gives it a disk: like btrfs, whose numbers `/sys` does
+/// not know.
+#[cfg(target_os = "linux")]
+mod workspace_disks {
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt as _, symlink},
+        path::PathBuf,
+    };
+
+    use anyhow::Result;
+    use gridops_core::fleet::SHARED_WORK_ROOT;
+    use gridops_host_agent::probe;
+
+    const DOCKER: &str = "/var/lib/docker";
+
+    struct Host {
+        root: tempfile::TempDir,
+    }
+
+    impl Host {
+        /// A host with the disks `sda` (`sda1`, `sda2`), `nvme0n1`
+        /// (`nvme0n1p1`) and the device-mapper volume `dm-0`
+        /// (`/dev/mapper/vg-data`), and no folder or mount yet.
+        fn new() -> Result<Self> {
+            let host = Self {
+                root: tempfile::Builder::new().prefix("gha-disks-").tempdir()?,
+            };
+            host.folder("/sys/class/block")?;
+            host.folder("/sys/dev/block")?;
+            host.folder("/dev/mapper")?;
+            host.block("sda", &["sda1", "sda2"])?;
+            host.block("nvme0n1", &["nvme0n1p1"])?;
+            host.block("dm-0", &[])?;
+            symlink("../dm-0", host.path("/dev/mapper/vg-data"))?;
+            Ok(host)
+        }
+
+        fn path(&self, path: &str) -> PathBuf {
+            self.root.path().join(path.trim_start_matches('/'))
+        }
+
+        fn folder(&self, path: &str) -> Result<()> {
+            Ok(fs::create_dir_all(self.path(path))?)
+        }
+
+        fn file(&self, path: &str, text: &str) -> Result<()> {
+            let path = self.path(path);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            Ok(fs::write(path, text)?)
+        }
+
+        fn block(&self, disk: &str, partitions: &[&str]) -> Result<()> {
+            let device = format!("/sys/devices/{disk}");
+            self.folder(&device)?;
+            self.named(disk, &device)?;
+            for partition in partitions {
+                let device = format!("{device}/{partition}");
+                self.file(&format!("{device}/partition"), "1\n")?;
+                self.named(partition, &device)?;
+            }
+            Ok(())
+        }
+
+        fn named(&self, name: &str, device: &str) -> Result<()> {
+            self.file(&format!("/dev/{name}"), "")?;
+            symlink(
+                self.path(device),
+                self.path(&format!("/sys/class/block/{name}")),
+            )?;
+            Ok(())
+        }
+
+        /// `/sys/dev/block` knows the device number of every folder here, as
+        /// `device` (such as `sda/sda2`).
+        fn numbered(&self, device: &str) -> Result<()> {
+            let number = fs::metadata(self.root.path())?.dev();
+            let (major, minor) = (rustix::fs::major(number), rustix::fs::minor(number));
+            symlink(
+                self.path(&format!("/sys/devices/{device}")),
+                self.path(&format!("/sys/dev/block/{major}:{minor}")),
+            )?;
+            Ok(())
+        }
+
+        /// The mounts, in order: mount point, filesystem, source and
+        /// superblock options.
+        fn mounts(&self, mounts: &[(&str, &str, &str, &str)]) -> Result<()> {
+            let lines: Vec<String> = mounts
+                .iter()
+                .map(|(point, kind, source, options)| {
+                    format!(
+                        "36 25 0:31 /@sub {point} rw,relatime shared:1 - {kind} {source} {options}"
+                    )
+                })
+                .collect();
+            self.file("/proc/self/mountinfo", &lines.join("\n"))
+        }
+
+        fn disks(&self) -> Vec<String> {
+            probe::workspace_disks(self.root.path())
+        }
+    }
+
+    /// A partition reads as its disk, both folders on it name it once, and a
+    /// device number `/sys` knows is believed over the mount table.
+    #[test]
+    fn a_folder_on_a_block_device_names_its_whole_disk_once() -> Result<()> {
+        let host = Host::new()?;
+        host.folder(DOCKER)?;
+        host.folder(SHARED_WORK_ROOT)?;
+        host.numbered("sda/sda2")?;
+        host.mounts(&[("/", "btrfs", "/dev/nvme0n1p1", "rw")])?;
+        assert_eq!(host.disks(), ["sda"]);
+        Ok(())
+    }
+
+    #[test]
+    fn dockers_disk_is_the_one_behind_the_data_root_of_daemon_json() -> Result<()> {
+        let host = Host::new()?;
+        for folder in [DOCKER, SHARED_WORK_ROOT, "/srv/docker"] {
+            host.folder(folder)?;
+        }
+        host.mounts(&[
+            ("/", "btrfs", "/dev/sda2", "rw"),
+            ("/srv", "btrfs", "/dev/nvme0n1p1", "rw"),
+        ])?;
+        host.file(
+            "/etc/docker/daemon.json",
+            r#"{"log-driver": "local", "data-root": "/srv/docker", "features": {"x": true}}"#,
+        )?;
+        assert_eq!(host.disks(), ["nvme0n1", "sda"]);
+        Ok(())
+    }
+
+    /// No file, no `data-root` in it, or one the agent can't use: Docker's
+    /// default.
+    #[test]
+    fn dockers_disk_is_the_default_data_roots_when_daemon_json_names_none() -> Result<()> {
+        for config in [
+            None,
+            Some("{}"),
+            Some(r#"{"data-root": ""}"#),
+            Some(r#"{"data-root": 7}"#),
+            Some("not json"),
+        ] {
+            let host = Host::new()?;
+            host.folder(DOCKER)?;
+            host.folder(SHARED_WORK_ROOT)?;
+            host.mounts(&[
+                ("/", "btrfs", "/dev/sda2", "rw"),
+                (DOCKER, "btrfs", "/dev/nvme0n1p1", "rw"),
+            ])?;
+            if let Some(config) = config {
+                host.file("/etc/docker/daemon.json", config)?;
+            }
+            assert_eq!(host.disks(), ["nvme0n1", "sda"], "{config:?}");
+        }
+        Ok(())
+    }
+
+    /// btrfs, device-mapper and an overlay: the device number names no disk,
+    /// so the mount the folder is on does.
+    #[test]
+    fn a_filesystem_sys_has_no_number_for_names_the_disk_its_mount_comes_from() -> Result<()> {
+        let root = ("/", "btrfs", "/dev/sda2", "rw,subvol=/@");
+        // The mounts after the root's, and Docker's disk.
+        for (mounts, disk) in [
+            (vec![(DOCKER, "btrfs", "/dev/nvme0n1p1", "rw")], "nvme0n1"),
+            (vec![(DOCKER, "btrfs", "/dev/mapper/vg-data", "rw")], "dm-0"),
+            // An overlay is where its writes go.
+            (
+                vec![
+                    ("/media/rw", "btrfs", "/dev/nvme0n1p1", "rw"),
+                    (
+                        DOCKER,
+                        "overlay",
+                        "overlay",
+                        "rw,lowerdir=/media/ro,upperdir=/media/rw/upper,workdir=/media/rw/work",
+                    ),
+                ],
+                "nvme0n1",
+            ),
+            // The deepest mount, and of two on one folder the later.
+            (
+                vec![
+                    (DOCKER, "btrfs", "/dev/mapper/vg-data", "rw"),
+                    (DOCKER, "btrfs", "/dev/nvme0n1p1", "rw"),
+                    ("/var/lib", "btrfs", "/dev/sda1", "rw"),
+                ],
+                "nvme0n1",
+            ),
+        ] {
+            let host = Host::new()?;
+            for folder in [DOCKER, SHARED_WORK_ROOT, "/media/rw/upper"] {
+                host.folder(folder)?;
+            }
+            let mounts: Vec<_> = [root].into_iter().chain(mounts).collect();
+            host.mounts(&mounts)?;
+            assert_eq!(host.disks(), [disk, "sda"], "{mounts:?}");
+        }
+        Ok(())
+    }
+
+    /// A mount point is compared by folder, not by letters, and the mount
+    /// table's `\040` is a space.
+    #[test]
+    fn a_mount_point_is_matched_by_whole_folder_names() -> Result<()> {
+        let host = Host::new()?;
+        host.folder("/srv/docker data")?;
+        host.folder(SHARED_WORK_ROOT)?;
+        host.file(
+            "/etc/docker/daemon.json",
+            r#"{"data-root": "/srv/docker data"}"#,
+        )?;
+        host.mounts(&[
+            ("/", "btrfs", "/dev/sda2", "rw"),
+            ("/srv/docker\\040data", "btrfs", "/dev/nvme0n1p1", "rw"),
+            ("/srv/doc", "btrfs", "/dev/mapper/vg-data", "rw"),
+            ("/var/lib/gridops", "btrfs", "/dev/mapper/vg-data", "rw"),
+        ])?;
+        assert_eq!(host.disks(), ["nvme0n1", "sda"]);
+        Ok(())
+    }
+
+    /// A folder not created yet counts as the disk it will be created on.
+    #[test]
+    fn a_folder_that_does_not_exist_yet_names_the_disk_of_its_nearest_parent() -> Result<()> {
+        // By device number.
+        let host = Host::new()?;
+        host.folder("/var/lib/gridops-agent")?;
+        host.numbered("sda/sda2")?;
+        assert_eq!(host.disks(), ["sda"]);
+
+        // And by mount.
+        let host = Host::new()?;
+        host.folder(DOCKER)?;
+        host.folder("/var/lib/gridops-agent")?;
+        host.mounts(&[
+            ("/", "btrfs", "/dev/sda2", "rw"),
+            (
+                "/var/lib/gridops-agent",
+                "btrfs",
+                "/dev/nvme0n1p1",
+                "rw,subvol=/@agent",
+            ),
+        ])?;
+        assert_eq!(host.disks(), ["sda", "nvme0n1"]);
+        Ok(())
+    }
+
+    /// A folder in memory, on the network, on a disk `/sys` doesn't list, or
+    /// on an overlay whose upper folder the agent can't see names no disk
+    /// rather than a wrong one, and the lookup ends.
+    #[test]
+    fn a_folder_with_no_disk_the_agent_can_see_names_none() -> Result<()> {
+        for (kind, source, options) in [
+            ("tmpfs", "tmpfs", "rw,size=1024k"),
+            ("nfs4", "server:/export", "rw"),
+            ("btrfs", "/dev/gone", "rw"),
+            ("overlay", "overlay", "rw,upperdir=/not/here,workdir=/w"),
+            ("overlay", "overlay", "rw,upperdir=/var/lib,workdir=/w"),
+            ("overlay", "overlay", "ro,lowerdir=/a:/b"),
+        ] {
+            let host = Host::new()?;
+            host.folder(DOCKER)?;
+            host.folder(SHARED_WORK_ROOT)?;
+            host.mounts(&[("/", kind, source, options)])?;
+            assert_eq!(
+                host.disks(),
+                Vec::<String>::new(),
+                "{kind} {source} {options}"
+            );
+        }
+        Ok(())
+    }
+}
