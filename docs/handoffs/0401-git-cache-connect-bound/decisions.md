@@ -24,3 +24,9 @@
 - **Hedged:** git 2.43 untried; the host measurement needs a deployment; the leak check did not cover the three packages
   run without it.
 - **Evidence:** `git_cache` 67 passed; Clippy with CI's flags clean; three mutations each failed their own test.
+
+## R (Phase 8, combined review) — 2026-12-22T19:03:42-07:00
+- **Decided:** PASS, four warnings and no blocking finding. F extended the existing objects; no parallel path.
+- **Assumed:** T-green's test and Clippy results hold at 830bd8a; they were not rerun.
+- **Hedged:** git 2.43 untried; the host measurement needs a deployment, so the pull request should use Refs unless the operator says otherwise.
+- **Evidence:** read the diff from 872975e; one `git ls-remote` against github.com over HTTP/2 showed a request line the reader accepts and no line without the trace prefix; `handoff-R.md`.
