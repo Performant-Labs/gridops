@@ -211,3 +211,24 @@ Persistent per-run runners are not refused in this change: that is gridops#420, 
 - Required test: two passes really running at the same time (two tasks, two connections on the same database file) in a pool with **plain runners only**, besides the test of the mixed pool. If the present test covers only the mixed case, the stage that writes tests adds the plain one. It must fail without the change to the insert statement.
 - Kept as it is: the added test for a full Mac (fault 4 of the independent review).
 - Left as today: an idle runner and another pool's request. The freed place goes to its own pool's earlier request; the PR body says so in one sentence.
+
+## Fresh run (2026-12-23): what is left
+
+The earlier run stopped at three test-stage BLOCKs in a row, before a test stage could check the last fix (commit `235bfe0`). This run starts from that commit. Everything above still holds. An independent review of `235bfe0` closed R1, R2 and the small items, and found one new blocker and one older fault. They are this run's work. The review is in full in `~/.gridops-409/new-run/review-235bfe0.md` on this machine: read it, and check each claim against the code. If one is wrong, say so in the handoff with the proof.
+
+**B1, blocker. A run that can never get a place in a pool must not hold back plain jobs or cost a warm runner there.** A run waits for a place, or costs a warm runner, only if a place can come free: the maximum, less stuck placements, runners out of sight and idle plain runners on machines that can't clean up, is above 0. `pool_room_for_runs > 0` is not that test: it also subtracts busy runners and would reopen R1. Where no place can come free, the run is done for the pass in that pool.
+
+**M1, older fault of the same kind.** A per-run macOS job that waits for a VM slot on a full built-in Mac must not cost the pool its warm Docker runner. Today the runner goes and comes back every few minutes.
+
+**Test stage, failing tests first.** Write these; each must fail on the present code, on its own assertion:
+
+- B1, plain job: maximum 1, one stuck plain runner on a dead machine, a run waits, a younger plain job: the plain job starts on the built-in host.
+- B1, warm runner: the same pool with minimum 1 and a warm runner on the built-in host, the other pool with the label full: the warm runner stays through several overflows.
+- Both again with maximum 2 and two stuck runners.
+- M1: maximum 1, a warm Docker runner, a per-run macOS job, every VM slot of the built-in Mac taken: the Docker runner stays over repeated passes past the grace period.
+
+Tests for R1, R2 and the small items are committed and pass; they are not this stage's failing tests, and they stay unedited. The last `handoff-F.md` names four cases without a test (the paused-machine room rule, the second platform under S1, quiet passes while a run waits, S5 with a failure that is not counted). The present code should pass them, so the **later** test stage adds them; the paused-machine rule is required.
+
+**Implementation stage.** Fix B1 and M1 together, and correct lines 66 and 82 of `docs/per-run-runners.md` if they are still not true. Migration 0068 stays byte-identical (sha256 `4efc08fcf6548d941b6058ed564be171a6f5f5e0581d95414a811c83f331782f`) and no other migration is added.
+
+**Later test stage and review:** as in the pipeline, in full. That test stage also checks `235bfe0` itself, which no test stage has done.
