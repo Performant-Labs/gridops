@@ -14,7 +14,7 @@ use super::*;
 
 /// `pool-gh` on a machine that prepares `prepares` runners at a time, with
 /// `queue` (SQL) waiting.
-async fn machine(prepares: i64, queue: &str) -> Result<Fleet> {
+pub(super) async fn machine(prepares: i64, queue: &str) -> Result<Fleet> {
     let fleet = Fleet::github_autoscaling(&format!(
         "{REPOSITORIES} UPDATE fleet_hosts SET max_pending_prepares={prepares}; {queue}"
     ))
@@ -24,7 +24,7 @@ async fn machine(prepares: i64, queue: &str) -> Result<Fleet> {
 }
 
 /// Run 200 with a plain job for each of `minutes` it has waited.
-fn plain_jobs(minutes: &[i64]) -> String {
+pub(super) fn plain_jobs(minutes: &[i64]) -> String {
     let jobs = (2000..)
         .zip(minutes)
         .map(|(id, minutes)| job(id, 200, *minutes, LABEL))
@@ -44,7 +44,7 @@ async fn asked_for(database: &SqlitePool) -> Result<Vec<Option<i64>>> {
 }
 
 /// The same for the runners a machine has taken, in the order it took them.
-async fn taken(database: &SqlitePool) -> Result<Vec<Option<i64>>> {
+pub(super) async fn taken(database: &SqlitePool) -> Result<Vec<Option<i64>>> {
     Ok(sqlx::query_scalar(
         "SELECT r.target_run_id FROM workload_placements p JOIN runners r ON r.id=p.workload_id
           WHERE r.pool_id='pool-gh' ORDER BY p.rowid",
@@ -74,7 +74,7 @@ async fn answers(fleet: &Fleet) -> Result<()> {
 }
 
 /// Passes until every waiting job has its runner.
-async fn serve(fleet: &Fleet) -> Result<()> {
+pub(super) async fn serve(fleet: &Fleet) -> Result<()> {
     for _ in 0..6 {
         answers(fleet).await?;
         fleet.pass().await?;
