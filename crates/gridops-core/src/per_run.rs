@@ -156,9 +156,9 @@ macro_rules! on_a_silent_machine {
 /// machine `$host` (an alias of `fleet_hosts`) can no longer be asked about its
 /// runner: the machine has not been heard from for the queue timeout, or the
 /// placement belongs to an earlier epoch of it (it was recovered or
-/// re-enrolled, so no command reaches the placement any more). The same two
-/// tests as [`on_a_silent_machine!`](crate::on_a_silent_machine), written over
-/// a placement, so that the administrator's repair of a lost `running`
+/// re-enrolled, so no command reaches the placement any more). The silence is
+/// [`on_a_silent_machine!`](crate::on_a_silent_machine)'s test, written over
+/// a host row, and the epoch is the other way a runner is lost sight of, so that the administrator's repair of a lost `running`
 /// placement (#422) never says "lost" about a machine that is heard from.
 /// Binds nothing.
 #[macro_export]

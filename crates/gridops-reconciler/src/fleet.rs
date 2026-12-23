@@ -1019,7 +1019,17 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
     // leaves service: by the update above, or by its retry in this call,
     // which retires it and happens once per placement. Revisiting the
     // placement counts nothing more (#139).
-    if (left || retried) && placement.state == "failed" {
+    // Not for a runner an administrator released with its lost machine
+    // (#422): it did not fail to start, and the pool needs its replacements.
+    if (left || retried)
+        && placement.state == "failed"
+        && !retry::released_with_lost_machine(
+            &app.database,
+            &placement.host_id.to_string(),
+            placement.id,
+        )
+        .await?
+    {
         gitlab_lifecycle::fleet_start_failed(app, placement).await?;
     }
     Ok(retried)

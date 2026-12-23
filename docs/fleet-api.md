@@ -272,9 +272,12 @@ placement by itself, and nothing sends the agent a cleanup for it: an agent
 that lost its journal would answer that nothing exists while the container may
 still run. The runner may still exist on the machine and has to be stopped
 there. `fleet.placement.repaired` is audited for each repair (`repair` is
-`release` for both releases), and the placement's failure reason is
-`operator_released`, which no retry and no start gate counts as a start
-failure.
+`release` for both releases; the placement's `placement_failed` event says
+the machine was lost), and the placement's failure reason is
+`operator_released`. No retry, start gate or pool failure count treats a
+release of a lost machine's runner as a start failure. Commands the agent had
+accepted or begun on such a placement are cancelled with the rest, so a late
+answer cannot move it on.
 
 ## API tokens
 

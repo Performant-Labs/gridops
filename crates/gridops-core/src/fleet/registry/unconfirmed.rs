@@ -106,8 +106,9 @@ async fn host_repairable(
 
 /// The statement of the list: the host's placements in `uncertain`, and with
 /// `lost` the `running` ones that are out of sight too, both through
-/// `workload_placements_host_idx (host_id,state)`, named because the planner
-/// without statistics, as in production, otherwise starts from the state.
+/// `workload_placements_host_idx (host_id,state)`, named, and the host joined
+/// after it, because the planner otherwise starts from the state or, with
+/// statistics, from the hosts.
 pub(super) fn list_sql(lost: bool) -> String {
     let which = if lost {
         format!("p.state IN ('uncertain','running') AND (p.state='uncertain' OR {LOST})")
@@ -121,7 +122,7 @@ pub(super) fn list_sql(lost: bool) -> String {
                 EXISTS (SELECT 1 FROM host_command_results res
                          WHERE res.command_id=c.id AND res.disposition='applied') AS interrupted
            FROM workload_placements p INDEXED BY workload_placements_host_idx
-           JOIN fleet_hosts h ON h.id=p.host_id
+          CROSS JOIN fleet_hosts h ON h.id=p.host_id
            JOIN workload_intents i ON i.id=p.intent_id
            LEFT JOIN runners r ON r.id=p.runner_id
            LEFT JOIN runner_pools pool ON pool.id=i.pool_id
@@ -245,11 +246,19 @@ impl RegistryService {
             let Some((started, lost)) = found else {
                 continue;
             };
-            // Whatever was still open for it will never be answered now.
-            let cancelled: Vec<String> = sqlx::query_scalar(
+            // Whatever was still open for it will never be answered now. For
+            // a placement lost with its machine that includes a command the
+            // agent had accepted or begun (a stop, a cleanup, an inspect): its
+            // late answer must not move a placement that is released.
+            let open = if lost {
+                "('pending','delivered','accepted','running','uncertain')"
+            } else {
+                "('pending','delivered','uncertain')"
+            };
+            let cancelled: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "UPDATE host_commands SET state='cancelled'
-                  WHERE placement_id=? AND state IN ('pending','delivered','uncertain') RETURNING kind",
-            )
+                  WHERE placement_id=? AND state IN {open} RETURNING kind"
+            )))
             .bind(&id)
             .fetch_all(&mut *tx)
             .await?;

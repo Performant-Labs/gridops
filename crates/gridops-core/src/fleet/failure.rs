@@ -91,6 +91,11 @@ impl PlacementFailureReason {
     }
 }
 
+/// The detail key of a failure an administrator recorded for a placement lost
+/// with its machine ([`PlacementFailure::released_with_lost_machine`]): the
+/// runner did not fail to start, so nothing counts it as a start failure.
+pub const MACHINE_LOST: &str = "machine_lost";
+
 /// A cause for a failed placement: a reason, a short message and the facts
 /// behind them.
 #[derive(Debug, Clone, PartialEq)]
@@ -156,6 +161,7 @@ impl PlacementFailure {
             "An administrator released this placement because its machine was lost: it went silent or was recovered.",
         )
         .with("cancelled_commands", json!(cancelled))
+        .with(MACHINE_LOST, true)
     }
 
     /// The reconciler gave up a placement that spent `allowed_ms` in

@@ -227,6 +227,91 @@ async fn a_running_placement_on_a_machine_silent_for_eleven_minutes_is_released_
     fixture.close().await
 }
 
+/// A command the agent had accepted or begun on the placement (a stop, a
+/// cleanup) is cancelled by the repair too, so its late answer can't move the
+/// released placement on (stopped, cleaned, or uncertain again).
+#[tokio::test]
+async fn the_repair_cancels_commands_the_agent_had_accepted_or_begun() -> Result<()> {
+    let (fixture, host) = machine_with_running_placement(11 * MINUTE).await?;
+    for (id, kind, state) in [
+        ("accepted-stop", "stop", "accepted"),
+        ("running-cleanup", "cleanup", "running"),
+        ("pending-inspect", "inspect", "pending"),
+        ("done-inspect", "inspect", "succeeded"),
+    ] {
+        sqlx::query(
+            "INSERT INTO host_commands
+             (id,operation_id,scope,placement_id,host_id,backend_id,generation,host_epoch,kind,state,
+              protocol_version,request_hash,payload_json,expected_revision,issued_at,deadline_at,idempotency_key)
+             VALUES (?1,'registry-command-op','placement',?2,?3,'registry-backend',1,1,?4,?5,1,?1,'{}',1,1,2,?1)",
+        )
+        .bind(id)
+        .bind(PLACEMENT)
+        .bind(host.to_string())
+        .bind(kind)
+        .bind(state)
+        .execute(&fixture.pool)
+        .await?;
+    }
+    assert_eq!(repair(&fixture, host).await?.len(), 1);
+    let states: Vec<(String, String)> =
+        sqlx::query_as("SELECT id,state FROM host_commands WHERE placement_id=? ORDER BY id")
+            .bind(PLACEMENT)
+            .fetch_all(&fixture.pool)
+            .await?;
+    assert_eq!(
+        states,
+        [
+            ("accepted-stop".to_owned(), "cancelled".to_owned()),
+            ("done-inspect".to_owned(), "succeeded".to_owned()),
+            ("pending-inspect".to_owned(), "cancelled".to_owned()),
+            ("running-cleanup".to_owned(), "cancelled".to_owned()),
+        ]
+    );
+    let audit: String = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events WHERE action='fleet.placement.repaired' AND target_id=?",
+    )
+    .bind(PLACEMENT)
+    .fetch_one(&fixture.pool)
+    .await?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&audit)?["cancelled"]
+            .as_array()
+            .map(Vec::len),
+        Some(3)
+    );
+    fixture.close().await
+}
+
+/// Only the release of a lost machine's runner says so, which is what keeps a
+/// pass from counting it as a start failure; an uncertain release does not.
+#[tokio::test]
+async fn only_a_lost_release_is_recorded_as_a_lost_machine() -> Result<()> {
+    for (uncertain, lost) in [(false, true), (true, false)] {
+        let (fixture, host) = machine_with_running_placement(11 * MINUTE).await?;
+        if uncertain {
+            sqlx::query("UPDATE workload_placements SET state='uncertain' WHERE id=?")
+                .bind(PLACEMENT)
+                .execute(&fixture.pool)
+                .await?;
+        }
+        let id = placement_id()?;
+        assert!(
+            !crate::fleet::retry::released_with_lost_machine(&fixture.pool, &host.to_string(), id)
+                .await?,
+            "nothing is recorded before the repair"
+        );
+        assert_eq!(repair(&fixture, host).await?.len(), 1);
+        assert_eq!(
+            crate::fleet::retry::released_with_lost_machine(&fixture.pool, &host.to_string(), id)
+                .await?,
+            lost
+        );
+        fixture.close().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_machine_silent_for_nine_minutes_is_not_lost_and_its_placement_is_refused() -> Result<()>
 {
@@ -482,12 +567,17 @@ async fn the_list_and_the_repair_read_only_the_machines_open_placements() -> Res
             // every machine's placements of a state.
             let on_placements: Vec<_> = plan
                 .iter()
-                .filter(|step| step.contains(" p USING") || step.starts_with("SCAN p"))
+                .filter(|step| {
+                    step.contains(" p USING") || *step == "SCAN p" || step.starts_with("SCAN p ")
+                })
                 .collect();
             if on_placements.is_empty()
                 || on_placements.iter().any(|step| {
+                    // The list seeks the machine's placements of one state at a
+                    // time; the probe, the one placement.
                     !step.starts_with("SEARCH p USING")
-                        || !(step.contains("(host_id=?") || step.contains("(id=? AND host_id=?)"))
+                        || !(step.contains("(host_id=? AND state=?)")
+                            || step.contains("(id=? AND host_id=?)"))
                 })
             {
                 unbounded.push(format!("{name} (analyzed: {analyzed}): {plan:?}"));
@@ -499,6 +589,17 @@ async fn the_list_and_the_repair_read_only_the_machines_open_placements() -> Res
             unbounded.join("\n")
         );
     }
+
+    // The check of how a placement failed reads the machine's events of that
+    // placement through the index made for it (0063), never every event.
+    let plan = plan(&fixture, crate::fleet::retry::LAST_FAILURE_DETAIL).await?;
+    assert!(
+        plan.iter()
+            .any(|step| step.starts_with("SEARCH fleet_events USING INDEX")
+                && step.contains("host_id=?")
+                && step.contains("placement_id=?")),
+        "{plan:?}"
+    );
 
     // And the list still finds the one lost placement among them.
     assert_eq!(listed(&fixture, host).await?.len(), 1);

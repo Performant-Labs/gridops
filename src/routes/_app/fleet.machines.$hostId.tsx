@@ -31,7 +31,7 @@ import { MachineBudgetSection } from "~/features/fleet/machine-budget-section";
 import { failureReasonLabel, failuresLastHourLabel, startGateLabel } from "~/features/fleet/placement-failures";
 import { getHost, listBackends, listHostEvents } from "~/features/fleet/query-api";
 import { StartGateLift } from "~/features/fleet/start-gate-lift";
-import { useFleetAction } from "~/features/fleet/use-fleet-action";
+import { useFleetAction, type FleetActionNotice } from "~/features/fleet/use-fleet-action";
 import type { BackendReadV1, HostEventReadV1, HostReadV1 } from "~/features/fleet/query-contracts";
 import { FleetRequestError, approveHost, recoverHost, rotateHostCredential } from "~/features/fleet/registry-api";
 import { useRefreshInterval } from "~/lib/use-refresh-interval";
@@ -527,10 +527,15 @@ function UnconfirmedSection({ hostId, blocked }: { hostId: string; blocked: bool
   async function repair(selected: UnconfirmedPlacement[]) {
     if (!(await confirmAction(repairQuestion(selected), { confirmLabel: "Repair", destructive: repairIsDestructive(selected) }))) return;
     await run(selected.length === 1 ? selected[0]!.placementId : "all", async () => {
+      let repaired = 0;
       for (let start = 0; start < selected.length; start += 64) {
-        await repairUnconfirmed(hostId, selected.slice(start, start + 64).map((item) => item.placementId));
+        repaired += (await repairUnconfirmed(hostId, selected.slice(start, start + 64).map((item) => item.placementId))).repaired.length;
       }
-    }, blocked ? "Repaired. The machine takes new jobs again once its next heartbeat lands." : "Repaired.");
+      return repaired;
+    }, (repaired): FleetActionNotice => repaired === selected.length
+      ? { message: blocked ? "Repaired. The machine takes new jobs again once its next heartbeat lands." : "Repaired.", tone: "success" }
+      // The server leaves alone a job that settled meanwhile, or whose machine is heard from again.
+      : { message: `${repaired} of ${selected.length} repaired. The rest settled, or their machine is heard from again.`, tone: "info" });
   }
 
   return (
