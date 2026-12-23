@@ -738,7 +738,7 @@ async fn process_workflow_job(
             .await
         }
     };
-    sqlx::query(
+    sqlx::query(concat!(
         r#"INSERT INTO workflow_jobs (
           id,run_id,name,status,conclusion,runner_id,runner_name,runner_group_id,
           runner_group_name,labels,html_url,started_at,completed_at,created_at,updated_at,
@@ -748,8 +748,9 @@ async fn process_workflow_job(
           runner_id=excluded.runner_id,runner_name=excluded.runner_name,
           runner_group_id=excluded.runner_group_id,runner_group_name=excluded.runner_group_name,
           labels=excluded.labels,started_at=excluded.started_at,
-          completed_at=excluded.completed_at,updated_at=excluded.updated_at"#,
-    )
+          completed_at=excluded.completed_at,updated_at="#,
+        gridops_core::job_reported_at!()
+    ))
     .bind(id)
     .bind(run_id)
     .bind(string(job, "name").unwrap_or("Job"))

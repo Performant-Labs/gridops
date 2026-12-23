@@ -877,6 +877,11 @@ async fn the_pick_and_the_claim_read_runners_and_jobs_through_indexes() -> Resul
             CLAIM_IDLE_FLEET_RUNNER,
             "sqlite_autoindex_runners_1",
         ),
+        (
+            "JOBS_OF_IDLE_RUNNERS",
+            gridops_core::idle_runner::JOBS_OF_IDLE_RUNNERS,
+            "runners_pool_status_idx",
+        ),
     ] {
         let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {statement}"

@@ -94,6 +94,16 @@ impl Sightings {
         }
     }
 
+    /// The runners GitHub last showed busy or offline: none of them is the one
+    /// that stays for a queued job (#409).
+    pub(super) fn not_listening(&self) -> Vec<String> {
+        self.seen()
+            .iter()
+            .filter(|(_, sighting)| sighting.shown != Shown::Listening)
+            .map(|(runner, _)| runner.clone())
+            .collect()
+    }
+
     fn attempts(&self) -> MutexGuard<'_, HashMap<String, Instant>> {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner)
     }

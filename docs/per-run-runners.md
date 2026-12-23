@@ -103,6 +103,24 @@ plain runner makes room for a run only once GitHub has shown it online and
 without a job for 2 minutes, as for [any other waiting
 work](fleet-api.md#domain-relationships) (#405).
 
+**A run and a plain job wait at once.** GitHub may have given the plain job to
+any idle runner that could take it, and still show the job as queued. So while a
+run waits:
+
+- For the job's first 2 minutes in the queue, every idle runner that could take
+  it stays. The 2 minutes count from when GridOps learned that the job is
+  queued: from a late webhook or sync, or from the end of a wait for an
+  approval, whatever GitHub's own times say.
+- After that one such runner stays for each waiting plain job. It is one that is
+  idle for certain, so not one GitHub shows busy or offline. The others may make
+  room for the run.
+
+This holds when the pool is full and when the machine is. One risk is left: if
+GitHub hands out a job that has been queued for longer than 2 minutes at just
+the moment its runner makes room, the job can lose that runner. When GitHub
+already shows the runner busy, or a job in GridOps names it, it stays however
+long the job has waited.
+
 **Only a pool with autoscaling on starts runners for these jobs**, whether the
 setting is on or off. With autoscaling off (manual mode) a pool keeps its fixed
 number of runners. Those have the plain label, so they can't take a per-run job.

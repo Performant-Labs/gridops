@@ -840,9 +840,16 @@ its retention cleanup on each pass.
     one that asks for its own run's label ([Per-run
     runners](#per-run-runners)) do not keep it.
 
+  While a run waits for a runner of its own, a queued job keeps every runner that
+  could take it only for its first 2 minutes in the queue, counted from when
+  GridOps learned that it is queued. After that one idle runner stays for each
+  such job, and the others may make room for the run. A job queued for longer
+  that GitHub hands out at just that moment can lose its runner. See
+  [Runners for one workflow run](per-run-runners.md#what-the-pool-setting-does).
+
   A runner registered for one run is never removed this way. In a pool at its
-  maximum a runner may also have to make room for a run; GitHub is asked the
-  same question then, within the same limits.
+  maximum a runner may also have to make room for a run; the same rule holds
+  then, and GitHub is asked the same question, within the same limits.
 
   The removal is claimed in the database again after GitHub answers, so a job
   that arrived meanwhile keeps the runner. GitLab and Bitbucket fleet runners

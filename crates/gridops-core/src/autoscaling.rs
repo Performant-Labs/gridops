@@ -1519,7 +1519,9 @@ pub enum RunnerPurpose {
 pub struct PoolDemand {
     /// The runners still to start, in the order the pool serves its jobs.
     pub wanted: Vec<RunnerPurpose>,
-    /// The pool's idle plain runners no waiting job needs.
+    /// The pool's idle plain runners that may make room for a run: no waiting job
+    /// needs them ([`runners_jobs_need`](crate::idle_runner::runners_jobs_need)).
+    /// Read only when a run is wanted.
     pub spare_plain: Vec<String>,
     /// The pool's start requests that still wait for a machine.
     pub queued_starts: Vec<QueuedStart>,
@@ -1540,11 +1542,13 @@ pub struct QueuedStart {
 /// them ([`Turn`], the order ownership hands out room in). A plain job needs
 /// `factor` runners, as for the scaler. A per-run job needs one, and a run's
 /// runners on the way count in whichever pool they are: the pool starts no
-/// more than the run is short of over all of them.
+/// more than the run is short of over all of them. `settled_before` is the end
+/// of the grace period of idle runners and newly queued jobs.
 pub async fn pool_demand(
     database: &SqlitePool,
     pool_id: &str,
     factor: i64,
+    settled_before: i64,
 ) -> Result<PoolDemand, sqlx::Error> {
     let candidates = queued_job_candidates(database, false).await?;
     let mut owned = assign_queued_jobs(offers(
@@ -1616,6 +1620,11 @@ pub async fn pool_demand(
     }
 
     let mut spare = idle_plain_runners(database, pool_id).await?;
+    let idle = spare
+        .iter()
+        .filter(|runner| !runner.queued)
+        .map(|runner| runner.id.clone())
+        .collect::<Vec<_>>();
     let mut queued_for_runs = queued_run_starts(database, pool_id).await?;
     for owner in &owned {
         let github = jobs.get(&owner.job).copied();
@@ -1668,7 +1677,17 @@ pub async fn pool_demand(
     demand
         .queued_starts
         .extend(for_nothing.map(|runner| QueuedStart { runner, after }));
-    demand.spare_plain = spare.into_iter().map(|runner| runner.id).collect();
+    if !idle.is_empty()
+        && demand
+            .wanted
+            .iter()
+            .any(|purpose| matches!(purpose, RunnerPurpose::Run(_)))
+    {
+        let needed =
+            crate::idle_runner::runners_jobs_need(database, pool_id, settled_before, &[]).await?;
+        demand.spare_plain = idle;
+        demand.spare_plain.retain(|runner| !needed.contains(runner));
+    }
     Ok(demand)
 }
 

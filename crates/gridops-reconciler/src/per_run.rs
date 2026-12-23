@@ -14,6 +14,7 @@ use anyhow::{Context as _, Result};
 use gridops_core::{
     PoolDemand, RepositoryCapacity, RunTarget, RunnerPurpose,
     fleet::{FleetService, targets},
+    idle_runner::runners_jobs_need,
     now_millis,
     per_run::{
         CLAIM_SETTLED_RUNNER, QUEUED_RUN_STARTS, SETTLED_RUN_RUNNERS, SETTLED_RUNNERS,
@@ -631,31 +632,37 @@ pub(super) async fn make_room(
     }) {
         if runner.fleet {
             let running_since = settled[&runner.id];
-            if !lookups.give_up(app, pool, runner, running_since).await
-                || !claim(app, runner).await?
-            {
+            if !lookups.give_up(app, pool, runner, running_since).await {
                 continue;
             }
         }
-        if delete_runner(app, view, pool, runner).await? {
+        if claim(app, pool, runner).await? && delete_runner(app, view, pool, runner).await? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Claims a machine's idle runner that GitHub was asked about, so that it is
-/// removed once and not with a job it got meanwhile ([`CLAIM_SETTLED_RUNNER`]).
-async fn claim(app: &Reconciler, runner: &Runner) -> Result<bool> {
+/// Claims an idle runner, so that it is removed once and not with a job it got
+/// meanwhile ([`CLAIM_SETTLED_RUNNER`]), nor while a queued job needs it
+/// ([`runners_jobs_need`]): read under the same write lock, so that two passes
+/// never give up the last one a job needs.
+async fn claim(app: &Reconciler, pool: &Pool, runner: &Runner) -> Result<bool> {
     let now = now_millis();
-    let claimed = sqlx::query(CLAIM_SETTLED_RUNNER)
-        .bind(&runner.id)
-        .bind(now - GRACE_MILLIS)
-        .bind(now)
-        .execute(&app.database)
-        .await?
-        .rows_affected()
-        == 1;
+    let grace = now - GRACE_MILLIS;
+    let not_listening = app.sightings.not_listening();
+    let mut transaction = app.database.begin_with("BEGIN IMMEDIATE").await?;
+    let needed = runners_jobs_need(&mut *transaction, &pool.id, grace, &not_listening).await?;
+    let claimed = !needed.contains(&runner.id)
+        && sqlx::query(CLAIM_SETTLED_RUNNER)
+            .bind(&runner.id)
+            .bind(grace)
+            .bind(now)
+            .execute(&mut *transaction)
+            .await?
+            .rows_affected()
+            == 1;
+    transaction.commit().await?;
     if claimed {
         app.sightings.forget(&runner.id);
     }

@@ -73,7 +73,7 @@ use anyhow::{Context as _, Result, bail};
 use futures_util::StreamExt as _;
 use gridops_core::fleet_health::classifier_cache::{JobOrigin, NewJob, category_for_insert};
 use gridops_core::gitlab::{GitLabApi, GitLabCredentials};
-use gridops_core::idle_runner::RUNNERS_WITH_AN_OPEN_JOB;
+use gridops_core::idle_runner::{RUNNERS_WITH_AN_OPEN_JOB, runners_jobs_need};
 use gridops_core::per_run::SETTLED_RUNNERS;
 use gridops_core::retention::{self, RetentionTable};
 use gridops_core::{
@@ -1121,7 +1121,13 @@ async fn reconcile_pool(
     // The pool's desired count is of its plain runners. Those for one run share
     // the pool's maximum and are started and removed besides (#409).
     let current = per_run::plain(&runners(app, &pool.id).await?);
-    let demand = pool_demand(&app.database, &pool.id, pool.queue_scale_factor).await?;
+    let demand = pool_demand(
+        &app.database,
+        &pool.id,
+        pool.queue_scale_factor,
+        now_millis() - FLEET_IDLE_EVICTION_GRACE_MS,
+    )
+    .await?;
     if !provisioning_blocked {
         maybe_scale_up(app, pool, &current).await?;
     }
@@ -1682,7 +1688,9 @@ async fn evict_idle_fleet_runner(
         tracing::info!(pool = %pool.id, runner = %runner.name, "evicting an idle fleet runner for queued work");
         return delete_runner(app, view, pool, runner).await;
     }
-    let candidates = idle_fleet_runners(&app.database, &pool.id, now_millis()).await?;
+    let not_listening = app.sightings.not_listening();
+    let candidates =
+        idle_fleet_runners(&app.database, &pool.id, now_millis(), &not_listening).await?;
     if candidates.is_empty() {
         return Ok(false);
     }
@@ -1694,23 +1702,7 @@ async fn evict_idle_fleet_runner(
         if !lookups.give_up(app, pool, runner, *running_since).await {
             continue;
         }
-        let now = now_millis();
-        let (arch, cutoff, heartbeat_now) = label_binds();
-        let claimed = sqlx::query(CLAIM_IDLE_FLEET_RUNNER)
-            .bind(now)
-            .bind(&runner.id)
-            .bind(now - FLEET_IDLE_EVICTION_GRACE_MS)
-            .bind(now - FLEET_IDLE_EVICTION_GRACE_MS)
-            .bind(cutoff)
-            .bind(heartbeat_now)
-            .bind(arch)
-            .bind(cutoff)
-            .bind(heartbeat_now)
-            .execute(&app.database)
-            .await?
-            .rows_affected()
-            == 1;
-        if !claimed {
+        if !claim_idle_fleet_runner(app, pool, &runner.id).await? {
             return Ok(false);
         }
         app.sightings.forget(&runner.id);
@@ -1718,6 +1710,59 @@ async fn evict_idle_fleet_runner(
         return delete_runner(app, view, pool, runner).await;
     }
     Ok(false)
+}
+
+/// Claims `runner` for its removal ([`CLAIM_IDLE_FLEET_RUNNER`]) and answers
+/// whether it did. Which runners the queued jobs need is read under the same
+/// write lock, so that two passes never give up the last one a job needs.
+async fn claim_idle_fleet_runner(app: &Reconciler, pool: &Pool, runner: &str) -> Result<bool> {
+    let now = now_millis();
+    let grace = now - FLEET_IDLE_EVICTION_GRACE_MS;
+    let not_listening = app.sightings.not_listening();
+    let (arch, cutoff, heartbeat_now) = label_binds();
+    let mut transaction = app.database.begin_with("BEGIN IMMEDIATE").await?;
+    let needed = needed_while_a_run_waits(&mut transaction, &pool.id, now, &not_listening).await?;
+    let claimed = sqlx::query(CLAIM_IDLE_FLEET_RUNNER)
+        .bind(now)
+        .bind(runner)
+        .bind(grace)
+        .bind(grace)
+        .bind(cutoff)
+        .bind(heartbeat_now)
+        .bind(arch)
+        .bind(cutoff)
+        .bind(heartbeat_now)
+        .bind(cutoff)
+        .bind(heartbeat_now)
+        .bind(needed)
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected()
+        == 1;
+    transaction.commit().await?;
+    Ok(claimed)
+}
+
+/// The runners of the pool that queued jobs need, as a JSON array, if a run's
+/// start request waits; none otherwise, since every runner that could take a
+/// queued job stays then (`fleet_runner_may_be_idle!`).
+async fn needed_while_a_run_waits(
+    connection: &mut SqliteConnection,
+    pool_id: &str,
+    now: i64,
+    not_listening: &[String],
+) -> Result<String> {
+    let a_run_waits = sqlx::query(gridops_core::per_run::QUEUED_RUN_STARTS)
+        .bind(pool_id)
+        .fetch_optional(&mut *connection)
+        .await?
+        .is_some();
+    if !a_run_waits {
+        return Ok("[]".to_owned());
+    }
+    let grace = now - FLEET_IDLE_EVICTION_GRACE_MS;
+    let needed = runners_jobs_need(connection, pool_id, grace, not_listening).await?;
+    Ok(serde_json::to_string(&needed)?)
 }
 
 /// Whether GitHub's word lets waiting work take the place of `runner`, running
@@ -1789,8 +1834,11 @@ async fn idle_fleet_runners(
     database: &SqlitePool,
     pool_id: &str,
     now: i64,
+    not_listening: &[String],
 ) -> Result<Vec<(String, i64)>> {
     let (arch, cutoff, heartbeat_now) = label_binds();
+    let mut connection = database.acquire().await?;
+    let needed = needed_while_a_run_waits(&mut connection, pool_id, now, not_listening).await?;
     Ok(sqlx::query_as(IDLE_FLEET_RUNNERS)
         .bind(pool_id)
         .bind(now - FLEET_IDLE_EVICTION_GRACE_MS)
@@ -1800,7 +1848,10 @@ async fn idle_fleet_runners(
         .bind(arch)
         .bind(cutoff)
         .bind(heartbeat_now)
-        .fetch_all(database)
+        .bind(cutoff)
+        .bind(heartbeat_now)
+        .bind(needed)
+        .fetch_all(&mut *connection)
         .await?)
 }
 
@@ -1811,7 +1862,7 @@ async fn idle_fleet_runner_to_evict(
     pool_id: &str,
     now: i64,
 ) -> Result<Option<String>> {
-    Ok(idle_fleet_runners(database, pool_id, now)
+    Ok(idle_fleet_runners(database, pool_id, now, &[])
         .await?
         .into_iter()
         .next()
@@ -1842,17 +1893,26 @@ async fn idle_other_fleet_runner(
 /// SQL: a start request of the pool of fleet runner `r` waits for a machine, and
 /// `r` may cost its place for it. A request for a run's runner costs only a
 /// runner whose machine could take it, and none while another runner of the pool
-/// is leaving that machine: its room is on its way back (#409). Binds the
-/// heartbeat cutoff and now of
+/// is leaving that machine: its room is on its way back (#409). With `a_run`,
+/// only such a request counts. Binds the heartbeat cutoff and now of
 /// [`fleet_authorized_backends!`](gridops_core::fleet_authorized_backends).
 macro_rules! fleet_work_waits {
     () => {
+        fleet_work_waits!(@request "NOT", "OR")
+    };
+    (a_run) => {
+        fleet_work_waits!(@request "", "AND")
+    };
+    (@request $is_for_a_run:literal, $and_or_or:literal) => {
         concat!(
             r#"EXISTS (SELECT 1 FROM workload_intents waiting
                          WHERE waiting.pool_id=r.pool_id AND waiting.status='queued'
-                           AND (NOT EXISTS (SELECT 1 FROM runners asking
-                                             WHERE asking.id=waiting.workload_id AND asking.target_run_id IS NOT NULL)
-                                OR EXISTS ("#,
+                           AND ("#,
+            $is_for_a_run,
+            r#" EXISTS (SELECT 1 FROM runners asking
+                                             WHERE asking.id=waiting.workload_id AND asking.target_run_id IS NOT NULL) "#,
+            $and_or_or,
+            " EXISTS (",
             gridops_core::fleet_authorized_backends!("waiting.profile_id"),
             " AND ",
             gridops_core::fleet_profile_selects_host!("p", "b"),
@@ -1895,7 +1955,9 @@ const IDLE_OTHER_FLEET_RUNNER: &str = concat!(
 /// SQL: fleet runner `r` may be idle, and fleet work of its pool waits. Binds the
 /// end of the grace period twice, then the two of `fleet_work_waits!` (the
 /// heartbeat cutoff and now), then those of
-/// [`gridops_core::pool_runs_job_on_runners_system!`] ([`label_binds`]). None is
+/// [`gridops_core::queued_jobs_runner_could_take!`] ([`label_binds`]), then the
+/// two of `fleet_work_waits!` again and the runners queued jobs need
+/// ([`needed_while_a_run_waits`]). None is
 /// numbered: `sqlx` gives the anonymous binds of a statement that also has
 /// numbered ones its first values again, not the ones after the numbered.
 ///
@@ -1903,49 +1965,25 @@ const IDLE_OTHER_FLEET_RUNNER: &str = concat!(
 /// - It is idle for certain, as far as jobs that name a runner tell.
 /// - Its status has not changed in the grace period: it may just have finished
 ///   a job.
-/// - No job waits in a repository it serves (its own or, for an organization's
-///   runner, any of the pool's installation) that its pool runs on the runner's
-///   system, by the labels the pool is given jobs by. GitHub may have given it
-///   that job already, and show it as queued still. A job held for an approval
-///   (`waiting`), one that asks only for a label the pool does not carry (a
-///   GitHub-hosted one) do not count, nor does one that asks for an
-///   architecture other than the runner's own (`x64`, `arm64`): a pool with
-///   both runs it on its other platform. Nor does one that asks for its own
-///   run's label, which only a runner registered for that run can take (#409).
-///
-/// The open jobs lead (`CROSS JOIN` keeps that order), through their partial
-/// index: they are few, while an organization's runs are not.
+/// - No job waits that it could take
+///   ([`gridops_core::queued_jobs_runner_could_take!`]): GitHub may have given it
+///   that job already, and show it as queued still. Or a run's request waits that
+///   its machine could take, and no queued job needs this runner
+///   ([`runners_jobs_need`]): a run doesn't wait for as long as a job does that
+///   nobody takes (#409).
 macro_rules! fleet_runner_may_be_idle {
     () => {
         concat!(
             gridops_core::runner_is_settled_idle!("r", "?"),
-            r#" AND r.updated_at<=? AND r.ci_platform='github' AND r.target_run_id IS NULL
+            " AND r.updated_at<=? AND r.ci_platform='github' AND r.target_run_id IS NULL
             AND EXISTS (SELECT 1 FROM workload_intents own WHERE own.workload_id=r.id)
-            AND "#,
+            AND ((",
             fleet_work_waits!(),
-            r#"
-            AND NOT EXISTS (SELECT 1 FROM workflow_jobs wj INDEXED BY workflow_jobs_open_created_idx
-                             CROSS JOIN workflow_runs run ON run.id=wj.run_id
-                             CROSS JOIN repositories repo ON repo.id=run.repository_id
-                             WHERE wj.status<>'completed' AND wj.status='queued'
-                               AND run.status!='completed'
-                               AND CASE WHEN r.target_repository_id IS NULL
-                                     THEN repo.installation_id=(SELECT pool.installation_id FROM runner_pools pool WHERE pool.id=r.pool_id)
-                                     ELSE repo.id=r.target_repository_id END
-                               AND "#,
-            gridops_core::pool_runs_job_on_runners_system!("r"),
-            r#"
-                               AND NOT EXISTS (SELECT 1 FROM json_each(wj.labels) asked WHERE "#,
-            gridops_core::own_run_label!("wj", "CAST(asked.value AS TEXT)"),
-            r#")
-                               AND NOT EXISTS (SELECT 1 FROM json_each(wj.labels) asked
-                                    WHERE lower(CAST(asked.value AS TEXT)) IN ('x64','arm64','arm','x86')
-                                      AND lower(CAST(asked.value AS TEXT))<>COALESCE((
-                                          SELECT lower(profile.architecture)
-                                            FROM workload_intents mine
-                                            JOIN pool_execution_profiles profile ON profile.id=mine.profile_id
-                                           WHERE mine.workload_id=r.id),lower(CAST(asked.value AS TEXT))))"#,
-            ")"
+            " AND NOT EXISTS (SELECT 1 FROM ",
+            gridops_core::queued_jobs_runner_could_take!(),
+            ")) OR (",
+            fleet_work_waits!(a_run),
+            " AND r.id NOT IN (SELECT value FROM json_each(?))))"
         )
     };
 }
@@ -2733,7 +2771,7 @@ async fn upsert_workflow_job(
         )
         .await
     };
-    sqlx::query(
+    sqlx::query(concat!(
         r#"INSERT INTO workflow_jobs (
           id,run_id,name,status,conclusion,runner_id,runner_name,runner_group_id,
           runner_group_name,labels,html_url,started_at,completed_at,created_at,updated_at,
@@ -2744,8 +2782,9 @@ async fn upsert_workflow_job(
           runner_name=excluded.runner_name,runner_group_id=excluded.runner_group_id,
           runner_group_name=excluded.runner_group_name,labels=excluded.labels,
           html_url=excluded.html_url,started_at=excluded.started_at,
-          completed_at=excluded.completed_at,updated_at=excluded.updated_at"#,
-    )
+          completed_at=excluded.completed_at,updated_at="#,
+        gridops_core::job_reported_at!()
+    ))
     .bind(job.id)
     .bind(job.run_id)
     .bind(&job.name)

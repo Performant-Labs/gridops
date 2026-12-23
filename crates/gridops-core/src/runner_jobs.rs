@@ -28,6 +28,89 @@ macro_rules! open_job_names_runner {
     };
 }
 
+/// SQL: what an update of `workflow_jobs` from GitHub's word sets `updated_at`
+/// to, for a statement `INSERT … ON CONFLICT(id) DO UPDATE SET …`. For a queued
+/// job that is when `GridOps` learned that it is queued, whatever GitHub's own
+/// times say: the row is new then, or had another status, as while the job
+/// waited for an approval. A report that only repeats it leaves the time, or a
+/// sync would make the job new again each minute; it replaces one that is
+/// missing or still to come, which would be no better later. Every other status
+/// is stamped with each report, as before. Read by
+/// [`job_newly_queued!`](crate::job_newly_queued); nothing else reads the column
+/// of a queued job. Binds nothing.
+#[macro_export]
+macro_rules! job_reported_at {
+    () => {
+        "CASE WHEN workflow_jobs.status='queued' AND excluded.status='queued'
+                AND workflow_jobs.updated_at BETWEEN 1 AND excluded.updated_at
+              THEN workflow_jobs.updated_at ELSE excluded.updated_at END"
+    };
+}
+
+/// SQL: the queued `workflow_jobs` row `$job` was not yet known to be queued at
+/// `$before` ([`job_reported_at!`](crate::job_reported_at)). Without a time, or
+/// with one still to come, it counts as new. `$before` is a bind or an
+/// expression.
+#[macro_export]
+macro_rules! job_newly_queued {
+    ($job:literal, $before:literal) => {
+        concat!(
+            "(COALESCE(",
+            $job,
+            ".updated_at,0)<=0 OR ",
+            $job,
+            ".updated_at>",
+            $before,
+            ")"
+        )
+    };
+}
+
+/// SQL, to go after `FROM` or `CROSS JOIN`: the queued jobs `wj` that the plain
+/// GitHub runner `r` could take, up to and with the conditions of `WHERE`. GitHub
+/// may have given it any of them already, and show the job as queued still
+/// (#405). A job is one of them when it waits in a repository the runner serves
+/// (its own or, for an organization's runner, any of the pool's installation)
+/// and the runner's pool runs it on the runner's system, by the labels the pool
+/// is given jobs by ([`pool_runs_job_on_runners_system!`](crate::pool_runs_job_on_runners_system)).
+///
+/// Not among them are a job held for an approval (`waiting`), one that asks only
+/// for a label the pool doesn't carry (a GitHub-hosted one), one that asks for
+/// an architecture other than the runner's own (`x64`, `arm64`), which another
+/// platform of the pool runs, and one that asks for its own run's label, which
+/// only a runner registered for that run can take (#409).
+///
+/// The open jobs lead (`CROSS JOIN` keeps that order), through their partial
+/// index: they are few, while an organization's runs are not. Binds what
+/// `pool_runs_job_on_runners_system!` does.
+#[macro_export]
+macro_rules! queued_jobs_runner_could_take {
+    () => {
+        concat!(
+            "workflow_jobs wj INDEXED BY workflow_jobs_open_created_idx
+               CROSS JOIN workflow_runs run ON run.id=wj.run_id
+               CROSS JOIN repositories repo ON repo.id=run.repository_id
+              WHERE wj.status<>'completed' AND wj.status='queued' AND run.status!='completed'
+                AND CASE WHEN r.target_repository_id IS NULL
+                      THEN repo.installation_id=(SELECT pool.installation_id FROM runner_pools pool WHERE pool.id=r.pool_id)
+                      ELSE repo.id=r.target_repository_id END
+                AND ",
+            $crate::pool_runs_job_on_runners_system!("r"),
+            "
+                AND NOT EXISTS (SELECT 1 FROM json_each(wj.labels) asked WHERE ",
+            $crate::own_run_label!("wj", "CAST(asked.value AS TEXT)"),
+            ")
+                AND NOT EXISTS (SELECT 1 FROM json_each(wj.labels) asked
+                     WHERE lower(CAST(asked.value AS TEXT)) IN ('x64','arm64','arm','x86')
+                       AND lower(CAST(asked.value AS TEXT))<>COALESCE((
+                           SELECT lower(profile.architecture)
+                             FROM workload_intents mine
+                             JOIN pool_execution_profiles profile ON profile.id=mine.profile_id
+                            WHERE mine.workload_id=r.id),lower(r.architecture),lower(CAST(asked.value AS TEXT))))"
+        )
+    };
+}
+
 /// SQL: the placement `$placement` (an alias of `workload_placements`) of the
 /// machine `$host` (an alias of `fleet_hosts`) can no longer be asked about its
 /// runner: the machine has not been heard from for the queue timeout, or the
