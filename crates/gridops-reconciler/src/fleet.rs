@@ -532,16 +532,26 @@ impl QuickInspects {
             }
             *last = now;
         }
-        let running: std::collections::BTreeSet<String> =
-            sqlx::query_scalar("SELECT id FROM workload_placements WHERE state='running'")
-                .fetch_all(&app.database)
-                .await?
-                .into_iter()
-                .collect();
-        // One that was used in the last minute stays whatever its state: the
-        // read above can be a moment behind the placement's.
-        Self::held()
-            .retain(|id, seen| running.contains(id) || now - seen.last_at < FORGET_EVERY_MILLIS);
+        // Of the placements it holds, those this database knows and that are
+        // no longer running; one it does not know (deleted by retention) goes
+        // after [`QUICK_MEMORY_MILLIS`]. One that was used in the last minute
+        // stays whatever its state: the read can be a moment behind.
+        let held: Vec<String> = Self::held().keys().cloned().collect();
+        let states: std::collections::BTreeMap<String, String> = sqlx::query_as(
+            "SELECT id,state FROM workload_placements WHERE id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::to_string(&held)?)
+        .fetch_all(&app.database)
+        .await?
+        .into_iter()
+        .collect();
+        Self::held().retain(|id, seen| {
+            let age = now - seen.last_at;
+            match states.get(id) {
+                Some(state) => state == "running" || age < FORGET_EVERY_MILLIS,
+                None => age < QUICK_MEMORY_MILLIS,
+            }
+        });
         Ok(())
     }
 
@@ -644,8 +654,10 @@ pub(super) async fn end_worker(app: Reconciler) {
 /// the read finds nothing.
 pub(super) async fn end_tick(app: &Reconciler, now: i64) -> Result<()> {
     for (step, outcome) in [
-        ("inspect", inspect_finished(app, now).await),
+        // The cleanup first: a quick inspect issued now would be the newest, and
+        // hide the answer of the one before it from this tick.
         ("clean", clean_gone(app, now).await),
+        ("inspect", inspect_finished(app, now).await),
         ("refill", refill(app).await),
     ] {
         if let Err(error) = outcome {
