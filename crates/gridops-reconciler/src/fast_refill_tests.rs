@@ -1030,3 +1030,44 @@ async fn a_pass_that_finishes_a_cleaned_placement_places_the_request_that_waited
     );
     fleet.finish().await
 }
+
+/// A finish that keeps failing is tried a bounded number of times, then left to
+/// the pass: not every second on a slow database (PR-Agent's finding on #425).
+#[tokio::test]
+async fn a_finish_that_keeps_failing_is_tried_three_times_and_then_left_to_the_pass() -> Result<()>
+{
+    let (fleet, runner, placement) = full_machine().await?;
+    let start = now_millis();
+    job_ended(&fleet, &runner, 1).await?;
+    tick(&fleet, start + 1_000).await?;
+    gone(&fleet, placement).await?;
+    tick(&fleet, start + 2_000).await?;
+    // The cleanup is proven, and the row comes back into service, so its
+    // finish retires it again, which fails; each try is logged by the trigger,
+    // which `RAISE(FAIL)` keeps.
+    sqlx::raw_sql(
+        "CREATE TABLE finish_tries (n INTEGER);
+         CREATE TRIGGER finish_fails BEFORE UPDATE OF status ON runners
+         WHEN NEW.status='failed'
+         BEGIN INSERT INTO finish_tries VALUES (1); SELECT RAISE(FAIL,'the finish fails'); END;",
+    )
+    .execute(database(&fleet))
+    .await?;
+    fleet.cleaned(placement).await?;
+    sqlx::query("UPDATE runners SET status='online' WHERE id=?")
+        .bind(&runner)
+        .execute(database(&fleet))
+        .await?;
+    for second in 3..=200 {
+        tick(&fleet, start + second * 1_000).await?;
+    }
+    let tries: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM finish_tries")
+        .fetch_one(database(&fleet))
+        .await?;
+    assert_eq!(
+        tries,
+        i64::from(fleet::WORKER_ATTEMPTS),
+        "three tries in 200 s, not one a second"
+    );
+    fleet.finish().await
+}
