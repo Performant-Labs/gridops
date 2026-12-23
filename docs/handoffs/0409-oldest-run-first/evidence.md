@@ -118,3 +118,15 @@ Facts in unchanged code that the change relies on.
   **Source:** `src/features/runner-pools/pool-actions.tsx:38`
   **Verbatim excerpt:**
   >           onSelect={() => void run({ action: () => control({ data: { action: "scale", poolId: pool.id, desiredCount: pool.desiredCount + 1 } }), success: `${pool.name} target raised to ${pool.desiredCount + 1}.` })}
+- **Fact:** With the built-in host off, a pass retires only its Docker runners that have a container and are not busy, which the draining test's host-off case relies on.
+  **Source:** `crates/gridops-reconciler/src/builtin_host.rs:50-55`
+  **Verbatim excerpt:**
+  >     !builtin_enabled
+  >         && !runner.fleet
+  >         && !runner.busy
+  >         && runner.provider == "docker"
+  >         && runner.container_id.is_some()
+- **Fact:** The API's `reconcile` action marks a runner whose container the manager does not list as failed, and removes the failed ones, which the per-run `reconcile` test relies on.
+  **Source:** `crates/gridops-api/src/resources.rs:4747`
+  **Verbatim excerpt:**
+  >                 "exited" | "dead" | "missing" => "failed",

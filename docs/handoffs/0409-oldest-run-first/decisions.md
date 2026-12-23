@@ -41,3 +41,9 @@
 - **Assumed:** A rise of the plain share that leaves the whole count as it was needs no record.
 - **Hedged:** The new behaviour has no committed test yet: T adds them. My throwaway tests passed on the new code and were not run on the old. The local run was not repeated.
 - **Evidence:** 1326 passed, 0 failed in the core, reconciler and API suites, fmt and workspace clippy clean. See `handoff-F.md`.
+
+## T (Phase 7, verify, round 3) — 2026-12-23T04:58:00-07:00
+- **Decided:** PASS. R's two blocking findings are fixed. Added the tests F listed, a cross-host count test and a draining test, and tightened the plan test so a per-run runner's job check must search its run's jobs. No production code changed.
+- **Assumed:** One machine beside the built-in host is enough for "several hosts", since the count has no host dimension.
+- **Hedged:** The web job and the OpenAPI lint were not run (no `node_modules`). The 14 manager tests that fail under the leak check, on a socket path too long, were rerun without it.
+- **Evidence:** Core, reconciler and API: 1332 passed, 0 failed. Workspace: 1770 passed under the leak check, the other 14 in the manager's 117 without it. fmt and clippy clean; `local-run.py` 23 runners, 0 problems; every new test failed with its behaviour removed. See `handoff-T-green.md`.

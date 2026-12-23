@@ -257,6 +257,75 @@ async fn a_runner_the_api_starts_is_plain_and_counts_for_no_run() -> Result<()> 
     Ok(())
 }
 
+/// The desired count covers the runners registered for one run, and only the
+/// reconciler starts those. So the API's `reconcile` puts no plain runner in
+/// the place of one whose container is gone, and starts none in a pool that
+/// per-run runners fill, though its minimum is not met.
+#[tokio::test]
+async fn a_pool_reconcile_starts_no_plain_runner_in_a_per_run_runners_place() -> Result<()> {
+    for (case, max, minimum, runners, expected) in [
+        (
+            "a per-run runner is gone",
+            5,
+            0,
+            "('plain','ci','plain','docker','online',NULL,NULL,NULL,1,1),
+             ('for-run','ci','for-run','docker','online','gone',100,'self-hosted-linux-fast--run-100',2,2)",
+            &["plain"][..],
+        ),
+        (
+            "per-run runners fill the pool",
+            2,
+            1,
+            "('for-run-a','ci','for-run-a','docker','online',NULL,100,'self-hosted-linux-fast--run-100',1,1),
+             ('for-run-b','ci','for-run-b','docker','online',NULL,100,'self-hosted-linux-fast--run-100',2,2)",
+            &["for-run-a", "for-run-b"][..],
+        ),
+    ] {
+        let (github, labels) = github().await?;
+        let f = Fixture::start(
+            Some(manager(Arc::default()).await?),
+            vec![
+                ("GRIDOPS_GITHUB_API_URL".into(), github),
+                ("GITHUB_APP_ID".into(), "1".into()),
+                ("GITHUB_APP_PRIVATE_KEY".into(), app_private_key()?),
+            ],
+            None,
+        )
+        .await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
+                 VALUES (1,1,'octo-org','Organization','Organization','all',1,1);
+               INSERT INTO user_installations (user_id,installation_id,permission,created_at) VALUES ('fleet-user',1,'admin',1);
+               INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES ('builtinRunnerHostEnabled','true',1);
+               INSERT INTO runner_pools (id,installation_id,name,scope,provider,providers,labels,image,docker_image,tart_image,desired_count,min_count,max_count,autoscaling_enabled,per_run_runners,created_at,updated_at)
+                 VALUES ('ci',1,'ci','organization','docker','["docker"]','["{LABEL}"]','runner:latest','runner:latest','',2,{minimum},{max},1,1,1,1);
+               INSERT INTO runners (id,pool_id,name,provider,status,container_id,target_run_id,target_run_label,created_at,updated_at)
+                 VALUES {runners};"#
+        )))
+        .execute(&f.database)
+        .await?;
+        let (status, answer) = send(
+            &f,
+            reqwest::Method::POST,
+            "/api/v1/runner-pools/ci/action",
+            Some(json!({ "action": "reconcile" })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{case}: {answer}");
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM runners WHERE deleted_at IS NULL ORDER BY id")
+                .fetch_all(&f.database)
+                .await?;
+        assert_eq!(left, expected, "{case}: {answer}");
+        let registered = labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        assert_eq!(registered, 0, "{case}: a runner was registered");
+    }
+    Ok(())
+}
+
 /// The API's own pool actions replace and remove plain runners only: when a
 /// runner for one run may go is the reconciler's to say, since it may have
 /// accepted a job though it is not yet marked busy.
