@@ -619,6 +619,49 @@ mod tests {
     use super::*;
     use gridops_core::fleet::ids::PreparedEnvironmentId;
 
+    /// Stopping a runner reaches every process of its group, with the signal
+    /// asked for (#404): the output pipe ends only once the shell and the
+    /// `sleep` it started are both gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signalling_a_runner_ends_its_whole_process_group() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
+
+        for (kill, expected) in [(false, 15), (true, 9)] {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "sleep 60 & echo up; wait"])
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            let pid = child.id().context("no process ID")?;
+            let mut output = BufReader::new(child.stdout.take().context("no output")?);
+            let mut line = String::new();
+            output.read_line(&mut line).await?;
+            anyhow::ensure!(line == "up\n", "the group did not start: {line:?}");
+            let identity = LocalResourceIdentity::NativeProcess {
+                boot_id: UpstreamText::new("boot")?,
+                process_id: gridops_core::fleet::protocol::primitives::BoundedInteger::new(
+                    u64::from(pid),
+                )?,
+                start_marker: UpstreamText::new("start")?,
+            };
+            signal(&identity, kill).await;
+            tokio::time::timeout(Duration::from_secs(20), output.read_to_end(&mut Vec::new()))
+                .await
+                .context("a process of the group is still running")??;
+            let status = child.wait().await?;
+            anyhow::ensure!(
+                status.signal() == Some(expected),
+                "the runner ended with {status}, not signal {expected}"
+            );
+        }
+        Ok(())
+    }
+
     /// A cleanup by placement that finds no runner settles the placement,
     /// so nothing reaches the environment again: discarding it removes its
     /// runner copy and configuration (#331, #333 review). Another
