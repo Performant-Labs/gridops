@@ -64,12 +64,20 @@ a run. When a pool is at its maximum, an idle plain runner that no job needs
 makes room for a waiting run, even one of the minimum; the minimum comes back
 when there is room. It stays when the pool can't start the run's runner now,
 for example because the Mac its jobs need is out of reach or full, or when its
-own machine has not been heard from for 45 seconds, since removing it would free
-nothing. One place costs one warm runner: on a machine the place is free only
-once the machine has proved the runner gone, and until then GridOps gives up no
-other and keeps the place for the run that waits. A pool with
+own machine is paused or has not been heard from for 45 seconds, since removing
+it would free nothing. On a machine the place is free only once the machine has
+proved the runner gone, and until then GridOps gives up no other. A pool with
 more runners than its maximum, because that was lowered, starts none until
 enough of them are gone.
+
+**A place that comes free is for the run that waits for it.** Until the run has
+its place, plain runners behind it start only where another place is left, also
+when that leaves the pool short of its minimum for a while. Plain start requests
+behind the run that would take its place are withdrawn, and made again later.
+Places of runners that are gone but not proven gone don't count as left. If the
+built-in host has already replaced such a runner, the pool can hold more than its
+maximum in this count. It then gives up its warm runners for the run one after
+the other, until the run has a place.
 
 **A run that can't be served now keeps its turn but holds no place,** so the
 jobs behind it go on. A start that is refused or put off, because the Mac's
@@ -78,7 +86,9 @@ On machines a pool has at most one start request waiting per platform for its
 runs, for the run it serves next. When a run with an earlier turn arrives, a
 request of a later run that still waits is withdrawn, and asked for again
 afterwards. A request that can't be served, because the pool was paused, has no
-room left for a run or its machines went offline, is withdrawn at once.
+room left for a run or its machines went offline, is withdrawn at once. While a
+run waits, for a place or for a machine, the pool also has at most one new plain
+start request waiting per platform.
 
 **The pool's desired count means its plain runners.** Those for one run come on
 top, and all of them together stay within the pool's maximum. The same goes for
@@ -144,7 +154,9 @@ What each state counts for. "Before / after" is the 10-minute limit:
 | Earlier epoch | no, at once | yes | yes | no, at once; once out of service, as in that row |
 
 **Plain runners** count this way only when the question is asked for a per-run
-job. For plain jobs they cover, and leave room, as they always did.
+job. For plain jobs they cover, and leave room, as they always did. A plain
+runner without a job on a machine that is heard from but can't clean up, such as
+a paused one, leaves no room for a per-run job, at once: it can't make way.
 
 **When a job goes to another pool.** At once when no platform of the pool that
 runs the job can take work, or the pool's circuit is open and its next attempt

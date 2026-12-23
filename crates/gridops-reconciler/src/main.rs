@@ -1186,44 +1186,32 @@ async fn reconcile_pool(
     let single_probe = pool.provision_circuit_open
         && gridops_core::fleet::targets::is_gitlab_pool(&app.database, &pool.id).await?;
     let mut any_started = false;
+    let mut failure = None;
     // A start that can't be made now, or is refused, stops only what needs the
     // same provider, machine or kind of place: the jobs behind it go on.
     for (at, purpose) in starts.iter().enumerate() {
-        if starting.done.contains(purpose)
-            || !per_run::has_place(
-                app,
-                view,
-                pool,
-                builtin_enabled,
-                &starts[at..],
-                &mut starting,
-            )
-            .await?
-        {
+        if starting.done.contains(purpose) {
             continue;
         }
-        let mut attempt = provision(app, view, pool, builtin_enabled, purpose, &starting).await?;
-        // An idle runner parked on a repository without work does not make
-        // the host full: reclaim its slot and retry straight away.
-        // Rebalancing waits for the pool to reach its desired size, which
-        // a full host never allows, so it cannot free the slot itself.
-        if let ProvisionAttempt::Deferred {
-            full_provider: Some(provider),
-            ..
-        } = &attempt
-        {
-            let made_room = if *purpose == RunnerPurpose::Plain {
-                let current = runners(app, &pool.id).await?;
-                evict_surplus_runner(app, view, pool, &current, Some(provider)).await? > 0
-            } else {
-                per_run::make_room(app, view, pool, &demand, per_run::Room::Provider(provider))
-                    .await?
-            };
-            if made_room {
-                rebalanced += 1;
-                attempt = provision(app, view, pool, builtin_enabled, purpose, &starting).await?;
+        let attempt = start_next(
+            app,
+            view,
+            pool,
+            builtin_enabled,
+            &starts[at..],
+            &mut starting,
+            &mut rebalanced,
+        )
+        .await;
+        let attempt = match attempt {
+            Ok(Some(attempt)) => attempt,
+            Ok(None) => continue,
+            // It ends the pass, which first records what was deferred before it.
+            Err(error) => {
+                failure = Some(error);
+                break;
             }
-        }
+        };
         match attempt {
             ProvisionAttempt::Provisioned => {
                 provisioned += 1;
@@ -1273,7 +1261,16 @@ async fn reconcile_pool(
     }) = &refusal
     {
         let (reason, full_provider) = (reason.as_deref(), full_provider.as_deref());
-        if runs_wait && any_started {
+        // A failure that counted has set the pool's state and its own pause.
+        let failed = match &failure {
+            Some(_) => load_pool(&app.database, &pool.id)
+                .await?
+                .filter(|now| now.provision_failure_count > pool.provision_failure_count),
+            None => None,
+        };
+        if let Some(failed) = failed {
+            tell_pool_waits(&app.database, pool, reason, failed.provision_retry_at).await?;
+        } else if runs_wait && any_started {
             // The pause before the pool asks again would hold back the
             // platforms that do start.
             let wait = PoolWait {
@@ -1285,6 +1282,9 @@ async fn reconcile_pool(
             defer_pool_capacity(&app.database, pool, reason, full_provider).await?;
         }
         capacity_deferred = true;
+    }
+    if let Some(error) = failure {
+        return Err(error);
     }
     let active = refreshed
         .iter()
@@ -2683,6 +2683,50 @@ fn bitbucket_runner_labels(pool_name: &str, labels: &[String]) -> Result<Vec<Str
     Ok(output)
 }
 
+/// Starts the runner that the first of `starts` asks for. `None` when it has no
+/// place in the pool ([`per_run::has_place`]).
+async fn start_next(
+    app: &Reconciler,
+    view: &ManagerView,
+    pool: &Pool,
+    builtin_enabled: bool,
+    starts: &[RunnerPurpose],
+    starting: &mut per_run::Starting<'_>,
+    rebalanced: &mut i64,
+) -> Result<Option<ProvisionAttempt>> {
+    let Some(purpose) = starts.first() else {
+        return Ok(None);
+    };
+    if !per_run::has_place(app, view, pool, builtin_enabled, starts, starting).await? {
+        return Ok(None);
+    }
+    let attempt = provision(app, view, pool, builtin_enabled, purpose, starting).await?;
+    // An idle runner parked on a repository without work does not make
+    // the host full: reclaim its slot and retry straight away.
+    // Rebalancing waits for the pool to reach its desired size, which
+    // a full host never allows, so it cannot free the slot itself.
+    if let ProvisionAttempt::Deferred {
+        full_provider: Some(provider),
+        ..
+    } = &attempt
+    {
+        let made_room = if *purpose == RunnerPurpose::Plain {
+            let current = runners(app, &pool.id).await?;
+            evict_surplus_runner(app, view, pool, &current, Some(provider)).await? > 0
+        } else {
+            let room = per_run::Room::Provider(provider);
+            per_run::make_room(app, view, pool, starting.demand, room).await?
+        };
+        if made_room {
+            *rebalanced += 1;
+            return Ok(Some(
+                provision(app, view, pool, builtin_enabled, purpose, starting).await?,
+            ));
+        }
+    }
+    Ok(Some(attempt))
+}
+
 /// Starts one runner for the pool, for any job or for one run (#409), on the
 /// built-in host or a fleet machine as the pool's fleet platforms and placement
 /// say.
@@ -2706,25 +2750,49 @@ async fn provision(
     {
         return Ok(ProvisionAttempt::NoDemand);
     }
-    let profiles = fleet::profiles(app, &pool.id).await?;
-    let chosen = match run {
-        None => fleet::choose_profile(app, pool, &profiles).await?,
-        Some(run) => fleet::run_profile(app, pool, &profiles, run)
+    let all_profiles = fleet::profiles(app, &pool.id).await?;
+    let mut profiles = all_profiles.as_slice();
+    let mut chosen = match run {
+        None => fleet::choose_profile(app, pool, profiles).await?,
+        Some(run) => fleet::run_profile(app, pool, profiles, run)
             .await?
             .map(|profile| (profile, true)),
     };
+    // While a run waits, a platform that has its one plain request waiting gets
+    // no other: the runner is for another platform that is behind, or for none.
+    let others;
+    if run.is_none()
+        && let Some((profile, _)) = chosen
+    {
+        let asked = per_run::platforms_asked(app, pool, starting).await?;
+        let has_its_request = |profile: &gridops_core::fleet::targets::Profile| {
+            let (placement, host) = platform_placement(pool, builtin_enabled, profile);
+            asked.contains(&profile.id) && (placement == Placement::Machines || !host)
+        };
+        if has_its_request(profile) {
+            others = profiles
+                .iter()
+                .filter(|profile| !has_its_request(profile))
+                .cloned()
+                .collect::<Vec<_>>();
+            profiles = &others;
+            chosen = fleet::choose_profile(app, pool, profiles)
+                .await?
+                .filter(|(_, behind)| *behind);
+            if chosen.is_none() {
+                return Ok(ProvisionAttempt::NoDemand);
+            }
+        }
+    }
     let Some((profile, behind)) = chosen else {
         // A run's jobs that no machine's platform runs are for the built-in
         // host, unless the pool runs on machines only.
-        if machines_only(&profiles) {
+        if machines_only(profiles) {
             return Ok(ProvisionAttempt::NoDemand);
         }
         return provision_on_host(app, view, pool, builtin_enabled, run, &starting.refused).await;
     };
-    // With the built-in host off a Linux platform runs on machines only,
-    // whatever placement was saved.
-    let os = profile.input.execution_os;
-    let placement = builtin_host::effective_placement(builtin_enabled, os, profile.input.placement);
+    let (placement, host) = platform_placement(pool, builtin_enabled, profile);
     // A fleet runner without queued work only sits on a repository holding
     // machine capacity, and the desired count can stay high while a job no
     // platform can run stays queued. Above the pool's minimum, start fleet
@@ -2741,10 +2809,8 @@ async fn provision(
             return Ok(ProvisionAttempt::NoDemand);
         }
     }
-    let host =
-        fleet::host_serves(pool, profile) && builtin_host::host_may_serve(builtin_enabled, os);
     let on_host = || provision_on_host(app, view, pool, builtin_enabled, run, &starting.refused);
-    let on_machine = || fleet::provision(app, pool, &profiles, profile, run, starting.demand);
+    let on_machine = || fleet::provision(app, pool, profiles, profile, run, starting.demand);
     match placement {
         Placement::Machines => on_machine().await,
         Placement::MachinesFirst => {
@@ -2817,10 +2883,7 @@ async fn run_start(
             on_host()
         });
     };
-    let os = profile.input.execution_os;
-    let placement = builtin_host::effective_placement(builtin_enabled, os, profile.input.placement);
-    let host =
-        fleet::host_serves(pool, profile) && builtin_host::host_may_serve(builtin_enabled, os);
+    let (placement, host) = platform_placement(pool, builtin_enabled, profile);
     if placement == Placement::Machines || !host {
         if per_run::requests_behind(app, pool, &profile.id, starting.demand, run)
             .await?
@@ -2843,6 +2906,21 @@ async fn run_start(
         RunStart::Impossible if machine_ready => RunStart::Possible,
         start => start,
     })
+}
+
+/// Where a platform's runners start now, and whether the built-in host can start
+/// them. With that host off a Linux platform runs on machines only, whatever
+/// placement was saved.
+fn platform_placement(
+    pool: &Pool,
+    builtin_enabled: bool,
+    profile: &gridops_core::fleet::targets::Profile,
+) -> (gridops_core::fleet::targets::Placement, bool) {
+    let os = profile.input.execution_os;
+    (
+        builtin_host::effective_placement(builtin_enabled, os, profile.input.placement),
+        fleet::host_serves(pool, profile) && builtin_host::host_may_serve(builtin_enabled, os),
+    )
 }
 
 /// Whether the pool runs on machines only, so that the built-in host takes none
@@ -4355,6 +4433,16 @@ async fn record_pool_wait(
     .execute(database)
     .await?;
     set_pool_wait_reason(database, &pool.id, wait.reason.as_deref()).await?;
+    tell_pool_waits(database, pool, reason, retry_at).await
+}
+
+/// Writes the event of a pool that waits, on the pass it began.
+async fn tell_pool_waits(
+    database: &SqlitePool,
+    pool: &Pool,
+    reason: Option<&str>,
+    retry_at: Option<i64>,
+) -> Result<()> {
     if pool.state != "waiting" {
         let mut metadata = json!({ "retryAt": retry_at });
         if let Some(reason) = reason {
