@@ -2917,3 +2917,92 @@ async fn the_fleet_probe_of_an_open_circuit_is_one_start() -> Result<()> {
     assert_eq!(gitlab_runner_ids(setup, &ACME)?, [1]);
     fleet.finish().await
 }
+
+/// #405: a GitLab runner serves only its own connection, and nothing here can
+/// ask GitLab whether it is busy, so the database decides, as it always did:
+/// an idle runner of one connection gives its place to a job of another
+/// connection of the same pool when the machine is full. It is not held for
+/// ever because it is "a GitLab runner", nor kept for a job of another
+/// connection that it could not take.
+#[tokio::test]
+async fn an_idle_gitlab_runner_gives_way_to_a_job_of_another_connection_of_its_pool() -> Result<()>
+{
+    const SECOND: Connection = Connection {
+        id: "gl-second",
+        name: "Second API",
+        base_url: "https://gitlab.example.test",
+        kind: "project",
+        scope_id: 43,
+        path: "second/api",
+        created_at: 5,
+    };
+    let fleet = Fleet::autoscaling(2).await?;
+    let database = &fleet.setup.app.database;
+    // The machine has room for one runner of the profile.
+    sqlx::query(
+        "UPDATE host_resource_domains SET cpu_millis=(SELECT cpu_millis FROM pool_execution_profiles WHERE id=?)",
+    )
+    .bind(PROFILE)
+    .execute(database)
+    .await?;
+    fleet.gitlab_jobs(&["pending"]).await?;
+    let (first, _) = fleet.running().await?;
+    assert_eq!(fleet.row(&first).await?.status, "online");
+    assert_eq!(
+        fleet.row(&first).await?.gitlab_connection_id.as_deref(),
+        Some(ACME.id)
+    );
+    // Its job is done; the pool keeps two runners, the other connection's job
+    // waits, and the machine has no room for the second runner.
+    sqlx::query("UPDATE gitlab_jobs SET status='success'")
+        .execute(database)
+        .await?;
+    sqlx::query("UPDATE runner_pools SET min_count=2,desired_count=2 WHERE id='pool-gl'")
+        .execute(database)
+        .await?;
+    SECOND.add(&fleet.setup, &["pool-gl"]).await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(gitlab_poll_tests::row(
+        SECOND.id,
+        43,
+        2,
+        "pending",
+        now_millis(),
+    )))
+    .execute(database)
+    .await?;
+    fleet.pass().await?;
+    let queued = || async {
+        Result::<i64>::Ok(
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM workload_intents WHERE pool_id='pool-gl' AND status='queued'",
+            )
+            .fetch_one(database)
+            .await?,
+        )
+    };
+    assert_eq!(queued().await?, 1, "the second connection's start waits");
+    assert!(
+        !fleet.row(&first).await?.deleted,
+        "not before it was idle for the grace period"
+    );
+
+    crate::per_run_runner_tests::later(database, 5).await?;
+    fleet.pass().await?;
+    assert!(
+        fleet.row(&first).await?.deleted,
+        "the idle runner held the machine"
+    );
+    fleet.pass().await?;
+    assert_eq!(
+        queued().await?,
+        0,
+        "the freed place went to the waiting start"
+    );
+    let connections: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT gitlab_connection_id FROM runners WHERE pool_id='pool-gl' AND deleted_at IS NULL",
+    )
+    .fetch_all(database)
+    .await?;
+    assert_eq!(connections, [Some(SECOND.id.to_owned())]);
+    fleet.finish().await
+}

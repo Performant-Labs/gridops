@@ -8,6 +8,8 @@
 
 // Starts that cannot be made, and the limits a pool and a machine keep.
 mod blocked_starts;
+// A warm runner is not swapped for a cold one (#405).
+mod warm_runner;
 
 use std::collections::{BTreeMap, HashMap};
 
