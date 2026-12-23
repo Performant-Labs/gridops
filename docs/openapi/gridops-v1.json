@@ -3312,11 +3312,12 @@
       "delete": {
         "tags": ["pools"],
         "summary": "Remove a runner pool and its runners",
-        "description": "Refused with `409` while the pool still has runners on fleet machines. Removes the pool's runners on the built-in host, as the web app does. Audited as `runner_pool.deleted`, naming the token.",
+        "description": "Refused with `409` while the pool still has runners on fleet machines. Removes the pool's runners on the built-in host, as the web app does, and the pool's whole history, in short batches that go on when the client goes away. The request waits up to 20 seconds for it, then answers `202`; so does a request for a pool whose deletion is already running, which starts nothing. Until it is gone the pool is paused with `state` `deleting`, and edits and pool actions are refused with `409`. A deletion the API's restart interrupted keeps its progress and is finished by sending the `DELETE` again, never on its own. Audited once as `runner_pool.deleted`, naming the token, when the pool is gone.",
         "security": [{ "bearerAuth": ["pools:manage"] }, { "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/RunnerPoolId" }],
         "responses": {
-          "200": { "description": "`{ ok: true }`", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "200": { "description": "`{ ok: true }`: the pool is gone", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "202": { "description": "`{ ok: true, deleting: true }`: the deletion is still running", "content": { "application/json": { "schema": { "type": "object" } } } },
           "default": { "$ref": "#/components/responses/ErrorResponse" }
         }
       }

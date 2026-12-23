@@ -66,10 +66,10 @@ async fn hot_path_command_statements_read_only_open_commands_through_the_poll_in
 }
 
 /// The reconciler's start retry reads a placement's newest failure event
-/// under the write lock. `fleet_events` has no index on `placement_id`, so the
-/// read must name the placement's host: without it the plan is a scan of every
-/// machine's events. A host-bounded read through an index is the intended
-/// bound here, so `(host_id=?)` is expected (unlike the command statements).
+/// under the write lock, so it names the placement's host: the plan searches
+/// `fleet_events` by it, together with the placement since 0063 (#402), and
+/// never scans every machine's events. Unlike in the command statements,
+/// `host_id=?` in the plan is therefore expected here.
 #[tokio::test]
 async fn the_start_retry_reads_one_hosts_events_not_the_whole_table() -> Result<()> {
     let f = Fixture::new(NOW).await?;

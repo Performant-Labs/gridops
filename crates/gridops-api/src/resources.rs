@@ -109,6 +109,9 @@ mod gitlab;
 #[cfg(test)]
 mod gitlab_tests;
 mod overview_queue;
+mod pool_deletion;
+pub(crate) use pool_deletion::PoolDeletions;
+pub use pool_deletion::delete_runner_pool;
 // #201's `collect_live` reads it (D-3(b)).
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use self::overview_queue::fleet_queue_breakdown;
@@ -1664,6 +1667,7 @@ pub async fn update_runner_pool(
         .validate(pool.scope == "gitlab")
         .map_err(ApiError::BadRequest)?;
     assert_pool_admin(&state, &user, &pool_id).await?;
+    refuse_while_deleting(&pool)?;
     let existing_repository_ids = sqlx::query_scalar::<_, i64>(
         "SELECT repository_id FROM runner_pool_repositories WHERE pool_id=? ORDER BY created_at,repository_id",
     )
@@ -2851,13 +2855,14 @@ pub async fn runner_pool_action(
     user: AuthUser,
     Json(input): Json<PoolAction>,
 ) -> ApiResult<Json<Value>> {
+    let pool = pool_access(&state, &user, &pool_id).await?;
+    assert_pool_admin(&state, &user, &pool_id).await?;
+    refuse_while_deleting(&pool)?;
     match input.action.as_str() {
         "pause" => set_pool_paused(&state, &user, &pool_id, true).await?,
         "resume" => set_pool_paused(&state, &user, &pool_id, false).await?,
         "retry" => {
-            pool_access(&state, &user, &pool_id).await?;
-            assert_pool_admin(&state, &user, &pool_id).await?;
-            sqlx::query("UPDATE runner_pools SET provision_failure_count=0,provision_retry_at=NULL,provision_circuit_open=0,state='active',updated_at=? WHERE id=?")
+            sqlx::query("UPDATE runner_pools SET provision_failure_count=0,provision_retry_at=NULL,provision_circuit_open=0,state='active',updated_at=? WHERE id=? AND state!='deleting'")
                 .bind(now_millis())
                 .bind(&pool_id)
                 .execute(&state.database)
@@ -2874,8 +2879,6 @@ pub async fn runner_pool_action(
         }
         "reconcile" => return Ok(Json(reconcile_pool(&state, &user, &pool_id).await?)),
         "scale" => {
-            let pool = pool_access(&state, &user, &pool_id).await?;
-            assert_pool_admin(&state, &user, &pool_id).await?;
             let desired = input
                 .desired_count
                 .ok_or_else(|| ApiError::BadRequest("desiredCount is required.".into()))?;
@@ -2912,52 +2915,6 @@ pub async fn runner_pool_action(
     Ok(Json(json!({ "ok": true })))
 }
 
-pub async fn delete_runner_pool(
-    State(state): State<AppState>,
-    Path(pool_id): Path<String>,
-    PoolWriteUser(user, ..): PoolWriteUser<PoolsManage>,
-) -> ApiResult<Json<Value>> {
-    pool_access(&state, &user, &pool_id).await?;
-    assert_pool_admin(&state, &user, &pool_id).await?;
-    let still_running = || {
-        ApiError::Conflict(
-            "This pool still has runners on fleet machines. Scale it to zero, wait for them to stop, then delete it."
-                .into(),
-        )
-    };
-    if gridops_core::fleet::targets::pool_has_live_workloads(&state.database, &pool_id)
-        .await
-        .map_err(|error| ApiError::Internal(error.into()))?
-    {
-        return Err(still_running());
-    }
-    sqlx::query("UPDATE runner_pools SET paused=1,state='deleting',updated_at=? WHERE id=?")
-        .bind(now_millis())
-        .bind(&pool_id)
-        .execute(&state.database)
-        .await?;
-    let runners = runners_for_pool(&state, &pool_id).await?;
-    for runner in &runners {
-        delete_runner_resources(&state, &user, runner).await?;
-    }
-    if !gridops_core::fleet::targets::delete_pool(&state.database, &pool_id)
-        .await
-        .map_err(|error| ApiError::Internal(error.into()))?
-    {
-        return Err(still_running());
-    }
-    audit(
-        &state,
-        &user,
-        "runner_pool.deleted",
-        "runner_pool",
-        Some(&pool_id),
-        json!({ "runners": runners.len() }),
-    )
-    .await?;
-    Ok(Json(json!({ "ok": true })))
-}
-
 pub async fn runner_action(
     State(state): State<AppState>,
     Path(runner_id): Path<String>,
@@ -2983,10 +2940,11 @@ pub async fn runner_action(
             }
         }
         "start" | "stop" | "pause" | "resume" | "restart" => {
-            if matches!(input.action.as_str(), "start" | "resume" | "restart")
-                && !builtin_host_enabled(&state).await
-            {
-                return Err(builtin_host_refusal());
+            if matches!(input.action.as_str(), "start" | "resume" | "restart") {
+                refuse_while_deleting(&pool_access(&state, &user, &runner.pool_id).await?)?;
+                if !builtin_host_enabled(&state).await {
+                    return Err(builtin_host_refusal());
+                }
             }
             if runner.ephemeral && matches!(input.action.as_str(), "start" | "restart") {
                 return Err(ApiError::Conflict(
@@ -4498,16 +4456,21 @@ async fn provision(
     )
     .await?;
     let now = now_millis();
-    if let Err(error) = sqlx::query("INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,bitbucket_connection_id,status,ephemeral,configuration_version,runtime,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'starting',?,?,?,?,?)")
+    // The pool may have been marked `deleting` since it was read above, so the
+    // insert asks again (#402).
+    let recorded = sqlx::query("INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,bitbucket_connection_id,status,ephemeral,configuration_version,runtime,created_at,updated_at) SELECT ?,?,?,?,?,?,?,'starting',?,?,?,?,? WHERE EXISTS (SELECT 1 FROM runner_pools WHERE id=? AND state!='deleting')")
         .bind(&runner_id).bind(pool_id)
         .bind((platform == "github").then(|| target_repository.as_ref().map(|repository| repository.repository_id)).flatten())
         .bind(&runner_name).bind(&provider).bind(platform).bind(bitbucket_connection.as_ref().map(|connection| &connection.id)).bind(runner_ephemeral)
-        .bind(pool.configuration_version).bind(runtime).bind(now).bind(now).execute(&state.database).await
+        .bind(pool.configuration_version).bind(runtime).bind(now).bind(now).bind(pool_id).execute(&state.database).await
+        .map(|inserted| inserted.rows_affected() > 0);
+    if !matches!(recorded, Ok(true))
+        && gridops_core::failure_cleanup(true, false, false).release_capacity
     {
-        if gridops_core::failure_cleanup(true, false, false).release_capacity {
-            release_runner_capacity(state, &capacity_lease).await;
-        }
-        return Err(error.into());
+        release_runner_capacity(state, &capacity_lease).await;
+    }
+    if !recorded? {
+        return Err(pool_being_deleted());
     }
     let result = async {
         let mut request = json!({
@@ -4634,6 +4597,22 @@ async fn provision(
     result
 }
 
+/// A pool in `deleting` may have lost part of its history already, so nothing
+/// changes it or puts it back to work: only another delete request, which
+/// finishes the deletion (#402).
+fn refuse_while_deleting(pool: &PoolAccess) -> ApiResult<()> {
+    if pool.state == "deleting" {
+        return Err(pool_being_deleted());
+    }
+    Ok(())
+}
+
+fn pool_being_deleted() -> ApiError {
+    ApiError::Conflict(
+        "This pool is being deleted. Delete it again if the deletion was interrupted.".into(),
+    )
+}
+
 async fn set_pool_paused(
     state: &AppState,
     user: &AuthUser,
@@ -4642,13 +4621,15 @@ async fn set_pool_paused(
 ) -> ApiResult<()> {
     pool_access(state, user, pool_id).await?;
     assert_pool_admin(state, user, pool_id).await?;
-    sqlx::query("UPDATE runner_pools SET paused=?,state=?,updated_at=? WHERE id=?")
-        .bind(paused)
-        .bind(if paused { "draining" } else { "active" })
-        .bind(now_millis())
-        .bind(pool_id)
-        .execute(&state.database)
-        .await?;
+    sqlx::query(
+        "UPDATE runner_pools SET paused=?,state=?,updated_at=? WHERE id=? AND state!='deleting'",
+    )
+    .bind(paused)
+    .bind(if paused { "draining" } else { "active" })
+    .bind(now_millis())
+    .bind(pool_id)
+    .execute(&state.database)
+    .await?;
     if !paused {
         sqlx::query("UPDATE runner_pools SET provision_failure_count=0,provision_retry_at=NULL,provision_circuit_open=0 WHERE id=?")
             .bind(pool_id)
@@ -4800,12 +4781,14 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
             .into_iter()
             .filter(|runner| active_status(&runner.runner_status))
             .count();
-        sqlx::query("UPDATE runner_pools SET state=?,updated_at=? WHERE id=?")
-            .bind(if active == 0 { "paused" } else { "draining" })
-            .bind(now_millis())
-            .bind(pool_id)
-            .execute(&state.database)
-            .await?;
+        sqlx::query(
+            "UPDATE runner_pools SET state=?,updated_at=? WHERE id=? AND state!='deleting'",
+        )
+        .bind(if active == 0 { "paused" } else { "draining" })
+        .bind(now_millis())
+        .bind(pool_id)
+        .execute(&state.database)
+        .await?;
         return Ok(json!({
             "ok": true, "desired": pool.desired_count, "active": active,
             "provisioned": 0, "removed": removed,
@@ -4858,7 +4841,7 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
         .iter()
         .filter(|runner| runner.configuration_version < pool.configuration_version)
         .count();
-    sqlx::query("UPDATE runner_pools SET state=?,updated_at=? WHERE id=?")
+    sqlx::query("UPDATE runner_pools SET state=?,updated_at=? WHERE id=? AND state!='deleting'")
         .bind(if outdated > 0 {
             "updating"
         } else if final_active > pool.desired_count as usize {
