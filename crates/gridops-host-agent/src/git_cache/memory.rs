@@ -21,7 +21,7 @@
 //! many, the index counted in advance.
 //!
 //! A [`MemoryCopy`] is removed when it is dropped, however its check ends.
-//! One a killed agent left is removed when an agent with the same root starts
+//! One a killed agent left is removed when a cache with the same root starts
 //! ([`CheckMemory::remove_leftovers`]).
 
 use std::{

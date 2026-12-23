@@ -1,69 +1,52 @@
-# Handoff-F: git-cache: check a mirror's history in memory, up to an amount set per host (#406)
+# Handoff-F: git-cache: check a mirror's history in memory, up to an amount set per host (#406), fix round on PR #416
 
 **Date:** 2026-12-23
 **Branch:** issue-406-git-cache-check-memory
 **Issue:** #406
 
-The task called this "Phase 6's work"; the role document makes it F's implementation phase, so that is what was done.
+This round settles the review of PR #416. The first round's handoff is this file's previous version, in commit `07e58e0`;
+its design decisions stand.
 
 ## What was done
 
-- `crates/gridops-host-agent/src/git_cache/memory.rs` (new): the shared amount, a check's directory in memory, the byte
-  limit on its pack, the tmpfs check, the available-memory reading, and the removal of leftovers.
-- `crates/gridops-host-agent/src/git_cache/store.rs`: `check` tries memory first when an amount is set, then disk;
-  `check_pack` takes an optional room.
-- `crates/gridops-host-agent/src/git_cache/mod.rs`: T's four `Config` methods, `memory_setting`, and the wiring in `start`.
-- `crates/gridops-host-agent/src/main.rs`: reads `GRIDOPS_AGENT_GIT_CACHE_CHECK_MEMORY_MB`.
-- `crates/gridops-host-agent/src/git_cache/maintenance.rs`: `size` is now `pub(super)`.
-- `crates/gridops-host-agent/src/probe.rs`: its `/proc/meminfo` line reader is now a function, `meminfo_kib`, used by both.
-- `Cargo.toml`, `crates/gridops-host-agent/Cargo.toml`, `Cargo.lock`: `rustix` as a direct dependency, on Linux only.
-- `docs/fleet-agent.md`, `CHANGELOG.md`.
+- `crates/gridops-host-agent/src/git_cache/maintenance.rs`: the comment on `LEFTOVER_AFTER` states the new bound.
+- `docs/fleet-agent.md`: "Turn it off" says a leftover copy is removed only when the agent starts with the Git cache on.
+- `crates/gridops-host-agent/src/git_cache/memory.rs`: the module comment made the same claim as the docs; one word changed.
+
+Comments and docs only: no code changed.
+
+## Findings of this round
+
+PR-Agent's review of `520afcd` (score 91) has three findings, the same as R's 2, 3 and 4.
+
+| Finding | Status | What was done, or why not |
+|---|---|---|
+| R 1: stale time bound at `LEFTOVER_AFTER` | Fixed | The comment now says four half hours: two in memory, then two on disk when the first did not finish. With the fetch's hour and the swap's wait that is about three hours, so the 6-hour limit is unchanged. |
+| R 2, PR-Agent "Doc overclaim" | Fixed | The docs now say that with the Git cache off, the copy stays until the machine reboots. |
+| R 3, PR-Agent "Untested behaviour" | Open, for T-green | A test only. The sweep in `git_cache::start` is already outside the `if`, so production code needs no change. |
+| R 4, PR-Agent "Silent test pass" | Open, for T-green | A test only, in the test module of `memory.rs`. |
+| PR-Agent's risk checks (sensitive paths, removed functions) | No action | They flag kinds of change, not defects. The three functions listed as removed are `size`, `check` and `check_pack`, whose visibility or signature changed. |
+| PR-Agent: disk writes per check not measured | Out of scope | It needs an installation on a CI host. The PR says `Refs #406` for this reason. |
+
+## For T-green
+
+- **R 3.** `in_memory(config, &memory, 0)` in the `restart_with` of a variant of required test 7 should do it. The test
+  directory must still be set, or the sweep looks in `/dev/shm`. Prove the guard by moving
+  `check_memory.remove_leftovers()` into `if config.check_memory > 0`, seeing the new test fail, and restoring it.
+- **R 4.** `the_machines_available_memory_can_be_read` should write a `SKIPPED` line naming cgroup v1 to stderr before it
+  returns early. PR-Agent's suggested line fits.
 
 ## Design decisions
 
-**Approach (first acceptance item).** The check cannot avoid the copy: the pack is the copy, and sharing the mirror's
-objects saves no writes and hides the failure of #315 (issue comment 1). So the copy goes in memory.
-
-The brief's four points:
-
-1. **Where.** `/dev/shm`. Each copy gets a new directory with a random name, created with mode 0700; creation fails if
-   the name exists. `statfs` must say tmpfs before every use. The agent mounts nothing from `/dev/shm` into a container
-   and never passes `--ipc`, so a container sees only its own `/dev/shm`. `RuntimeDirectory=` was the alternative: it
-   needs every installed unit changed, and a full `/run` harms the whole host. The shipped unit is unchanged.
-2. **The cap.** A check reserves what its copy may take from one shared total, or goes to disk at once. The reservation is
-   the size of the mirror's `objects`, an eighth more, and a fixed 96 KB (with 4 KB pages). The pack passes through the
-   agent, so the limit is applied before each byte is written: the pack header gives the object count, and the index and
-   reverse index entries (32 bytes an object, 40 when the room is over 2 GiB) are subtracted first. Nothing polls.
-   `git init` gets `--template=` in memory, so no sample hooks take uncounted space. The disk path's commands are unchanged.
-3. **Really free.** Available memory must cover every copy's reservation plus 1 GiB (`MARGIN`). An unreadable value means
-   disk. The tmpfs's own free space must cover the copy too.
-4. **A memory limit on the unit.** The shipped unit has none. Copies are charged to the agent's cgroup, so the reading is
-   the lower of `MemAvailable` and what `memory.max` and `memory.high` leave, on the agent's cgroup and every one above it.
-   File cache the kernel can take back is not counted as used. Where cgroup v1 limits memory, the check uses the disk.
-
-**Which result counts.** In memory, a pass counts, and so does a failure in which git names a missing object. Every other
-failure (no room, `index-pack` failing, `fsck` killed, a timeout) runs again on disk, and that result counts. This is no
-weaker than before: nothing passes without a full check.
-
-**Freeing.** Dropping the copy removes it, which covers a cancelled check and the timeout. In the normal path it is
-removed, and waited for, before the disk check starts. If removal fails, its reservation is kept, so the total stays true.
-
-**Leftovers.** Directory names carry a hash of the cache's root, and an agent removes only those with its own. Another
-agent run by the same user keeps its live copies, and so does a real agent on a machine where these tests run. The sweep
-runs at every start, also with the amount off, which closes the gap T noted.
+None new.
 
 ## Reuse / extend-vs-new
 
-`check` and `check_pack` were extended; there is no second check. `maintenance::size`, `store::lock`, `tree::hex` and the
-`/proc/meminfo` reader are reused. The new module holds only what had no home: the memory budget and its cleanup.
+Nothing new was created.
 
 ## Architecture notes for A
 
-- New private module `git_cache::memory`. `store` depends on it, and it uses `store::lock` and `maintenance::size`.
-- New public items: `Config::with_check_memory`, `with_check_memory_dir`, `with_available_memory`,
-  `with_check_memory_estimate`, and `git_cache::memory_setting`.
-- `rustix` 1.1.5 was in the lock file already; the lock gains one line. The workspace forbids `unsafe`, and it offers a safe `statfs`.
-- About 8 production files, over the scope guide of 6. Not split: apart from the wiring it is one module and one function.
+None.
 
 ## Deviations from spec / wireframe
 
@@ -71,54 +54,35 @@ None.
 
 ## Tier 1 self-check (incl. tests now GREEN)
 
+Run on HEAD `4dd8468` (which holds the merge of `origin/master`) plus this round's changes, with 6 build jobs, 2 test
+threads and `GRIDOPS_TEST_REQUIRE_TMPFS` on. The machine state read GREEN before each command.
+
 ```
-cargo fmt --all --check                      clean
-cargo clippy -p gridops-host-agent --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl
-                                             clean
-GRIDOPS_TEST_REQUIRE_TMPFS=1 cargo test -p gridops-host-agent --lib --test git_cache
-  lib:       58 passed; 0 failed; 1 ignored
-  git_cache: 78 passed; 0 failed
+cargo fmt --all -- --check                                       exit 0
+cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl
+                                                                 exit 0
+cargo test -p gridops-host-agent --locked --lib git_cache        21 passed; 0 failed
+cargo test -p gridops-host-agent --locked --test git_cache       79 passed; 0 failed
 ```
 
-After that run the type `Copy` was renamed `MemoryCopy` and a comment rewrapped. Clippy and the 11 #406 tests were run again
-after the rename and passed; the comment came last. The workspace suite was not run, as the brief asks.
-
-The first full run had 5 failures: the estimate left out index entries for loose objects, so tiny mirrors ran out of room
-and went to disk. The fixed allowance (`LOOSE_ENTRIES`) fixes that.
-
-Two scratch probes, since deleted, covered what the tests inject:
-
-- A mirror of this repository (12,411 objects): the copy held 68,087,808 bytes, the computed limit was 68,102,919 and the
-  reservation 76,677,898.
-- The cgroup reader, compiled on its own: right for the real cgroup, a made-up slice and service with limits, and cgroup v1.
+The cargo target directory was not set by hand; the pipeline's own build prefix chooses it. These runs come before
+T-green's test changes, so they must be repeated after them and before the push.
 
 ## Evidence appendix
 
-`docs/handoffs/0406-git-cache-check-memory/evidence.md`
+`docs/handoffs/0406-git-cache-check-memory/evidence.md`, section "F, fix round on PR #416".
 
 ## Tests that look wrong (for T)
 
-None. Still untested, for T's unit tests: `memory_setting`, `meminfo_kib`, `cgroup_room` (it takes the file's text and a
-root directory) and `pass`. The trait `CheckMemory` in the test file can go now.
+None is wrong. One is to be added and one changed: see "For T-green".
 
 ## Known issues
 
-- Disk writes per check on a CI host are not measured: that needs an installation. The PR should say `Refs #406`.
-- The memory limit covers files, not the memory `git` itself uses, which is the same as in a check on disk.
-- The kernel can swap a tmpfs out under pressure, which would write part of a copy to disk. The 1 GiB margin makes that unlikely.
-- A mirror with several thousand loose objects and little else can still outgrow its reservation. It then runs on disk,
-  until the hourly upkeep packs it.
+- Findings R 3 and R 4 stay open until T-green has done them.
+- The first round's known issues stand, with disk writes per check on a CI host still to be measured.
 
 ## Files changed
 
-- `CHANGELOG.md`
-- `Cargo.lock`
-- `Cargo.toml`
-- `crates/gridops-host-agent/Cargo.toml`
 - `crates/gridops-host-agent/src/git_cache/maintenance.rs`
 - `crates/gridops-host-agent/src/git_cache/memory.rs`
-- `crates/gridops-host-agent/src/git_cache/mod.rs`
-- `crates/gridops-host-agent/src/git_cache/store.rs`
-- `crates/gridops-host-agent/src/main.rs`
-- `crates/gridops-host-agent/src/probe.rs`
 - `docs/fleet-agent.md`

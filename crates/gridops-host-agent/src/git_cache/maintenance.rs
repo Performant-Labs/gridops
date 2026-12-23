@@ -37,7 +37,8 @@ const GIT_TIMEOUT: Duration = Duration::from_mins(2);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// What the store keeps beside the mirrors while it works is this old only
 /// when a crash left it: a rebuild, the longest such work, is bounded by its
-/// fetch's hour, its check's two half hours and its swap's wait.
+/// fetch's hour, its check's four half hours (two in memory, then two on disk
+/// when the first did not finish) and its swap's wait.
 const LEFTOVER_AFTER: Duration = Duration::from_hours(6);
 
 pub(super) async fn run(store: Arc<Store>, max_bytes: u64) {

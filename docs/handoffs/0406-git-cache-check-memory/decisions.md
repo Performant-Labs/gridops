@@ -23,3 +23,9 @@
 - **Assumed:** Running every failure in memory that names no missing object again on disk is within the brief, since the disk result is the check as it was before.
 - **Hedged:** Tests were not run again; T-green's results are relied on. The macOS build of the new module was read, not compiled. Disk writes per check on a CI host are still to be measured.
 - **Evidence:** `git diff b155bdb..22eca3f`; the changed test file removes only one import, the recording `git` script line and one line of `Fixture::restart`.
+
+## F (fix round on PR #416) — 2026-12-23T01:44:42-07:00
+- **Decided:** R's findings 1 and 2 are fixed in comments and the docs; no code changed. Findings 3 and 4 are tests, left to T-green. PR-Agent's three findings are R's 2, 3 and 4.
+- **Assumed:** A reboot clears `/dev/shm`, as it does wherever that is a tmpfs.
+- **Hedged:** The tests ran before T-green's changes and must run again before the push. Disk writes per check on a CI host are still to be measured.
+- **Evidence:** fmt and workspace clippy clean; 21 Git cache unit tests and 79 integration tests pass on a real tmpfs, on top of the merge of `origin/master`.

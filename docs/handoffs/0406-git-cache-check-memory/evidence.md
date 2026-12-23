@@ -82,3 +82,21 @@ Source facts in unchanged code that the change relies on.
   >     private_dir(&config.root)?;
   >     let acceptor = tls::acceptor(&config.root)?;
   > ```
+
+## F, fix round on PR #416
+
+- **Fact:** Each of the two steps of one check may take half an hour, so a check that runs in memory and then on disk may take four.
+  **Source:** `crates/gridops-host-agent/src/git_cache/store.rs:102-104`
+  **Verbatim excerpt:**
+  > ```
+  > /// The longest each step of a mirror's check may take: making the pack of
+  > /// its whole history and reading it back, then checking that copy.
+  > const CHECK_TIMEOUT: Duration = Duration::from_mins(30);
+  > ```
+
+- **Fact:** With no listen address the agent never calls `git_cache::start`, so nothing removes a leftover copy.
+  **Source:** `crates/gridops-host-agent/src/main.rs:381`
+  **Verbatim excerpt:**
+  > ```
+  >     let listen = env::var("GRIDOPS_AGENT_GIT_CACHE_LISTEN").ok()?;
+  > ```

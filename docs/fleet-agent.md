@@ -1003,7 +1003,8 @@ sudo systemctl daemon-reload && sudo systemctl restart gridops-host-agent
   with cgroup v1 the agent does not read the limits and always uses the disk.
 - **Turn it off** by removing the setting or setting it to `0`, then
   restarting the agent. A copy that a killed agent left in memory is removed
-  when the agent next starts, whatever the setting is then.
+  when the agent next starts with the Git cache on, whatever this setting is
+  then. While the Git cache is off, the copy stays until the machine reboots.
 
 ## Package cache
 
