@@ -1719,6 +1719,9 @@ pub(crate) struct Fleet {
     host: AuthenticatedHost,
     /// Machines added by [`Fleet::add_machine`] (#410), beside the first.
     others: Vec<AuthenticatedHost>,
+    /// While set, [`Fleet::command`] answers this command, not the newest of
+    /// its kind (#410): a modelled agent answers each command it was given.
+    pinned: std::sync::Mutex<Option<String>>,
     /// The pool the machine serves.
     pool: &'static str,
 }
@@ -1922,6 +1925,7 @@ impl Fleet {
             registry,
             host,
             others: Vec::new(),
+            pinned: std::sync::Mutex::new(None),
             pool,
         })
     }
@@ -2055,18 +2059,42 @@ impl Fleet {
         Ok((runner, placement.parse()?))
     }
 
+    /// Makes [`Fleet::command`] (and so every answer) refer to the command
+    /// `id`, until it is called with `None`.
+    pub(crate) fn pin(&self, id: Option<String>) {
+        *self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = id;
+    }
+
     pub(crate) async fn command(
         &self,
         placement: PlacementId,
         kind: &str,
     ) -> Result<AgentCommandEnvelope> {
-        let payload: String = sqlx::query_scalar(
-            "SELECT payload_json FROM host_commands WHERE placement_id=? AND kind=? ORDER BY cursor DESC LIMIT 1",
-        )
-        .bind(placement.to_string())
-        .bind(kind)
-        .fetch_one(&self.setup.app.database)
-        .await
+        let pinned = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let payload: String = match pinned {
+            Some(id) => {
+                sqlx::query_scalar("SELECT payload_json FROM host_commands WHERE id=?")
+                    .bind(id)
+                    .fetch_one(&self.setup.app.database)
+                    .await
+            }
+            None => {
+                sqlx::query_scalar(
+                    "SELECT payload_json FROM host_commands WHERE placement_id=? AND kind=? ORDER BY cursor DESC LIMIT 1",
+                )
+                .bind(placement.to_string())
+                .bind(kind)
+                .fetch_one(&self.setup.app.database)
+                .await
+            }
+        }
         .with_context(|| format!("a {kind} command"))?;
         Ok(serde_json::from_str(&payload)?)
     }

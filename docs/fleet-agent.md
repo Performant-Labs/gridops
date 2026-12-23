@@ -62,6 +62,26 @@ long ones (#318):
   few seconds.
 - **Starting.** The reconciler issues a prepared runner's start within about
   a second of the prepare's result, not on its next pass.
+- **A finished runner's slot (#410).** A reconciler worker ticks every second
+  beside the start worker and refills the slot of an ephemeral runner whose job
+  ended, without waiting for the pass's two 30-second turns:
+  1. GitHub's `workflow_job` `completed` message is a hint. The API records it
+     on the runner (not busy, last job set); within a second the worker asks
+     the machine to inspect that runner, and again every 3 seconds, **at most
+     10 times for the job** (30 seconds, one pass interval, where the pass's own
+     inspect takes over). It never has more than one inspect open for a runner,
+     or more than two quick ones on a machine, and asks no machine that holds
+     no work authority.
+  2. When the agent answers that the runner is gone and no cleanup was issued,
+     the worker issues it (the pass would, within 30 seconds).
+  3. When the agent answers `Cleaned`, the worker finishes the placement and
+     places the requests that waited for its room.
+
+  The message is only a hint: a lost, late, repeated or wrong one changes
+  nothing but the time, since only the agent's own answers decide, and the pass
+  still finds every finished runner. Capacity is released only by the agent's
+  `Cleaned` result, as before. A pool whose runner was removed and which has no
+  request waiting still asks for its replacement on the next pass.
 - **The runner image.** A prepare pulls the image only when needed. An image
   named by its digest (`…@sha256:…`) that is already on the machine is used
   as it is. Otherwise the agent compares the digest the local copy was pulled

@@ -212,6 +212,14 @@ Known problems in the current release are in the README's
 
 ### Changed
 
+- **A finished runner's slot is refilled within seconds when a request is
+  already waiting for it.** A reconciler worker (every second) inspects the
+  machine as soon as GitHub reports an ephemeral runner's job done, cleans the
+  runner the moment the agent says it is gone, and places the waiting request
+  when the agent's `Cleaned` result arrives, instead of after one to three
+  30-second passes. Capacity is still released only by `Cleaned`; the pass
+  remains the fallback. A pool with no request waiting still asks for its
+  replacement on the next pass. No migration, no agent change. (#410)
 - **A warm runner on a machine gives way only to a job it can't take.** GridOps
   removes a runner idle for two minutes when a start request waits for its
   machine. That request now has to have a waiting job behind it which this runner
