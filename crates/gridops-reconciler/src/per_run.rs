@@ -75,7 +75,8 @@ pub(super) struct Starting<'a> {
     /// How many warm runners it has given up for a run.
     pub(super) made_places: i64,
     /// The start being made has no place yet: a warm runner gives way for it once
-    /// the built-in host has admitted it ([`make_way`]).
+    /// the built-in host has admitted it ([`make_way`]), or a machine can take it
+    /// ([`make_way_on_machines`]). Every route of `provision` has to ask for that.
     pub(super) makes_way: bool,
     /// Set once a run that could start waits for a place: how many are on their
     /// way back.
@@ -421,8 +422,8 @@ pub(super) enum Room<'a> {
 }
 
 /// Whether the first of `starts` has a place in the pool, or is to get one once it
-/// is admitted (`starting.makes_way`). Counted again for each start: one may place
-/// others too, and one that only waits for a machine takes up none.
+/// is known that it can start (`starting.makes_way`). Counted again for each start:
+/// one may place others too, and one that only waits for a machine takes up none.
 ///
 /// In a full pool a warm runner may be given up for a run ([`make_place`]). Its
 /// place is free at once on the built-in host, but on a machine only when the
@@ -571,8 +572,9 @@ async fn keep_place(
 enum Made {
     /// A warm runner was given up.
     Place,
-    /// Nothing yet: the next start is one the built-in host is asked for first.
-    /// Only once it has admitted it does a warm runner go ([`make_way`]).
+    /// Nothing yet: the next start, or the run behind it, is one the built-in host
+    /// is asked for first. Only once that start is admitted, or a machine can take
+    /// it, does a warm runner go ([`make_way`], [`make_way_on_machines`]).
     OnceAdmitted,
     Nothing,
 }
@@ -658,15 +660,16 @@ async fn make_place(
     Ok(Made::Nothing)
 }
 
-/// Gives up a warm runner for a start the built-in host has admitted
+/// Gives up one of the pool's warm runners in `room` for a start that can be made
 /// (`starting.makes_way`), and answers whether the start has a place now. The
 /// place of a runner on a machine is free only once that is proved, so then a run
-/// waits for it as in [`has_place`].
+/// waits for it as in [`has_place`], and no other runner is given up meanwhile.
 pub(super) async fn make_way(
     app: &Reconciler,
     view: &ManagerView,
     pool: &Pool,
     run: Option<&RunTarget>,
+    room: Room<'_>,
     starting: &mut Starting<'_>,
 ) -> Result<bool> {
     let free = |places: &PoolPlaces| {
@@ -683,8 +686,9 @@ pub(super) async fn make_way(
     let (demand, lookups) = (starting.demand, &mut starting.lookups);
     let purpose = run.map_or(RunnerPurpose::Plain, |run| RunnerPurpose::Run(run.clone()));
     let for_place = Some(&purpose);
-    let room = Room::Anywhere;
-    if make_room(app, view, pool, demand, room, for_place, lookups).await? == Freed::One {
+    if places.coming_back == 0
+        && make_room(app, view, pool, demand, room, for_place, lookups).await? == Freed::One
+    {
         starting.made_places += 1;
     }
     places = pool_places(&app.database, &pool.id).await?;
@@ -695,6 +699,31 @@ pub(super) async fn make_way(
         keep_place(app, pool, run, places.coming_back, starting).await?;
     }
     Ok(false)
+}
+
+/// [`make_way`] for a start that goes to a machine of `profile`, and whether it may
+/// go there; at once for one that has its place. As for a run ([`make_place`]), a
+/// warm runner goes only if a machine can take the start then: when all of them
+/// are full, only one on such a machine, and none when no machine takes work. The
+/// start would wait there, and the pool be without the warm runner for nothing.
+pub(super) async fn make_way_on_machines(
+    app: &Reconciler,
+    view: &ManagerView,
+    pool: &Pool,
+    profile: &targets::Profile,
+    run: Option<&RunTarget>,
+    starting: &mut Starting<'_>,
+) -> Result<bool> {
+    if !starting.makes_way {
+        return Ok(true);
+    }
+    let (machines, has_room) = targets::platform_machines(&app.database, profile).await?;
+    let room = if has_room {
+        Room::Anywhere
+    } else {
+        Room::Machines(&machines)
+    };
+    make_way(app, view, pool, run, room, starting).await
 }
 
 /// The pool's plain runners no waiting job needs that are idle for certain and

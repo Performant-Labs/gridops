@@ -71,6 +71,11 @@ warm runner of the same kind, Docker or macOS, can make way. One exception: for
 a platform that runs both on machines and on the built-in host, a machine that
 is up counts as able to start the runner, even when it is full.
 
+If a job for the plain label has waited longer than that run, it gets the place
+the warm runner leaves, also when its own runner goes to a machine. If its
+machines are full or out of reach and the built-in host can't start it either,
+the job keeps its turn and the run behind it goes on.
+
 The warm runner also stays when its own machine is paused or has not been heard
 from for 45 seconds, since removing it would free nothing. On a machine the
 place is free only once the machine has proved the runner gone, and until then
