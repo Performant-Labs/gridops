@@ -9,8 +9,8 @@
 use gridops_core::fleet::{PlacementId, placement};
 
 use super::blocked_starts::{
-    SECOND_HOST, heard, job_on, last_heard, number, removed, rows_in_service, two_provider_pool,
-    warm_fleet,
+    SECOND_HOST, add_platform, heard, job_on, last_heard, number, removed, rows_in_service,
+    two_provider_pool, warm_fleet,
 };
 use super::silent_machines::{add_a_way_out, another_run, one_place};
 use super::*;
@@ -551,6 +551,258 @@ async fn a_job_that_arrives_while_github_is_asked_keeps_the_warm_runner_from_a_r
     assert!(
         !removed(database, &warm_runner).await?,
         "removed with a job"
+    );
+    fleet.finish().await
+}
+
+/// `pool-gh`, full with two runners on its machine, seen listening for three
+/// minutes, and run 100 waiting.
+async fn two_warm_runners_and_a_run() -> Result<(Fleet, Vec<String>)> {
+    let (fleet, runners) = warm_fleet(2, 2, 2).await?;
+    let database = &fleet.setup.app.database;
+    switch(database, true).await?;
+    later(database, 5).await?;
+    seen_listening(&fleet.setup).await?;
+    another_run(database, 100, 1).await?;
+    Ok((fleet, runners))
+}
+
+/// GitHub answers a question about a runner once `count` of them are asked, or
+/// after two seconds.
+fn answers_wait_for(setup: &Setup, count: Option<usize>) {
+    *setup
+        .github_registrations
+        .lookups_meet
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        count.map(|count| Arc::new(tokio::sync::Barrier::new(count)));
+}
+
+fn asked(setup: &Setup) -> usize {
+    setup
+        .github_registrations
+        .runners_asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
+}
+
+/// While a pass waits for GitHub's word about the warm runner, the pool's other
+/// runner turns out to be gone: its place is free, or on its way back. That one
+/// place is enough for the run, so the warm runner stays.
+#[tokio::test]
+async fn a_place_that_comes_while_github_is_asked_costs_no_warm_runner() -> Result<()> {
+    let mut wrong = Vec::new();
+    for free in [false, true] {
+        let (fleet, runners) = two_warm_runners_and_a_run().await?;
+        let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+        let (warm_runner, other) = (&runners[0], &runners[1]);
+        sql(
+            database,
+            &format!("UPDATE runners SET status='busy',busy=1 WHERE id='{other}'"),
+        )
+        .await?;
+        let placement = placement_of(database, other).await?;
+        // The answer comes after two seconds; the change is made well before.
+        answers_wait_for(setup, Some(2));
+        let change = async {
+            while asked(setup) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let now = now_millis();
+            let settled = if free {
+                format!(
+                    "UPDATE workload_placements SET state='cleaned',local_absence_proven_at={now},delayed_starts_excluded_at={now} WHERE id='{placement}';
+                     UPDATE capacity_allocations SET state='released',released_at={now} WHERE placement_id='{placement}';"
+                )
+            } else {
+                String::new()
+            };
+            sql(
+                database,
+                &format!(
+                    "UPDATE runners SET status='failed',busy=0,updated_at={now} WHERE id='{other}'; {settled}"
+                ),
+            )
+            .await
+        };
+        let (passed, changed) =
+            tokio::time::timeout(PASS_LIMIT, async { tokio::join!(fleet.pass(), change) }).await?;
+        passed?;
+        changed?;
+        answers_wait_for(setup, None);
+        assert_eq!(asked(setup), 1, "the setup: GitHub was asked once");
+        if !free {
+            fleet.pass().await?;
+            fleet.cleaned(placement).await?;
+        }
+        for _ in 0..2 {
+            fleet.pass().await?;
+        }
+        let result = (
+            removed(database, warm_runner).await?,
+            placed(database, 100).await?,
+        );
+        if result != (false, 1) {
+            wrong.push(format!(
+                "the place is free at once: {free}: (warm runner removed, the run's runners placed) is {result:?}"
+            ));
+        }
+        fleet.finish().await?;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// Two passes at once, of one process or of two, want a place for the same run.
+/// The second can't have the runner the first is asking about or has claimed. It
+/// takes no other for it: the place is on its way.
+#[tokio::test]
+async fn two_passes_at_once_give_up_one_warm_runner_for_one_place() -> Result<()> {
+    let mut wrong = Vec::new();
+    for two_processes in [false, true] {
+        let (fleet, runners) = two_warm_runners_and_a_run().await?;
+        let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+        let other = if two_processes {
+            setup.second_reconciler().await?
+        } else {
+            setup.app.clone()
+        };
+        for runner in &runners {
+            other.sightings.note(runner, sightings::Shown::Listening);
+        }
+        the_clock_moves(3).await;
+        answers_wait_for(setup, Some(2));
+        fleet.fresh().await?;
+        tokio::time::timeout(PASS_LIMIT * 2, async {
+            tokio::join!(run_pass(&setup.app), run_pass(&other))
+        })
+        .await?;
+        let mut gone = 0;
+        for runner in &runners {
+            gone += i32::from(removed(database, runner).await?);
+        }
+        if gone != 1 {
+            wrong.push(format!("two processes: {two_processes}: {gone} went"));
+        }
+        if two_processes {
+            other.database.close().await;
+        }
+        fleet.finish().await?;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A runner whose row left service, but which a job names, keeps its place until
+/// the job ends (#421): `GridOps` doesn't ask its machine to clean it up, so the
+/// place is not on its way back. The warm runner goes for the run at once, not
+/// after ten minutes. When the job is over the place is on its way back, and
+/// costs no warm runner.
+#[tokio::test]
+async fn a_place_held_by_a_job_of_a_failed_runner_is_not_on_its_way_back() -> Result<()> {
+    let mut wrong = Vec::new();
+    for job_runs in [true, false] {
+        let (fleet, runners) = two_warm_runners_and_a_run().await?;
+        let database = &fleet.setup.app.database;
+        let (warm_runner, working) = (&runners[0], &runners[1]);
+        let status = if job_runs { "in_progress" } else { "completed" };
+        sql(
+            database,
+            &format!(
+                "{}{} UPDATE workflow_jobs SET status='{status}',started_at=updated_at,
+                   runner_name=(SELECT name FROM runners WHERE id='{working}') WHERE id=2000;
+                 UPDATE runners SET status='failed',updated_at={} WHERE id='{working}'",
+                run(200, "pull_request", "topic"),
+                job(2000, 200, 1, LABEL),
+                now_millis()
+            ),
+        )
+        .await?;
+        for _ in 0..2 {
+            fleet.pass().await?;
+        }
+        let cleanups = fleet
+            .commands(placement_of(database, working).await?, "cleanup")
+            .await?;
+        assert_eq!(
+            cleanups,
+            i64::from(!job_runs),
+            "the setup: cleanups asked for"
+        );
+        if removed(database, warm_runner).await? != job_runs {
+            wrong.push(format!(
+                "the job runs: {job_runs}: the warm runner went: {}",
+                !job_runs
+            ));
+        }
+        fleet.finish().await?;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The run can only go on a machine that is full, whose warm runner GitHub has
+/// not shown idle for long enough yet. The run waits for that place like any
+/// other: a younger plain start, which could go on another machine, doesn't take
+/// the pool's last one meanwhile.
+#[tokio::test]
+async fn no_plain_start_takes_the_place_while_githubs_word_is_awaited() -> Result<()> {
+    let (fleet, runners) = warm_fleet(2, 2, 2).await?;
+    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+    switch(database, true).await?;
+    // Full, since nobody has proved the first runner gone.
+    sql(database, "UPDATE host_resource_domains SET cpu_millis=2000").await?;
+    add_platform(database, false, 8000).await?;
+    stuck(database, &runners[0]).await?;
+    later(database, 5).await?;
+    sql(
+        database,
+        &format!(
+            "{}{}",
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 5, "x64")
+        ),
+    )
+    .await?;
+    let started = async || {
+        number(
+            database,
+            &format!(
+                "SELECT COUNT(*) FROM runners WHERE pool_id='pool-gh' AND target_run_id IS NULL AND deleted_at IS NULL AND id!='{}'",
+                runners[1]
+            ),
+        )
+        .await
+    };
+    github_shows(setup, "online", false).await?;
+    for round in 1..=2 {
+        heard(database, SECOND_HOST).await?;
+        fleet.pass().await?;
+        assert!(
+            !removed(database, &runners[1]).await?,
+            "pass {round}: the setup, GitHub's word is awaited"
+        );
+        assert_eq!(started().await?, 0, "pass {round}: plain runners started");
+    }
+    the_clock_moves(3).await;
+    heard(database, SECOND_HOST).await?;
+    fleet.pass().await?;
+    assert!(
+        removed(database, &runners[1]).await?,
+        "the warm runner stays"
+    );
+    let placement = placement_of(database, &runners[1]).await?;
+    fleet.pass().await?;
+    fleet.cleaned(placement).await?;
+    for _ in 0..2 {
+        heard(database, SECOND_HOST).await?;
+        fleet.pass().await?;
+    }
+    assert_eq!(
+        placed(database, 100).await?,
+        1,
+        "the run has no runner on a machine"
     );
     fleet.finish().await
 }

@@ -896,6 +896,7 @@ async fn a_job_no_mac_can_take_evicts_no_warm_linux_runner() -> Result<()> {
         let (runner, _) = fleet.running().await?;
         fleet.pass().await?;
         later(database, 5).await?;
+        seen_listening(&fleet.setup).await?;
         sql(
             database,
             &format!(

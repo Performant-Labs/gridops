@@ -154,8 +154,11 @@ async fn an_idle_plain_runner_is_not_given_up_for_a_run_while_its_machine_is_out
     )
     .await?;
     later(database, 5).await?;
+    seen_listening(&fleet.setup).await?;
     another_run(database, 100, 1).await?;
-    for minutes in [2, 11] {
+    // After one minute the machine still has its work authority: only the 45
+    // seconds keep the runner.
+    for minutes in [1, 2, 11] {
         for round in 1..=3 {
             quiet_pass(&fleet, minutes).await?;
             assert!(
@@ -764,8 +767,10 @@ async fn the_place_count_agrees_with_admission() -> Result<()> {
         .map(|state| (false, state))
         .chain(plain_states.into_iter().map(|state| (true, state)));
     for (plain, state) in cases {
+        let mut warm = Vec::new();
         let (fleet, runner, placed) = if plain {
-            let (fleet, _) = warm_fleet(1, 2, 1).await?;
+            let (fleet, runners) = warm_fleet(1, 2, 1).await?;
+            warm = runners;
             let database = &fleet.setup.app.database;
             switch(database, true).await?;
             sql(
@@ -775,6 +780,7 @@ async fn the_place_count_agrees_with_admission() -> Result<()> {
             .await?;
             let (runner, placed) = bring(&fleet, state).await?;
             later(database, 5).await?;
+            seen_listening(&fleet.setup).await?;
             (fleet, runner, placed)
         } else {
             let fleet = one_place(false).await?;
@@ -850,6 +856,28 @@ async fn the_place_count_agrees_with_admission() -> Result<()> {
             wrong.push(format!(
                 "a plain holder: {plain}, {state}: {recorded} starts recorded for the run, {refused} starts refused by admission"
             ));
+        }
+        // Beside a holder whose place is not on its way back, a warm runner is
+        // given up: what follows from that is part of the count above.
+        if plain {
+            if state == "idle" {
+                warm.push(runner);
+            }
+            let mut gone = 0;
+            for runner in &warm {
+                gone += i32::from(removed(database, runner).await?);
+            }
+            let given_up = [
+                "preparing",
+                "connecting",
+                "idle",
+                "busy",
+                "row long removed",
+            ]
+            .contains(&state);
+            if gone != i32::from(given_up) {
+                wrong.push(format!("{state}: {gone} warm runners given up"));
+            }
         }
         fleet.finish().await?;
     }
