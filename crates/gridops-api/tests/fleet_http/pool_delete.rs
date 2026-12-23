@@ -1,17 +1,17 @@
 //! `DELETE /api/v1/runner-pools/{pool_id}` for a pool with a long fleet
-//! history (#402): asked twice at once, asked by a client that goes away, and
-//! what else may be asked of a pool while it is being deleted. How the rows
-//! go is in `gridops-core`'s `pool_delete` tests.
+//! history (#402): asked twice at once, asked by a client that goes away,
+//! asked while a workload is live, and what else may reach a pool while it is
+//! being deleted. How the rows go is in `gridops-core`'s `pool_delete` tests.
 //!
-//! These hold whether the API answers once the pool is gone or before that:
-//! they wait for the pool to go.
+//! The API answers `200` once the pool is gone and `202` while a deletion is
+//! still running.
 
 use super::{placement::eventually, *};
 
 #[path = "../../../gridops-core/tests/support/pool_history.rs"]
-#[allow(dead_code)] // The live workload is for `gridops-core`'s own tests.
+#[allow(dead_code)] // Some of it is for `gridops-core`'s own tests only.
 mod pool_history;
-use pool_history::{History, pool_rows, seed_host, seed_pool};
+use pool_history::{History, live_placement, pool_rows, seed_host, seed_live_workload, seed_pool};
 
 const POOL: &str = "doomed";
 
@@ -22,9 +22,21 @@ const LONG: History = History {
     first_placement_events: 0,
 };
 
+/// A pool as the one in the issue: six placements.
+const SMALL: History = History {
+    placements: 6,
+    pool_events: 20,
+    first_placement_events: 0,
+};
+
 /// A pool with a long history that is already `deleting`, as an earlier
 /// version could leave one, and that the fixture's user may administer.
 async fn seed_deleting_pool(f: &Fixture) -> Result<()> {
+    seed_administered_pool(f, LONG, true).await
+}
+
+/// A pool with `history` that the fixture's user may administer.
+async fn seed_administered_pool(f: &Fixture, history: History, deleting: bool) -> Result<()> {
     seed_host(&f.database).await?;
     sqlx::query(
         "INSERT INTO user_installations (user_id,installation_id,permission,created_at)
@@ -32,7 +44,17 @@ async fn seed_deleting_pool(f: &Fixture) -> Result<()> {
     )
     .execute(&f.database)
     .await?;
-    seed_pool(&f.database, POOL, LONG, true).await
+    seed_pool(&f.database, POOL, history, deleting).await
+}
+
+/// The pool's `(state, paused)`.
+async fn pool_state(f: &Fixture) -> Result<(String, bool)> {
+    Ok(
+        sqlx::query_as("SELECT state,paused FROM runner_pools WHERE id=?")
+            .bind(POOL)
+            .fetch_one(&f.database)
+            .await?,
+    )
 }
 
 fn delete(f: &Fixture) -> reqwest::RequestBuilder {
@@ -110,11 +132,10 @@ async fn two_delete_requests_at_once_delete_a_pool_left_deleting_once() -> Resul
     Ok(())
 }
 
-/// A client that goes away while its pool is being deleted loses nothing:
-/// what was deleted stays deleted, and another request ends with the pool
-/// gone, never refused for good because the first one was cut off.
+/// The deletion goes on when the client that asked goes away: a request made
+/// meanwhile only reports it, and the pool goes without being asked again.
 #[tokio::test]
-async fn a_delete_whose_client_goes_away_can_be_asked_for_again() -> Result<()> {
+async fn a_deletion_goes_on_when_its_client_goes_away() -> Result<()> {
     let f = Fixture::new().await?;
     seed_deleting_pool(&f).await?;
     let before = total_rows(&f).await?;
@@ -131,11 +152,13 @@ async fn a_delete_whose_client_goes_away_can_be_asked_for_again() -> Result<()> 
     .await?;
     request.abort();
 
-    eventually("a new request to finish the deletion", || async {
-        let status = delete(&f).send().await?.status();
-        if status.is_server_error() {
-            bail!("the new request was answered {status}");
-        }
+    let answer = delete(&f).send().await?;
+    assert_eq!(answer.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        answer.json::<Value>().await?,
+        json!({"ok": true, "deleting": true})
+    );
+    eventually("the pool to be deleted", || async {
         Ok((!pool_exists(&f).await?).then_some(()))
     })
     .await?;
@@ -144,8 +167,118 @@ async fn a_delete_whose_client_goes_away_can_be_asked_for_again() -> Result<()> 
     Ok(())
 }
 
+/// A pool with a workload on a machine is refused with nothing changed, not
+/// even marked, and the refusal does not stand in the way of deleting it once
+/// the workload has ended.
+#[tokio::test]
+async fn a_pool_with_a_live_workload_is_refused_and_can_be_deleted_once_it_ends() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_administered_pool(&f, SMALL, false).await?;
+    seed_live_workload(&f.database, POOL).await?;
+    let before = pool_rows(&f.database, POOL).await?;
+
+    assert_eq!(delete(&f).send().await?.status(), StatusCode::CONFLICT);
+    assert_eq!(pool_rows(&f.database, POOL).await?, before);
+    assert_eq!(pool_state(&f).await?, ("active".to_owned(), false));
+
+    sqlx::query(
+        "UPDATE workload_placements SET state='cleaned',local_absence_proven_at=4,delayed_starts_excluded_at=4 WHERE id=?",
+    )
+    .bind(live_placement(POOL))
+    .execute(&f.database)
+    .await?;
+    sqlx::query(
+        "UPDATE capacity_allocations SET state='released',released_at=4 WHERE placement_id=?",
+    )
+    .bind(live_placement(POOL))
+    .execute(&f.database)
+    .await?;
+    let answer = delete(&f).send().await?;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(answer.json::<Value>().await?, json!({"ok": true}));
+    assert!(!pool_exists(&f).await?);
+    assert_eq!(total_rows(&f).await?, 0, "history left without its pool");
+    assert_eq!(audited_deletions(&f).await?, 1);
+    Ok(())
+}
+
+/// GitHub can report, while a pool is being deleted, that its repository or
+/// installation went away. None of that takes the pool out of `deleting`,
+/// where the reconciler would load it again and edits and actions would be let
+/// through.
+#[tokio::test]
+async fn a_webhook_about_a_pool_being_deleted_leaves_it_deleting() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    f.stop()?;
+    seed_administered_pool(&f, SMALL, true).await?;
+    let version = "SELECT configuration_version FROM runner_pools WHERE id=?";
+    let before: i64 = sqlx::query_scalar(version)
+        .bind(POOL)
+        .fetch_one(&f.database)
+        .await?;
+    let deliveries = [
+        (
+            "installation",
+            "suspend",
+            json!({"action": "suspend", "installation": {
+                "id": 42, "account": {"id": 42, "login": "fixture", "type": "Organization"},
+                "target_type": "Organization", "repository_selection": "selected",
+                "suspended_at": "2026-01-01T00:00:00Z",
+            }}),
+        ),
+        (
+            "installation",
+            "deleted",
+            json!({"action": "deleted", "installation": {"id": 42}}),
+        ),
+        (
+            "installation_repositories",
+            "removed",
+            json!({"action": "removed", "installation": {"id": 42},
+                "repositories_removed": [{"id": 420, "full_name": "fixture/history"}]}),
+        ),
+    ];
+    // Recorded by the API that stopped; the next one's first sweep takes them.
+    let received_at = gridops_core::now_millis() - 3_600_000;
+    for ((event, action, payload), order) in deliveries.iter().zip(0_i64..) {
+        sqlx::query(
+            "INSERT INTO webhook_deliveries
+               (id,event,action,installation_id,signature_valid,status,payload,received_at)
+             VALUES (?1 || '-' || ?2,?1,?2,42,1,'received',?3,?4)",
+        )
+        .bind(event)
+        .bind(action)
+        .bind(payload.to_string())
+        .bind(received_at + order)
+        .execute(&f.database)
+        .await?;
+    }
+    f.start_again().await?;
+    eventually("the three deliveries to be processed", || async {
+        let processed: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM webhook_deliveries WHERE status='processed'")
+                .fetch_one(&f.database)
+                .await?;
+        Ok((processed == 3).then_some(()))
+    })
+    .await?;
+
+    assert_eq!(pool_state(&f).await?, ("deleting".to_owned(), true));
+    let after: i64 = sqlx::query_scalar(version)
+        .bind(POOL)
+        .fetch_one(&f.database)
+        .await?;
+    assert_eq!(
+        after,
+        before + 1,
+        "the repository's removal reached the pool"
+    );
+    Ok(())
+}
+
 /// Nothing starts work for a pool that is being deleted, so no action takes
-/// it out of `deleting` or unpauses it: each is refused as a conflict.
+/// it out of `deleting` or unpauses it, and no edit changes it: each is
+/// refused as a conflict.
 #[tokio::test]
 async fn a_pool_being_deleted_cannot_be_put_back_to_work() -> Result<()> {
     let f = Fixture::new().await?;
@@ -173,6 +306,24 @@ async fn a_pool_being_deleted_cannot_be_put_back_to_work() -> Result<()> {
             .execute(&f.database)
             .await?;
     }
+    let edit = f
+        .client
+        .put(format!("{}/api/v1/runner-pools/{POOL}", f.origin))
+        .header(header::COOKIE, &f.cookie)
+        .header(header::ORIGIN, &f.origin)
+        .json(&json!({
+            "installationId": 42, "name": "renamed", "scope": "organization", "mode": "ephemeral",
+            "provider": "tart", "providers": ["tart"], "labels": [],
+            "image": "acme-xcode-26", "tartImage": "acme-xcode-26",
+            "desiredCount": 1, "minCount": 0, "maxCount": 2, "autoscalingEnabled": false,
+            "queueScaleFactor": 1, "idleTimeoutMinutes": 5, "cpuLimit": 4, "memoryLimitMb": 8192,
+            "runnerGroupId": 1,
+        }))
+        .send()
+        .await?
+        .status();
+    let (state, paused) = pool_state(&f).await?;
+    answers.push(("edit", edit.as_u16(), state, paused));
     let refused = |action| (action, 409, "deleting".to_owned(), true);
     assert_eq!(
         answers,
@@ -182,6 +333,7 @@ async fn a_pool_being_deleted_cannot_be_put_back_to_work() -> Result<()> {
             refused("retry"),
             refused("scale"),
             refused("reconcile"),
+            refused("edit"),
         ],
         "(action, answer, the pool's state after it, paused)"
     );

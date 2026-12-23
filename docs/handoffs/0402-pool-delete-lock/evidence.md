@@ -48,3 +48,24 @@ Facts in unchanged code that the change relies on.
   **Source:** `crates/gridops-api/src/main.rs:87`
   **Verbatim excerpt:**
   > let database = connect_database(&config).await?;
+- **Fact:** The API starts the webhook processor at startup, and its first sweep takes the signed deliveries a stopped API left unprocessed. The webhook test in `fleet_http/pool_delete.rs` relies on this.
+  **Source:** `crates/gridops-api/src/main.rs:99-101`
+  **Verbatim excerpt:**
+  > // #342: webhooks are processed off the request path, and the sweep
+  > // retries what is left; its first pass handles what a stopped API left.
+  > let _webhook_processor = state.start_webhook_processor();
+- **Fact:** The sweep processes signed `received` deliveries older than its grace, oldest first.
+  **Source:** `crates/gridops-api/src/webhooks/sweep.rs:61-64`
+  **Verbatim excerpt:**
+  > WHERE status IN ('received','failed') AND signature_valid=1 AND payload IS NOT NULL
+  >   AND ((status='received' AND received_at<?)
+  >     OR (status='failed' AND attempts<? AND (next_attempt_at IS NULL OR next_attempt_at<=?)))
+  > ORDER BY received_at LIMIT ?";
+- **Fact:** Inserting a pool maps it to its installation, which is how an installation's webhook finds the seeded pool.
+  **Source:** `migrations/0014_runner_pool_installations.sql:19-23`
+  **Verbatim excerpt:**
+  > CREATE TRIGGER `runner_pool_installation_after_pool_insert`
+  > AFTER INSERT ON `runner_pools`
+  > BEGIN
+  > 	INSERT OR IGNORE INTO `runner_pool_installations` (`pool_id`,`installation_id`)
+  > 	VALUES (NEW.`id`,NEW.`installation_id`);

@@ -17,3 +17,9 @@
 - **Assumed:** Nothing new.
 - **Hedged:** An old pool in `deleting` with a live workload can only wait for it to end (see "Known issues"). The API and reconciler suites were started while the machine state was YELLOW, against the machine's rules.
 - **Evidence:** Full suites of the three crates (one failure, for T) and the web build, lint and 776 Vitest tests, all in the worktree. See `handoff-F.md`.
+
+## T (Phase 7, verify) — 2026-12-22T22:39:12-07:00
+- **Decided:** PASS. Repaired the pinned `gitlab_jobs` index list and a stale comment. Added three tests (live-workload `409`, webhooks, reconciler writes), extended one (`PUT`), and tightened the client-gone test to the documented `202` contract.
+- **Assumed:** The `202` answer and "the deletion goes on without its client" are now contract, since the docs state them. The manager failures under the long `TMPDIR` are the environment's, not the change's.
+- **Hedged:** The `202` and client-gone assertions rely on the deletion of the long history lasting over a second, which its pauses between batches ensure. The 20 s timeout, the `oauth.rs` guards, the web toast and the rollback are untested.
+- **Evidence:** Every workspace crate green (by crate), web build, lint, 776 Vitest and 243 Playwright tests; the four new tests fail with their guards removed. See `handoff-T-green.md`.

@@ -1279,6 +1279,11 @@ async fn gitlab_tables_enforce_the_pinned_constraints() -> Result<()> {
                 "gitlab_jobs_connection_job_unique".to_owned(),
                 (true, "connection_id,job_id".to_owned())
             ),
+            // #402: deleting a pool finds its jobs by `pool_id`.
+            (
+                "gitlab_jobs_pool_idx".to_owned(),
+                (false, "pool_id".to_owned())
+            ),
             (
                 "gitlab_jobs_unclassified_idx".to_owned(),
                 (false, "id".to_owned())

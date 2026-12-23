@@ -6019,4 +6019,51 @@ mod tests {
         database.close().await;
         Ok(())
     }
+
+    /// #402: a pass can have loaded a pool before its delete request. Nothing
+    /// it stores afterwards takes the pool out of `deleting`, which would put
+    /// a half-deleted pool back to work.
+    #[tokio::test]
+    async fn a_pass_that_loaded_a_pool_before_its_deletion_leaves_it_deleting() -> Result<()> {
+        let directory_temp = tempfile::Builder::new()
+            .prefix("gridops-reconciler-deleting-test-")
+            .tempdir()?;
+        let database = connect_database_path(&directory_temp.path().join("gridops.sqlite")).await?;
+        seed_macos_pool(&database, 0, false).await?;
+        let loaded = load_pools(&database).await?.remove(0);
+        let view = ManagerView {
+            container_states: HashMap::new(),
+            exit_reasons: HashMap::new(),
+            unavailable_providers: HashSet::from(["docker".to_owned()]),
+            provider_errors: HashMap::new(),
+        };
+        let mut states = Vec::new();
+        for write in ["finish", "provider unavailable", "deferred", "failed"] {
+            // Each write is judged on its own.
+            sqlx::query("UPDATE runner_pools SET paused=1,state='deleting' WHERE id='pool-1'")
+                .execute(&database)
+                .await?;
+            match write {
+                "finish" => finish_pool_pass(&database, &loaded.id, "active").await?,
+                "provider unavailable" => {
+                    show_provider_unavailable(&database, &view, &loaded).await?;
+                }
+                "deferred" => defer_pool_capacity(&database, &loaded, None, None).await?,
+                _ => record_provision_failure(&database, &loaded).await?,
+            }
+            let state: String =
+                sqlx::query_scalar("SELECT state FROM runner_pools WHERE id='pool-1'")
+                    .fetch_one(&database)
+                    .await?;
+            states.push((write, state));
+        }
+        assert_eq!(
+            states,
+            ["finish", "provider unavailable", "deferred", "failed"]
+                .map(|write| (write, "deleting".to_owned()))
+        );
+        database.close().await;
+        directory_temp.close()?;
+        Ok(())
+    }
 }
