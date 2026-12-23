@@ -11,11 +11,15 @@ mod fleet_health_snapshot;
 mod fleet_host_rollup;
 mod gitlab_lifecycle;
 mod gitlab_poll;
+mod sightings;
 mod tart_lane;
 
 // #344 (a): the daily cache-gate scan.
 #[cfg(test)]
 mod cache_gate_scan_tests;
+// #410: a finished runner's slot is refilled within seconds.
+#[cfg(test)]
+mod fast_refill_tests;
 // #197: the fleet health tests. The contract tests are #197's whatever issue
 // fills them in (D-3(e)).
 #[cfg(test)]
@@ -32,6 +36,8 @@ mod fleet_host_rollup_contract_tests;
 mod gitlab_lifecycle_tests;
 #[cfg(test)]
 mod gitlab_poll_tests;
+#[cfg(test)]
+mod idle_eviction_tests;
 #[cfg(test)]
 mod jit_conflict_tests;
 #[cfg(test)]
@@ -60,6 +66,7 @@ use anyhow::{Context as _, Result, bail};
 use futures_util::StreamExt as _;
 use gridops_core::fleet_health::classifier_cache::{JobOrigin, NewJob, category_for_insert};
 use gridops_core::gitlab::{GitLabApi, GitLabCredentials};
+use gridops_core::idle_runner::{RUNNERS_WITH_AN_OPEN_JOB, SETTLED_RUNNERS};
 use gridops_core::retention::{self, RetentionTable};
 use gridops_core::{
     BitbucketClient, BitbucketRunnerTarget, Config, GitHubClient, GitHubWorkflowJob,
@@ -99,6 +106,9 @@ struct Reconciler {
     /// Tart starts, run beside the pass one at a time, and what wakes the
     /// pass early.
     tart: Arc<tart_lane::TartLane>,
+    /// How GitHub showed the fleet runners it was asked about, and since when
+    /// ([`evict_idle_fleet_runner`]).
+    sightings: Arc<sightings::Sightings>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -504,6 +514,7 @@ async fn main() -> Result<()> {
             Arc::default(),
             tart_lane::SLOT_WATCH_INTERVAL,
         )),
+        sightings: Arc::default(),
     };
 
     tracing::info!("GridOps Rust reconciler started");
@@ -520,6 +531,9 @@ async fn main() -> Result<()> {
     // A prepared runner's start can't wait for the next pass: by then newer
     // prepares are ahead of it on its machine's queue (#318).
     tokio::spawn(fleet::start_worker(reconciler.clone()));
+    // A finished runner's slot is refilled within seconds, not after one to
+    // three passes (#410).
+    tokio::spawn(fleet::end_worker(reconciler.clone()));
     // Once a day, jittered: reads every recent repository's workflows from
     // GitHub, so it never runs in a pass (#344).
     tokio::spawn(cache_gate_scan::worker(reconciler.clone()));
@@ -1196,10 +1210,22 @@ async fn reconcile_pool(
         }
     } else if active.len() > desired as usize {
         let excess = active.len() - desired as usize;
+        // A smaller pool loses its idle runners at once, however new they are,
+        // but not one with a job whose own row does not say so yet (#405).
+        let ids = active.iter().map(|runner| &runner.id).collect::<Vec<_>>();
+        let with_job: Vec<String> = sqlx::query_scalar(RUNNERS_WITH_AN_OPEN_JOB)
+            .bind(serde_json::to_string(&ids)?)
+            // No runner is too new: only what an open job names counts.
+            .bind(i64::MAX)
+            .fetch_all(&app.database)
+            .await?;
         for runner in active
             .into_iter()
             .filter(|runner| {
-                runner.ci_platform != "bitbucket" && !runner.busy && !view.out_of_sight(runner)
+                runner.ci_platform != "bitbucket"
+                    && !runner.busy
+                    && !with_job.contains(&runner.id)
+                    && !view.out_of_sight(runner)
             })
             .take(excess)
         {
@@ -1451,36 +1477,215 @@ async fn rebalance_repository_capacity(
     evict_surplus_runner(app, view, pool, &current, None).await
 }
 
-/// How long a fleet runner must sit idle before queued fleet work may take its
-/// slot, so a runner that has just come online keeps the job it was made for.
+/// How long a fleet runner must have listened for jobs, without one, before
+/// queued fleet work may take its slot.
 const FLEET_IDLE_EVICTION_GRACE_MS: i64 = 2 * 60 * 1_000;
 
-/// Deletes one idle fleet runner parked on a repository with no queued jobs
-/// for its OS,
-/// while fleet work in the pool waits for host capacity. Rebalancing leaves
-/// fleet runners alone, and the fleet scheduler queues rather than reporting a
-/// full host, so without this idle runners hold a machine indefinitely.
+/// How many runners a pass asks GitHub about, per pool, to find one whose place
+/// it may take. The first in the order may all be connecting still.
+const FLEET_EVICTION_LOOKUPS: usize = 8;
+
+/// How soon GitHub is asked about the same runner again, whatever the answer was
+/// or whether there was one. A runner that stays is asked about again at every
+/// pass, up to eight per pool: at the default pace that is about a thousand
+/// calls an hour per pool, against the installation's rate limit.
+const FLEET_EVICTION_LOOKUP_GAP: Duration = Duration::from_secs(60);
+
+/// How long those lookups may take together, so that a GitHub that does not
+/// answer cannot hold up the pass.
+const FLEET_EVICTION_LOOKUP_LIMIT: Duration = Duration::from_secs(10);
+
+/// Deletes one idle fleet runner while fleet work in the pool waits for host
+/// capacity. Rebalancing leaves fleet runners alone, and the fleet scheduler
+/// queues rather than reporting a full host, so without this idle runners hold
+/// a machine indefinitely.
+///
+/// The database says which runners may be idle ([`idle_fleet_runners`]).
+/// GitHub says whether one is ([`gives_up_its_place`]). Asking takes time, so the
+/// database is asked again in the statement that claims the runner: a job that
+/// arrived meanwhile keeps it, and of two passes or processes that chose the same
+/// runner one removes it. The claim renews `updated_at`, so a runner that is kept
+/// after all is not looked at again before another grace period.
+///
+/// A runner of another CI platform (GitLab, Bitbucket) is only known to the
+/// database, which is all that is asked, as it always was ([`idle_other_fleet_runner`]).
 async fn evict_idle_fleet_runner(
     app: &Reconciler,
     view: &ManagerView,
     pool: &Pool,
 ) -> Result<bool> {
-    let Some(idle) = idle_fleet_runner_to_evict(&app.database, &pool.id, now_millis()).await?
-    else {
+    if let Some(idle) = idle_other_fleet_runner(&app.database, &pool.id, now_millis()).await? {
+        let current = runners(app, &pool.id).await?;
+        let Some(runner) = current.iter().find(|runner| runner.id == idle) else {
+            return Ok(false);
+        };
+        tracing::info!(pool = %pool.id, runner = %runner.name, "evicting an idle fleet runner for queued work");
+        return delete_runner(app, view, pool, runner).await;
+    }
+    let candidates = idle_fleet_runners(&app.database, &pool.id, now_millis()).await?;
+    if candidates.is_empty() {
         return Ok(false);
-    };
+    }
     let current = runners(app, &pool.id).await?;
-    let Some(runner) = current.iter().find(|runner| runner.id == idle) else {
-        return Ok(false);
-    };
-    tracing::info!(pool = %pool.id, runner = %runner.name, "evicting an idle fleet runner for queued work");
-    delete_runner(app, view, pool, runner).await
+    // Runners asked about a moment ago are not asked again, and do not use up
+    // the pass's share of questions.
+    let mut lookups = Vec::new();
+    for (id, running_since) in &candidates {
+        let Some(runner) = current.iter().find(|runner| runner.id == *id) else {
+            continue;
+        };
+        if lookups.len() == FLEET_EVICTION_LOOKUPS {
+            break;
+        }
+        if app
+            .sightings
+            .asked_within(&runner.id, FLEET_EVICTION_LOOKUP_GAP)
+        {
+            continue;
+        }
+        lookups.push((runner, *running_since));
+    }
+    let deadline = tokio::time::Instant::now() + FLEET_EVICTION_LOOKUP_LIMIT;
+    for (runner, running_since) in lookups {
+        app.sightings.asking(&runner.id);
+        let answer = gives_up_its_place(app, pool, runner, running_since);
+        match tokio::time::timeout_at(deadline, answer).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => continue,
+            Ok(Err(error)) => {
+                tracing::warn!(runner_id = %runner.id, error = ?error, "could not ask GitHub whether a fleet runner is idle; keeping it");
+                continue;
+            }
+            Err(_) => {
+                tracing::warn!(pool = %pool.id, "GitHub did not say in time which fleet runners are idle; keeping them");
+                return Ok(false);
+            }
+        }
+        let now = now_millis();
+        let (arch, cutoff, heartbeat_now) = label_binds();
+        let claimed = sqlx::query(CLAIM_IDLE_FLEET_RUNNER)
+            .bind(&runner.id)
+            .bind(now - FLEET_IDLE_EVICTION_GRACE_MS)
+            .bind(now)
+            .bind(arch)
+            .bind(cutoff)
+            .bind(heartbeat_now)
+            .execute(&app.database)
+            .await?
+            .rows_affected()
+            == 1;
+        if !claimed {
+            return Ok(false);
+        }
+        app.sightings.forget(&runner.id);
+        tracing::info!(pool = %pool.id, runner = %runner.name, "evicting an idle fleet runner for queued work");
+        return delete_runner(app, view, pool, runner).await;
+    }
+    Ok(false)
 }
 
-/// The idle fleet runner of `pool_id` that [`evict_idle_fleet_runner`] would
-/// release: one parked at least the grace period on a repository with no
-/// queued job for its OS, while fleet work in the pool waits.
+/// Whether GitHub's word lets waiting work take the place of `runner`, running
+/// since `running_since`:
+///
+/// - it has been online without a job for the whole grace period, as far as
+///   passes have seen. What it needed to connect does not count;
+/// - or it is offline, and it is not connecting any more: it was seen online
+///   and has been offline for the registration limit, or it was never seen
+///   online, has run for the registration limit and has been seen offline for
+///   the grace period (a first sighting after a restart of the reconciler, which
+///   has forgotten what it saw, is not enough). GitHub not knowing the runner
+///   (404) counts as offline.
+///
+/// A runner without a GitHub id, as a persistent one is before its first job, is
+/// looked up by name. Any other answer keeps the runner, and so does none.
+async fn gives_up_its_place(
+    app: &Reconciler,
+    pool: &Pool,
+    runner: &Runner,
+    running_since: i64,
+) -> Result<bool> {
+    use sightings::Shown;
+
+    let token = installation_token(app, runner.installation_id)
+        .await?
+        .context("GitHub App credentials are unavailable")?;
+    let target = registration_target(pool, runner);
+    let answer = match runner.github_runner_id {
+        Some(id) => app.github.runner(target, &token, id).await?,
+        None => {
+            app.github
+                .runner_by_name(target, &token, &runner.name)
+                .await?
+        }
+    };
+    let shown = match answer
+        .as_ref()
+        .map(|answer| (answer.status.as_str(), answer.busy))
+    {
+        Some((_, true)) => Shown::Busy,
+        Some(("online", false)) => Shown::Listening,
+        Some(("offline", false)) | None => Shown::Offline,
+        Some((status, false)) => bail!("GitHub shows the runner as {status:?}"),
+    };
+    let noted = app.sightings.note(&runner.id, shown);
+    Ok(match shown {
+        Shown::Busy => false,
+        Shown::Listening => noted.for_millis >= FLEET_IDLE_EVICTION_GRACE_MS,
+        Shown::Offline if noted.connected => noted.for_millis >= fleet::REGISTRATION_TIMEOUT_MILLIS,
+        Shown::Offline => {
+            now_millis() - running_since >= fleet::REGISTRATION_TIMEOUT_MILLIS
+                && noted.for_millis >= FLEET_IDLE_EVICTION_GRACE_MS
+        }
+    })
+}
+
+/// The binds of [`gridops_core::pool_runs_job_on_runners_system!`]: the
+/// architecture label, then the heartbeat cutoff and now.
+fn label_binds() -> (&'static str, i64, i64) {
+    let (cutoff, now) = gridops_core::platform_eligibility();
+    (gridops_core::runner_arch_label(), cutoff, now)
+}
+
+/// The fleet runners of `pool_id` that may be idle, as far as the database
+/// knows, while fleet work in the pool waits: longest unchanged first, each with
+/// when it was first seen running.
+async fn idle_fleet_runners(
+    database: &SqlitePool,
+    pool_id: &str,
+    now: i64,
+) -> Result<Vec<(String, i64)>> {
+    let (arch, cutoff, heartbeat_now) = label_binds();
+    Ok(sqlx::query_as(IDLE_FLEET_RUNNERS)
+        .bind(pool_id)
+        .bind(now - FLEET_IDLE_EVICTION_GRACE_MS)
+        .bind(arch)
+        .bind(cutoff)
+        .bind(heartbeat_now)
+        .fetch_all(database)
+        .await?)
+}
+
+/// The first of [`idle_fleet_runners`].
+#[cfg(test)]
 async fn idle_fleet_runner_to_evict(
+    database: &SqlitePool,
+    pool_id: &str,
+    now: i64,
+) -> Result<Option<String>> {
+    Ok(idle_fleet_runners(database, pool_id, now)
+        .await?
+        .into_iter()
+        .next()
+        .map(|(id, _)| id))
+}
+
+/// The idle fleet runner of `pool_id` of another CI platform than GitHub that
+/// [`evict_idle_fleet_runner`] gives up for queued work, as it always did:
+/// idle for the grace period, with start requests of its pool waiting and no
+/// queued job for its OS in its repository. GitLab and Bitbucket have nothing
+/// like the GitHub runner list to ask whether a runner is busy, and a GitLab
+/// runner serves only its own connection, so what the database says stands.
+async fn idle_other_fleet_runner(
     database: &SqlitePool,
     pool_id: &str,
     now: i64,
@@ -1488,6 +1693,7 @@ async fn idle_fleet_runner_to_evict(
     Ok(sqlx::query_scalar(
         r#"SELECT r.id FROM runners r
           WHERE r.pool_id=? AND r.status IN ('online','idle') AND r.busy=0 AND r.updated_at<?
+            AND r.ci_platform<>'github'
             AND EXISTS (SELECT 1 FROM workload_intents own WHERE own.workload_id=r.id)
             AND EXISTS (SELECT 1 FROM workload_intents waiting
                          WHERE waiting.pool_id=r.pool_id AND waiting.status='queued')
@@ -1504,6 +1710,69 @@ async fn idle_fleet_runner_to_evict(
     .fetch_optional(database)
     .await?)
 }
+
+/// SQL: fleet runner `r` may be idle, and fleet work of its pool waits. `?2` is
+/// the end of the grace period. The anonymous `?` that follow the numbered ones
+/// are those of [`gridops_core::pool_runs_job_on_runners_system!`]: bind
+/// [`label_binds`] after them.
+///
+/// - It is idle for certain, as far as jobs that name a runner tell.
+/// - Its status has not changed in the grace period: it may just have finished
+///   a job.
+/// - No job waits in a repository it serves (its own or, for an organization's
+///   runner, any of the pool's installation) that its pool runs on the runner's
+///   system, by the labels the pool is given jobs by. GitHub may have given it
+///   that job already, and show it as queued still. A job held for an approval
+///   (`waiting`), one that asks only for a label the pool does not carry (a
+///   GitHub-hosted one) do not count, nor does one that asks for an
+///   architecture other than the runner's own (`x64`, `arm64`): a pool with
+///   both runs it on its other platform.
+///
+/// The open jobs lead (`CROSS JOIN` keeps that order), through their partial
+/// index: they are few, while an organization's runs are not.
+macro_rules! fleet_runner_may_be_idle {
+    () => {
+        concat!(
+            gridops_core::runner_is_settled_idle!("r", "?2"),
+            r#" AND r.updated_at<=?2 AND r.ci_platform='github'
+            AND EXISTS (SELECT 1 FROM workload_intents own WHERE own.workload_id=r.id)
+            AND EXISTS (SELECT 1 FROM workload_intents waiting
+                         WHERE waiting.pool_id=r.pool_id AND waiting.status='queued')
+            AND NOT EXISTS (SELECT 1 FROM workflow_jobs wj INDEXED BY workflow_jobs_open_created_idx
+                             CROSS JOIN workflow_runs run ON run.id=wj.run_id
+                             CROSS JOIN repositories repo ON repo.id=run.repository_id
+                             WHERE wj.status<>'completed' AND wj.status='queued'
+                               AND run.status!='completed'
+                               AND CASE WHEN r.target_repository_id IS NULL
+                                     THEN repo.installation_id=(SELECT pool.installation_id FROM runner_pools pool WHERE pool.id=r.pool_id)
+                                     ELSE repo.id=r.target_repository_id END
+                               AND "#,
+            gridops_core::pool_runs_job_on_runners_system!("r"),
+            r#"
+                               AND NOT EXISTS (SELECT 1 FROM json_each(wj.labels) asked
+                                    WHERE lower(CAST(asked.value AS TEXT)) IN ('x64','arm64','arm','x86')
+                                      AND lower(CAST(asked.value AS TEXT))<>COALESCE((
+                                          SELECT lower(profile.architecture)
+                                            FROM workload_intents mine
+                                            JOIN pool_execution_profiles profile ON profile.id=mine.profile_id
+                                           WHERE mine.workload_id=r.id),lower(CAST(asked.value AS TEXT))))"#,
+            ")"
+        )
+    };
+}
+
+/// [`idle_fleet_runners`]. Binds the pool and the end of the grace period.
+const IDLE_FLEET_RUNNERS: &str = concat!(
+    "SELECT r.id,COALESCE(r.registered_at,r.updated_at) FROM runners r WHERE r.pool_id=?1 AND ",
+    fleet_runner_may_be_idle!(),
+    " ORDER BY r.updated_at,r.id"
+);
+
+/// Claims runner `?1` for its removal at `?3`, if it still may be idle.
+const CLAIM_IDLE_FLEET_RUNNER: &str = concat!(
+    "UPDATE runners AS r SET updated_at=?3 WHERE r.id=?1 AND ",
+    fleet_runner_may_be_idle!()
+);
 
 /// Deletes one idle runner that has no work, when a repository or provider is
 /// short of runners, so the freed slot can be provisioned where it is needed.
@@ -1531,6 +1800,20 @@ async fn evict_surplus_runner(
         .iter()
         .filter(|runner| !runner.fleet && !view.out_of_sight(runner))
         .cloned()
+        .collect::<Vec<_>>();
+    // Nor is one that is still connecting or has a job (#405).
+    let ids = current
+        .iter()
+        .map(|runner| runner.id.clone())
+        .collect::<Vec<_>>();
+    let settled: Vec<String> = sqlx::query_scalar(SETTLED_RUNNERS)
+        .bind(serde_json::to_string(&ids)?)
+        .bind(now_millis() - FLEET_IDLE_EVICTION_GRACE_MS)
+        .fetch_all(&app.database)
+        .await?;
+    let current = current
+        .into_iter()
+        .filter(|runner| settled.contains(&runner.id))
         .collect::<Vec<_>>();
     let Some(runner) = surplus_runner(
         &current,
@@ -3095,6 +3378,16 @@ async fn start_admitted_runner(
     Ok(StartOutcome::Provisioned)
 }
 
+/// Where a GitHub runner is registered.
+fn registration_target<'a>(pool: &'a Pool, runner: &'a Runner) -> RunnerTarget<'a> {
+    match (&runner.repository_owner, &runner.repository_name) {
+        (Some(owner), Some(repository)) => RunnerTarget::Repository { owner, repository },
+        _ => RunnerTarget::Organization {
+            organization: &pool.account_login,
+        },
+    }
+}
+
 /// Deregisters and retires a runner. Returns `false`, leaving it in place
 /// marked busy, when GitHub says it is running a job and its runtime isn't
 /// known to be gone: its busy flag was missed, as happens when the
@@ -3135,12 +3428,7 @@ async fn delete_runner(
         // never keeps the runner in service or fails the pass (#139).
         gitlab_lifecycle::deregister_runner(app, &pool.id, runner).await;
     } else {
-        let target = match (&runner.repository_owner, &runner.repository_name) {
-            (Some(owner), Some(repository)) => RunnerTarget::Repository { owner, repository },
-            _ => RunnerTarget::Organization {
-                organization: &pool.account_login,
-            },
-        };
+        let target = registration_target(pool, runner);
         match installation_token(app, runner.installation_id).await {
             Ok(Some(token)) => {
                 let github_cleanup = async {
@@ -5533,6 +5821,7 @@ mod tests {
                 Arc::default(),
                 tart_lane::SLOT_WATCH_INTERVAL,
             )),
+            sightings: Arc::default(),
         })
     }
 

@@ -62,6 +62,26 @@ long ones (#318):
   few seconds.
 - **Starting.** The reconciler issues a prepared runner's start within about
   a second of the prepare's result, not on its next pass.
+- **A finished runner's slot (#410).** A reconciler worker ticks every second
+  beside the start worker and refills the slot of an ephemeral runner whose job
+  ended, without waiting for the pass's two 30-second turns:
+  1. GitHub's `workflow_job` `completed` message is a hint. The API records it
+     on the runner (not busy, last job set); within a second the worker asks
+     the machine to inspect that runner, and again every 3 seconds, **at most
+     10 times for the job** (30 seconds, one pass interval, where the pass's own
+     inspect takes over). It never has more than one of its inspects open for a
+     runner, adds none while two inspects are open on the machine, and asks no
+     machine that holds no work authority.
+  2. When the agent answers that the runner is gone and no cleanup was issued,
+     the worker issues it (the pass would, within 30 seconds).
+  3. When the agent answers `Cleaned`, the worker finishes the placement and
+     places the requests that waited for its room.
+
+  The message is only a hint: a lost, late, repeated or wrong one changes
+  nothing but the time, since only the agent's own answers decide, and the pass
+  still finds every finished runner. Capacity is released only by the agent's
+  `Cleaned` result, as before. A pool whose runner was removed and which has no
+  request waiting still asks for its replacement on the next pass.
 - **The runner image.** A prepare pulls the image only when needed. An image
   named by its digest (`…@sha256:…`) that is already on the machine is used
   as it is. Otherwise the agent compares the digest the local copy was pulled
@@ -2111,6 +2131,54 @@ takes no new work.
   page (**Unconfirmed jobs**). The repair cancels whatever is still open for
   the placement and releases it on the administrator's word. Upgrade GridOps
   before its agents: an older GridOps refuses the handshake of a newer agent.
+
+**A running job keeps its runner from cleanup (#421).** GridOps issues no
+cleanup, of either form, for a placement while an open job names its runner
+(by the runner's name, its GitHub id or its current job). A runner whose start
+was never confirmed may still have started and taken a job, and cleaning it
+up would kill that job. The placement keeps its place in the pool and its
+share of the machine's budget until the job has ended, then the next pass
+issues the cleanup as usual. This is neither logged as a warning nor counted
+on the machine: nothing was asked of it. It covers the jobs of GitHub runners,
+in every pool; an unconfirmed GitLab runner is cleaned up as before.
+
+A runner that somebody deletes is stopped at once even if it has a job, as
+before: that is an order to stop it. Pausing, scaling or reconciling a pool is
+not: a job that turns up on a runner removed that way finishes first. Such a
+runner is no longer in the list; to stop it sooner, cancel its workflow run.
+
+While the placement waits it is still uncertain, so its machine takes no new
+work for as long as the job runs; before, the cleanup killed the job and freed
+the machine at once. A runner whose last inspect reported it gone has exited:
+nothing is left to kill, so its cleanup is issued at once as before, whatever
+its job record says. GridOps keeps asking the machine about a withheld runner
+whose start was confirmed. An unconfirmed one can't be inspected, so it waits
+until GridOps hears its job ended. GridOps asks GitHub about an open job it
+has heard nothing of for five minutes, at most ten jobs a minute, open jobs of
+unfinished runs first and waiting ones before running ones, so the wait is
+about five minutes, longer behind a backlog of such jobs. GitHub's answer
+(completed, or the job is gone) ends the wait. It does not end while GitHub
+can't be asked: no token, or a suspended installation.
+What this does not cover is a job GridOps has not heard of yet, for example
+when `delete_runner` could not reach GitHub to ask whether the runner is busy.
+
+- **A running placement lost with its machine.** A placement in `running`
+  can't be settled by an agent that never comes back, or comes back without
+  its data directory (it refuses the cleanup of a placement it has no journal
+  of): the repair used to list only `uncertain` placements, and retiring the
+  machine is refused while it has placements, so the placement held one place
+  of its pool and its share of the machine's budget for good (#422). The
+  repair now also takes a `running` placement whose machine has sent no
+  heartbeat for 10 minutes, or which belongs to an earlier epoch of the
+  machine (it was recovered or re-enrolled). Such a placement is offered on the
+  machine page under **Unconfirmed jobs**, even when the machine is not
+  otherwise blocked, and repairing it, with the same confirmation, frees its
+  place and its budget and fails it. Only an administrator's repair does
+  this. GridOps never releases such a placement by itself, never on a machine
+  that is heard from in its current epoch, and never by a cleanup addressed by
+  the placement. The runner may still exist on the machine and must be stopped
+  there. The machine takes no less work while such a placement waits for its
+  repair, since it is not `uncertain`.
 
 Each command GridOps could not send to a machine (because the machine was
 offline, the placement belonged to an earlier epoch, the command was new work
