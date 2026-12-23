@@ -12,11 +12,13 @@ use anyhow::{Context as _, Result};
 use gridops_core::{
     connect_database_path,
     fleet::targets::{self, FleetSettingsInput},
-    now_millis, queued_job_ownership,
+    now_millis,
+    per_run::{RUNNERS_WITH_AN_OPEN_JOB, SETTLED_RUN_RUNNERS, SETTLED_RUNNERS},
+    queued_job_ownership,
 };
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::{SqlitePool, migrate::Migrator};
+use sqlx::{Row as _, SqlitePool, migrate::Migrator};
 
 static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
@@ -297,7 +299,7 @@ async fn an_open_job_of_any_run_that_names_a_plain_runner_keeps_it() -> Result<(
     ))
     .await?;
     let settled = async || -> Result<Vec<String>> {
-        Ok(sqlx::query_scalar(gridops_core::per_run::SETTLED_RUNNERS)
+        Ok(sqlx::query_scalar(SETTLED_RUNNERS)
             .bind(r#"["r-1"]"#)
             .bind(now_millis())
             .fetch_all(&db.pool)
@@ -334,6 +336,64 @@ async fn an_open_job_of_any_run_that_names_a_plain_runner_keeps_it() -> Result<(
         idle.is_empty(),
         "idle though an open job names it by: {idle:?}"
     );
+    db.close().await
+}
+
+/// The widened check, wherever it is used, searches `runners` and
+/// `workflow_jobs` through an index and reads no finished job: production's
+/// database is large. A runner for one run still has its jobs read by run.
+#[tokio::test]
+async fn the_settled_idle_check_reads_runners_and_jobs_through_indexes() -> Result<()> {
+    const OPEN: &str = "workflow_jobs_open_created_idx";
+    let db = Db::new("").await?;
+    let mut wrong = Vec::new();
+    for (name, statement, runner_index) in [
+        (
+            "SETTLED_RUNNERS",
+            SETTLED_RUNNERS,
+            "sqlite_autoindex_runners_1",
+        ),
+        (
+            "RUNNERS_WITH_AN_OPEN_JOB",
+            RUNNERS_WITH_AN_OPEN_JOB,
+            "sqlite_autoindex_runners_1",
+        ),
+        ("SETTLED_RUN_RUNNERS", SETTLED_RUN_RUNNERS, "runners_"),
+    ] {
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {statement}"
+        )))
+        .fetch_all(&db.pool)
+        .await?
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        for (table, indexes) in [
+            ("runner", &[runner_index][..]),
+            ("taken", &["workflow_jobs_run_status_idx", OPEN]),
+        ] {
+            let steps = plan
+                .iter()
+                .filter(|step| {
+                    step.starts_with(&format!("SEARCH {table} "))
+                        || step.starts_with(&format!("SCAN {table} "))
+                        || **step == format!("SCAN {table}")
+                })
+                .collect::<Vec<_>>();
+            // Walking the partial index of the open jobs reads no finished one.
+            let bounded = steps.iter().all(|step| {
+                (step.starts_with("SEARCH ") || step.contains(OPEN))
+                    && indexes.iter().any(|index| step.contains(index))
+            });
+            let used = indexes
+                .iter()
+                .all(|index| steps.iter().any(|step| step.contains(index)));
+            if !(bounded && used) {
+                wrong.push(format!("{name}, {table}: {plan:#?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     db.close().await
 }
 

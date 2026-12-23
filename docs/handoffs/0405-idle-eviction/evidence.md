@@ -70,3 +70,36 @@ Source facts in unchanged code that the change relies on (F, Phase 6).
   **Verbatim excerpt:**
   > /// The `--wait-timeout` a GitLab runner gets when its pool sets none (#139).
   > pub const GITLAB_DEFAULT_WAIT_TIMEOUT_SECS: u32 = 600;
+
+## Appended by T (Phase 7): facts the tests rely on
+
+- **Fact:** A pass updates a built-in runner's `updated_at` only when its status changes, so time passed in a test stays passed.
+  **Source:** `crates/gridops-reconciler/src/main.rs:1011`
+  **Verbatim excerpt:**
+  >                 "UPDATE runners SET status=?,last_heartbeat_at=?,updated_at=CASE WHEN status<>? THEN ? ELSE updated_at END WHERE id=?",
+
+- **Fact:** A pool's runners are looked at newest first, which the smaller-pool test uses.
+  **Source:** `crates/gridops-reconciler/src/main.rs:3768`
+  **Verbatim excerpt:**
+  >            WHERE runner.pool_id=? AND runner.deleted_at IS NULL ORDER BY runner.created_at DESC"#,
+
+- **Fact:** A runner for rebalancing must have been connected for two minutes.
+  **Source:** `crates/gridops-reconciler/src/per_run.rs:26`
+  **Verbatim excerpt:**
+  > const GRACE_MILLIS: i64 = 2 * 60_000;
+
+- **Fact:** `runners.id` is a text primary key, so a lookup by id shows as `sqlite_autoindex_runners_1` in a query plan.
+  **Source:** `migrations/0047_gitlab.sql:122-123`
+  **Verbatim excerpt:**
+  > CREATE TABLE `runners_new` (
+  > 	`id` text PRIMARY KEY NOT NULL,
+
+- **Fact:** The index through which a pool's runners are read.
+  **Source:** `migrations/0047_gitlab.sql:161`
+  **Verbatim excerpt:**
+  > CREATE INDEX `runners_pool_status_idx` ON `runners` (`pool_id`,`status`);
+
+- **Fact:** The index through which a run's jobs are read.
+  **Source:** `migrations/0001_initial.sql:238`
+  **Verbatim excerpt:**
+  > CREATE INDEX `workflow_jobs_run_status_idx` ON `workflow_jobs` (`run_id`,`status`);--> statement-breakpoint

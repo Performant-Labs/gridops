@@ -11,3 +11,9 @@
 - **Assumed:** GitHub's single-runner answer has the fields of its list entries, and its status is "online" or "offline"; any other status keeps the runner. An organization pool serves every repository of its installation, as the queue's ownership query has it.
 - **Hedged:** The grace starts only once fleet work waits, so an idle runner is released about 2 minutes later than before. GitLab fleet runners are no longer evicted. "Could take" stays OS-only over a whole organization. Two processes at once are guarded by the claim but not tested.
 - **Evidence:** Core and reconciler suites pass (reconciler 230, with T's 10; per_run_runners 5, with T's 1); fmt and clippy clean on both crates. Query plans read by hand; T's plan tests are still to come. See `handoff-F.md` and `evidence.md`.
+
+## T (Phase 7, GREEN) — 2026-12-23T03:19:00-07:00
+- **Decided:** PASS, no production change. Added tests for the claim against a job arriving during the lookup, the offline rule, the bound of 8 and the query plans, and ran the two-passes test for two processes too.
+- **Assumed:** F's offline rule, which keeps more runners than the brief's, is wanted: a test now pins it. GitLab fleet runners no longer being evicted is what the brief's rule for a runner without a GitHub id asks.
+- **Hedged:** Left for the PR or the merge: the later #409 commits widen the same macro in another form; GitLab runners; paused or stopped runners no longer moved by rebalancing; more than 8 kept runners hide an idle one. The 10 second lookup limit has no test.
+- **Evidence:** fmt and workspace clippy clean; workspace tests pass, except 14 `gridops-manager` socket tests that failed on a too long temporary directory and pass (117) with a short one; each of the injected faults failed its test. See `handoff-T-green.md`.

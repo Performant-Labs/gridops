@@ -339,6 +339,34 @@ async fn a_runner_that_never_connects_is_taken_only_past_the_registration_limit(
     full.finish().await
 }
 
+/// A runner that listened may have accepted a job just before it lost its
+/// connection, so it is not taken as soon as it is offline, however long it has
+/// run: only once passes have seen it offline for the registration limit.
+#[tokio::test]
+async fn a_runner_that_lost_its_connection_is_taken_only_after_the_limit_offline() -> Result<()> {
+    let full = Full::new(1).await?;
+    let lost = &full.runners[0];
+    full.let_work_wait().await?;
+    shows(full.github(), lost, "online", false);
+    assert_eq!(full.after_a_pass().await?, [0], "first seen listening");
+    wait(full.database(), 1).await?;
+    shows(full.github(), lost, "offline", false);
+    assert_eq!(full.after_a_pass().await?, [0], "connection lost");
+    wait(full.database(), 8).await?;
+    assert_eq!(
+        full.after_a_pass().await?,
+        [0],
+        "running for more than the limit, offline for less"
+    );
+    wait(full.database(), 3).await?;
+    assert_eq!(
+        full.after_a_pass().await?,
+        Vec::<usize>::new(),
+        "offline for more than the limit"
+    );
+    full.finish().await
+}
+
 /// Without an answer from GitHub nobody knows whether the runner listens or has
 /// a job, so it is kept: GitHub fails (then also past the registration limit,
 /// which is for a runner GitHub says is not there), the runner has no GitHub id
@@ -388,6 +416,34 @@ async fn a_connecting_runner_does_not_hide_an_idle_one_behind_it() -> Result<()>
     assert_eq!(full.after_a_pass().await?, [0, 1], "neither is known idle");
     wait(full.database(), 3).await?;
     assert_eq!(full.after_a_pass().await?, [0]);
+    full.finish().await
+}
+
+/// GitHub is asked about few runners: at most eight in one pass, the longest
+/// unchanged first, and none after the one whose place is taken.
+#[tokio::test]
+async fn a_pass_asks_github_about_eight_runners_at_most_and_stops_at_an_idle_one() -> Result<()> {
+    let full = Full::new(9).await?;
+    for runner in &full.runners {
+        shows(full.github(), runner, "online", true);
+    }
+    let paths = full
+        .runners
+        .iter()
+        .map(|runner| runner.path.clone())
+        .collect::<Vec<_>>();
+    let asked = || std::mem::take(&mut *locked(&full.github().runners_asked));
+    full.let_work_wait().await?;
+    asked();
+    full.fleet.pass().await?;
+    assert_eq!(asked(), paths[..8], "all busy");
+
+    shows(full.github(), &full.runners[0], "online", false);
+    full.fleet.pass().await?;
+    assert_eq!(asked(), paths[..8], "the first not yet idle for long");
+    wait(full.database(), 3).await?;
+    assert_eq!(full.after_a_pass().await?, [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(asked(), paths[..1], "the first is idle");
     full.finish().await
 }
 
@@ -469,12 +525,64 @@ async fn a_runner_that_accepted_a_job_is_kept_before_its_row_says_so() -> Result
     Ok(())
 }
 
-/// Two passes of one reconciler at once, both asking GitHub about the same
-/// runner before either acts: the idle runner is removed once, the one with a job and the one
-/// still connecting are not, and neither pass spoils what the other noted about
-/// how long a runner has listened.
+/// A job reaches `GridOps` while a pass waits for GitHub's answer about an idle
+/// runner, which by then has listened long enough: the runner is kept, whether
+/// the job names it or only waits for one like it.
+#[tokio::test]
+async fn a_job_that_arrives_while_github_is_asked_keeps_the_runner() -> Result<()> {
+    for names_it in [false, true] {
+        let full = Full::new(1).await?;
+        let idle = &full.runners[0];
+        let database = full.database();
+        shows(full.github(), idle, "online", false);
+        full.let_work_wait().await?;
+        assert_eq!(full.after_a_pass().await?, [0], "first seen listening");
+        wait(database, 3).await?;
+
+        // The answer is held until the job is stored.
+        let held = Arc::new(tokio::sync::Barrier::new(2));
+        *locked(&full.github().lookups_meet) = Some(Arc::clone(&held));
+        let asked_before = locked(&full.github().runners_asked).len();
+        let arrival = async {
+            while locked(&full.github().runners_asked).len() == asked_before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            sql(database, &queued_job(30, 11, r#"["linux-large"]"#)).await?;
+            if names_it {
+                job_started_on(database, 30, &idle.name).await?;
+            }
+            held.wait().await;
+            anyhow::Ok(())
+        };
+        let (left, arrived) = tokio::time::timeout(PASS_LIMIT, async {
+            tokio::join!(full.after_a_pass(), arrival)
+        })
+        .await?;
+        arrived?;
+        let what = format!("the job names it: {names_it}");
+        assert_eq!(left?, [0], "{what}");
+        assert_eq!(full.removals(), Vec::<String>::new(), "{what}");
+        full.finish().await?;
+    }
+    Ok(())
+}
+
+/// Two passes of one reconciler at once, or of two processes during a deploy,
+/// both asking GitHub about the same runner before either acts: the idle runner
+/// is removed once, the one with a job and the one still connecting are not, and
+/// neither pass spoils what the other noted about how long a runner has
+/// listened.
 #[tokio::test]
 async fn two_passes_at_once_take_one_idle_runner_once() -> Result<()> {
+    for other_process in [false, true] {
+        Box::pin(two_passes(other_process))
+            .await
+            .with_context(|| format!("two processes: {other_process}"))?;
+    }
+    Ok(())
+}
+
+async fn two_passes(other_process: bool) -> Result<()> {
     let full = Full::new(3).await?;
     let database = full.database();
     let [working, connecting, idle] = [0, 1, 2].map(|index| &full.runners[index]);
@@ -486,8 +594,12 @@ async fn two_passes_at_once_take_one_idle_runner_once() -> Result<()> {
     full.let_work_wait().await?;
 
     let first = &full.fleet.setup.app;
-    // Shares what the reconciler keeps in memory.
-    let second = first.clone();
+    // One process shares what it keeps in memory; another has its own.
+    let second = if other_process {
+        full.fleet.setup.second_reconciler().await?
+    } else {
+        first.clone()
+    };
     *locked(&full.github().lookups_meet) = Some(Arc::new(tokio::sync::Barrier::new(2)));
     let both = async || {
         tokio::time::timeout(PASS_LIMIT * 2, async {
@@ -511,6 +623,9 @@ async fn two_passes_at_once_take_one_idle_runner_once() -> Result<()> {
     .fetch_one(database)
     .await?;
     assert_eq!(recorded, 1, "recorded once");
+    if other_process {
+        second.database.close().await;
+    }
     full.finish().await
 }
 
@@ -632,4 +747,73 @@ async fn a_smaller_pool_loses_an_idle_runner_at_once_and_none_with_a_job() -> Re
         .collect::<Vec<_>>();
     assert_eq!(left, [working.id.as_str()], "{idle:?} is the idle one");
     setup.finish().await
+}
+
+// ---------------------------------------------------------------------------
+// What it reads
+// ---------------------------------------------------------------------------
+
+/// The pick and the claim search `runners` and `workflow_jobs` through an index,
+/// and read no finished job: production's database is large.
+#[tokio::test]
+async fn the_pick_and_the_claim_read_runners_and_jobs_through_indexes() -> Result<()> {
+    const OPEN: &str = "workflow_jobs_open_created_idx";
+    let directory = tempfile::Builder::new()
+        .prefix("gridops-eviction-plan-")
+        .tempdir()?;
+    let database = gridops_core::connect_database_path(&directory.path().join("db.sqlite")).await?;
+    let mut wrong = Vec::new();
+    for (name, statement, runner_index) in [
+        (
+            "IDLE_FLEET_RUNNERS",
+            IDLE_FLEET_RUNNERS,
+            "runners_pool_status_idx",
+        ),
+        (
+            "CLAIM_IDLE_FLEET_RUNNER",
+            CLAIM_IDLE_FLEET_RUNNER,
+            "sqlite_autoindex_runners_1",
+        ),
+    ] {
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {statement}"
+        )))
+        .fetch_all(&database)
+        .await?
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        // Each table read, and every index it may be read through; all of them
+        // are used.
+        for (table, indexes) in [
+            ("r", &[runner_index][..]),
+            ("taken", &["workflow_jobs_run_status_idx", OPEN]),
+            ("job", &[OPEN]),
+            ("run", &["INTEGER PRIMARY KEY"]),
+        ] {
+            let steps = plan
+                .iter()
+                .filter(|step| {
+                    step.starts_with(&format!("SEARCH {table} "))
+                        || step.starts_with(&format!("SCAN {table} "))
+                        || **step == format!("SCAN {table}")
+                })
+                .collect::<Vec<_>>();
+            // Walking the partial index of the open jobs reads no finished one.
+            let bounded = steps.iter().all(|step| {
+                (step.starts_with("SEARCH ") || step.contains(OPEN))
+                    && indexes.iter().any(|index| step.contains(index))
+            });
+            let used = indexes
+                .iter()
+                .all(|index| steps.iter().any(|step| step.contains(index)));
+            if !(bounded && used) {
+                wrong.push(format!("{name}, {table}: {plan:#?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    database.close().await;
+    directory.close()?;
+    Ok(())
 }
