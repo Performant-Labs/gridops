@@ -15,14 +15,18 @@ use gridops_core::{
     PoolDemand, RepositoryCapacity, RunTarget, RunnerPurpose,
     fleet::{FleetService, targets},
     now_millis,
-    per_run::{QUEUED_RUN_STARTS, SETTLED_RUN_RUNNERS, SETTLED_RUNNERS, UNWANTED_RUN_STARTS},
+    per_run::{
+        CLAIM_SETTLED_RUNNER, QUEUED_RUN_STARTS, SETTLED_RUN_RUNNERS, SETTLED_RUNNERS,
+        UNWANTED_RUN_STARTS,
+    },
     pool_places, pool_room_for_runs,
 };
 use serde_json::json;
 
 use super::{
-    ManagerView, Pool, ProvisionAttempt, Reconciler, RunStart, Runner, active_status, builtin_host,
-    cleanup_unrecorded_manager_runner, delete_runner, run_start, runners, system_event,
+    Lookups, ManagerView, Pool, ProvisionAttempt, Reconciler, RunStart, Runner, active_status,
+    builtin_host, cleanup_unrecorded_manager_runner, delete_runner, run_start, runners,
+    system_event,
 };
 
 /// How long a runner must have been connected, and its run without a waiting
@@ -73,6 +77,8 @@ pub(super) struct Starting<'a> {
     coming_back: Option<i64>,
     /// How many of those are kept for the runs that wait for them.
     kept: i64,
+    /// What it may still ask GitHub about the pool's machine runners (#405).
+    pub(super) lookups: Lookups,
 }
 
 impl<'a> Starting<'a> {
@@ -84,6 +90,7 @@ impl<'a> Starting<'a> {
             made_places: 0,
             coming_back: None,
             kept: 0,
+            lookups: Lookups::new(),
         }
     }
 }
@@ -555,13 +562,14 @@ async fn make_place(
             continue;
         }
         let start = run_start(app, view, pool, builtin_enabled, run, starting).await?;
+        let (demand, lookups) = (starting.demand, &mut starting.lookups);
         let made = match &start {
             // No runner can go at all, so no other run has a place either.
             RunStart::Possible => {
-                return make_room(app, view, pool, starting.demand, Room::Anywhere).await;
+                return make_room(app, view, pool, demand, Room::Anywhere, lookups).await;
             }
             RunStart::PossibleOn(machines) => {
-                make_room(app, view, pool, starting.demand, Room::Machines(machines)).await?
+                make_room(app, view, pool, demand, Room::Machines(machines), lookups).await?
             }
             RunStart::Impossible => false,
         };
@@ -577,29 +585,35 @@ async fn make_place(
 /// runner can have its place, and answers whether it did. Only a run's own
 /// runner can take its jobs, so without this a pool full of idle plain runners
 /// would leave them waiting. A runner on a machine out of reach is not one of
-/// them ([`SETTLED_RUNNERS`]).
+/// them ([`SETTLED_RUNNERS`]). One on a machine goes only by GitHub's word that
+/// it listens and has no job, as for any other work that waits (#405,
+/// [`Lookups::give_up`]): its container may run for minutes before it connects.
 pub(super) async fn make_room(
     app: &Reconciler,
     view: &ManagerView,
     pool: &Pool,
     demand: &PoolDemand,
     room: Room<'_>,
+    lookups: &mut Lookups,
 ) -> Result<bool> {
     if demand.spare_plain.is_empty() {
         return Ok(false);
     }
-    let settled: Vec<String> = sqlx::query_scalar(SETTLED_RUNNERS)
+    // Each with when it was first seen running.
+    let settled = sqlx::query_as::<_, (String, i64)>(SETTLED_RUNNERS)
         .bind(serde_json::to_string(&demand.spare_plain)?)
         .bind(now_millis() - GRACE_MILLIS)
         .fetch_all(&app.database)
-        .await?;
+        .await?
+        .into_iter()
+        .collect::<HashMap<String, i64>>();
     let on_machines: Vec<String> = if let Room::Machines(machines) = room {
         sqlx::query_scalar(
             "SELECT workload_id FROM workload_placements
               WHERE workload_id IN (SELECT value FROM json_each(?))
                 AND host_id IN (SELECT value FROM json_each(?))",
         )
-        .bind(serde_json::to_string(&settled)?)
+        .bind(serde_json::to_string(&settled.keys().collect::<Vec<_>>())?)
         .bind(serde_json::to_string(machines)?)
         .fetch_all(&app.database)
         .await?
@@ -607,7 +621,7 @@ pub(super) async fn make_room(
         Vec::new()
     };
     for runner in runners(app, &pool.id).await?.iter().filter(|runner| {
-        settled.contains(&runner.id)
+        settled.contains_key(&runner.id)
             && runner.ci_platform == "github"
             && match room {
                 Room::Anywhere => true,
@@ -615,9 +629,35 @@ pub(super) async fn make_room(
                 Room::Machines(_) => on_machines.contains(&runner.id),
             }
     }) {
+        if runner.fleet {
+            let running_since = settled[&runner.id];
+            if !lookups.give_up(app, pool, runner, running_since).await
+                || !claim(app, runner).await?
+            {
+                continue;
+            }
+        }
         if delete_runner(app, view, pool, runner).await? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Claims a machine's idle runner that GitHub was asked about, so that it is
+/// removed once and not with a job it got meanwhile ([`CLAIM_SETTLED_RUNNER`]).
+async fn claim(app: &Reconciler, runner: &Runner) -> Result<bool> {
+    let now = now_millis();
+    let claimed = sqlx::query(CLAIM_SETTLED_RUNNER)
+        .bind(&runner.id)
+        .bind(now - GRACE_MILLIS)
+        .bind(now)
+        .execute(&app.database)
+        .await?
+        .rows_affected()
+        == 1;
+    if claimed {
+        app.sightings.forget(&runner.id);
+    }
+    Ok(claimed)
 }

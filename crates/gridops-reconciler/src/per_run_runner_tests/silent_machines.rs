@@ -367,6 +367,7 @@ async fn one_place_costs_one_warm_runner() -> Result<()> {
     let database = &fleet.setup.app.database;
     switch(database, true).await?;
     later(database, 5).await?;
+    seen_listening(&fleet.setup).await?;
     another_run(database, 101, 6).await?;
     another_run(database, 100, 1).await?;
     for round in 1..=3 {

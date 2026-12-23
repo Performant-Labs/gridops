@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::{
     FleetError, Principal, SubmitIntent, WorkloadKind,
-    failure::{PLACEMENT_FAILED_EVENT, PlacementFailureReason},
+    failure::{MACHINE_LOST, PLACEMENT_FAILED_EVENT, PlacementFailureReason},
     ids::{Generation, OperationId, PlacementId, WorkloadId},
     service::submit_intent_in,
     start_health::is_retryable_start_failure,
@@ -49,7 +49,34 @@ pub const RETRY_WINDOW_MILLIS: i64 = 5 * 60_000;
 /// placement's events always carry its host (the table's foreign key on
 /// `(placement_id,host_id,target_id)`), so naming it finds the same row.
 /// Binds the placement's host, the placement and the event kind.
-pub(super) const LAST_FAILURE: &str = "SELECT created_at,detail_json FROM fleet_events
+pub(crate) const LAST_FAILURE: &str = "SELECT created_at,detail_json FROM fleet_events
+  WHERE host_id=? AND placement_id=? AND kind=? ORDER BY cursor DESC LIMIT 1";
+
+/// Whether the placement's newest failure is an administrator's release of a
+/// runner lost with its machine (#422). That runner did not fail to start, so
+/// a pass counts nothing against its pool for it. Reads the placement's own
+/// newest failure by [`LAST_FAILURE`], through its host.
+///
+/// # Errors
+/// The read fails.
+pub async fn released_with_lost_machine(
+    pool: &SqlitePool,
+    host: &str,
+    placement: PlacementId,
+) -> Result<bool, FleetError> {
+    let detail: Option<String> = sqlx::query_scalar(LAST_FAILURE_DETAIL)
+        .bind(host)
+        .bind(placement.to_string())
+        .bind(PLACEMENT_FAILED_EVENT)
+        .fetch_optional(pool)
+        .await?;
+    Ok(detail
+        .and_then(|detail| serde_json::from_str::<Value>(&detail).ok())
+        .is_some_and(|detail| detail.get(MACHINE_LOST) == Some(&Value::Bool(true))))
+}
+
+/// [`LAST_FAILURE`], reading only the detail: the same index and order.
+pub(crate) const LAST_FAILURE_DETAIL: &str = "SELECT detail_json FROM fleet_events
   WHERE host_id=? AND placement_id=? AND kind=? ORDER BY cursor DESC LIMIT 1";
 
 /// Records the replacement of a runner, unless that was for one workflow run

@@ -14,8 +14,8 @@ use gridops_core::{
     fleet::targets::{self, FleetSettingsInput},
     now_millis,
     per_run::{
-        RUN_NEEDS_RUNNER, RUNNERS_ON_THE_WAY, SETTLED_RUN_RUNNERS, SETTLED_RUNNERS,
-        UNWANTED_RUN_STARTS, parse_run_label, requested_labels,
+        CLAIM_SETTLED_RUNNER, RUN_NEEDS_RUNNER, RUNNERS_ON_THE_WAY, SETTLED_RUN_RUNNERS,
+        SETTLED_RUNNERS, UNWANTED_RUN_STARTS, parse_run_label, requested_labels,
     },
     queued_job_ownership,
 };
@@ -390,6 +390,11 @@ async fn the_count_and_the_clean_up_scan_neither_runners_nor_workflow_jobs() -> 
             &["runner", "asking"],
         ),
         ("SETTLED_RUNNERS", SETTLED_RUNNERS, &["runner", "taken"]),
+        (
+            "CLAIM_SETTLED_RUNNER",
+            CLAIM_SETTLED_RUNNER,
+            &["runner", "taken"],
+        ),
     ] {
         let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {statement}"

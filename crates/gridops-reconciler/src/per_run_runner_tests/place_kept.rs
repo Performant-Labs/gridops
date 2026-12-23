@@ -82,6 +82,7 @@ async fn a_run_gets_the_place_of_the_warm_runner_though_the_minimum_is_then_shor
     stuck(database, &first[0]).await?;
     let (warm_runner, _) = fleet.running().await?;
     later(database, 5).await?;
+    seen_listening(&fleet.setup).await?;
     another_run(database, 100, 1).await?;
     fleet.pass().await?;
     assert!(removed(database, &warm_runner).await?, "the setup");
@@ -106,6 +107,7 @@ async fn a_plain_request_queued_before_the_run_does_not_take_the_place_kept_for_
     fleet.pass().await?;
     assert_eq!(plain_requests(database).await?, 1, "the setup");
     later(database, 5).await?;
+    seen_listening(&fleet.setup).await?;
     another_run(database, 100, 1).await?;
     fleet.pass().await?;
     assert!(removed(database, &runners[1]).await?, "the setup");
@@ -239,6 +241,7 @@ async fn a_warm_runner_on_a_paused_machine_is_not_given_up_for_a_run() -> Result
         )
         .await?;
         later(database, 5).await?;
+        seen_listening(&fleet.setup).await?;
         another_run(database, 100, 1).await?;
         for _ in 0..3 {
             heard(database, HOST).await?;
@@ -262,6 +265,103 @@ async fn a_warm_runner_on_a_paused_machine_is_not_given_up_for_a_run() -> Result
         fleet.finish().await?;
     }
     Ok(())
+}
+
+/// The place of a machine's warm runner goes to a run by the same word as to any
+/// other waiting work (#405): not while the runner still connects, though its
+/// container has run for minutes, nor while GitHub shows it with a job, nor
+/// before passes have seen it listen for the grace period. Then it goes, and the
+/// run gets its place.
+#[tokio::test]
+async fn a_machines_warm_runner_gives_way_to_a_run_only_by_githubs_word() -> Result<()> {
+    let fleet = one_place(true).await?;
+    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+    let (warm_runner, _) = fleet.running().await?;
+    later(database, 5).await?;
+    another_run(database, 100, 1).await?;
+    for (status, busy, minutes, when) in [
+        ("offline", false, 0, "connecting"),
+        (
+            "offline",
+            false,
+            3,
+            "connecting for longer than the grace period",
+        ),
+        ("online", true, 3, "with a job GridOps has not heard of"),
+        ("online", false, 3, "first seen listening"),
+        ("online", false, 1, "listening for a minute"),
+    ] {
+        the_clock_moves(minutes).await;
+        github_shows(setup, status, busy).await?;
+        fleet.pass().await?;
+        assert!(!removed(database, &warm_runner).await?, "removed: {when}");
+    }
+    the_clock_moves(2).await;
+    fleet.pass().await?;
+    assert!(
+        removed(database, &warm_runner).await?,
+        "kept though it has listened for three minutes"
+    );
+    proven_gone(&fleet, &warm_runner).await?;
+    assert_eq!(
+        placed(database, 100).await?,
+        1,
+        "the run has no runner on a machine"
+    );
+    fleet.finish().await
+}
+
+/// A job that names the warm runner arrives while a pass waits for GitHub's
+/// answer about it: the runner is not given up for the run.
+#[tokio::test]
+async fn a_job_that_arrives_while_github_is_asked_keeps_the_warm_runner_from_a_run() -> Result<()> {
+    let fleet = one_place(true).await?;
+    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+    let (warm_runner, _) = fleet.running().await?;
+    later(database, 5).await?;
+    another_run(database, 100, 1).await?;
+    seen_listening(setup).await?;
+
+    let github = &setup.github_registrations;
+    let held = Arc::new(tokio::sync::Barrier::new(2));
+    *github
+        .lookups_meet
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&held));
+    let asked = || {
+        github
+            .runners_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    };
+    let arrival = async {
+        while asked() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sql(
+            database,
+            &format!(
+                "{}{} UPDATE workflow_jobs SET status='in_progress',started_at=updated_at,
+                   runner_name=(SELECT name FROM runners WHERE id='{warm_runner}') WHERE id=2000",
+                run(200, "pull_request", "topic"),
+                job(2000, 200, 1, LABEL)
+            ),
+        )
+        .await?;
+        held.wait().await;
+        anyhow::Ok(())
+    };
+    let (passed, arrived) =
+        tokio::time::timeout(PASS_LIMIT, async { tokio::join!(fleet.pass(), arrival) }).await?;
+    passed?;
+    arrived?;
+    assert_eq!(asked(), 1, "the setup: GitHub was asked about it");
+    assert!(
+        !removed(database, &warm_runner).await?,
+        "removed with a job"
+    );
+    fleet.finish().await
 }
 
 /// While a run waits, a pool asks a platform for one plain runner at a time:
@@ -309,30 +409,36 @@ async fn the_eviction_reads_live_placements_and_walks_no_pools_history() -> Resu
          ANALYZE;",
     )
     .await?;
-    let steps: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "EXPLAIN QUERY PLAN {IDLE_FLEET_RUNNER_TO_EVICT}"
-    )))
-    .fetch_all(database)
-    .await?
-    .iter()
-    .map(|row| row.get("detail"))
-    .collect();
-    for index in [
-        "workload_placements_unsettled_idx",
-        "capacity_allocations_held_idx",
+    for statement in [
+        IDLE_FLEET_RUNNERS,
+        CLAIM_IDLE_FLEET_RUNNER,
+        IDLE_OTHER_FLEET_RUNNER,
     ] {
-        assert!(
-            steps.iter().any(|step| step.contains(index)),
-            "no step reads {index}: {steps:#?}"
-        );
+        let steps: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {statement}"
+        )))
+        .fetch_all(database)
+        .await?
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        for index in [
+            "workload_placements_unsettled_idx",
+            "capacity_allocations_held_idx",
+        ] {
+            assert!(
+                steps.iter().any(|step| step.contains(index)),
+                "no step reads {index}: {steps:#?}"
+            );
+        }
+        let walks = steps.iter().any(|step| {
+            ["r", "gone", "asking"]
+                .iter()
+                .any(|table| format!("{step} ").starts_with(&format!("SCAN {table} ")))
+                || (step.starts_with("SEARCH r ") && step.ends_with("(pool_id=?)"))
+        });
+        assert!(!walks, "a pool's history is walked: {steps:#?}");
     }
-    let walks = steps.iter().any(|step| {
-        ["r", "gone", "asking"]
-            .iter()
-            .any(|table| format!("{step} ").starts_with(&format!("SCAN {table} ")))
-            || (step.starts_with("SEARCH r ") && step.ends_with("(pool_id=?)"))
-    });
-    assert!(!walks, "a pool's history is walked: {steps:#?}");
     setup.finish().await
 }
 

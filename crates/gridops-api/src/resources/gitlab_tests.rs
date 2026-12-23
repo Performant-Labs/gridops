@@ -1698,6 +1698,53 @@ async fn reconciling_a_gitlab_pool_hands_its_starts_to_the_reconciler() -> Resul
     Ok(())
 }
 
+/// Only somebody's own delete is marked as an order to stop the runner; what
+/// pausing or reconciling a pool removes is not, so that a job which turns up
+/// on it keeps it (#421).
+#[tokio::test]
+async fn only_a_runners_own_delete_is_recorded_as_ordered() -> Result<()> {
+    let h = harness().await?;
+    let scope = project(42, "acme/app")?;
+    h.seed_connection(CONNECTION_1, GITLAB, scope.clone())
+        .await?;
+    h.seed_pool(GITLAB_POOL, "gitlab-pool", "gitlab", &[CONNECTION_1])
+        .await?;
+    for runner in ["ordered", "reconciled", "paused"] {
+        let gitlab_id = h.gitlab_runner(GITLAB, &scope).await?;
+        h.seed_runner(runner, GITLAB_POOL, Some(CONNECTION_1), Some(gitlab_id))
+            .await?;
+    }
+    sqlx::query("UPDATE runners SET status='failed' WHERE id='reconciled'")
+        .execute(&h.database)
+        .await?;
+    let pool = format!("/api/v1/runner-pools/{GITLAB_POOL}/action");
+    for (path, action) in [
+        ("/api/v1/runners/ordered/action", "delete"),
+        (pool.as_str(), "reconcile"),
+        (pool.as_str(), "pause"),
+    ] {
+        let (status, body) = h
+            .as_admin(Method::POST, path, Some(json!({"action": action})))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{action}: {body}");
+    }
+    let marks: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT runner_id,json_extract(metadata,'$.ordered') FROM runner_events
+          WHERE event='Runner deleted' ORDER BY runner_id",
+    )
+    .fetch_all(&h.database)
+    .await?;
+    assert_eq!(
+        marks,
+        [
+            ("ordered".to_owned(), 1),
+            ("paused".to_owned(), 0),
+            ("reconciled".to_owned(), 0)
+        ]
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Runner delete: the GitLab arm (D17)
 // ---------------------------------------------------------------------------

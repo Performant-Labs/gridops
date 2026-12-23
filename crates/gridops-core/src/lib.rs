@@ -13,11 +13,13 @@ pub mod fleet;
 pub mod fleet_health;
 pub mod github;
 pub mod gitlab;
+pub mod idle_runner;
 pub mod job_log;
 pub mod models;
 pub mod per_run;
 pub mod provisioning;
 pub mod retention;
+pub mod runner_jobs;
 pub mod tart_host;
 
 pub use autoscaling::{
@@ -25,9 +27,9 @@ pub use autoscaling::{
     QueuedJob, QueuedJobOwner, QueuedStart, RepositoryCapacity, RunTarget, RunnerPurpose,
     WaitingJobOwner, WaitingJobPools, assigned_queued_jobs, compatible_runner_provider,
     effective_runner_labels, is_catch_all_label, is_runner_system_label, next_runner_provider,
-    next_runner_repository, plain_queued_jobs, pool_demand, pool_places, pool_platform_labels,
-    pool_room_for_runs, provider_capacities, provider_capacity_deficit, provider_supports_labels,
-    queued_job_assignments, queued_job_ownership, repository_capacities,
+    next_runner_repository, plain_queued_jobs, platform_eligibility, pool_demand, pool_places,
+    pool_platform_labels, pool_room_for_runs, provider_capacities, provider_capacity_deficit,
+    provider_supports_labels, queued_job_assignments, queued_job_ownership, repository_capacities,
     repository_capacity_deficit, runner_arch_label, runner_supports_system_label,
     runner_system_labels, scale_up_target, waiting_job_ownership, waiting_job_pools,
 };

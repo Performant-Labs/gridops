@@ -98,7 +98,10 @@ more runners online than its desired count, and a job that asks for its run's
 label never raises the count.
 
 A runner that is still connecting, or that a job names, is never removed by the
-clean-up or to make room, even while it is not shown as busy yet.
+clean-up or to make room, even while it is not shown as busy yet. A machine's
+plain runner makes room for a run only once GitHub has shown it online and
+without a job for 2 minutes, as for [any other waiting
+work](fleet-api.md#domain-relationships) (#405).
 
 **Only a pool with autoscaling on starts runners for these jobs**, whether the
 setting is on or off. With autoscaling off (manual mode) a pool keeps its fixed

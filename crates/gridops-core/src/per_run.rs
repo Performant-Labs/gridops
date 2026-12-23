@@ -7,9 +7,10 @@
 //!
 //! This module is the one place that says what such a label is
 //! ([`parse_run_label`], [`requested_labels`] and, in SQL,
-//! [`own_run_label!`](crate::own_run_label)), whether a run still needs a
-//! runner ([`run_needs_runner!`](crate::run_needs_runner)) and whether an idle
-//! runner may be removed ([`runner_is_settled_idle!`](crate::runner_is_settled_idle)).
+//! [`own_run_label!`](crate::own_run_label)) and whether a run still needs a
+//! runner ([`run_needs_runner!`](crate::run_needs_runner)). Whether an idle
+//! runner may be removed is said in `idle_runner`
+//! ([`runner_is_settled_idle!`](crate::runner_is_settled_idle)).
 //! `testdata/per-run-labels.json` holds the cases every matcher is tested on.
 //!
 //! It is also the one place that asks for heartbeats, epochs and proof to say
@@ -265,17 +266,13 @@ macro_rules! of_an_earlier_epoch {
 /// SQL: nobody can say whether `runners` row `$runner` will ever take a job: its
 /// machine is silent ([`on_a_silent_machine!`](crate::on_a_silent_machine)), or
 /// has started a new epoch
-/// ([`of_an_earlier_epoch!`](crate::of_an_earlier_epoch)). Binds nothing.
+/// ([`of_an_earlier_epoch!`](crate::of_an_earlier_epoch)). Said of the runner's
+/// placement by [`placement_out_of_sight!`](crate::placement_out_of_sight), as
+/// for the repair of a lost one (#422). Binds nothing.
 #[macro_export]
 macro_rules! runner_out_of_sight {
     ($runner:literal) => {
-        concat!(
-            "(",
-            $crate::on_a_silent_machine!($runner),
-            " OR ",
-            $crate::of_an_earlier_epoch!($runner),
-            ")"
-        )
+        $crate::placed_where!($runner, $crate::placement_out_of_sight!("seen", "seen_on"))
     };
 }
 
@@ -388,70 +385,6 @@ macro_rules! run_needs_runner {
     };
 }
 
-/// SQL: `runners` row `$runner` is idle for certain, so removing it kills no
-/// job and interrupts no start. Every condition is needed, because GitHub may
-/// show a runner as not busy for a while after it accepted a job (#405):
-///
-/// - it is `online` or `idle` and not busy: a `starting` runner is connecting;
-/// - it connected before `$before`, whenever it was started. `registered_at`
-///   is when its container or process was first seen running, the closest
-///   `GridOps` knows to when it began to listen;
-/// - no open job names it, by name, GitHub id or `current_job_id`. For a runner
-///   of one run (`for_a_run`) only that run's jobs count, since it can take no
-///   other, and they are found by the run's index; for a `plain` runner every
-///   open job does, read through the partial index of open jobs, which the
-///   statement names so that a different plan cannot scan the finished ones.
-///
-/// What none of these can show is a job GitHub gave the runner that `GridOps`
-/// has not heard of. GitHub then refuses to remove the runner, and it is kept.
-/// `$before` is a bind or an expression.
-#[macro_export]
-macro_rules! runner_is_settled_idle {
-    (plain $runner:literal, $before:literal) => {
-        $crate::runner_is_settled_idle!(
-            @jobs " INDEXED BY workflow_jobs_open_created_idx",
-            "",
-            $runner,
-            $before
-        )
-    };
-    (for_a_run $runner:literal, $before:literal) => {
-        $crate::runner_is_settled_idle!(
-            @jobs "",
-            concat!("taken.run_id=", $runner, ".target_run_id AND "),
-            $runner,
-            $before
-        )
-    };
-    (@jobs $index:literal, $of_its_run:expr, $runner:literal, $before:literal) => {
-        concat!(
-            "(",
-            $runner,
-            ".status IN ('online','idle') AND ",
-            $runner,
-            ".busy=0 AND ",
-            $runner,
-            ".deleted_at IS NULL AND COALESCE(",
-            $runner,
-            ".registered_at,",
-            $runner,
-            ".updated_at)<=",
-            $before,
-            " AND NOT EXISTS (SELECT 1 FROM workflow_jobs taken",
-            $index,
-            " WHERE ",
-            $of_its_run,
-            "taken.status<>'completed' AND (taken.runner_name=",
-            $runner,
-            ".name OR taken.runner_id=",
-            $runner,
-            ".github_runner_id OR taken.id=",
-            $runner,
-            ".current_job_id)))"
-        )
-    };
-}
-
 /// SQL: the run of the `runners` row `runner` has a job waiting for the runner's
 /// label, or had one after `$since`. When a job stopped waiting is read from
 /// its own times (it started, or it ended without starting), not from
@@ -535,13 +468,25 @@ pub const QUEUED_RUN_STARTS: &str =
 /// Those of the plain runners in the JSON array `?1` that are idle for certain
 /// and connected by `?2`, and whose place comes free once they are removed: not
 /// those on a machine out of reach
-/// ([`on_a_machine_out_of_reach!`](crate::on_a_machine_out_of_reach)).
+/// ([`on_a_machine_out_of_reach!`](crate::on_a_machine_out_of_reach)). Each with
+/// when it was first seen running.
 pub const SETTLED_RUNNERS: &str = concat!(
-    "SELECT runner.id FROM runners runner
+    "SELECT runner.id,COALESCE(runner.registered_at,runner.updated_at) FROM runners runner
       WHERE runner.id IN (SELECT value FROM json_each(?1)) AND NOT ",
     crate::on_a_machine_out_of_reach!("runner"),
     " AND ",
-    crate::runner_is_settled_idle!(plain "runner", "?2")
+    crate::runner_is_settled_idle!("runner", "?2")
+);
+
+/// Claims the plain fleet runner `?1` at `?3`, so that a run can have its place,
+/// if it is still one of [`SETTLED_RUNNERS`] and nothing changed its row since
+/// `?2`. GitHub was asked about it meanwhile (#405): a job that names it by now
+/// keeps it, and of two passes that chose it one gets it.
+pub const CLAIM_SETTLED_RUNNER: &str = concat!(
+    "UPDATE runners AS runner SET updated_at=?3 WHERE runner.id=?1 AND runner.updated_at<=?2 AND NOT ",
+    crate::on_a_machine_out_of_reach!("runner"),
+    " AND ",
+    crate::runner_is_settled_idle!("runner", "?2")
 );
 
 /// Whether run `run_id` has more jobs waiting for `label` than runners with it

@@ -1559,8 +1559,9 @@ macro_rules! queue_timeout_millis {
 }
 
 /// How long a start that no machine takes is waited for. A start request older
-/// than this is given up, and a runner on a machine that has said nothing for
-/// this long no longer counts as on the way for its run (#409).
+/// than this is given up, and a machine that has said nothing for this long can
+/// no longer be asked about its runners (#422), so one there for a run no longer
+/// counts as on the way for it (#409).
 pub const QUEUE_TIMEOUT_MILLIS: i64 = crate::queue_timeout_millis!();
 
 /// SQL: each backend, with its host and resource domain, that an active,

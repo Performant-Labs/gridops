@@ -1279,6 +1279,7 @@ async fn without_per_run_labels_a_queued_replacement_costs_an_idle_runner_as_bef
     let (fleet, runners) = warm_fleet(2, 2, 2).await?;
     let database = &fleet.setup.app.database;
     later(database, 5).await?;
+    seen_listening(&fleet.setup).await?;
     sql(
         database,
         &format!(
