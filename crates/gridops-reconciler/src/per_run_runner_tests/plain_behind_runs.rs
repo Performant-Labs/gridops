@@ -1,0 +1,459 @@
+//! Plain start requests behind a run that waits for a machine (#409). A pool
+//! asks a platform for one of its runs at a time, so a run may be told to wait
+//! while a machine has room for several. A plain request recorded meanwhile, for
+//! a job with a later turn, would get the room the run waits for: two places
+//! that come free before the next pass go to the two requests that wait.
+//!
+//! Whole reconciler passes on the real database file, on the fleet machines of
+//! the parent module.
+
+use super::blocked_starts::{add_platform, job_on, last_heard, number, warm_fleet, written};
+use super::place_kept::{placed, placement_of, plain_requests};
+use super::silent_machines::another_run;
+use super::*;
+
+/// `pool-gh` on a machine that prepares `prepares` runners at a time, with
+/// `queue` (SQL) waiting.
+async fn machine(prepares: i64, queue: &str) -> Result<Fleet> {
+    let fleet = Fleet::github_autoscaling(&format!(
+        "{REPOSITORIES} UPDATE fleet_hosts SET max_pending_prepares={prepares}; {queue}"
+    ))
+    .await?;
+    switch(&fleet.setup.app.database, true).await?;
+    Ok(fleet)
+}
+
+/// Run 200 with a plain job for each of `minutes` it has waited.
+fn plain_jobs(minutes: &[i64]) -> String {
+    let jobs = (2000..)
+        .zip(minutes)
+        .map(|(id, minutes)| job(id, 200, *minutes, LABEL))
+        .collect::<String>();
+    format!("{}{jobs}", run(200, "pull_request", "topic"))
+}
+
+/// The run of each runner `pool-gh` still has, in the order they were asked for;
+/// `None` for a plain one.
+async fn asked_for(database: &SqlitePool) -> Result<Vec<Option<i64>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT target_run_id FROM runners WHERE pool_id='pool-gh' AND deleted_at IS NULL
+            AND status IN ('starting','online','idle') ORDER BY rowid",
+    )
+    .fetch_all(database)
+    .await?)
+}
+
+/// The same for the runners a machine has taken, in the order it took them.
+async fn taken(database: &SqlitePool) -> Result<Vec<Option<i64>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT r.target_run_id FROM workload_placements p JOIN runners r ON r.id=p.workload_id
+          WHERE r.pool_id='pool-gh' ORDER BY p.rowid",
+    )
+    .fetch_all(database)
+    .await?)
+}
+
+/// The machine does everything it was asked to, so that all it prepared starts
+/// and as many places to prepare come free at once.
+async fn answers(fleet: &Fleet) -> Result<()> {
+    let asked: Vec<(String, String)> = sqlx::query_as(
+        "SELECT placement_id,kind FROM host_commands WHERE state IN ('pending','delivered')
+            AND kind IN ('prepare_environment','start_runner') ORDER BY cursor",
+    )
+    .fetch_all(&fleet.setup.app.database)
+    .await?;
+    for (placement, kind) in asked {
+        let placement = placement.parse()?;
+        if kind == "start_runner" {
+            fleet.started(placement).await?;
+        } else {
+            fleet.prepared(placement).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Passes until every waiting job has its runner.
+async fn serve(fleet: &Fleet) -> Result<()> {
+    for _ in 0..6 {
+        answers(fleet).await?;
+        fleet.pass().await?;
+    }
+    Ok(())
+}
+
+/// The first run has one job more than the machine prepares at a time, so the
+/// second run waits behind its last request. The younger plain job is not asked
+/// for before that run, and gets its runner after it.
+#[tokio::test]
+async fn a_younger_plain_job_is_not_asked_for_while_a_run_waits_for_the_platform() -> Result<()> {
+    let mut wrong = Vec::new();
+    for prepares in [1, 2] {
+        let fleet = machine(
+            prepares,
+            &format!(
+                "{}{}{}",
+                waiting_run(100, prepares + 1, 8),
+                waiting_run(101, 1, 6),
+                plain_jobs(&[3])
+            ),
+        )
+        .await?;
+        let database = &fleet.setup.app.database;
+        let first = vec![Some(100); usize::try_from(prepares + 1)?];
+        fleet.pass().await?;
+        let asked = asked_for(database).await?;
+        if asked != first {
+            wrong.push(format!("{prepares} at a time: asked for {asked:?}"));
+        }
+        serve(&fleet).await?;
+        let order = taken(database).await?;
+        if order != [first, vec![Some(101), None]].concat() {
+            wrong.push(format!("{prepares} at a time: served {order:?}"));
+        }
+        fleet.finish().await?;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The plain runners of the pool's minimum come after every waiting job, so none
+/// is asked for before the run that waits.
+#[tokio::test]
+async fn nor_is_one_for_the_pools_minimum() -> Result<()> {
+    let fleet = machine(
+        2,
+        &format!(
+            "UPDATE runner_pools SET min_count=1,desired_count=1 WHERE id='pool-gh';{}{}",
+            waiting_run(100, 3, 8),
+            waiting_run(101, 1, 6)
+        ),
+    )
+    .await?;
+    let database = &fleet.setup.app.database;
+    fleet.pass().await?;
+    assert_eq!(asked_for(database).await?, [Some(100); 3]);
+    serve(&fleet).await?;
+    assert_eq!(
+        taken(database).await?,
+        [Some(100), Some(100), Some(100), Some(101), None]
+    );
+    fleet.finish().await
+}
+
+/// A plain job older than the run that waits keeps its turn: it is asked for in
+/// the same pass and served before that run.
+#[tokio::test]
+async fn a_plain_job_older_than_the_waiting_run_goes_first() -> Result<()> {
+    let fleet = machine(
+        1,
+        &format!(
+            "{}{}{}",
+            waiting_run(100, 2, 8),
+            plain_jobs(&[7]),
+            waiting_run(101, 1, 6)
+        ),
+    )
+    .await?;
+    let database = &fleet.setup.app.database;
+    fleet.pass().await?;
+    assert_eq!(asked_for(database).await?, [Some(100), Some(100), None]);
+    serve(&fleet).await?;
+    assert_eq!(
+        taken(database).await?,
+        [Some(100), Some(100), None, Some(101)]
+    );
+    fleet.finish().await
+}
+
+/// Both runs need x64. The plain job for the pool's other platform starts at
+/// once, the one for theirs waits.
+#[tokio::test]
+async fn a_platform_the_waiting_run_does_not_need_is_not_held_back() -> Result<()> {
+    let fleet = machine(
+        1,
+        &format!(
+            "{}{}{}{}{}{}{}{}",
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 8, "x64"),
+            job_on(1001, 100, 8, "x64"),
+            run(101, "pull_request", "topic"),
+            job_on(1010, 101, 6, "x64"),
+            run(200, "pull_request", "topic"),
+            job(2000, 200, 3, &format!("{LABEL}\",\"x64")),
+            job(2001, 200, 2, &format!("{LABEL}\",\"arm64")),
+        ),
+    )
+    .await?;
+    let database = &fleet.setup.app.database;
+    add_platform(database, false, 8000).await?;
+    fleet.pass().await?;
+    let plain: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT architecture,EXISTS (SELECT 1 FROM workload_placements p WHERE p.workload_id=r.id)
+           FROM runners r WHERE pool_id='pool-gh' AND target_run_id IS NULL ORDER BY rowid",
+    )
+    .fetch_all(database)
+    .await?;
+    assert_eq!(
+        plain,
+        [("ARM64".to_owned(), true)],
+        "plain runners asked for (architecture, on a machine)"
+    );
+    fleet.finish().await
+}
+
+/// No machine of the platform can take the runs now. They keep their turn but
+/// hold nothing back: the plain job is asked for as it is without them.
+#[tokio::test]
+async fn a_run_no_machine_can_take_now_holds_back_no_plain_job() -> Result<()> {
+    let mut wrong = Vec::new();
+    for state in ["silent", "paused", "draining"] {
+        for runs_wait in [false, true] {
+            let runs = format!("{}{}", waiting_run(100, 2, 8), waiting_run(101, 1, 6));
+            let queue = plain_jobs(&[3]);
+            let fleet = machine(
+                1,
+                &if runs_wait {
+                    format!("{runs}{queue}")
+                } else {
+                    queue
+                },
+            )
+            .await?;
+            let database = &fleet.setup.app.database;
+            for _ in 0..2 {
+                if state == "silent" {
+                    last_heard(database, HOST, 11).await?;
+                } else {
+                    sql(
+                        database,
+                        &format!(
+                            "UPDATE fleet_hosts SET lifecycle_state='{state}',authority_expires_at=NULL"
+                        ),
+                    )
+                    .await?;
+                }
+                pass(&fleet.setup).await?;
+            }
+            let asked = asked_for(database).await?;
+            if asked != [None] {
+                wrong.push(format!("{state}, runs wait: {runs_wait}: {asked:?}"));
+            }
+            fleet.finish().await?;
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// Both places of a full pool are on their way back, and the run needs one. A
+/// machine that proves only the first runner gone gives that place to the run:
+/// no plain request waits there to take it before the next pass. It makes no
+/// difference whether the plain job was asked for before the run arrived.
+#[tokio::test]
+async fn the_first_place_that_comes_free_in_a_full_pool_is_the_runs() -> Result<()> {
+    let mut wrong = Vec::new();
+    for asked_before in [false, true] {
+        let (fleet, runners) = warm_fleet(2, 2, 2).await?;
+        let database = &fleet.setup.app.database;
+        switch(database, true).await?;
+        sql(
+            database,
+            &format!(
+                "UPDATE runner_pools SET min_count=0,desired_count=0 WHERE id='pool-gh';
+                 UPDATE runners SET status='failed',updated_at={};{}",
+                now_millis(),
+                plain_jobs(&[1])
+            ),
+        )
+        .await?;
+        if asked_before {
+            fleet.pass().await?;
+            assert_eq!(plain_requests(database).await?, 1, "the setup");
+        }
+        another_run(database, 100, 5).await?;
+        fleet.pass().await?;
+        let requests = plain_requests(database).await?;
+        fleet
+            .cleaned(placement_of(database, &runners[0]).await?)
+            .await?;
+        fleet.pass().await?;
+        fleet.pass().await?;
+        let served = (
+            requests,
+            placed(database, 100).await?,
+            taken(database).await?.len(),
+        );
+        if served != (0, 1, 3) {
+            wrong.push(format!(
+                "asked for before: {asked_before}: (plain requests while the run waits, its runners placed, placements) is {served:?}"
+            ));
+        }
+        fleet.finish().await?;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The same between two runs. The younger one's request waits for a full machine
+/// when the older run arrives, and the pool's one place, its maximum lowered
+/// meanwhile, is on its way back. It is the older run's when it is free.
+#[tokio::test]
+async fn nor_does_a_younger_runs_request_take_that_place() -> Result<()> {
+    let (fleet, runners) = warm_fleet(1, 2, 1).await?;
+    let database = &fleet.setup.app.database;
+    switch(database, true).await?;
+    sql(
+        database,
+        "UPDATE runner_pools SET min_count=0,desired_count=0 WHERE id='pool-gh';
+         UPDATE host_resource_domains SET cpu_millis=1000;
+         UPDATE runners SET status='busy',busy=1",
+    )
+    .await?;
+    another_run(database, 101, 2).await?;
+    fleet.pass().await?;
+    assert_eq!(
+        (asked_for(database).await?, placed(database, 101).await?),
+        (vec![Some(101)], 0),
+        "the setup: its request waits"
+    );
+    sql(
+        database,
+        &format!(
+            "UPDATE runner_pools SET max_count=1 WHERE id='pool-gh';
+             UPDATE runners SET status='failed',busy=0,updated_at={} WHERE id='{}'",
+            now_millis(),
+            runners[0]
+        ),
+    )
+    .await?;
+    another_run(database, 100, 5).await?;
+    fleet.pass().await?;
+    fleet
+        .cleaned(placement_of(database, &runners[0]).await?)
+        .await?;
+    for _ in 0..2 {
+        fleet.pass().await?;
+    }
+    assert_eq!(
+        (placed(database, 100).await?, placed(database, 101).await?),
+        (1, 0),
+        "runners placed (the older run, the younger)"
+    );
+    fleet.finish().await
+}
+
+/// Three plain requests wait for a full machine when a run arrives that is older
+/// than two of their jobs. Those two are withdrawn at once, though the run can't
+/// ask yet, and nothing more is written while it waits. When two places come
+/// free the run has the second.
+#[tokio::test]
+async fn plain_requests_left_from_an_earlier_pass_give_way_to_a_run_that_has_to_wait() -> Result<()>
+{
+    let fleet = machine(2, &plain_jobs(&[8, 3, 2])).await?;
+    let database = &fleet.setup.app.database;
+    sql(database, "UPDATE host_resource_domains SET cpu_millis=0").await?;
+    fleet.pass().await?;
+    assert_eq!(plain_requests(database).await?, 3, "the setup");
+    another_run(database, 100, 6).await?;
+    fleet.pass().await?;
+    assert_eq!(
+        asked_for(database).await?,
+        [None],
+        "the older job's request alone stays"
+    );
+    // The next pass deletes the rows of the two that were withdrawn.
+    fleet.pass().await?;
+    let first = written(database).await?;
+    for round in 1..=3 {
+        fleet.pass().await?;
+        assert_eq!(
+            written(database).await?,
+            first,
+            "pass {round}: [events, audits, runners, requests]"
+        );
+    }
+    sql(database, "UPDATE host_resource_domains SET cpu_millis=8000").await?;
+    serve(&fleet).await?;
+    assert_eq!(taken(database).await?, [None, Some(100), None, None]);
+    fleet.finish().await
+}
+
+/// A machine takes the first run's request in the middle of a pass, after the
+/// second run was told to wait for it. Neither the third run nor the plain job
+/// is asked for before the second run then.
+#[tokio::test]
+async fn a_request_taken_during_a_pass_lets_no_later_job_ask_before_the_run_told_to_wait()
+-> Result<()> {
+    let fleet = machine(
+        1,
+        &format!("{}{}", waiting_run(100, 1, 8), plain_jobs(&[2])),
+    )
+    .await?;
+    let database = &fleet.setup.app.database;
+    sql(database, "UPDATE host_resource_domains SET cpu_millis=0").await?;
+    fleet.pass().await?;
+    assert_eq!(asked_for(database).await?, [Some(100), None], "the setup");
+    // Run 101 makes the plain request give way, and that is the moment.
+    sql(
+        database,
+        &format!(
+            "CREATE TRIGGER taken AFTER UPDATE OF status ON workload_intents WHEN NEW.status='cancelled'
+               BEGIN UPDATE workload_intents SET status='admitted'
+                      WHERE workload_id IN (SELECT id FROM runners WHERE target_run_id=100); END;
+             {}{}",
+            waiting_run(101, 1, 6),
+            waiting_run(102, 1, 4)
+        ),
+    )
+    .await?;
+    fleet.pass().await?;
+    assert_eq!(
+        number(
+            database,
+            "SELECT COUNT(*) FROM workload_intents WHERE status='admitted'"
+        )
+        .await?,
+        1,
+        "the setup: the first run's request was taken"
+    );
+    assert_eq!(asked_for(database).await?, [Some(100)]);
+    fleet.pass().await?;
+    assert_eq!(
+        asked_for(database).await?.get(..2),
+        Some([Some(100), Some(101)].as_slice()),
+        "the next pass"
+    );
+    fleet.finish().await
+}
+
+/// Two reconcilers pass at once, over and over: the plain job is still served
+/// last.
+#[tokio::test]
+async fn two_reconcilers_at_once_let_no_younger_plain_job_overtake_a_run() -> Result<()> {
+    let fleet = machine(
+        2,
+        &format!(
+            "{}{}{}",
+            waiting_run(100, 3, 8),
+            waiting_run(101, 1, 6),
+            plain_jobs(&[3])
+        ),
+    )
+    .await?;
+    let database = &fleet.setup.app.database;
+    let other = fleet.setup.second_reconciler().await?;
+    for _ in 0..7 {
+        fleet.fresh().await?;
+        tokio::time::timeout(PASS_LIMIT * 2, async {
+            tokio::join!(run_pass(&fleet.setup.app), run_pass(&other))
+        })
+        .await?;
+        answers(&fleet).await?;
+    }
+    let order = taken(database).await?;
+    assert_eq!(order.len(), 5, "{order:?}");
+    assert_eq!(order.last(), Some(&None), "{order:?}");
+    other.database.close().await;
+    fleet.finish().await
+}
