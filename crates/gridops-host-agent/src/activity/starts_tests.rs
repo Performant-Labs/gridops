@@ -242,3 +242,30 @@ async fn a_job_picked_up_starts_the_window_and_other_output_does_not() -> Result
     );
     Ok(())
 }
+
+/// A runner that takes one job after another can pick up two of the same name.
+/// Each is a start, though its name is logged once.
+#[tokio::test]
+async fn a_second_job_of_the_same_name_starts_the_window_again() -> Result<()> {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let mut jobs = JobLines::default();
+    jobs.scan(
+        "1a2b3c4d",
+        b"2026-10-19T15:51:11.5828490Z Complete job name: Publish release\n",
+    );
+    let first = Instant::now();
+    tokio::time::sleep(MOMENT).await;
+    ensure!(
+        starts().quiet(first.elapsed()),
+        "something else started the window"
+    );
+    jobs.scan(
+        "1a2b3c4d",
+        b"2026-10-19T15:58:40.1234567Z Complete job name: Publish release\n",
+    );
+    ensure!(
+        !starts().quiet(first.elapsed()),
+        "the second job of that name did not start the window"
+    );
+    Ok(())
+}
