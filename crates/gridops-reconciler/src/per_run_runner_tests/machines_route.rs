@@ -343,6 +343,47 @@ async fn an_older_run_gets_the_place_of_a_full_pools_warm_runner_before_a_plain_
     Ok(())
 }
 
+/// The pool has room and its only machine is full with the warm runner, so that a
+/// start request waits there. The older job, plain or a run's, gets the machine's
+/// room, and the younger one after it.
+#[tokio::test]
+async fn the_older_job_gets_the_room_of_a_full_machines_warm_runner() -> Result<()> {
+    let mut wrong = Vec::new();
+    for (run, plain, expected) in [(3, 8, [2000, 1000]), (8, 3, [1000, 2000])] {
+        let mut queue = a_run_and_a_plain_job(Full::Machine, Unfit::Repository, run, plain).await?;
+        if let Some(order) = queue.wrong_order(&expected).await? {
+            wrong.push(format!(
+                "the run waits {run} minutes, the plain job {plain}: {order}"
+            ));
+        }
+        queue.fleet.finish().await?;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A plain job waits between two runs, and places come free one after another, the
+/// first by the warm runner and the others by the end of a job: in a full pool and
+/// on a full machine, each goes to the job that has waited longest.
+#[tokio::test]
+async fn two_runs_and_a_plain_job_between_them_are_served_by_age() -> Result<()> {
+    let mut wrong = Vec::new();
+    for (what, unfit) in [
+        (Full::Pool, Unfit::Architecture),
+        (Full::Pool, Unfit::Repository),
+        (Full::Machine, Unfit::Repository),
+    ] {
+        let mut queue = a_run_and_a_plain_job(what, unfit, 9, 6).await?;
+        another_run(queue.database(), 101, 3).await?;
+        if let Some(order) = queue.wrong_order(&[1000, 2000, 1010]).await? {
+            wrong.push(format!("full {what:?}, {unfit:?}: {order}"));
+        }
+        queue.fleet.finish().await?;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
 /// Three warm runners fill the pool and three jobs wait for its places, the second
 /// a run's or a plain one that none of the warm runners can take. While a machine
 /// has not proved a runner gone no other goes, pass after pass. Each proof brings
