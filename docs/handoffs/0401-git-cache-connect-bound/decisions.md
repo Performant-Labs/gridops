@@ -5,3 +5,13 @@
 - **Assumed:** No plan or `handoff-A.md` exists at this rigor; the brief is the only source. `2 connection attempts` is an acceptable log wording.
 - **Hedged:** The connect test is Linux only (it reads `/proc/net/tcp` and relies on a full accept queue dropping SYNs). Relay isolation, `NO_PROXY` and the docs are left to Phase 6. The host measurement needs a deployment.
 - **Evidence:** `cargo test -p gridops-host-agent --test git_cache`: 56 passed, 9 failed, each on its own assertion. The same nine passed on a throwaway scratch prototype, as did the 56.
+
+## F (Phase 6) — 2026-12-22
+- **Decided:** A probe on git's own HTTP trace, not a relay: git keeps its proxy, CA and TLS handling. Bound 10 s. A hung
+  `git fetch` is killed with its process group and started again at once, for up to 300 s per attempt, without using up the
+  retry waits. The proxy's and the App's requests get three connections, and only a failure to connect is retried.
+- **Assumed:** git's trace says `=> Send header: <request line>` only once the connection is set up, in the host's git as in
+  the 2.53.0 used here.
+- **Hedged:** A git that traces nothing is never cut. The trace is dropped line by line and reaches no log.
+- **Evidence:** `cargo test -p gridops-host-agent --test git_cache`: 65 passed, 0 failed; the 13 git cache unit tests passed;
+  `evidence.md`.

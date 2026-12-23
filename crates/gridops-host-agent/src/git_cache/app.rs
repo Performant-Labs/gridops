@@ -32,6 +32,8 @@ use base64::Engine as _;
 use secrecy::{ExposeSecret as _, SecretString};
 use tokio::sync::Mutex;
 
+use super::connect;
+
 /// The App's settings, as `docs/fleet-agent.md` documents them.
 const APP_ID_SETTING: &str = "GRIDOPS_AGENT_GIT_CACHE_APP_ID";
 const INSTALLATION_SETTING: &str = "GRIDOPS_AGENT_GIT_CACHE_APP_INSTALLATION_ID";
@@ -147,12 +149,18 @@ pub(super) struct Token {
 
 impl Token {
     /// The holder of `app`'s token, minted at `api`, trusting `ca_file`'s
-    /// roots instead of the system's when given, as the proxy does.
-    pub(super) fn new(app: App, api: &str, ca_file: Option<&Path>) -> Result<Self> {
+    /// roots instead of the system's when given, as the proxy does. A
+    /// connection not set up within `connect_bound` is given up (#401).
+    pub(super) fn new(
+        app: App,
+        api: &str,
+        ca_file: Option<&Path>,
+        connect_bound: Duration,
+    ) -> Result<Self> {
         let mut client = reqwest::Client::builder()
             .user_agent(MINT_AGENT)
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(30));
+            .connect_timeout(connect_bound);
         if let Some(ca_file) = ca_file {
             let pem = std::fs::read(ca_file)
                 .with_context(|| format!("cannot read {}", ca_file.display()))?;
@@ -174,7 +182,8 @@ impl Token {
     /// The whole `Authorization` value of the App's token, `Basic` and
     /// `x-access-token:<token>` in base64, for one warm-up: the token held,
     /// or, when there is none or less than [`RENEW_BEFORE`] of it is left, a
-    /// new one, minted within [`MINT_TIMEOUT`].
+    /// new one, minted within [`MINT_TIMEOUT`]. A mint that got no connection
+    /// is asked for again on a new one ([`connect::retried`]).
     pub(super) async fn header(&self) -> Result<SecretString> {
         let mut current = self.current.lock().await;
         if let Some((header, expires)) = current.as_ref()
@@ -183,20 +192,28 @@ impl Token {
             return Ok(header.clone());
         }
         *current = None;
-        let minted = tokio::time::timeout(
-            MINT_TIMEOUT,
-            gridops_core::github::mint_installation_token(
-                &self.client,
-                &self.api,
-                &self.app.id,
-                &self.app.key,
-                self.app.installation,
-                &serde_json::json!({ "permissions": { "contents": "read" } }),
-            ),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("GitHub minted no App token within {MINT_TIMEOUT:?}"))?
-        .context("cannot mint the GitHub App's token")?;
+        let asked = serde_json::json!({ "permissions": { "contents": "read" } });
+        let minting = connect::retried(
+            || {
+                gridops_core::github::mint_installation_token(
+                    &self.client,
+                    &self.api,
+                    &self.app.id,
+                    &self.app.key,
+                    self.app.installation,
+                    &asked,
+                )
+            },
+            |error: &anyhow::Error| {
+                error
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_connect)
+            },
+        );
+        let minted = tokio::time::timeout(MINT_TIMEOUT, minting)
+            .await
+            .map_err(|_| anyhow::anyhow!("GitHub minted no App token within {MINT_TIMEOUT:?}"))?
+            .context("cannot mint the GitHub App's token")?;
         let left = minted
             .expires_at
             .duration_since(SystemTime::now())
