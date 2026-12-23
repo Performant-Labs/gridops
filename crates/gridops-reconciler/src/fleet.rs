@@ -42,7 +42,7 @@ use super::{
 /// within this long is given up and its capacity released (#130). Measured
 /// from the placement's `updated_at`, which is set when it enters
 /// `registering` and not touched again until it leaves that state.
-const REGISTRATION_TIMEOUT_MILLIS: i64 = 10 * 60_000;
+pub(super) const REGISTRATION_TIMEOUT_MILLIS: i64 = 10 * 60_000;
 const INSPECT_INTERVAL_MILLIS: i64 = 30_000;
 /// The agent has this long to fetch registration material and start.
 const START_WINDOW_MILLIS: i64 = 60_000;
