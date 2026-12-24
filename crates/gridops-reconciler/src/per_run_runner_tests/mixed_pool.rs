@@ -733,9 +733,11 @@ async fn no_second_warm_runner_goes_while_the_place_of_the_first_comes_back() ->
 // What the kept place and the kept turn must not cost others
 // ---------------------------------------------------------------------------
 
-/// A pool of the Mac alone, with `jobs` waiting plain jobs. `created` sets where it
-/// comes in a pass.
-fn mac_pool(id: &str, created: i64, run_id: i64, jobs: i64) -> String {
+/// A pool of the Mac alone, with `jobs` waiting plain jobs. It comes before or after
+/// `pool-gh` in a pass. The older pool is first, and [`mixed`] has made `pool-gh`
+/// [`PAST_GRACE`] older than it was.
+fn mac_pool(id: &str, before: bool, run_id: i64, jobs: i64) -> String {
+    let created = if before { -10 * PAST_GRACE * MINUTE } else { 5 };
     let jobs = (0..jobs)
         .map(|index| job(run_id * 10 + index, run_id, 30, &format!("{id}\",\"macos")))
         .collect::<String>();
@@ -820,7 +822,7 @@ async fn a_busy_pool_delays_no_slot_of_the_mac() -> Result<()> {
     ] {
         mac(setup, 0);
         whole_pass(setup, fleet).await?;
-        sql(&setup.app.database, &mac_pool("mac-b", 5, 901, 9)).await?;
+        sql(&setup.app.database, &mac_pool("mac-b", false, 901, 9)).await?;
         for _ in 0..2 {
             whole_pass(setup, fleet).await?;
         }
@@ -837,11 +839,18 @@ async fn a_busy_pool_delays_no_slot_of_the_mac() -> Result<()> {
 #[tokio::test]
 async fn a_slot_for_the_pool_ahead_costs_no_turn() -> Result<()> {
     let mut wrong = Vec::new();
-    for (created, budget_full) in [(0, false), (5, false), (5, true)] {
+    for (first_before, third_before, budget_full) in [
+        (true, false, false),
+        (true, true, false),
+        (false, true, false),
+        (false, false, false),
+        (true, true, true),
+        (false, false, true),
+    ] {
         let (fleet, warm) = mixed(1).await?;
         let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
         mac(setup, 0);
-        sql(database, &mac_pool("mac-first", created, 901, 1)).await?;
+        sql(database, &mac_pool("mac-first", first_before, 901, 1)).await?;
         fleet.pass().await?;
         sql(
             database,
@@ -854,10 +863,11 @@ async fn a_slot_for_the_pool_ahead_costs_no_turn() -> Result<()> {
         )
         .await?;
         fleet.pass().await?;
-        let third = mac_pool("mac-third", if created == 0 { 6 } else { 0 }, 902, 3);
-        sql(database, &third).await?;
+        sql(database, &mac_pool("mac-third", third_before, 902, 3)).await?;
         fleet.pass().await?;
-        let what = format!("mac-first created at {created}, budget full: {budget_full}");
+        let what = format!(
+            "before pool-gh in a pass: mac-first {first_before}, mac-third {third_before}; budget full: {budget_full}"
+        );
         assert_eq!(
             in_line(setup),
             ["mac-first", "pool-gh", "mac-third"],
@@ -883,6 +893,42 @@ async fn a_slot_for_the_pool_ahead_costs_no_turn() -> Result<()> {
         wrong.join("\n")
     );
     Ok(())
+}
+
+/// `mac-first` is ahead of `pool-gh` in the line and in every pass. Its start still
+/// runs when `pool-gh`, whose place is to come back, would ask to keep its turn, and
+/// the manager answers nobody then. That pass costs `pool-gh` no turn: it is ahead of
+/// `mac-first`'s next job.
+#[tokio::test]
+async fn another_pools_running_start_costs_no_turn() -> Result<()> {
+    let (fleet, warm) = mixed(1).await?;
+    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+    mac(setup, 0);
+    sql(database, &mac_pool("mac-first", true, 901, 1)).await?;
+    fleet.pass().await?;
+    sql(
+        database,
+        &format!(
+            "UPDATE runners SET status='deleted',deleted_at=unixepoch()*1000,updated_at=unixepoch()*1000 WHERE id='{warm}';
+             UPDATE runner_pools SET min_count=0,desired_count=0 WHERE id='pool-gh'; {}{}",
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 20, "macos")
+        ),
+    )
+    .await?;
+    fleet.pass().await?;
+    assert_eq!(in_line(setup), ["mac-first", "pool-gh"], "the setup");
+    let permits = setup.manager.tart_gate.forget_permits(50);
+    a_slot_is_free(setup);
+    fleet.pass().await?;
+    assert!(setup.app.tart.claimed(), "the setup: the start still runs");
+    assert_eq!(in_line(setup), ["pool-gh"], "the setup: it has the slot");
+    setup.manager.tart_gate.add_permits(permits);
+    setup.tart_start_ended().await?;
+    sql(database, &job(9100, 901, 30, "mac-first\",\"macos")).await?;
+    fleet.pass().await?;
+    assert_eq!(in_line(setup), ["pool-gh", "mac-first"]);
+    fleet.finish().await
 }
 
 /// The built-in Docker host refuses every start, for its disk is full. The run for
