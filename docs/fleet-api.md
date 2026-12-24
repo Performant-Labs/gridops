@@ -659,9 +659,9 @@ Mutating browser routes protect replays in one of two ways:
 | `POST /fleet/api-tokens` | `Idempotency-Key` (required) | `201` with the plaintext once, then the token metadata without the secret; a different body with the same key is `idempotency_conflict` |
 | `POST /fleet/hosts/{id}/recover` | `Idempotency-Key` (required) | The original result |
 | `POST /fleet/hosts/{id}/credentials/rotate` | `Idempotency-Key` (required) | The original result |
-| `POST /fleet/hosts/{id}/approve` | `expectedRevision` | `revision_conflict` with `details.currentRevision`; if the host reads back `enrollment: "approved"`, the call already succeeded |
+| `POST /fleet/hosts/{id}/approve` | `expectedRevision` | `revision_conflict`; if the host reads back `enrollment: "approved"`, the call already succeeded |
 | `POST /fleet/hosts/{id}/lifecycle` | `expectedRevision` | as above, with `lifecycle` as the readback |
-| `PUT /fleet/hosts/{id}/name` | `expectedRevision` | as above, with `name` as the readback |
+| `PUT /fleet/hosts/{id}/name` | `expectedRevision` | `revision_conflict`; if the host reads back with the new `name`, the call already succeeded |
 | `POST /fleet/hosts/{id}/start-gate/lift` | idempotent by state | `200` with `status: "not_gated"`: the gate is already lifted, and nothing is recorded again |
 | `DELETE /fleet/hosts/{id}` | idempotent by state | `404 not_found`: the machine is already gone |
 | `POST /fleet/hosts/{id}/backends/{backend_id}/enabled` | last-write-wins | the new state |

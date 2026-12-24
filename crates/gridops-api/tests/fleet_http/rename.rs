@@ -195,7 +195,14 @@ async fn an_empty_long_unprintable_or_taken_name_is_refused_and_changes_nothing(
         "1 to 128",
     )
     .await?;
-    for name in ["Com\net", "Com\u{0}et", "Com\u{7f}et"] {
+    for name in [
+        "Com\net",
+        "Com\u{0}et",
+        "Com\u{7f}et",
+        "\u{200b}",
+        "Bärli\u{200b}",
+        "\u{202e}temoC",
+    ] {
         refused(rename(&f, &host, revision, name).await?, "control").await?;
     }
     // Taken, whatever the case, beyond ASCII too.
@@ -293,6 +300,40 @@ async fn a_stale_revision_and_a_user_who_may_only_read_are_refused() -> Result<(
         "revision_conflict",
     )
     .await?;
+    assert_eq!(shown_name(&f, &host).await?, "Comet");
+    Ok(())
+}
+
+/// `enroll --replace` sends the enrollment name again with a recovery code:
+/// the machine gets its new credential and keeps its new name. A code issued
+/// before the rename is refused.
+#[tokio::test]
+async fn a_recovery_keeps_the_new_name_and_an_older_code_stops_working() -> Result<()> {
+    let f = Fixture::new().await?;
+    let host = machine(&f, "rented-1", "active").await?;
+    let recover = |key: &'static str, revision: i64| {
+        f.admin_post(&format!("/hosts/{host}/recover"))
+            .header("idempotency-key", key)
+            .json(&json!({"expectedRevision": revision}))
+            .send()
+    };
+    let (_, revision) = stored(&f, &host).await?;
+    let early: Value = recover("before-the-rename", revision).await?.json().await?;
+    let (_, revision) = stored(&f, &host).await?;
+    let renamed = rename(&f, &host, revision, "Comet").await?;
+    assert_eq!(renamed.status(), StatusCode::OK);
+    let refused = f
+        .consume(early["code"].as_str().context("early code")?)
+        .await?;
+    assert!(refused.status().is_client_error(), "{}", refused.status());
+
+    let (_, revision) = stored(&f, &host).await?;
+    let issued = recover("after-the-rename", revision).await?;
+    assert_eq!(issued.status(), StatusCode::CREATED);
+    let issued: Value = issued.json().await?;
+    let recovered = f.consume(issued["code"].as_str().context("code")?).await?;
+    assert_eq!(recovered.status(), StatusCode::CREATED);
+    assert_eq!(recovered.json::<Value>().await?["host_id"], host.as_str());
     assert_eq!(shown_name(&f, &host).await?, "Comet");
     Ok(())
 }

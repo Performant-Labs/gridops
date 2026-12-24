@@ -367,7 +367,7 @@ curl -sS -X PUT "$GRIDOPS_URL/api/v1/fleet/hosts/$HOST_ID/name" \
 - The answer is the stored `name` and the new `revision`. A stale
   `expectedRevision` is `409 revision_conflict`: read the machine again.
 - Spaces around the name are removed. It must have 1 to 128 characters, no
-  control characters, and must not be the name of another machine that is not
+  control or invisible characters, and must not be the name of another machine that is not
   retired, whatever the case. Otherwise the answer is `400 invalid_request`,
   with the reason in `message`.
 - Only the shown name changes, in any lifecycle. The machine's id, credential,

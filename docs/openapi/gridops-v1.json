@@ -305,7 +305,7 @@
       "RenameRequest": {
         "type": "object",
         "properties": {
-          "name": { "type": "string", "description": "The new name. Spaces around it are removed; what is left has 1 to 128 characters and no control characters. No other machine that is not retired may have it, whatever the case." },
+          "name": { "type": "string", "description": "The new name. Spaces around it are removed; what is left has 1 to 128 characters and no control or invisible characters. No other machine that is not retired may have it, whatever the case." },
           "expectedRevision": { "type": "integer", "minimum": 1, "description": "The machine's `policyRevision` as last read." }
         },
         "required": ["name", "expectedRevision"],

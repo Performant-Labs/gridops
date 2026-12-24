@@ -2,8 +2,10 @@
 //!
 //! A machine's name is a label for people: it is written when the machine
 //! first enrolls and, after that, only here. Everything else refers to the
-//! machine by its id, and nothing the agent sends carries a name again, so a
-//! rename disturbs no work and needs no restart.
+//! machine by its id, so a rename disturbs no work and needs no restart. The
+//! agent still sends its own name with each inventory, as the label of the
+//! root resource domain; that is stored with the domain and never becomes
+//! the machine's name.
 
 use serde_json::json;
 use sqlx::Row as _;
@@ -16,6 +18,24 @@ use crate::fleet::{HostId, Principal, Revision};
 
 /// The audit entry and fleet event a rename is recorded as.
 pub(super) const HOST_RENAMED_EVENT: &str = "fleet.host.renamed";
+
+const NAME_UNPRINTABLE: &str = "A machine name cannot contain control or invisible characters";
+
+/// Characters that show nothing or reorder what is shown. They would let a
+/// name look empty, or look the same as another machine's.
+const fn is_invisible(character: char) -> bool {
+    matches!(
+        character,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{feff}'
+    )
+}
 
 /// A machine's name and revision after a rename.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,12 +60,13 @@ impl RegistryService {
         let user_id = require_user(principal).map_err(|_| RegistryError::Forbidden)?;
         let name = HostName::new(name.trim().to_owned()).map_err(|error| {
             RegistryError::HostNameRefused(match error {
-                EnrollmentInputError::ControlCharacter => {
-                    "A machine name cannot contain control characters"
-                }
+                EnrollmentInputError::ControlCharacter => NAME_UNPRINTABLE,
                 _ => "A machine name must have 1 to 128 characters",
             })
         })?;
+        if name.as_str().chars().any(is_invisible) {
+            return Err(RegistryError::HostNameRefused(NAME_UNPRINTABLE));
+        }
         let mut tx = self.begin().await?;
         let now = self.clock.now_millis();
         ensure_system_admin(&mut tx, user_id).await?;
