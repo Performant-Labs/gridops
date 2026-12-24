@@ -194,9 +194,12 @@ next time. If the failures last:
   goes on from the last event.
 - If GitHub says that the runner's installation is suspended, its place stops
   counting at once.
-- The runner keeps its container and its machine's capacity. GridOps can't tell
-  whether it has a job, so it removes nothing. An administrator can remove the
-  runner by hand.
+- After the 10 minutes GridOps asks GitHub, at most once a minute, to remove the
+  runner's registration. GitHub refuses that while the runner has a job, so a
+  removal proves that it has none, and GridOps then removes the runner: at most
+  one per pool and pass, and not while a job that was just queued could still go
+  to it. A pass waits at most 5 seconds for that answer. Any other answer keeps the runner, its container and its machine's
+  capacity (#448). An administrator can remove it by hand.
 
 One risk is left: if GitHub hands out a job that has been queued for longer than
 2 minutes at just the moment its runner makes room, the job can lose that runner.

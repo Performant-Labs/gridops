@@ -1,12 +1,16 @@
 //! Since when GitHub has failed to say whether a fleet runner is idle (#434).
 //!
-//! A runner GitHub gives no answer about is never removed: it may have a job. But
+//! A runner GitHub gives no answer about is not removed for that: it may have a job. But
 //! it must not hold up a waiting run for ever either, so its failures are timed.
 //! After [`WARN_AFTER`] the operator gets an event; after [`LIMIT`] a second one,
 //! and from then on its place is no room for a run
 //! ([`github_gives_no_answer!`](gridops_core::github_gives_no_answer)), so another
-//! pool can take the run's jobs. The runner and its machine's capacity stay as
-//! they are. The first answer about it ends that.
+//! pool can take the run's jobs. The first answer about it ends that.
+//!
+//! A marked runner's place comes free only by proof that it has no job: GitHub
+//! removes its registration, which it refuses while a job runs, and after which the
+//! runner can get none ([`let_one_go`]). Without that the runner and its machine's
+//! capacity stay as they are.
 //!
 //! The clock counts failures of this one runner, not of GitHub: it stands still
 //! while GitHub answers nothing else either, or limits the rate. So an outage,
@@ -25,7 +29,7 @@ use std::{
 };
 
 use gridops_core::{
-    GitHubRefused,
+    GitHubRefused, RunnerRemoval,
     per_run::{
         GITHUB_ANSWERS_AGAIN_EVENT, GITHUB_GIVES_NO_ANSWER_EVENT, GITHUB_IS_LATE_EVENT,
         UNANSWERED_RUNNERS,
@@ -34,8 +38,9 @@ use gridops_core::{
 use tokio::time::Instant;
 
 use super::{
-    Pool, Reconciler, Result, Runner, SqlitePool, app_credentials, installation_token, json,
-    now_millis, registration_target, runner_event,
+    FLEET_IDLE_EVICTION_GRACE_MS, ManagerView, Pool, RUNNERS_WITH_AN_OPEN_JOB, Reconciler, Result,
+    Runner, SqlitePool, app_credentials, installation_token, jobs_need_runner, json, now_millis,
+    registration_target, retire_runner, runner_event, runners,
 };
 
 /// When the operator is told that GitHub gives no answer about a runner.
@@ -74,6 +79,8 @@ struct Clock {
 pub(super) struct Clocks {
     failing: Mutex<HashMap<String, Clock>>,
     answered: Mutex<HashMap<i64, Instant>>,
+    /// When GitHub was last asked to remove a runner's registration.
+    tried: Mutex<HashMap<String, Instant>>,
 }
 
 impl Clocks {
@@ -137,6 +144,21 @@ impl Clocks {
         clock.counted = counts.then_some(now);
         clock.last = now;
         clock.ran
+    }
+
+    fn tried(&self) -> MutexGuard<'_, HashMap<String, Instant>> {
+        self.tried.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn tried_at(&self, runner_id: &str) -> Option<Instant> {
+        self.tried().get(runner_id).copied()
+    }
+
+    fn trying(&self, runner_id: &str) {
+        let now = Instant::now();
+        let mut tried = self.tried();
+        tried.retain(|_, at| now.duration_since(*at) < LIFETIME);
+        tried.insert(runner_id.to_owned(), now);
     }
 
     pub(super) fn forget(&self, runner_id: &str) {
@@ -395,7 +417,7 @@ pub(super) async fn failed(
             (
                 GITHUB_GIVES_NO_ANSWER_EVENT,
                 format!(
-                    "{why} Its place no longer counts as room for a workflow run, so another pool can take the run's jobs. The runner stays, because it may have a job. Last error: {error}"
+                    "{why} Its place no longer counts as room for a workflow run, so another pool can take the run's jobs. The runner may have a job, so it stays unless GitHub removes its registration, which it refuses while a job runs. Last error: {error}"
                 ),
             )
         } else if ran >= WARN_AFTER && standing.is_empty() {
@@ -424,5 +446,108 @@ pub(super) async fn failed(
     };
     if let Err(error) = recorded.await {
         tracing::warn!(runner_id = %runner.id, error = ?error, "could not record that GitHub gives no answer about a fleet runner");
+    }
+}
+
+/// How long GitHub may take to remove a registration, and how soon it is asked to
+/// remove the same one again.
+const REMOVED_WITHIN: Duration = Duration::from_secs(5);
+const REMOVAL_GAP: Duration = Duration::from_secs(60);
+
+/// The marked runner of the pool whose removal is tried next: the one tried longest
+/// ago, so that one GitHub never removes does not block the others. None that an
+/// open job names or a queued one needs, by the rule for any idle runner
+/// ([`jobs_need_runner`]).
+async fn next_to_go(
+    app: &Reconciler,
+    view: &ManagerView,
+    pool: &Pool,
+) -> Result<Option<(Runner, i64)>> {
+    let marked = marked(&app.database, &pool.id).await?;
+    if marked.is_empty() {
+        return Ok(None);
+    }
+    let with_job: Vec<String> = sqlx::query_scalar(RUNNERS_WITH_AN_OPEN_JOB)
+        .bind(serde_json::to_string(&marked)?)
+        .bind(i64::MAX)
+        .fetch_all(&app.database)
+        .await?;
+    let clocks = &app.sightings.unanswered;
+    let mut candidates = runners(app, &pool.id).await?;
+    candidates.retain(|runner| {
+        runner.fleet
+            && marked.contains(&runner.id)
+            && !with_job.contains(&runner.id)
+            // Asked about in this process, and without an answer.
+            && clocks.failed_at(&runner.id).is_some()
+            && clocks
+                .tried_at(&runner.id)
+                .is_none_or(|at| at.elapsed() >= REMOVAL_GAP)
+            && !view.out_of_sight(runner)
+    });
+    candidates.sort_by_key(|runner| clocks.tried_at(&runner.id));
+    // Like one GitHub shows offline, a marked runner stays only for a job that has
+    // just been queued: one it has not been given since then it won't get.
+    let mut shown = app.sightings.last_shown();
+    shown.listening.retain(|runner| !marked.contains(runner));
+    shown.offline.extend(marked);
+    let grace = now_millis() - FLEET_IDLE_EVICTION_GRACE_MS;
+    let mut connection = app.database.acquire().await?;
+    for runner in candidates {
+        let Some(github_id) = runner.github_runner_id else {
+            continue;
+        };
+        if !jobs_need_runner(&mut connection, &pool.id, &runner.id, grace, &shown).await? {
+            return Ok(Some((runner, github_id)));
+        }
+    }
+    Ok(None)
+}
+
+/// Removes one marked runner that GitHub proves idle: it removes the registration,
+/// which it refuses while the runner has a job. Whether it did. Any other answer
+/// than a removal keeps the runner, `404` included. Asks about one runner a pass,
+/// so a pool never loses several at once.
+///
+/// A job that is queued meanwhile loses nothing: GitHub gives it to no runner that
+/// is not registered, and it waits for another one.
+pub(super) async fn let_one_go(app: &Reconciler, view: &ManagerView, pool: &Pool) -> Result<bool> {
+    let Some((runner, github_id)) = next_to_go(app, view, pool).await? else {
+        return Ok(false);
+    };
+    let runner = &runner;
+    app.sightings.unanswered.trying(&runner.id);
+    let asked = async {
+        let token = installation_token(app, runner.installation_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("GitHub App credentials are unavailable"))?;
+        app.github
+            .remove_runner_for_certain(registration_target(pool, runner), &token, github_id)
+            .await
+    };
+    match tokio::time::timeout(REMOVED_WITHIN, asked).await {
+        Ok(Ok(RunnerRemoval::Removed)) => {
+            tracing::info!(pool = %pool.id, runner_id = %runner.id, runner = %runner.name, "GitHub removed the registration of a fleet runner it gives no answer about, so it has no job; removing the runner");
+            retire_runner(app, view, pool, runner, Some(github_id)).await
+        }
+        Ok(Ok(RunnerRemoval::HasAJob)) => {
+            tracing::info!(pool = %pool.id, runner_id = %runner.id, "GitHub says that a fleet runner it gives no other answer about is running a job; keeping it");
+            sqlx::query(
+                "UPDATE runners SET busy=1,status='busy',updated_at=? WHERE id=? AND deleted_at IS NULL",
+            )
+            .bind(now_millis())
+            .bind(&runner.id)
+            .execute(&app.database)
+            .await?;
+            Ok(false)
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(pool = %pool.id, runner_id = %runner.id, error = ?error, "GitHub did not remove the registration of a fleet runner it gives no answer about; keeping the runner");
+            Ok(false)
+        }
+        Err(_) => {
+            tracing::warn!(pool = %pool.id, runner_id = %runner.id, "GitHub did not say in time whether it removed the registration of a fleet runner; keeping the runner");
+            Ok(false)
+        }
     }
 }

@@ -857,6 +857,10 @@ its retention cleanup on each pass.
   longer that GitHub hands out at just that moment can lose its runner. See
   [Runners for one workflow run](per-run-runners.md#what-the-pool-setting-does).
 
+  A runner GitHub has given no answer about for 10 minutes goes by another proof:
+  GitHub removes its registration, which it refuses while the runner has a job
+  ([details](per-run-runners.md#what-the-pool-setting-does), #434).
+
   A runner registered for one run is never removed this way. In a pool at its
   maximum a runner may also have to make room for a run; the same rule holds
   then, and GitHub is asked the same question, within the same limits.

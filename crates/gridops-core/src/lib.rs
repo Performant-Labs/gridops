@@ -47,8 +47,8 @@ pub use db::{
 pub use github::{
     GitHubApp, GitHubClient, GitHubInstallation, GitHubOrganizationMembership, GitHubRefused,
     GitHubRepository, GitHubUser, GitHubWorkflowJob, GitHubWorkflowRun, GitHubWorkflowStep,
-    InstallationPage, JitRequest, JitResponse, RepositoryPage, RunnerTarget, WorkflowJobPage,
-    WorkflowRunPage,
+    InstallationPage, JitRequest, JitResponse, RepositoryPage, RunnerRemoval, RunnerTarget,
+    WorkflowJobPage, WorkflowRunPage,
 };
 pub use models::{
     Alerts, ConfigurationState, CreateRunnerPool, PER_RUN_NEEDS_EPHEMERAL, PerRunModes,

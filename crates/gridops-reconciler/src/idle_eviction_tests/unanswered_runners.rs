@@ -17,12 +17,26 @@ async fn waiting(count: usize) -> Result<Full> {
     Ok(full)
 }
 
-/// GitHub answers `status` when asked about `runner`.
+/// GitHub answers `status` when asked about `runner`, and to remove it.
 fn fails(full: &Full, runner: usize, status: u16) {
+    removal_answers(full, runner, status, "It broke");
     locked(&full.github().runner_answers).insert(
         full.runners[runner].path.clone(),
         (status, json!({ "message": "It broke" })),
     );
+}
+
+/// GitHub answers `status` when asked to remove the registration of `runner`.
+fn removal_answers(full: &Full, runner: usize, status: u16, message: &str) {
+    locked(&full.github().removal_answers).insert(
+        full.runners[runner].path.clone(),
+        (status, json!({ "message": message })),
+    );
+}
+
+/// From now on GitHub removes the registration of `runner` when asked to.
+fn removes(full: &Full, runner: usize) {
+    locked(&full.github().removal_answers).remove(&full.runners[runner].path);
 }
 
 /// `minutes` passes, a minute apart.
@@ -203,6 +217,7 @@ async fn a_suspended_installation_is_known_from_its_status_not_from_the_error() 
                 json!({ "message": "This installation has been suspended" }),
             ),
         );
+        removal_answers(&full, 0, 403, "This installation has been suspended");
         match source {
             "GitHub" => {
                 locked(&full.github().pages).insert(
@@ -368,5 +383,188 @@ async fn an_old_warning_does_not_shorten_the_next_limit() -> Result<()> {
     assert_eq!(events(&full, 0).await?, [LATE, LATE], "8 minutes");
     minutes(&full, 5).await?;
     assert_eq!(events(&full, 0).await?, [LATE, LATE, LIMIT], "13 minutes");
+    full.finish().await
+}
+
+async fn holds_capacity(full: &Full, runner: usize) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM capacity_allocations WHERE placement_id=? AND released_at IS NULL)",
+    )
+    .bind(full.placements[runner].to_string())
+    .fetch_one(full.database())
+    .await?)
+}
+
+/// GitHub fails about the runner but removes its registration, which it refuses
+/// while a job runs: that proves it idle. It goes, not before the ten minutes, and
+/// its machine's capacity is free only once the machine has cleaned up.
+#[tokio::test]
+async fn a_marked_runner_goes_once_github_removes_its_registration() -> Result<()> {
+    let full = waiting(1).await?;
+    fails(&full, 0, 500);
+    removes(&full, 0);
+    minutes(&full, 8).await?;
+    assert_eq!(full.in_service().await?, [0], "8 minutes");
+    assert_eq!(
+        full.removals(),
+        Vec::<String>::new(),
+        "8 minutes: not asked"
+    );
+    minutes(&full, 5).await?;
+    assert_eq!(full.in_service().await?, Vec::<usize>::new());
+    assert!(full.removals().contains(&full.runners[0].path));
+    assert!(
+        holds_capacity(&full, 0).await?,
+        "the container may still run"
+    );
+    full.fleet.cleaned(full.placements[0]).await?;
+    minutes(&full, 1).await?;
+    assert!(!holds_capacity(&full, 0).await?);
+    full.finish().await
+}
+
+/// Anything but a removal proves nothing, `404` included, which GitHub also says of
+/// what it does not show. A refusal because of a job says that the runner is busy.
+#[tokio::test]
+async fn a_marked_runner_stays_unless_github_really_removed_it() -> Result<()> {
+    for (status, message) in [
+        (404, "Not Found"),
+        (403, "Resource not accessible by integration"),
+        (500, "It broke"),
+        (422, "Validation failed"),
+        (
+            422,
+            "Runner \"x\" is currently running a job and cannot be deleted.",
+        ),
+    ] {
+        let full = waiting(1).await?;
+        fails(&full, 0, 500);
+        removal_answers(&full, 0, status, message);
+        minutes(&full, 20).await?;
+        assert_eq!(full.in_service().await?, [0], "{status} {message}");
+        assert!(holds_capacity(&full, 0).await?, "{status} {message}");
+        let busy: bool = sqlx::query_scalar("SELECT busy FROM runners WHERE id=?")
+            .bind(&full.runners[0].id)
+            .fetch_one(full.database())
+            .await?;
+        assert_eq!(
+            busy,
+            message.contains("running a job"),
+            "{status} {message}"
+        );
+        full.finish().await?;
+    }
+    Ok(())
+}
+
+/// A runner that an open job names is not even tried.
+#[tokio::test]
+async fn a_marked_runner_an_open_job_names_is_not_tried() -> Result<()> {
+    let full = waiting(1).await?;
+    fails(&full, 0, 500);
+    minutes(&full, 13).await?;
+    assert_eq!(events(&full, 0).await?, [LATE, LIMIT]);
+    sql(full.database(), &queued_job(77, 10, r#"["self-hosted"]"#)).await?;
+    job_started_on(full.database(), 77, &full.runners[0].name).await?;
+    removes(&full, 0);
+    minutes(&full, 5).await?;
+    assert_eq!(full.removals(), Vec::<String>::new());
+    assert_eq!(full.in_service().await?, [0]);
+    full.finish().await
+}
+
+/// Two marked runners don't go in the same pass.
+#[tokio::test]
+async fn one_marked_runner_goes_in_a_pass() -> Result<()> {
+    let full = waiting(2).await?;
+    fails(&full, 0, 500);
+    fails(&full, 1, 500);
+    minutes(&full, 13).await?;
+    for runner in 0..2 {
+        assert_eq!(events(&full, runner).await?, [LATE, LIMIT], "{runner}");
+        removes(&full, runner);
+    }
+    minutes(&full, 1).await?;
+    assert_eq!(full.in_service().await?.len(), 1, "after one pass");
+    minutes(&full, 1).await?;
+    assert_eq!(full.in_service().await?, Vec::<usize>::new(), "after two");
+    full.finish().await
+}
+
+/// GitHub never answers the question whether it removes the registration. The pass
+/// goes on after a few seconds, and the runner and its capacity stay.
+#[tokio::test]
+async fn a_marked_runner_stays_when_its_removal_gets_no_answer() -> Result<()> {
+    let full = waiting(1).await?;
+    fails(&full, 0, 500);
+    minutes(&full, 13).await?;
+    assert_eq!(events(&full, 0).await?, [LATE, LIMIT]);
+    removal_answers(&full, 0, 0, "");
+    for round in 1..=2 {
+        wait(full.database(), 1).await?;
+        full.fleet.fresh().await?;
+        let began = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(30), run_pass(&full.fleet.setup.app)).await?;
+        assert!(
+            began.elapsed() >= Duration::from_secs(5),
+            "pass {round} did not ask GitHub to remove it"
+        );
+        assert_eq!(full.in_service().await?, [0], "pass {round}");
+        assert!(holds_capacity(&full, 0).await?, "pass {round}");
+    }
+    full.finish().await
+}
+
+/// GitHub is asked to remove the registration once, not again by the removal that
+/// follows, which would wait for a GitHub that is known to fail about this runner.
+#[tokio::test]
+async fn a_registration_is_removed_once() -> Result<()> {
+    let full = waiting(1).await?;
+    fails(&full, 0, 500);
+    removes(&full, 0);
+    minutes(&full, 13).await?;
+    assert_eq!(full.in_service().await?, Vec::<usize>::new());
+    assert_eq!(full.removals(), std::slice::from_ref(&full.runners[0].path));
+    full.finish().await
+}
+
+/// GitHub never removes the registration of one marked runner. That does not keep
+/// it from being asked about the other one, whichever of the two that is.
+#[tokio::test]
+async fn a_marked_runner_that_never_goes_does_not_block_another() -> Result<()> {
+    for stuck in 0..2 {
+        let full = waiting(2).await?;
+        fails(&full, 0, 500);
+        fails(&full, 1, 500);
+        removes(&full, 1 - stuck);
+        minutes(&full, 16).await?;
+        assert_eq!(full.in_service().await?, [stuck]);
+        full.finish().await?;
+    }
+    Ok(())
+}
+
+/// A plain job that has just been queued keeps the marked runner too: GitHub may
+/// be giving it to that runner. After two minutes it does not any more.
+#[tokio::test]
+async fn a_new_job_it_could_take_keeps_a_marked_runner() -> Result<()> {
+    let full = waiting(1).await?;
+    fails(&full, 0, 500);
+    minutes(&full, 13).await?;
+    assert_eq!(events(&full, 0).await?, [LATE, LIMIT]);
+    sql(full.database(), &queued_job(77, 10, r#"["self-hosted"]"#)).await?;
+    sql(
+        full.database(),
+        &format!(
+            "UPDATE workflow_jobs SET created_at={0},updated_at={0} WHERE id=77",
+            now_millis()
+        ),
+    )
+    .await?;
+    removes(&full, 0);
+    minutes(&full, 1).await?;
+    assert_eq!(full.in_service().await?, [0], "the job is a minute old");
+    minutes(&full, 4).await?;
+    assert_eq!(full.in_service().await?, Vec::<usize>::new());
     full.finish().await
 }

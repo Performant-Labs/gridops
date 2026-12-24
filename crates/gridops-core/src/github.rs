@@ -163,6 +163,40 @@ impl GitHubClient {
         }
     }
 
+    /// Removes a self-hosted runner's registration, and says whether that proves
+    /// that the runner has no job and gets none (#434): GitHub refuses it while one
+    /// runs. Its documentation does not say so, but production logs show it. Unlike for [`Self::remove_runner`], a 404 is an error: GitHub also
+    /// answers so for what the caller may not see.
+    pub async fn remove_runner_for_certain(
+        &self,
+        target: RunnerTarget<'_>,
+        token: &str,
+        runner_id: i64,
+    ) -> Result<RunnerRemoval> {
+        let path = match target {
+            RunnerTarget::Repository { owner, repository } => {
+                format!("/repos/{owner}/{repository}/actions/runners/{runner_id}")
+            }
+            RunnerTarget::Organization { organization } => {
+                format!("/orgs/{organization}/actions/runners/{runner_id}")
+            }
+        };
+        let response = self
+            .api_request(Method::DELETE, &path, token)
+            .send()
+            .await?;
+        let answer = GitHubAnswer::read(response).await?;
+        if answer.status == StatusCode::NO_CONTENT {
+            return Ok(RunnerRemoval::Removed);
+        }
+        if answer.status == StatusCode::UNPROCESSABLE_ENTITY
+            && String::from_utf8_lossy(&answer.body).contains("running a job")
+        {
+            return Ok(RunnerRemoval::HasAJob);
+        }
+        Err(answer.refused(answer.reason()).into())
+    }
+
     /// Sends a POST with no response body; the status and body when GitHub
     /// refused it.
     pub async fn try_post_empty(
@@ -583,6 +617,14 @@ impl GitHubAnswer {
             format!("GitHub answered {}: {message}", self.status)
         }
     }
+}
+
+/// What [`GitHubClient::remove_runner_for_certain`] found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RunnerRemoval {
+    /// It is registered no more: it had no job, and can get none.
+    Removed,
+    HasAJob,
 }
 
 /// GitHub answered, but not with what was asked for: the source of the error a
