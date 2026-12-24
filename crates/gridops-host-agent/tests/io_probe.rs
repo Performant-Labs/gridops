@@ -199,9 +199,10 @@ fn a_disk_busier_than_the_interval_reads_as_one_hundred_percent() -> Result<()> 
 #[cfg(target_os = "linux")]
 mod workspace_disks {
     use std::{
-        fs,
-        os::unix::fs::{MetadataExt as _, symlink},
-        path::PathBuf,
+        fs, io,
+        os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink},
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex, PoisonError},
     };
 
     use anyhow::Result;
@@ -209,6 +210,7 @@ mod workspace_disks {
     use gridops_host_agent::probe;
 
     const DOCKER: &str = "/var/lib/docker";
+    const DAEMON_JSON: &str = "/etc/docker/daemon.json";
 
     struct Host {
         root: tempfile::TempDir,
@@ -281,14 +283,21 @@ mod workspace_disks {
             Ok(())
         }
 
-        /// The mounts, in order: mount point, filesystem, source and
-        /// superblock options.
+        /// The mounts, in the order they were made: mount point, filesystem,
+        /// source and superblock options. Each is on the deepest one before
+        /// it, as the kernel numbers them.
         fn mounts(&self, mounts: &[(&str, &str, &str, &str)]) -> Result<()> {
             let lines: Vec<String> = mounts
                 .iter()
-                .map(|(point, kind, source, options)| {
+                .enumerate()
+                .map(|(index, (point, kind, source, options))| {
+                    let id = index + 30;
+                    let parent = (0..index)
+                        .filter(|before| Path::new(point).starts_with(mounts[*before].0))
+                        .max_by_key(|before| Path::new(mounts[*before].0).components().count())
+                        .map_or(1, |before| before + 30);
                     format!(
-                        "36 25 0:31 /@sub {point} rw,relatime shared:1 - {kind} {source} {options}"
+                        "{id} {parent} 0:31 /@sub {point} rw,relatime shared:1 - {kind} {source} {options}"
                     )
                 })
                 .collect();
@@ -379,23 +388,205 @@ mod workspace_disks {
                 ],
                 "nvme0n1",
             ),
+            // An overlay on another ends at a disk too.
+            (
+                vec![
+                    ("/media/rw", "btrfs", "/dev/nvme0n1p1", "rw"),
+                    (
+                        "/media/top",
+                        "overlay",
+                        "overlay",
+                        "rw,upperdir=/media/rw/upper",
+                    ),
+                    (DOCKER, "overlay", "overlay", "rw,upperdir=/media/top/upper"),
+                ],
+                "nvme0n1",
+            ),
             // The deepest mount, and of two on one folder the later.
             (
                 vec![
+                    ("/var/lib", "btrfs", "/dev/sda1", "rw"),
                     (DOCKER, "btrfs", "/dev/mapper/vg-data", "rw"),
                     (DOCKER, "btrfs", "/dev/nvme0n1p1", "rw"),
-                    ("/var/lib", "btrfs", "/dev/sda1", "rw"),
                 ],
                 "nvme0n1",
             ),
         ] {
             let host = Host::new()?;
-            for folder in [DOCKER, SHARED_WORK_ROOT, "/media/rw/upper"] {
+            for folder in [
+                DOCKER,
+                SHARED_WORK_ROOT,
+                "/media/rw/upper",
+                "/media/top/upper",
+            ] {
                 host.folder(folder)?;
             }
             let mounts: Vec<_> = [root].into_iter().chain(mounts).collect();
             host.mounts(&mounts)?;
             assert_eq!(host.disks(), [disk, "sda"], "{mounts:?}");
+        }
+        Ok(())
+    }
+
+    /// A mount over a parent folder hides the mounts under it, however the
+    /// table orders them (a copied mount namespace is numbered anew).
+    #[test]
+    fn a_mount_hidden_by_a_later_one_over_its_parent_names_no_disk() -> Result<()> {
+        let host = Host::new()?;
+        host.folder(DOCKER)?;
+        host.folder(SHARED_WORK_ROOT)?;
+        host.mounts(&[
+            ("/", "btrfs", "/dev/sda2", "rw"),
+            (DOCKER, "btrfs", "/dev/nvme0n1p1", "rw"),
+            ("/var/lib", "btrfs", "/dev/sda1", "rw"),
+            ("/var/lib", "btrfs", "/dev/mapper/vg-data", "rw"),
+        ])?;
+        assert_eq!(host.disks(), ["dm-0"]);
+
+        let table = fs::read_to_string(host.path("/proc/self/mountinfo"))?;
+        let backwards: Vec<&str> = table.lines().rev().collect();
+        host.file("/proc/self/mountinfo", &backwards.join("\n"))?;
+        assert_eq!(host.disks(), ["dm-0"], "{backwards:?}");
+        Ok(())
+    }
+
+    /// `/var/lib/docker` linked to a folder on another disk, a common way to
+    /// move Docker.
+    #[test]
+    fn a_linked_data_root_names_the_disk_it_links_to() -> Result<()> {
+        let host = Host::new()?;
+        host.folder("/mnt/big/docker")?;
+        host.folder(SHARED_WORK_ROOT)?;
+        symlink("../../mnt/big/docker", host.path(DOCKER))?;
+        host.mounts(&[
+            ("/", "btrfs", "/dev/sda2", "rw"),
+            ("/mnt/big", "btrfs", "/dev/nvme0n1p1", "rw"),
+        ])?;
+        assert_eq!(host.disks(), ["nvme0n1", "sda"]);
+        Ok(())
+    }
+
+    /// A folder behind one the agent may not enter is there, so it is not
+    /// taken for its parent: the mount table still names its disk. (Root may
+    /// enter any, and finds the same.)
+    #[test]
+    fn a_folder_the_agent_may_not_reach_names_the_disk_of_its_own_mount() -> Result<()> {
+        let host = Host::new()?;
+        host.folder("/data/private/docker")?;
+        host.folder(SHARED_WORK_ROOT)?;
+        host.file(DAEMON_JSON, r#"{"data-root": "/data/private/docker"}"#)?;
+        host.mounts(&[
+            ("/", "btrfs", "/dev/sda2", "rw"),
+            ("/data", "btrfs", "/dev/mapper/vg-data", "rw"),
+            ("/data/private/docker", "btrfs", "/dev/nvme0n1p1", "rw"),
+        ])?;
+        let private = host.path("/data/private");
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000))?;
+        let disks = host.disks();
+        // Before the assertion, so the folder can be removed.
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(disks, ["nvme0n1", "sda"]);
+        Ok(())
+    }
+
+    /// One mount point that is not UTF-8 (a USB disk's old label) costs only
+    /// itself.
+    #[test]
+    fn a_mount_point_that_is_not_utf8_leaves_the_others_readable() -> Result<()> {
+        let host = Host::new()?;
+        host.folder(DOCKER)?;
+        host.folder(SHARED_WORK_ROOT)?;
+        host.mounts(&[
+            ("/", "btrfs", "/dev/sda2", "rw"),
+            ("/media/caf?", "vfat", "/dev/sda1", "rw"),
+            (DOCKER, "btrfs", "/dev/nvme0n1p1", "rw"),
+        ])?;
+        let table = host.path("/proc/self/mountinfo");
+        let bytes: Vec<u8> = fs::read(&table)?
+            .into_iter()
+            .map(|byte| if byte == b'?' { 0xe9 } else { byte })
+            .collect();
+        fs::write(&table, bytes)?;
+        assert_eq!(host.disks(), ["nvme0n1", "sda"]);
+        Ok(())
+    }
+
+    /// A machine without Docker, or whose data root isn't there, has no
+    /// Docker disk: only the work folder, which the agent itself creates,
+    /// counts as its parent's.
+    #[test]
+    fn a_data_root_that_does_not_exist_names_no_disk() -> Result<()> {
+        let host = Host::new()?;
+        host.folder(SHARED_WORK_ROOT)?;
+        host.mounts(&[
+            ("/", "btrfs", "/dev/sda2", "rw"),
+            ("/var/lib/gridops-agent", "btrfs", "/dev/nvme0n1p1", "rw"),
+        ])?;
+        assert_eq!(host.disks(), ["nvme0n1"]);
+
+        host.folder(DOCKER)?;
+        host.file(DAEMON_JSON, r#"{"data-root": "/srv/docker"}"#)?;
+        assert_eq!(host.disks(), ["nvme0n1"], "the default is not Docker's");
+        Ok(())
+    }
+
+    /// The log lines of one lookup.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A `daemon.json` the agent can't read or use is said in the agent log,
+    /// since the default may name the wrong disk; nothing in the file is.
+    #[test]
+    fn a_daemon_json_the_agent_cannot_use_is_logged_without_its_content() -> Result<()> {
+        // The config (a folder in its place when `None`, which no account can
+        // read), and whether it is worth a warning.
+        for (config, warns) in [
+            (None, true),
+            (Some(r#"{"proxies": "hunter2""#), true),
+            (Some(r#"{"data-root": ["hunter2"]}"#), true),
+            (Some(r#"{"data-root": "hunter2"}"#), true),
+            (Some(r#"{"proxies": "hunter2"}"#), false),
+            (Some(r#"{"proxies": "hunter2", "data-root": ""}"#), false),
+            (
+                Some(r#"{"proxies": "hunter2", "data-root": "/srv"}"#),
+                false,
+            ),
+        ] {
+            let host = Host::new()?;
+            match config {
+                Some(config) => host.file(DAEMON_JSON, config)?,
+                None => host.folder(DAEMON_JSON)?,
+            }
+            let lines = Lines::default();
+            let writer = lines.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || host.disks());
+            let text = lines.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let text = String::from_utf8_lossy(&text);
+            assert_eq!(
+                text.contains(" WARN ") && text.contains(DAEMON_JSON),
+                warns,
+                "{config:?}: {text}"
+            );
+            assert!(!text.contains("hunter2"), "{config:?}: {text}");
         }
         Ok(())
     }
