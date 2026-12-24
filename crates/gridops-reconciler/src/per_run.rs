@@ -26,9 +26,9 @@ use serde_json::json;
 use sqlx::SqliteConnection;
 
 use super::{
-    Lookups, ManagerView, Pool, ProvisionAttempt, Reconciler, RunStart, Runner, active_status,
-    builtin_host, cleanup_unrecorded_manager_runner, delete_runner, fleet, host_may_admit,
-    platform_placement, run_start, runners, system_event,
+    GivesUp, Lookups, ManagerView, Pool, ProvisionAttempt, Reconciler, RunStart, Runner,
+    active_status, builtin_host, cleanup_unrecorded_manager_runner, delete_runner, fleet,
+    host_may_admit, platform_placement, run_start, runners, system_event,
 };
 
 /// How long a runner must have been connected, and its run without a waiting
@@ -959,7 +959,7 @@ pub(super) async fn make_room(
     }) {
         if runner.fleet {
             let running_since = settled[&runner.id];
-            if !lookups.give_up(app, pool, runner, running_since).await {
+            if lookups.give_up(app, pool, runner, running_since).await == GivesUp::Nothing {
                 if app.sightings.listens(&runner.id) {
                     freed = Freed::Soon;
                 }

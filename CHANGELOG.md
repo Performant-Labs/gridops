@@ -270,6 +270,17 @@ Known problems in the current release are in the README's
   no open job names. A restart of the reconciler restarts the wait. GitLab and
   Bitbucket fleet runners are removed as before. No migration and no agent
   change.
+- **An idle runner is no longer swapped for a replacement that serves no
+  waiting job (#405).** A pool at its target on a full machine, whose runner has
+  just finished, queues a replacement for it. Until now any queued request
+  removed a runner that had been idle for 2 minutes, though no job waited: a
+  warm runner went for a cold one, again and again. Now an idle GitHub runner
+  gives up its place only when a job waits that this runner cannot take itself,
+  and a queued start request on its machine would serve. A request that waits
+  only because a machine already prepares as many runners as it may does not
+  count, and with several machines the request now names that reason. A runner
+  that GitHub shows offline past the limits below still leaves for any request.
+  No migration and no agent change.
 - A runner that took a job is no longer cleaned up while the job runs. When a
   runner's start was never confirmed (the machine went silent just then), its
   placement went uncertain and its row failed; if the runner had really started
