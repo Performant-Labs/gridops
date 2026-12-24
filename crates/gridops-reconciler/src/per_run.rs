@@ -120,6 +120,16 @@ impl KeptPlaces {
         }
     }
 
+    fn started(&self, pool: &Pool, started: bool) {
+        if let Some(kept) = self
+            .pools()
+            .get_mut(&pool.id)
+            .and_then(|kept| kept.run.as_mut())
+        {
+            kept.started = started;
+        }
+    }
+
     /// The place is no run's any more: the run started, or waits here no more.
     fn let_go(&self, pool: &Pool) {
         self.pools().remove(&pool.id);
