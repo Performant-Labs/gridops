@@ -1178,13 +1178,12 @@ async fn reconcile_pool(
     let mixed = starts_on_the_host(app, pool, builtin_enabled).await?;
     let mut turns = Vec::new();
     let mut starts = Vec::new();
+    let missing = usize::try_from(desired)?.saturating_sub(plain_active(&refreshed));
     if !provisioning_blocked && !pool.paused {
-        let missing = usize::try_from(desired)?.saturating_sub(plain_active(&refreshed));
-        let full = gridops_core::pool_places(&app.database, &pool.id)
-            .await?
-            .plain
-            <= 0;
-        (turns, starts) = per_run::starts(&demand, missing, mixed, full)
+        let below_minimum = usize::try_from(pool.min_count)
+            .unwrap_or_default()
+            .saturating_sub(plain_active(&refreshed));
+        (turns, starts) = per_run::starts(&demand, missing, below_minimum, mixed)
             .into_iter()
             .unzip();
     }
@@ -1195,7 +1194,7 @@ async fn reconcile_pool(
     let mut removed = cleaned_up;
     let mut capacity_deferred = false;
     let mut held_back = false;
-    let mut starting = per_run::Starting::new(&demand, mixed);
+    let mut starting = per_run::Starting::new(&demand, mixed, missing);
     starting.kept_place = per_run::kept_place(app, view, pool, builtin_enabled, &demand).await?;
     let kept = starts.iter().position(|purpose| {
         matches!(purpose, RunnerPurpose::Run(run) if starting.kept_place.as_ref() == Some(run))
@@ -1242,13 +1241,13 @@ async fn reconcile_pool(
         && gridops_core::fleet::targets::is_gitlab_pool(&app.database, &pool.id).await?;
     let mut any_started = false;
     let mut failure = None;
-    // A start that can't be made now, or is refused, stops only what needs the
-    // same provider, machine or kind of place: the jobs behind it go on.
+    // A start that can't be made now ends only those with the same need
+    // (`per_run`, "What a start stands for"): the jobs behind it go on.
     for (at, purpose) in starts.iter().enumerate() {
-        if starting.done.contains(purpose) {
+        starting.at = turns[at];
+        if starting.ended(purpose) {
             continue;
         }
-        starting.at = turns[at];
         let attempt = start_next(
             app,
             view,
@@ -1272,7 +1271,7 @@ async fn reconcile_pool(
             attempt,
             ProvisionAttempt::Provisioned | ProvisionAttempt::Started
         ) {
-            per_run::place_is_used(app, pool, purpose, &mut starting);
+            per_run::made(app, pool, purpose, &mut starting);
         }
         match attempt {
             ProvisionAttempt::Provisioned => {
@@ -1284,10 +1283,10 @@ async fn reconcile_pool(
             ProvisionAttempt::HeldBack => {
                 held_back = true;
                 starting.refused.insert("tart".to_owned());
-                starting.done.push(purpose.clone());
+                starting.end(purpose);
             }
             ProvisionAttempt::NoDemand | ProvisionAttempt::Refused => {
-                starting.done.push(purpose.clone());
+                starting.end(purpose);
             }
             // What is left of the pool belongs to its deletion.
             ProvisionAttempt::PoolDeleting => {
@@ -1304,7 +1303,7 @@ async fn reconcile_pool(
                     || in_tart_line(reason.as_deref(), full_provider.as_deref());
                 per_run::host_refused(app, pool, purpose, waits_for_room, &mut starting);
                 starting.refused.extend(provider);
-                starting.done.push(purpose.clone());
+                starting.end(purpose);
                 Refusal {
                     reason,
                     full_provider,
