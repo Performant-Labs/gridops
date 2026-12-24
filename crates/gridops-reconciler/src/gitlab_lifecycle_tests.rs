@@ -608,6 +608,27 @@ async fn a_docker_start_registers_a_gitlab_runner_and_hands_the_manager_its_toke
     setup.finish().await
 }
 
+/// #412: a start saved the runner's GitLab registration after its deletion had
+/// read the row. The deletion removes that too, at once.
+#[tokio::test]
+async fn a_deletion_removes_a_gitlab_registration_saved_since_it_read_the_row() -> Result<()> {
+    let setup = one_docker_runner().await?;
+    pass(&setup).await?;
+    let app = &setup.app;
+    let mut read = runners(app, "pool-gl").await?.remove(0);
+    assert_eq!((read.gitlab_runner_id, registered(&setup)?), (Some(1), 1));
+    read.gitlab_runner_id = None;
+    let pool = load_pool(&app.database, "pool-gl")
+        .await?
+        .context("the pool")?;
+    let view = ManagerView::from_list(
+        manager_request::<ManagerRunners>(app, Method::GET, MANAGER_RUNNER_LIST, None).await?,
+    );
+    assert!(delete_runner(app, &view, &pool, &read).await?);
+    assert_eq!(registered(&setup)?, 0);
+    setup.finish().await
+}
+
 /// Done-when 1 (Tart) and 3: a Tart-only GitLab pool has no Docker image
 /// (`docker_image=''`), and that is no reason to refuse it: its start
 /// registers a GitLab runner and sends the pool's Tart image, as a GitLab

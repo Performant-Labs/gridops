@@ -141,8 +141,8 @@ describe("the CI workflow", () => {
     const words = slices[`bin ${bin}`].flat();
     assert.deepEqual(names.filter((name) => words.some((word) => name.includes(word))), []);
     assert.ok(parts[part].includes(`bin ${bin} rest`));
-    // A filter that matches nothing passes: the tests are there, and so are the ones that need the API.
-    assert.equal(source.match(/^#\[ignore = "needs GRIDOPS_TEST_API_BIN/gm)?.length, 2);
+    // A filter that matches nothing passes: the tests are there, and so is the one that needs the API.
+    assert.equal(source.match(/^#\[ignore = "needs GRIDOPS_TEST_API_BIN/gm)?.length, 1);
   });
 
   it("keeps one job with the old name, which needs every Rust job and runs even when one of them did not pass", () => {

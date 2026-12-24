@@ -904,6 +904,35 @@ async fn rebalancing_takes_no_runner_that_connects_or_has_a_job() -> Result<()> 
     setup.finish().await
 }
 
+/// A runner deleted after a pass has read it, and before the pass writes what
+/// the manager says of its container, stays deleted (#412).
+#[tokio::test]
+async fn a_pass_does_not_put_a_deleted_runner_back_in_service() -> Result<()> {
+    let setup = built_in("organization", "NULL", 2).await?;
+    let database = &setup.app.database;
+    pass(&setup).await?;
+    let started = ci_runners(&setup).await?;
+    assert_eq!(started.len(), 2, "{started:?}");
+    let (older, newer) = (&started[0].id, &started[1].id);
+    // The newest is the first to be written, and the other one goes then.
+    sql(
+        database,
+        &format!(
+            "UPDATE runners SET created_at=created_at+1 WHERE id='{newer}';
+             CREATE TRIGGER meanwhile AFTER UPDATE OF last_heartbeat_at ON runners WHEN NEW.id='{newer}'
+               BEGIN UPDATE runners SET status='deleted',deleted_at=1 WHERE id='{older}'; END;"
+        ),
+    )
+    .await?;
+    pass(&setup).await?;
+    let status: String = sqlx::query_scalar("SELECT status FROM runners WHERE id=?")
+        .bind(older)
+        .fetch_one(database)
+        .await?;
+    assert_eq!(status, "deleted");
+    setup.finish().await
+}
+
 /// An operator lowers a pool's size: an idle runner goes at once, however new
 /// it is, and not the one an open job names though its row is not marked busy.
 #[tokio::test]

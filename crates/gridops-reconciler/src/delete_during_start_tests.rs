@@ -22,9 +22,10 @@
 //! ([`delete`]). With `GRIDOPS_TEST_API_BIN` set to a built `gridops-api`,
 //! the tests start it on their own database and send it the operator's delete
 //! request instead: without it, only the reconciler's version of a runner's
-//! deletion is tested. Two tests can't do without the API and are ignored for
-//! that reason. CI runs these tests both ways, those two included the second
-//! time (part 1 of the Rust tests).
+//! deletion is tested. One test can't do without the API and is ignored for
+//! that reason. CI runs these tests both ways, that one included the second
+//! time (part 1 of the Rust tests). The API's own tests delete runners during
+//! its own starts too (`fleet_http/delete_during_start.rs`).
 
 use std::{
     collections::BTreeSet,
@@ -127,6 +128,12 @@ struct World {
     removals: GitHubRemovals,
     /// The persistent runners that registered themselves, by name.
     self_registered: Mutex<Vec<String>>,
+    /// The persistent runners whose container a machine has started and that
+    /// have still to register: id and name.
+    connecting: Mutex<Vec<(String, String)>>,
+    /// The next runner whose container the manager is asked to remove registers
+    /// itself just before that.
+    registers_at_the_last_moment: AtomicBool,
     api: Option<Api>,
     /// Taken by the first start that reaches [`World::during`].
     armed: Mutex<Option<Reconciler>>,
@@ -181,6 +188,24 @@ impl World {
             }
         };
         let _ = tokio::time::timeout(PASS_LIMIT / 2, saved).await;
+    }
+
+    /// The manager is asked to remove `container`: see
+    /// [`World::registers_at_the_last_moment`].
+    fn container_goes(&self, container: &str) {
+        if !self
+            .registers_at_the_last_moment
+            .swap(false, Ordering::SeqCst)
+        {
+            return;
+        }
+        for body in self.manager.bodies() {
+            if let (Some(runner), Some(name)) = (body["runnerId"].as_str(), body["name"].as_str())
+                && container == format!("ctr-{runner}")
+            {
+                lock(&self.self_registered).push(name.to_owned());
+            }
+        }
     }
 
     /// Waits for a deletion the start did not wait for.
@@ -266,10 +291,18 @@ impl World {
 /// `delete_runner_resources`: both remove the registration by the id on the row
 /// or else by name, then the container if the row has one, then mark the row
 /// deleted. They differ where the reconciler waits and the API does not: this
-/// one refuses a runner whose Tart start is under way, or that GitHub says runs
-/// a job. So a deletion during a Tart start can only be tested with the API, and
-/// a fix in one of the two does not fix the other.
+/// one refuses a runner that GitHub says runs a job, or whose Tart start is under
+/// way in the same process. So the deletion is another process's, as during a
+/// deploy, which knows of no such start. A fix in one of the two does not fix the
+/// other.
 async fn delete(app: &Reconciler, what: What, pool_id: &str, runner_id: &str) -> Result<Deletion> {
+    let app = &Reconciler {
+        tart: Arc::new(tart_lane::TartLane::new(
+            Arc::default(),
+            tart_lane::SLOT_WATCH_INTERVAL,
+        )),
+        ..app.clone()
+    };
     let pool = load_pool(&app.database, pool_id)
         .await?
         .context("the pool")?;
@@ -471,6 +504,11 @@ async fn pass_on(
         if method == Verb::POST && path == "/v1/runners" {
             world.reached(During::ContainerStart).await;
         }
+        if method == Verb::DELETE
+            && let Some(container) = path.strip_prefix("/v1/runners/")
+        {
+            world.container_goes(container);
+        }
         if method == Verb::GET && path.ends_with("/actions/runners") {
             world.github_lists_its_runners().await;
             let runners = world
@@ -549,6 +587,41 @@ impl Scene {
             host: Host::BuiltIn(Box::new(setup)),
             world,
         })
+    }
+
+    /// `pool-mac`, which keeps one Tart runner registered with the stand-in
+    /// Bitbucket, and the runners that holds. Never deleted by the API, which
+    /// refuses a Bitbucket runner that has not saved its registration yet.
+    async fn with_a_bitbucket_runner(
+        extra: &str,
+        what: What,
+        during: During,
+    ) -> Result<(Self, BitbucketRunners)> {
+        let mut setup = Setup::new(
+            &format!(
+                "UPDATE runner_pools SET desired_count=0 WHERE id<>'pool-mac';
+                 INSERT INTO bitbucket_connections (id,name,workspace,workspace_uuid,access_token_key,created_at,updated_at)
+                   VALUES ('bb','bb','acme','{{22222222-2222-4222-8222-222222222222}}','bitbucket.bb.access_token',1,1);
+                 INSERT INTO runner_pool_bitbucket_connections (pool_id,connection_id,created_at)
+                   VALUES ('pool-mac','bb',1);
+                 {extra}"
+            ),
+            tart_lane::SLOT_WATCH_INTERVAL,
+        )
+        .await?;
+        sqlx::query("INSERT INTO runtime_secrets (key,value,updated_at) VALUES ('bitbucket.bb.access_token',?,1)")
+            .bind(setup.app.vault.seal("fake-bitbucket-token")?)
+            .execute(&setup.app.database)
+            .await?;
+        let (url, held) = bitbucket().await?;
+        setup.app.bitbucket = BitbucketClient::with_base_url(&url)?;
+        setup.manager.tart_gate.add_permits(100);
+        let world = arm_with(&mut setup, "pool-mac", what, during, false).await?;
+        let scene = Self {
+            host: Host::BuiltIn(Box::new(setup)),
+            world,
+        };
+        Ok((scene, held))
     }
 
     /// `pool-linux` in `persistent` mode.
@@ -675,6 +748,13 @@ impl Scene {
         fleet: &Fleet,
         containers: &Mutex<BTreeSet<String>>,
     ) -> Result<()> {
+        // A persistent runner registers itself some seconds after its container
+        // started, if that is still there.
+        for (runner, name) in std::mem::take(&mut *lock(&self.world.connecting)) {
+            if lock(containers).contains(&runner) {
+                lock(&self.world.self_registered).push(name);
+            }
+        }
         let commands: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
             "SELECT c.id,c.kind,c.placement_id,p.workload_id,r.name
                FROM host_commands c JOIN workload_placements p ON p.id=c.placement_id
@@ -693,8 +773,6 @@ impl Scene {
                 }
                 "start_runner" => {
                     self.world.reached(During::ContainerStart).await;
-                    // As on the built-in host, a persistent runner registers
-                    // itself.
                     let persistent: bool = sqlx::query_scalar(
                         "SELECT EXISTS (SELECT 1 FROM runners WHERE id=? AND ephemeral=0)",
                     )
@@ -702,7 +780,7 @@ impl Scene {
                     .fetch_one(&self.app().database)
                     .await?;
                     if let Some(name) = name.filter(|_| persistent) {
-                        lock(&self.world.self_registered).push(name);
+                        lock(&self.world.connecting).push((runner.clone(), name));
                     }
                     lock(containers).insert(runner);
                     fleet.started(placement).await?;
@@ -749,6 +827,18 @@ impl Scene {
             }
         }
         bail!("no start reached {:?}", self.world.during)
+    }
+
+    /// Deletes the runner of `start`, whose start was not disturbed.
+    async fn delete_after(&self, start: &mut Start) -> Result<()> {
+        start.deletion = match &self.world.api {
+            Some(api) => {
+                api.delete(What::Runner, self.world.pool, &start.runner)
+                    .await?
+            }
+            None => delete(self.app(), What::Runner, self.world.pool, &start.runner).await?,
+        };
+        Ok(())
     }
 
     fn api(&self) -> Result<&Api> {
@@ -839,6 +929,18 @@ async fn arm(
     what: What,
     during: During,
 ) -> Result<Arc<World>> {
+    arm_with(setup, pool, what, during, true).await
+}
+
+/// As [`arm`]; without `with_the_api` it never deletes through the API, even if
+/// a built one is given.
+async fn arm_with(
+    setup: &mut Setup,
+    pool: &'static str,
+    what: What,
+    during: During,
+    with_the_api: bool,
+) -> Result<Arc<World>> {
     let shared = SharedWorld::default();
     let github = proxy(setup.app.config.github_api_url(), Arc::clone(&shared)).await?;
     let manager = proxy(setup.app.config.manager_url(), Arc::clone(&shared)).await?;
@@ -856,7 +958,13 @@ async fn arm(
         registrations: Arc::clone(&setup.github_registrations),
         removals: Arc::clone(&setup.github_removals),
         self_registered: Mutex::default(),
-        api: Api::from_env(&setup.app).await?,
+        connecting: Mutex::default(),
+        registers_at_the_last_moment: AtomicBool::default(),
+        api: if with_the_api {
+            Api::from_env(&setup.app).await?
+        } else {
+            None
+        },
         armed: Mutex::new(Some(setup.app.clone())),
         start: Mutex::default(),
         overlaps: AtomicBool::default(),
@@ -867,6 +975,39 @@ async fn arm(
         bail!("the proxies have a world already");
     }
     Ok(world)
+}
+
+/// The runners the stand-in Bitbucket holds, by UUID.
+type BitbucketRunners = Arc<Mutex<Vec<String>>>;
+
+/// A stand-in Bitbucket that registers and removes runners: its address.
+async fn bitbucket() -> Result<(String, BitbucketRunners)> {
+    use axum::{Json, Router, extract::Path as Segment, routing};
+    let held = BitbucketRunners::default();
+    let (registering, removing) = (Arc::clone(&held), Arc::clone(&held));
+    let app = Router::new()
+        .route(
+            "/workspaces/acme/pipelines-config/runners",
+            routing::post(move |Json(body): Json<Value>| async move {
+                let uuid = format!("{{{}}}", uuid::Uuid::new_v4());
+                lock(&registering).push(uuid.clone());
+                Json(json!({
+                    "uuid": uuid, "name": body["name"],
+                    "oauth_client": { "id": "fake-client", "secret": "fake-secret" },
+                }))
+            }),
+        )
+        .route(
+            "/workspaces/acme/pipelines-config/runners/{uuid}",
+            routing::delete(move |Segment(uuid): Segment<String>| async move {
+                lock(&removing).retain(|held| *held != uuid);
+                Status::NO_CONTENT
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let url = format!("http://{}/", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    Ok((url, held))
 }
 
 /// Lets `minutes` pass for everything recorded about pools, runners, their
@@ -1100,6 +1241,80 @@ async fn a_gitlab_runner_deleted_while_its_container_is_made_leaves_nothing() ->
     Ok(())
 }
 
+/// Bitbucket's too: nothing else would ever remove it.
+#[tokio::test]
+async fn a_bitbucket_runner_deleted_while_its_vm_is_made_leaves_nothing() -> Result<()> {
+    for what in [What::Pool, What::Runner] {
+        let (scene, held) =
+            Scene::with_a_bitbucket_runner("", what, During::ContainerStart).await?;
+        let start = scene.start().await?;
+        assert_eq!(start.deletion, Deletion::Done);
+        assert_eq!(scene.left(&start).containers, 0, "{what:?}");
+        assert_eq!(*lock(&held), Vec::<String>::new(), "{what:?}");
+        scene.finish().await?;
+    }
+    Ok(())
+}
+
+/// A start whose write to the database fails after Bitbucket has registered its
+/// runner removes the registration, since its row never names it: before the VM
+/// is made, and after.
+#[tokio::test]
+async fn a_start_that_cannot_write_its_row_leaves_no_bitbucket_registration() -> Result<()> {
+    for column in ["github_runner_id", "container_id"] {
+        let (scene, held) = Scene::with_a_bitbucket_runner(
+            &format!(
+                "CREATE TRIGGER busy BEFORE UPDATE OF {column} ON runners
+                   BEGIN SELECT RAISE(ABORT,'database is locked'); END;"
+            ),
+            What::Nothing,
+            During::ContainerStart,
+        )
+        .await?;
+        scene.pass().await?;
+        let failed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM runners WHERE pool_id='pool-mac' AND failure_reason LIKE '%database is locked%'",
+        )
+        .fetch_one(&scene.app().database)
+        .await?;
+        assert_eq!(failed, 1, "{column}: the start failed at that write");
+        assert_eq!(*lock(&held), Vec::<String>::new(), "{column}");
+        assert_eq!(lock(&scene.world.manager.running).len(), 0, "{column}");
+        scene.finish().await?;
+    }
+    Ok(())
+}
+
+/// The runner is in service as soon as its container runs, but registers itself
+/// a little later: here between the deletion's look for its registration and the
+/// removal of its container.
+#[tokio::test]
+async fn a_persistent_runner_that_registers_while_it_is_deleted_leaves_nothing() -> Result<()> {
+    let scene = Scene::with_a_persistent_runner(What::Nothing, During::ContainerStart).await?;
+    // A pass alone: the runner has not connected yet.
+    tokio::time::timeout(PASS_LIMIT, run_pass(scene.app())).await?;
+    let mut start = scene.world.started()?.context("the start")?;
+    assert_eq!(
+        (scene.row(&start).await?, scene.left(&start).registrations),
+        (Some(("online".to_owned(), false, true)), 0)
+    );
+    scene
+        .world
+        .registers_at_the_last_moment
+        .store(true, Ordering::SeqCst);
+    scene.delete_after(&mut start).await?;
+    assert_eq!(
+        scene.left(&start),
+        Left {
+            containers: 0,
+            registrations: 1
+        },
+        "the set-up"
+    );
+    assert_clean(&[after_the_deletion(scene, &start).await?]);
+    Ok(())
+}
+
 /// A persistent runner registers itself, after its container was made. So the
 /// deletion finds no registration at either moment, and a check of the row around
 /// the registration alone would not be enough. The start removes the container
@@ -1119,15 +1334,14 @@ async fn a_persistent_runner_deleted_during_its_start_leaves_nothing_on_the_buil
     Ok(())
 }
 
-/// The API's deletion does not wait for a Tart start, as the reconciler's does.
+/// The reconciler does not delete a runner whose Tart start it runs itself. The
+/// API does, and so does another reconciler.
 #[tokio::test]
-#[ignore = "needs GRIDOPS_TEST_API_BIN, a built gridops-api; CI runs it"]
-async fn a_tart_runner_the_api_deletes_during_its_start_leaves_nothing() -> Result<()> {
+async fn a_tart_runner_another_process_deletes_during_its_start_leaves_nothing() -> Result<()> {
     let mut cases = Vec::new();
     for during in [During::Registration, During::ContainerStart] {
         for what in [What::Pool, What::Runner] {
             let scene = Scene::with_a_tart_runner(what, during).await?;
-            scene.api()?;
             let start = scene.start().await?;
             cases.push(after_the_deletion(scene, &start).await?);
         }
@@ -1185,6 +1399,47 @@ async fn a_persistent_runner_deleted_during_its_start_leaves_nothing_on_a_machin
         cases.push(after_the_deletion(scene, &start).await?);
     }
     assert_clean(&cases);
+    Ok(())
+}
+
+/// The machine has said that the container runs, so the runner is in service, but
+/// it registers itself only seconds later. A deletion in between finds nothing to
+/// remove, and the container runs until the machine is asked to remove it.
+#[tokio::test]
+async fn a_persistent_runner_deleted_before_it_registers_leaves_nothing_on_a_machine() -> Result<()>
+{
+    let scene =
+        Scene::with_a_persistent_runner_on_a_machine(What::Nothing, During::ContainerStart).await?;
+    let mut start = scene.start().await?;
+    let Host::Machine { fleet, .. } = &scene.host else {
+        bail!("a runner on a machine");
+    };
+    // The pass that sees it run; its agent and the runner do nothing yet.
+    fleet.pass().await?;
+    let status = scene.row(&start).await?.map(|(status, ..)| status);
+    assert_eq!(status.as_deref(), Some("online"));
+    assert_eq!(scene.left(&start).registrations, 0);
+    scene.delete_after(&mut start).await?;
+    assert_clean(&[after_the_deletion(scene, &start).await?]);
+    Ok(())
+}
+
+/// The registration made after the deletion is not forgotten when the database
+/// can't be written to at that moment: the next attempt removes it.
+#[tokio::test]
+async fn a_registration_whose_removal_could_not_be_noted_goes_with_the_next_attempt() -> Result<()>
+{
+    let scene = Scene::on_a_machine_with(
+        "CREATE TRIGGER busy BEFORE INSERT ON github_runner_cleanup
+           BEGIN SELECT RAISE(ABORT,'database is locked'); END;",
+        What::Runner,
+        During::Registration,
+    )
+    .await?;
+    let start = scene.start().await?;
+    assert_eq!(scene.left(&start).registrations, 1, "the set-up");
+    idle_eviction_tests::sql(&scene.app().database, "DROP TRIGGER busy").await?;
+    assert_clean(&[after_the_deletion(scene, &start).await?]);
     Ok(())
 }
 

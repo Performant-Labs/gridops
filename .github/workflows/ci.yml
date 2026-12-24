@@ -272,7 +272,7 @@ jobs:
         run: sh scripts/check-temp-leaks.sh node scripts/rust-test-parts.mjs run ${{ matrix.part }}
 
       # #412: above, the tests of a deletion during a start delete with the reconciler's own code. Here
-      # they run once more with the real API deleting, and with them the two that can't do without it.
+      # they run once more with the real API deleting, and with them the one that can't do without it.
       # Part 1 has built and run them already, so only the API is left to compile.
       - name: Test deletions during a start with the real API
         if: matrix.part == 1
