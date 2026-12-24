@@ -2988,12 +2988,14 @@ pub async fn runner_action(
                 "pause" => "paused",
                 _ => "online",
             };
-            sqlx::query("UPDATE runners SET status=?,updated_at=? WHERE id=?")
-                .bind(status)
-                .bind(now_millis())
-                .bind(&runner_id)
-                .execute(&state.database)
-                .await?;
+            sqlx::query(
+                "UPDATE runners SET status=?,updated_at=? WHERE id=? AND deleted_at IS NULL",
+            )
+            .bind(status)
+            .bind(now_millis())
+            .bind(&runner_id)
+            .execute(&state.database)
+            .await?;
         }
         _ => return Err(ApiError::BadRequest("Runner action is invalid.".into())),
     }
@@ -4357,7 +4359,25 @@ fn starts_belong_to_reconciler(providers: &[String], has_gitlab_targets: bool) -
     has_gitlab_targets || providers.iter().any(|provider| provider == "tart")
 }
 
+/// The API's own runner start, in a task that outlives the request that asked
+/// for it. A request ends after 30 seconds, or when its client goes away; the
+/// start would stop where it was, and what it had made for a runner deleted
+/// meanwhile would stay (#412).
 async fn provision(
+    state: &AppState,
+    user: &AuthUser,
+    pool_id: &str,
+    preferred_repository_id: Option<i64>,
+) -> ApiResult<Value> {
+    let (state, user, pool_id) = (state.clone(), user.clone(), pool_id.to_owned());
+    tokio::spawn(async move {
+        provision_to_its_end(&state, &user, &pool_id, preferred_repository_id).await
+    })
+    .await
+    .map_err(|error| ApiError::Internal(error.into()))?
+}
+
+async fn provision_to_its_end(
     state: &AppState,
     user: &AuthUser,
     pool_id: &str,
@@ -4590,23 +4610,7 @@ async fn provision(
         if !still_wanted(&state.database, &runner_id, github_runner_id).await? {
             return Ok(None);
         }
-        let manager = match manager_json(state, Method::POST, "v1/runners", Some(request)).await {
-            Ok(manager) => manager,
-            Err(error) => {
-                if gridops_core::failure_cleanup(true, bitbucket_runner_uuid.is_some(), false)
-                    .remove_provider_runner
-                    && let (Some(connection), Some(bitbucket_runner_uuid)) = (&bitbucket_connection, &bitbucket_runner_uuid)
-                    && let Ok(Some(access_token)) = state.runtime_secret(&connection.access_token_key).await
-                {
-                    let _ = state.bitbucket.delete_runner(
-                        &gridops_core::BitbucketRunnerTarget::Workspace { workspace: connection.workspace.clone() },
-                        &access_token,
-                        bitbucket_runner_uuid,
-                    ).await;
-                }
-                return Err(error);
-            }
-        };
+        let manager = manager_json(state, Method::POST, "v1/runners", Some(request)).await?;
         let container_id = manager.get("id").and_then(Value::as_str).ok_or_else(|| ApiError::ServiceUnavailable("Runner manager returned an invalid container identifier.".into()))?;
         let status = if manager.get("state").and_then(Value::as_str) == Some("running") { "online" } else { "starting" };
         let updated = now_millis();
@@ -4631,6 +4635,15 @@ async fn provision(
         release_runner_capacity(state, &capacity_lease).await;
     }
     if let Some(error) = failure {
+        // Wherever the start failed: its row never names the registration, so
+        // the runner's deletion could not remove it.
+        if let (Some(connection), Some(runner_uuid)) =
+            (&bitbucket_connection, bitbucket_registration.as_deref())
+            && let Err(cleanup_error) =
+                remove_bitbucket_registration(state, connection, runner_uuid).await
+        {
+            tracing::error!(runner_id = %runner_id, runner_uuid, error = ?cleanup_error, "could not remove the Bitbucket runner of a failed start; nothing tries again");
+        }
         let message = error.to_string().chars().take(2_000).collect::<String>();
         let recorded = sqlx::query("UPDATE runners SET status='failed',failure_reason=?,updated_at=? WHERE id=? AND deleted_at IS NULL")
             .bind(&message)
@@ -4798,7 +4811,7 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
             };
             let heartbeat = now_millis();
             sqlx::query(
-                "UPDATE runners SET status=?,last_heartbeat_at=?,updated_at=CASE WHEN status<>? THEN ? ELSE updated_at END WHERE id=?",
+                "UPDATE runners SET status=?,last_heartbeat_at=?,updated_at=CASE WHEN status<>? THEN ? ELSE updated_at END WHERE id=? AND deleted_at IS NULL",
             )
                 .bind(status)
                 .bind(heartbeat)
@@ -5059,6 +5072,23 @@ async fn delete_runner_resources(
                 return Err(error);
             }
         }
+        // A persistent runner registers itself, some seconds after its container
+        // started: maybe since it was looked for above. Now it can't any more, so
+        // the reconciler looks for it once more (#412).
+        if runner.ci_platform == "github" && runner.github_runner_id.is_none() {
+            let registration = UnwantedRegistration {
+                runner_id: &runner.runner_id,
+                runner_name: &runner.runner_name,
+                installation_id: runner.installation_id,
+                owner: runner
+                    .repository_owner
+                    .as_deref()
+                    .unwrap_or(&runner.account_login),
+                repository: runner.repository_name.as_deref(),
+                github_runner_id: None,
+            };
+            remove_registration(&state.database, &registration, now_millis()).await?;
+        }
     }
     let now = now_millis();
     let mut tx = state.database.begin_with("BEGIN IMMEDIATE").await?;
@@ -5066,13 +5096,15 @@ async fn delete_runner_resources(
     // read: those were not removed above (#412).
     let deleted = sqlx::query(
         "UPDATE runners SET status='deleted',busy=0,deleted_at=?,updated_at=? WHERE id=?
-           AND (deleted_at IS NOT NULL OR (container_id IS ? AND github_runner_id IS ?))",
+           AND (deleted_at IS NOT NULL
+                OR (container_id IS ? AND github_runner_id IS ? AND gitlab_runner_id IS ?))",
     )
     .bind(now)
     .bind(now)
     .bind(&runner.runner_id)
     .bind(&runner.container_id)
     .bind(runner.github_runner_id)
+    .bind(runner.gitlab_runner_id)
     .execute(&mut *tx)
     .await?;
     if deleted.rows_affected() == 0 {

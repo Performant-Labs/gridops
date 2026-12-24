@@ -1041,7 +1041,7 @@ async fn reconcile_pool(
             }
             let heartbeat = now_millis();
             sqlx::query(
-                "UPDATE runners SET status=?,last_heartbeat_at=?,updated_at=CASE WHEN status<>? THEN ? ELSE updated_at END WHERE id=?",
+                "UPDATE runners SET status=?,last_heartbeat_at=?,updated_at=CASE WHEN status<>? THEN ? ELSE updated_at END WHERE id=? AND deleted_at IS NULL",
             )
                 .bind(status)
                 .bind(heartbeat)
@@ -4171,23 +4171,7 @@ async fn start_admitted_runner(
         if !still_wanted(&app.database, &runner_id, github_runner_id).await? {
             return Ok(false);
         }
-        let created = match manager_request::<CreatedRunner>(app, Method::POST, "v1/runners", Some(request)).await {
-            Ok(created) => created,
-            Err(error) => {
-                if gridops_core::failure_cleanup(true, bitbucket_runner_uuid.is_some(), false)
-                    .remove_provider_runner
-                    && let (Some(connection), Some(bitbucket_runner_uuid)) = (&bitbucket_connection, &bitbucket_runner_uuid)
-                    && let Ok(Some(access_token)) = runtime_secret(app, &connection.access_token_key).await
-                {
-                    let _ = app.bitbucket.delete_runner(
-                        &BitbucketRunnerTarget::Workspace { workspace: connection.workspace.clone() },
-                        &access_token,
-                        bitbucket_runner_uuid,
-                    ).await;
-                }
-                return Err(error);
-            }
-        };
+        let created = manager_request::<CreatedRunner>(app, Method::POST, "v1/runners", Some(request)).await?;
         let updated = now_millis();
         let recorded = sqlx::query("UPDATE runners SET github_runner_id=?,bitbucket_runner_uuid=?,gitlab_runner_id=?,container_id=?,container_name=?,status=?,registered_at=?,last_heartbeat_at=?,updated_at=? WHERE id=? AND deleted_at IS NULL")
             .bind(github_runner_id)
@@ -4242,6 +4226,13 @@ async fn start_admitted_runner(
         {
             // The orphan sweep removes it later.
             tracing::warn!(runner_id = %runner_id, error = ?cleanup_error, "could not remove the GitLab runner of a failed start");
+        }
+        // Wherever the start failed: its row never names the registration, so
+        // the runner's deletion could not remove it.
+        if let Some((connection, runner_uuid)) = deleted_start.bitbucket
+            && let Err(cleanup_error) = remove_bitbucket_runner(app, connection, runner_uuid).await
+        {
+            tracing::error!(runner_id = %runner_id, runner_uuid, error = ?cleanup_error, "could not remove the Bitbucket runner of a failed start; nothing tries again");
         }
         let message = error.to_string().chars().take(2_000).collect::<String>();
         let cleanup = cleanup_unrecorded_manager_runner(app, &runner_id, &provider).await;
@@ -4415,6 +4406,23 @@ async fn delete_runner(
     }
     if let Some(container_id) = &runner.container_id {
         remove_manager_container(app, container_id).await?;
+        // A persistent runner registers itself, some seconds after its container
+        // started: maybe since it was looked for above. Now it can't any more, so
+        // it is looked for once more, on the next pass (#412).
+        if runner.ci_platform == "github" && runner.github_runner_id.is_none() {
+            let registration = UnwantedRegistration {
+                runner_id: &runner.id,
+                runner_name: &runner.name,
+                installation_id: runner.installation_id,
+                owner: runner
+                    .repository_owner
+                    .as_deref()
+                    .unwrap_or(&pool.account_login),
+                repository: runner.repository_name.as_deref(),
+                github_runner_id: None,
+            };
+            remove_registration(&app.database, &registration, now_millis()).await?;
+        }
     }
     let now = now_millis();
     let mut tx = app.database.begin_with("BEGIN IMMEDIATE").await?;
@@ -4422,13 +4430,15 @@ async fn delete_runner(
     // read: those were not removed above (#412).
     let deleted = sqlx::query(
         "UPDATE runners SET status='deleted',busy=0,deleted_at=?,updated_at=? WHERE id=?
-           AND (deleted_at IS NOT NULL OR (container_id IS ? AND github_runner_id IS ?))",
+           AND (deleted_at IS NOT NULL
+                OR (container_id IS ? AND github_runner_id IS ? AND gitlab_runner_id IS ?))",
     )
     .bind(now)
     .bind(now)
     .bind(&runner.id)
     .bind(&runner.container_id)
     .bind(runner.github_runner_id)
+    .bind(runner.gitlab_runner_id)
     .execute(&mut *tx)
     .await?;
     if deleted.rows_affected() == 0 {

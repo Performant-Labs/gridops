@@ -1106,6 +1106,9 @@ async fn register_and_start(app: &Reconciler, placement: &Placement) -> Result<(
     if runner.get::<String, _>("status") != "starting" {
         // Deleted before it started: abandon the placement and free its room.
         let status: String = runner.get("status");
+        // An earlier attempt may have registered it and then failed to say so.
+        // (A persistent runner registers itself, and never ran.)
+        remove_late_registration(app, &placement.workload_id, true).await?;
         placement::abandon_unstarted(
             &app.database,
             placement.id,
@@ -1504,7 +1507,10 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
         }
     }
     if placement.state == "cleaned" {
-        remove_own_registration(app, &placement.workload_id).await?;
+        // A persistent runner registers itself, some seconds after its machine
+        // has said that its container runs. That is gone now, so it can't any
+        // more.
+        remove_late_registration(app, &placement.workload_id, false).await?;
     }
     let left = sqlx::query(
         "UPDATE runners SET status='failed',updated_at=? WHERE id=? AND status NOT IN ('deleted','failed')",
@@ -1535,21 +1541,24 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
     Ok(retried)
 }
 
-/// A persistent runner registers itself with GitHub, from its container. One
-/// that was deleted while its machine started it (it never was in service) may
-/// have done so after the deletion looked for its registration (#412). Its
-/// container is gone now, so it is looked for once more, by its name.
-async fn remove_own_registration(app: &Reconciler, runner_id: &str) -> Result<()> {
+/// Has the GitHub registration of a deleted runner looked for once more, by the
+/// runner's name (#412), if the runner is `ephemeral` or persistent as asked. The
+/// deletion looked for it too, but it may have been made since.
+async fn remove_late_registration(
+    app: &Reconciler,
+    runner_id: &str,
+    ephemeral: bool,
+) -> Result<()> {
     let deleted: Option<(String, i64, String, Option<String>)> = sqlx::query_as(
         "SELECT r.name,COALESCE(repo.installation_id,p.installation_id),
                 COALESCE(repo.owner,inst.account_login),repo.name
            FROM runners r JOIN runner_pools p ON p.id=r.pool_id
            JOIN installations inst ON inst.id=p.installation_id
            LEFT JOIN repositories repo ON repo.id=r.target_repository_id
-          WHERE r.id=? AND r.ci_platform='github' AND r.ephemeral=0
-            AND r.deleted_at IS NOT NULL AND r.registered_at IS NULL",
+          WHERE r.id=? AND r.ephemeral=? AND r.ci_platform='github' AND r.deleted_at IS NOT NULL",
     )
     .bind(runner_id)
+    .bind(ephemeral)
     .fetch_optional(&app.database)
     .await?;
     if let Some((name, installation_id, owner, repository)) = deleted {
