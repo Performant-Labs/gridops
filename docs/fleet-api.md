@@ -997,7 +997,9 @@ the one for merge queue runs, can go first instead.
 
 `GET` (and the `PUT` response) returns it as `firstOnSharedMachines`, and the
 audit entry `fleet.pool.profile_saved` records it. It applies at once, also to
-runners that wait already, and replaces no runner.
+runners that wait already, and replaces no runner. Send each platform with the
+`id` that `GET` shows: one without an `id` is saved as a new platform, and the
+runners that wait for the old one are asked for again.
 
 - Nothing that runs is stopped, and an idle runner of another pool keeps its
   place.
