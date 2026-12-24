@@ -141,6 +141,7 @@ macro_rules! runner_is_gone {
                          WHERE gone.id=i.workload_id AND gone.status IN ('deleted','failed'))"
     };
 }
+pub(super) use runner_is_gone;
 
 /// The queued intents a slice looks at, in the order it tries them. Pools take
 /// turns: every pool's first waiting intent comes before any pool's second, so
