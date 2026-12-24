@@ -434,6 +434,8 @@ pub(crate) async fn signal_group(id: u64, kill: bool) {
     let sent = Command::new("kill")
         .args([signal, "--", &format!("-{id}")])
         .stdin(Stdio::null())
+        // Its reason goes into the log: in the same words on every machine.
+        .env("LC_ALL", "C")
         .output()
         .await;
     match sent {
