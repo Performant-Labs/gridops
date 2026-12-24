@@ -69,6 +69,13 @@ Known problems in the current release are in the README's
   first; it also says how to roll back. (#402)
 - A pool that an older version left in `deleting` stays as it is after the
   upgrade: delete it again to finish it. (#402)
+- **Retry the revoked GitHub authorizations an older version gave up on.** It
+  could not process one from a user with fleet history. After 10 attempts such a
+  delivery stays `failed`, also after the upgrade, and that user's sessions and
+  API tokens keep working until they expire. On the Webhooks page, retry every
+  failed `github_app_authorization` delivery. A dismissed one has no button
+  there: `POST /api/v1/webhooks/{delivery_id}/retry` still retries it. One with
+  fewer attempts is retried by itself. (#408)
 - Migration `0068` adds the per-run setting to runner pools and, to runners, the
   run and label each was registered for, with an index. No table is rewritten;
   the index reads `runners` once (0.03 s for 200,000 rows). **Never roll back
