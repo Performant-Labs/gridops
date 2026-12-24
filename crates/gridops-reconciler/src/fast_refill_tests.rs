@@ -164,7 +164,9 @@ async fn full_machine_unanswered() -> Result<(Fleet, String, PlacementId)> {
 /// them, and one left open keeps the worker from asking.
 async fn full_machine() -> Result<(Fleet, String, PlacementId)> {
     let (fleet, runner, placement) = full_machine_unanswered().await?;
-    for (id, _) in pending(&fleet, "inspect").await? {
+    let open = pending(&fleet, "inspect").await?;
+    assert!(!open.is_empty(), "the setup: the machine was asked");
+    for (id, _) in open {
         fleet.pin(Some(id));
         still_there(&fleet, placement).await?;
     }
