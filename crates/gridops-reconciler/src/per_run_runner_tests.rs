@@ -15,6 +15,7 @@ mod one_for_one;
 mod place_kept;
 mod plain_behind_runs;
 mod queued_jobs;
+mod repositories;
 mod retried_starts;
 mod silent_machines;
 pub(super) mod two_pools;

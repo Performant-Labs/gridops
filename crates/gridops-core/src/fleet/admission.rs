@@ -159,9 +159,11 @@ macro_rules! turn_after_millis {
 /// turns: every pool's first waiting intent comes before any pool's second, so
 /// one busy pool can't starve the others. Within a pool, intents for a
 /// prioritised repository, or for one with a job queued longer than the pool's
-/// priority window, go first. An intent whose runner is gone is left out before
-/// the turns are given: such intents filled every slice of a pool, and its new
-/// ones were never looked at (#295).
+/// priority window, go first, but for those made after the intent of a runner for
+/// one run that waits for the same platform: its turn comes before theirs (#437).
+/// An intent whose runner is gone is left out before the turns are given: such
+/// intents filled every slice of a pool, and its new ones were never looked at
+/// (#295).
 ///
 /// Of the intents found that way, those of a pool that is first on shared
 /// machines (#461) are tried before the others, whatever their age. So that no
@@ -181,7 +183,7 @@ pub(crate) const QUEUED_SCAN: &str = concat!(
                 ) AS is_first,
                 ROW_NUMBER() OVER (
                   PARTITION BY i.pool_id
-                  ORDER BY CASE WHEN EXISTS (
+                  ORDER BY CASE WHEN (EXISTS (
                       SELECT 1 FROM fleet_ci_targets t
                         JOIN runner_pool_priority_repositories flagged
                           ON flagged.pool_id=i.pool_id AND flagged.repository_id=t.repository_id
@@ -194,8 +196,14 @@ pub(crate) const QUEUED_SCAN: &str = concat!(
                        WHERE t.id=i.target_id
                          AND wj.created_at <= ?1 - 60000*COALESCE(
                            (SELECT wait_minutes FROM runner_pool_priorities WHERE pool_id=i.pool_id),10)
+                    )) AND NOT EXISTS (
+                      SELECT 1 FROM workload_intents ahead CROSS JOIN runners asking ON asking.id=ahead.workload_id
+                       WHERE ahead.status='queued' AND ahead.pool_id=i.pool_id AND ahead.profile_id=i.profile_id
+                         AND ahead.created_at<i.created_at AND asking.target_run_id IS NOT NULL
+                         AND asking.status NOT IN ('deleted','failed')
                     ) THEN 0 ELSE 1 END,i.created_at,i.id
-                ) AS turn
+                ) AS turn,
+                EXISTS (SELECT 1 FROM runners own WHERE own.id=i.workload_id AND own.target_run_id IS NOT NULL) AS for_a_run
           FROM workload_intents i
           WHERE i.status = 'queued'
             AND NOT EXISTS (SELECT 1 FROM workload_placements p WHERE p.intent_id=i.id)
@@ -252,8 +260,14 @@ pub(crate) async fn run_slice(
         scanned: rows.len(),
         ..SliceReport::default()
     };
+    // The intents for a run that found no room so far, each with its pool, its
+    // platform and when it was made.
+    let mut runs_waiting = Vec::<(String, String, i64, String)>::new();
     for row in rows {
         let operation_id: String = row.get("id");
+        let (pool_id, profile_id): (String, String) = (row.get("pool_id"), row.get("profile_id"));
+        let created_at: i64 = row.get("created_at");
+        let for_a_run: bool = row.get("for_a_run");
         // Most intents in a slice wait for a machine that is not there, and
         // stay queued for the same reason pass after pass. Finding that out
         // takes no write: only an intent with something to write takes the
@@ -261,12 +275,28 @@ pub(crate) async fn run_slice(
         match probe(pool, controller, &operation_id).await? {
             Some(AdmissionOutcome::Queued) => {
                 report.queued += 1;
+                if for_a_run {
+                    runs_waiting.push((pool_id, profile_id, created_at, operation_id));
+                }
                 continue;
             }
             Some(AdmissionOutcome::Noop) => continue,
             Some(AdmissionOutcome::Admitted) | None => {}
         }
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Room may have come free since a run before this one found none, and it is
+        // that run's: it is asked again under the same write lock, so this intent
+        // gets only what the run can't use (#437).
+        for (runs_pool, platform, made_at, run) in &runs_waiting {
+            let goes_first =
+                *runs_pool == pool_id && *platform == profile_id && *made_at < created_at;
+            if goes_first
+                && admit_operation(&mut tx, controller, run).await? == AdmissionOutcome::Admitted
+            {
+                report.queued -= 1;
+                report.admitted += 1;
+            }
+        }
         match admit_operation(&mut tx, controller, &operation_id).await? {
             AdmissionOutcome::Admitted => {
                 tx.commit().await?;
@@ -275,6 +305,9 @@ pub(crate) async fn run_slice(
             AdmissionOutcome::Queued => {
                 tx.commit().await?;
                 report.queued += 1;
+                if for_a_run {
+                    runs_waiting.push((pool_id, profile_id, created_at, operation_id));
+                }
             }
             AdmissionOutcome::Noop => tx.commit().await?,
         }

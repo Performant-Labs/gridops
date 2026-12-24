@@ -1902,6 +1902,39 @@ pub async fn platform_eligible(pool: &SqlitePool, profile_id: &str) -> Result<bo
     .await?)
 }
 
+/// Whether a machine the platform selects has the grants that admission asks for a
+/// runner of repository `repository_id`, so that it takes one as soon as it can. Any
+/// machine that is not retired counts, also one that is full, silent, paused or has
+/// its backend off: when it is back, the run whose turn it is goes first. A run in a
+/// pool of repositories for which there is none waits for nothing there (#437).
+///
+/// # Errors
+/// The read failed.
+pub async fn repository_granted(
+    pool: &SqlitePool,
+    profile_id: &str,
+    repository_id: i64,
+) -> Result<bool, FleetError> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM pool_execution_profiles p
+            JOIN host_backends b ON b.runtime_kind=p.runtime_kind AND b.execution_os=p.execution_os
+                                AND b.architecture=p.architecture
+            JOIN fleet_hosts h ON h.id=b.host_id
+            JOIN host_target_grants g ON g.host_id=h.id AND g.allow_schedule=1 AND g.revoked_at IS NULL
+            JOIN fleet_ci_targets t ON t.id=g.target_id
+           WHERE p.id=? AND t.repository_id=? AND h.lifecycle_state!='retired'
+             AND (p.runtime_kind!='native_process' OR g.allow_native=1)
+             AND (p.requires_docker_socket=0 OR g.allow_docker_socket=1)
+             AND (p.requires_interactive=0 OR g.allow_interactive=1) AND ",
+        crate::fleet_profile_selects_host!("p", "b"),
+        ")"
+    ))
+    .bind(profile_id)
+    .bind(repository_id)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// The machines the platform selects that could take its next runner once they
 /// have room, and whether one of them has it now.
 pub async fn platform_machines(

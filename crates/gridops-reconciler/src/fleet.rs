@@ -287,11 +287,14 @@ pub(super) async fn machine_ready(
     profile: &Profile,
     run: Option<&RunTarget>,
 ) -> Result<bool> {
-    Ok(
-        targets::machine_ready(&app.database, &pool.id, &profile.id).await?
-            // What [`provision`] asks for a run's runner.
-            && (run.is_none() || targets::platform_eligible(&app.database, &profile.id).await?),
-    )
+    if !targets::machine_ready(&app.database, &pool.id, &profile.id).await? {
+        return Ok(false);
+    }
+    match run {
+        // What [`provision`] asks for a run's runner.
+        Some(run) => per_run::may_ask_for_a_machine(app, pool, &profile.id, run).await,
+        None => Ok(true),
+    }
 }
 
 /// Records a fleet runner: only if the pool may still get one (#402, and its

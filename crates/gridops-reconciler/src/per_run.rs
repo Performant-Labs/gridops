@@ -836,7 +836,7 @@ pub(super) async fn clean_up(
             *known
         } else {
             let eligible = targets::platform_eligible(&app.database, &platform).await?;
-            takes_work.insert(platform, eligible);
+            takes_work.insert(platform.clone(), eligible);
             eligible
         };
         if !takes_it {
@@ -852,6 +852,11 @@ pub(super) async fn clean_up(
                 )
             };
             service.withdraw_queued(&request, code, reason).await?;
+        } else if !request_may_be_served(app, pool, &request, &platform).await? {
+            let reason = "No machine of this pool may serve the workflow run's repository.";
+            service
+                .withdraw_queued(&request, "target_not_granted", reason)
+                .await?;
         }
     }
 
@@ -902,6 +907,55 @@ pub(super) async fn clean_up(
     Ok(removed)
 }
 
+/// Whether a machine of `platform` may run a runner for repository `repository`, now
+/// or once it is back ([`targets::repository_granted`]). In a pool of
+/// repositories a run that none may serve asks for nothing and holds back nobody: its
+/// turn comes when an administrator grants a machine its repository (#437). A run that
+/// one may serve keeps its turn for as long as that takes. An
+/// organization's runs all have one target, which the platform's own check covers.
+async fn may_be_served(
+    app: &Reconciler,
+    pool: &Pool,
+    platform: &str,
+    repository: i64,
+) -> Result<bool> {
+    Ok(pool.scope != "repository"
+        || targets::repository_granted(&app.database, platform, repository).await?)
+}
+
+/// [`may_be_served`] for the run that start request `request` is for.
+async fn request_may_be_served(
+    app: &Reconciler,
+    pool: &Pool,
+    request: &str,
+    platform: &str,
+) -> Result<bool> {
+    let repository: Option<i64> = sqlx::query_scalar(
+        "SELECT target.repository_id FROM workload_intents request
+           JOIN fleet_ci_targets target ON target.id=request.target_id WHERE request.id=?",
+    )
+    .bind(request)
+    .fetch_optional(&app.database)
+    .await?
+    .flatten();
+    match repository {
+        Some(repository) => may_be_served(app, pool, platform, repository).await,
+        None => Ok(true),
+    }
+}
+
+/// Whether `run` may ask for a machine of `platform`: one takes work now, and one,
+/// maybe another, may serve the run ([`may_be_served`]).
+pub(super) async fn may_ask_for_a_machine(
+    app: &Reconciler,
+    pool: &Pool,
+    platform: &str,
+    run: &RunTarget,
+) -> Result<bool> {
+    Ok(targets::platform_eligible(&app.database, platform).await?
+        && may_be_served(app, pool, platform, run.repository_id).await?)
+}
+
 /// How many of those the pool serves before the job that the start request of
 /// `runner` is for. `None` for a request made since the demand was read.
 fn after(demand: &PoolDemand, runner: &str) -> Option<usize> {
@@ -917,7 +971,8 @@ fn after(demand: &PoolDemand, runner: &str) -> Option<usize> {
 /// runners already gone. `None` when the run has to wait: no machine of the
 /// platform takes work, or a request with an earlier turn waits for one. So a
 /// pool has one request waiting per platform, for the run served next, and a
-/// later turn never displaces an earlier one.
+/// later turn never displaces an earlier one. `None` also when no machine may serve
+/// the run ([`may_ask_for_a_machine`]), which then holds back nothing.
 ///
 /// A run that waits behind an earlier request holds the platform against every
 /// later turn: the requests behind it go at once, and the pass makes no other
@@ -933,7 +988,7 @@ pub(super) async fn requests_behind(
     run: &RunTarget,
     starting: &mut Starting<'_>,
 ) -> Result<Option<Vec<String>>> {
-    if !targets::platform_eligible(&app.database, platform).await? {
+    if !may_ask_for_a_machine(app, pool, platform, run).await? {
         return Ok(None);
     }
     let (demand, turn) = (starting.demand, starting.turn(run));
@@ -974,8 +1029,9 @@ pub(super) async fn requests_behind(
 /// it. A pool may not even count the run's job then
 /// ([`PoolDemand::out_of_reach`]).
 ///
-/// A run waits for such a platform when it runs the run's jobs and no platform of
-/// the pool that can start a runner now does.
+/// A run waits for such a platform when it runs the run's jobs, no platform of
+/// the pool that can start a runner now does, and a machine may serve the run once it
+/// is back ([`may_be_served`]).
 pub(super) async fn hold_platforms_without_machines(
     app: &Reconciler,
     pool: &Pool,
@@ -1024,7 +1080,10 @@ pub(super) async fn hold_platforms_without_machines(
     for platform in &dark {
         let mut withdrawn = HashSet::<&str>::new();
         for (run, first, behind) in &runs {
-            if serves(platform, run) && !open.iter().any(|profile| serves(profile, run)) {
+            if serves(platform, run)
+                && !open.iter().any(|profile| serves(profile, run))
+                && may_be_served(app, pool, &platform.id, run.repository_id).await?
+            {
                 starting.hold(&platform.id, *first);
                 withdrawn.extend(behind);
             }
