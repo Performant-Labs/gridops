@@ -126,12 +126,13 @@ pub async fn callback(
         .vault
         .open(&record.get::<String, _>("code_verifier"))
         .map_err(ApiError::Internal)?;
-    let token = exchange_code(&state, &code, &verifier).await?;
-    let access_token = token.access_token.ok_or_else(|| {
+    let mut token = exchange_code(&state, &code, &verifier).await?;
+    let access_token = token.access_token.take().ok_or_else(|| {
         ApiError::BadRequest(
             token
                 .error_description
-                .or(token.error)
+                .take()
+                .or(token.error.take())
                 .unwrap_or_else(|| "GitHub token exchange failed.".into()),
         )
     })?;
@@ -153,57 +154,7 @@ pub async fn callback(
     {
         return Ok(error_redirect(&state, denial.message()));
     }
-    let now = now_millis();
-    let existing = sqlx::query("SELECT id FROM users WHERE github_id = ?")
-        .bind(profile.id)
-        .fetch_optional(&state.database)
-        .await?;
-    let user_id = existing
-        .map(|row| row.get::<String, _>("id"))
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-
-    sqlx::query(
-        r#"
-        INSERT INTO users (
-          id,github_id,login,name,email,avatar_url,access_token,access_token_expires_at,
-          refresh_token,refresh_token_expires_at,role,last_login_at,created_at,updated_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,
-          CASE WHEN EXISTS (SELECT 1 FROM users WHERE role='admin') THEN 'member' ELSE 'admin' END,
-          ?,?,?)
-        ON CONFLICT(github_id) DO UPDATE SET
-          login=excluded.login,name=excluded.name,email=excluded.email,avatar_url=excluded.avatar_url,
-          access_token=excluded.access_token,access_token_expires_at=excluded.access_token_expires_at,
-          refresh_token=COALESCE(excluded.refresh_token,users.refresh_token),
-          refresh_token_expires_at=COALESCE(excluded.refresh_token_expires_at,users.refresh_token_expires_at),
-          last_login_at=excluded.last_login_at,updated_at=excluded.updated_at
-        "#,
-    )
-    .bind(&user_id)
-    .bind(profile.id)
-    .bind(&profile.login)
-    .bind(&profile.name)
-    .bind(&profile.email)
-    .bind(&profile.avatar_url)
-    .bind(state.vault.seal(&access_token).map_err(ApiError::Internal)?)
-    .bind(token.expires_in.map(|seconds| now + seconds * 1_000))
-    .bind(
-        token
-            .refresh_token
-            .as_deref()
-            .map(|value| state.vault.seal(value))
-            .transpose()
-            .map_err(ApiError::Internal)?,
-    )
-    .bind(
-        token
-            .refresh_token_expires_in
-            .map(|seconds| now + seconds * 1_000),
-    )
-    .bind(now)
-    .bind(now)
-    .bind(now)
-    .execute(&state.database)
-    .await?;
+    let user_id = save_signed_in_user(&state, &profile, &access_token, &token).await?;
 
     if state
         .github_app_credentials()
@@ -245,6 +196,68 @@ pub async fn callback(
             .map_err(|error| ApiError::Internal(anyhow::Error::new(error)))?,
     );
     Ok(response)
+}
+
+/// Stores the account that signed in with its new tokens and returns its user
+/// id: the row it already has, or a new one.
+async fn save_signed_in_user(
+    state: &AppState,
+    profile: &GitHubUser,
+    access_token: &str,
+    token: &TokenResponse,
+) -> ApiResult<String> {
+    let now = now_millis();
+    let existing = sqlx::query("SELECT id FROM users WHERE github_id = ?")
+        .bind(profile.id)
+        .fetch_optional(&state.database)
+        .await?;
+    let user_id = existing
+        .map(|row| row.get::<String, _>("id"))
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    sqlx::query(
+        r#"
+        INSERT INTO users (
+          id,github_id,login,name,email,avatar_url,access_token,access_token_expires_at,
+          refresh_token,refresh_token_expires_at,role,last_login_at,created_at,updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,
+          CASE WHEN EXISTS (SELECT 1 FROM users WHERE role='admin') THEN 'member' ELSE 'admin' END,
+          ?,?,?)
+        ON CONFLICT(github_id) DO UPDATE SET
+          login=excluded.login,name=excluded.name,email=excluded.email,avatar_url=excluded.avatar_url,
+          access_token=excluded.access_token,access_token_expires_at=excluded.access_token_expires_at,
+          refresh_token=COALESCE(excluded.refresh_token,users.refresh_token),
+          refresh_token_expires_at=COALESCE(excluded.refresh_token_expires_at,users.refresh_token_expires_at),
+          last_login_at=excluded.last_login_at,updated_at=excluded.updated_at
+        "#,
+    )
+    .bind(&user_id)
+    .bind(profile.id)
+    .bind(&profile.login)
+    .bind(&profile.name)
+    .bind(&profile.email)
+    .bind(&profile.avatar_url)
+    .bind(state.vault.seal(access_token).map_err(ApiError::Internal)?)
+    .bind(token.expires_in.map(|seconds| now + seconds * 1_000))
+    .bind(
+        token
+            .refresh_token
+            .as_deref()
+            .map(|value| state.vault.seal(value))
+            .transpose()
+            .map_err(ApiError::Internal)?,
+    )
+    .bind(
+        token
+            .refresh_token_expires_in
+            .map(|seconds| now + seconds * 1_000),
+    )
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .execute(&state.database)
+    .await?;
+    Ok(user_id)
 }
 
 pub async fn sync(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<Value>> {
@@ -749,15 +762,50 @@ async fn enforce_org_gate(
     else {
         return Ok(None);
     };
-    let revoked = sqlx::query(
-        "DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE github_id = ?)",
-    )
-    .bind(profile.id)
-    .execute(database)
-    .await?
-    .rows_affected();
+    let revoked = delete_sessions(database, profile.id).await?;
     tracing::warn!(user = %profile.login, github_id = profile.id, reason = ?denial, revoked_sessions = revoked, "sign-in refused: not an active member of an allowed organization");
     Ok(Some(denial))
+}
+
+const DELETE_SESSIONS: &str =
+    "DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE github_id = ?)";
+
+/// Deletes every session of the account with this GitHub id and returns how
+/// many it had.
+async fn delete_sessions(
+    executor: impl sqlx::SqliteExecutor<'_>,
+    github_id: i64,
+) -> sqlx::Result<u64> {
+    Ok(sqlx::query(DELETE_SESSIONS)
+        .bind(github_id)
+        .execute(executor)
+        .await?
+        .rows_affected())
+}
+
+const FORGET_GITHUB_TOKENS: &str = "DELETE FROM users WHERE github_id = ?";
+
+/// Signs out the account with this GitHub id after its owner revoked their
+/// GitHub authorization (#408).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the github_app_authorization webhook will call it (#408)"
+    )
+)]
+pub(crate) async fn sign_out_revoked_user(
+    database: &sqlx::SqlitePool,
+    github_id: i64,
+) -> ApiResult<()> {
+    let mut transaction = database.begin().await?;
+    delete_sessions(&mut *transaction, github_id).await?;
+    sqlx::query(FORGET_GITHUB_TOKENS)
+        .bind(github_id)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(())
 }
 
 fn error_redirect(state: &AppState, message: &str) -> Response {
@@ -977,6 +1025,262 @@ mod tests {
             .fetch_all(&database)
             .await?;
         assert_eq!(left, ["s3"], "only the other user's session survives");
+        Ok(())
+    }
+
+    /// GitHub's answer to a sign-in or a refresh whose tokens expire in a
+    /// day, or never.
+    fn tokens(refresh_token: Option<&str>) -> TokenResponse {
+        TokenResponse {
+            access_token: None,
+            expires_in: refresh_token.map(|_| 86_400),
+            refresh_token: refresh_token.map(str::to_owned),
+            refresh_token_expires_in: refresh_token.map(|_| 86_400),
+            error: None,
+            error_description: None,
+        }
+    }
+
+    /// Two signed-in users with two sessions each: `octocat` (GitHub id 7),
+    /// whom the history names, and `other` (8).
+    struct SignedIn {
+        state: AppState,
+        octocat: String,
+        other: String,
+        _directory: tempfile::TempDir,
+    }
+
+    impl SignedIn {
+        /// `events` fleet events and as many fleet operations name `octocat`.
+        async fn new(events: i64) -> anyhow::Result<Self> {
+            let (directory, database) = test_database().await?;
+            let config = config_for(PUBLIC, &[])?;
+            let state = AppState::new(
+                config.clone(),
+                database.clone(),
+                gridops_core::Vault::new([7; 32], b"oauth-test-session".to_vec()),
+                gridops_core::GitHubClient::new(config)?,
+                gridops_core::BitbucketClient::new()?,
+            )?;
+            let octocat = save_signed_in_user(
+                &state,
+                &profile(),
+                "octocat-token",
+                &tokens(Some("refresh")),
+            )
+            .await?;
+            let account = GitHubUser {
+                id: 8,
+                login: "other".into(),
+                ..profile()
+            };
+            let other =
+                save_signed_in_user(&state, &account, "other-token", &tokens(Some("refresh")))
+                    .await?;
+            for user in [&octocat, &octocat, &other, &other] {
+                create_session(&state, user, None).await?;
+            }
+            sqlx::query(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?2)
+                 INSERT INTO fleet_events (id,actor_user_id,kind,created_at)
+                 SELECT 'event-'||i,?1,'host_paused',i FROM n",
+            )
+            .bind(&octocat)
+            .bind(events)
+            .execute(&database)
+            .await?;
+            sqlx::query(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?2)
+                 INSERT INTO fleet_operations (id,kind,requested_by_user_id,principal_kind,principal_scope,idempotency_key,request_hash,status,created_at,updated_at)
+                 SELECT 'operation-'||i,'pause_host',?1,'user','user:'||?1,'key-'||i,'hash','succeeded',i,i FROM n",
+            )
+            .bind(&octocat)
+            .bind(events)
+            .execute(&database)
+            .await?;
+            Ok(Self {
+                state,
+                octocat,
+                other,
+                _directory: directory,
+            })
+        }
+
+        async fn sessions(&self, user_id: &str) -> anyhow::Result<i64> {
+            Ok(
+                sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id=?")
+                    .bind(user_id)
+                    .fetch_one(&self.state.database)
+                    .await?,
+            )
+        }
+
+        /// How many events and operations name `octocat`.
+        async fn history(&self) -> anyhow::Result<(i64, i64)> {
+            Ok(sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM fleet_events WHERE actor_user_id=?1),
+                        (SELECT COUNT(*) FROM fleet_operations WHERE requested_by_user_id=?1)",
+            )
+            .bind(&self.octocat)
+            .fetch_one(&self.state.database)
+            .await?)
+        }
+
+        async fn assert_only_octocat_is_signed_out(&self) -> anyhow::Result<()> {
+            assert_eq!(rows(&self.state.database).await?, (2, 2), "users, sessions");
+            assert_eq!(self.sessions(&self.octocat).await?, 0);
+            // The answer every reader of the tokens gets: signed out, not an
+            // internal error, and nothing is sent to GitHub.
+            let token = user_access_token(&self.state, &self.octocat).await;
+            assert!(matches!(token, Err(ApiError::Unauthorized)), "{token:?}");
+            let stored: (String, Option<String>) =
+                sqlx::query_as("SELECT access_token,refresh_token FROM users WHERE id=?")
+                    .bind(&self.octocat)
+                    .fetch_one(&self.state.database)
+                    .await?;
+            assert_eq!(stored, (String::new(), None), "no token is kept");
+            assert_eq!(
+                user_access_token(&self.state, &self.other).await?,
+                "other-token"
+            );
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn revoking_signs_out_a_user_with_fleet_history_and_keeps_the_history()
+    -> anyhow::Result<()> {
+        let users = SignedIn::new(3).await?;
+        sign_out_revoked_user(&users.state.database, 7).await?;
+        users.assert_only_octocat_is_signed_out().await?;
+        assert_eq!(users.history().await?, (3, 3));
+
+        // GitHub can deliver the same event again.
+        sign_out_revoked_user(&users.state.database, 7).await?;
+        users.assert_only_octocat_is_signed_out().await?;
+        assert_eq!(users.history().await?, (3, 3));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revoking_an_unknown_github_account_changes_nothing() -> anyhow::Result<()> {
+        let users = SignedIn::new(1).await?;
+        sign_out_revoked_user(&users.state.database, 9).await?;
+        assert_eq!(rows(&users.state.database).await?, (2, 4));
+        for (user, token) in [
+            (&users.octocat, "octocat-token"),
+            (&users.other, "other-token"),
+        ] {
+            assert_eq!(user_access_token(&users.state, user).await?, token);
+        }
+        Ok(())
+    }
+
+    /// The new tokens never expire, so nothing of the old ones may be left to
+    /// be mixed with them.
+    #[tokio::test]
+    async fn a_revoked_user_signs_in_again_to_the_same_row() -> anyhow::Result<()> {
+        let users = SignedIn::new(1).await?;
+        sign_out_revoked_user(&users.state.database, 7).await?;
+        let again =
+            save_signed_in_user(&users.state, &profile(), "new-token", &tokens(None)).await?;
+        create_session(&users.state, &again, None).await?;
+        assert_eq!(again, users.octocat);
+        assert_eq!(users.sessions(&again).await?, 1);
+        assert_eq!(user_access_token(&users.state, &again).await?, "new-token");
+        let left: (Option<i64>, Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT access_token_expires_at,refresh_token,refresh_token_expires_at FROM users WHERE id=?",
+        )
+        .bind(&again)
+        .fetch_one(&users.state.database)
+        .await?;
+        assert_eq!(left, (None, None, None));
+        Ok(())
+    }
+
+    /// `SQLite` steps are counted, not time, so the bound does not depend on
+    /// the machine's speed.
+    #[tokio::test]
+    async fn revoking_costs_the_same_however_long_the_history_is() -> anyhow::Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        const HISTORY: i64 = 20_000;
+        const MAX_STEPS: u64 = 2_000;
+        let users = SignedIn::new(HISTORY).await?;
+        let database = &users.state.database;
+        let steps = Arc::new(AtomicU64::new(0));
+        let mut connections = Vec::new();
+        for _ in 0..database.options().get_max_connections() {
+            connections.push(database.acquire().await?);
+        }
+        for connection in &mut connections {
+            let steps = Arc::clone(&steps);
+            connection
+                .lock_handle()
+                .await?
+                .set_progress_handler(100, move || {
+                    steps.fetch_add(100, Ordering::Relaxed);
+                    true
+                });
+        }
+        drop(connections);
+
+        sign_out_revoked_user(database, 7).await?;
+
+        let steps = steps.load(Ordering::Relaxed);
+        assert!(steps <= MAX_STEPS, "{steps} SQLite steps");
+        users.assert_only_octocat_is_signed_out().await?;
+        assert_eq!(users.history().await?, (HISTORY, HISTORY));
+        Ok(())
+    }
+
+    /// `EXPLAIN` lists every table and index a statement opens, those of its
+    /// foreign-key checks included, which `EXPLAIN QUERY PLAN` leaves out.
+    #[tokio::test]
+    async fn revoking_opens_only_users_and_sessions_and_scans_neither() -> anyhow::Result<()> {
+        let (_directory, database) = test_database().await?;
+        for statement in [DELETE_SESSIONS, FORGET_GITHUB_TOKENS] {
+            let mut opened = std::collections::BTreeSet::new();
+            for step in sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN {statement}")))
+                .bind(7)
+                .fetch_all(&database)
+                .await?
+            {
+                let opcode: String = step.get("opcode");
+                if matches!(opcode.as_str(), "OpenRead" | "OpenWrite") {
+                    let table: String =
+                        sqlx::query_scalar("SELECT tbl_name FROM sqlite_schema WHERE rootpage=?")
+                            .bind(step.get::<i64, _>("p2"))
+                            .fetch_one(&database)
+                            .await?;
+                    opened.insert(table);
+                }
+            }
+            assert!(opened.contains("users"), "{statement}: {opened:?}");
+            opened.retain(|table| !["users", "sessions"].contains(&table.as_str()));
+            assert!(opened.is_empty(), "{statement} also opens {opened:?}");
+
+            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {statement}"
+            )))
+            .bind(7)
+            .fetch_all(&database)
+            .await?;
+            let reads: Vec<&str> = plan
+                .iter()
+                .map(|(.., detail)| detail.as_str())
+                .filter(|detail| detail.starts_with("SCAN") || detail.starts_with("SEARCH"))
+                .collect();
+            assert!(
+                !reads.is_empty()
+                    && reads
+                        .iter()
+                        .all(|read| read.starts_with("SEARCH") && read.contains("_id=?)")),
+                "{statement}: {plan:?}"
+            );
+        }
         Ok(())
     }
 
