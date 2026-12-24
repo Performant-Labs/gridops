@@ -29,6 +29,7 @@ use gridops_core::{
         targets::{self, Profile, QUEUE_TIMEOUT_MILLIS},
     },
     next_runner_repository, now_millis,
+    provisioning::{UnwantedRegistration, remove_registration, still_wanted},
 };
 use serde_json::json;
 use sqlx::Row as _;
@@ -976,7 +977,17 @@ async fn placement_state(app: &Reconciler, placement: &Placement) -> Result<Opti
 /// Runners whose intent never found a host give up, so the pool can retry. The
 /// time counts from the operation: a retry's intent may have the turn, and so
 /// the time, of the request before it (#409).
+///
+/// Requests whose runner is deleted or failed go first, whatever their age:
+/// nobody waits for them (#295).
 async fn expire_queued(app: &Reconciler, service: &FleetService) -> Result<()> {
+    let gone = service.cancel_requests_of_gone_runners().await?;
+    if gone > 0 {
+        tracing::info!(
+            gone,
+            "cancelled fleet start requests whose runners are gone"
+        );
+    }
     let stale = sqlx::query(
         "SELECT i.id,i.workload_id FROM workload_intents i JOIN runners r ON r.id=i.workload_id
            JOIN fleet_operations made ON made.id=i.id
@@ -989,7 +1000,7 @@ async fn expire_queued(app: &Reconciler, service: &FleetService) -> Result<()> {
         let intent: String = row.get("id");
         if service.cancel_queued(&intent, "no_capacity").await? {
             sqlx::query(
-                "UPDATE runners SET status='failed',failure_reason=?,updated_at=? WHERE id=?",
+                "UPDATE runners SET status='failed',failure_reason=?,updated_at=? WHERE id=? AND status='starting'",
             )
             .bind("No fleet host had capacity for this runner.")
             .bind(now_millis())
@@ -1057,7 +1068,7 @@ pub(super) async fn retire_superseded_intents(
             .await?
         {
             sqlx::query(
-                "UPDATE runners SET status='failed',failure_reason=?,updated_at=? WHERE id=?",
+                "UPDATE runners SET status='failed',failure_reason=?,updated_at=? WHERE id=? AND status='starting'",
             )
             .bind("Fleet execution profile was replaced; provisioning again.")
             .bind(now_millis())
@@ -1109,9 +1120,13 @@ async fn register_and_start(app: &Reconciler, placement: &Placement) -> Result<(
         let Some(material) = gitlab_lifecycle::fleet_material(app, placement).await? else {
             return Ok(());
         };
-        if let Err(error) =
+        // Deleted while it was registered, the runner is not started (#412).
+        let started = if still_wanted(&app.database, &placement.workload_id, None).await? {
             start_with_material(app, placement, prepared_environment_id, prepare, &material).await
-        {
+        } else {
+            Err(anyhow::anyhow!("its runner was deleted meanwhile"))
+        };
+        if let Err(error) = started {
             gitlab_lifecycle::fleet_rollback(app, placement, &error).await?;
         }
         return Ok(());
@@ -1141,6 +1156,7 @@ async fn register_and_start(app: &Reconciler, placement: &Placement) -> Result<(
             runner.get::<bool, _>("exclusive_labels"),
         ),
     };
+    let mut github_runner_id = None;
     let material = if prepare.mode == RunnerMode::Ephemeral {
         let jit = app
             .github
@@ -1161,12 +1177,7 @@ async fn register_and_start(app: &Reconciler, placement: &Placement) -> Result<(
                 },
             )
             .await?;
-        sqlx::query("UPDATE runners SET github_runner_id=?,updated_at=? WHERE id=?")
-            .bind(jit.runner.id)
-            .bind(now_millis())
-            .bind(&placement.workload_id)
-            .execute(&app.database)
-            .await?;
+        github_runner_id = Some(jit.runner.id);
         json!({"kind": "github_jit", "jit_config": jit.encoded_jit_config})
     } else {
         let registration = app
@@ -1202,6 +1213,30 @@ async fn register_and_start(app: &Reconciler, placement: &Placement) -> Result<(
             "group": null,
         })
     };
+    // Deleted while GitHub registered it (#412): the machine is not asked for
+    // the runner, and the registration goes, which the deletion could not find.
+    // A deletion from here on finds it on the row, and the container goes by the
+    // placement (`follow`), so nothing is looked at again after the start.
+    if !still_wanted(&app.database, &placement.workload_id, github_runner_id).await? {
+        if github_runner_id.is_some() {
+            let registration = UnwantedRegistration {
+                runner_id: &placement.workload_id,
+                runner_name: &name,
+                installation_id,
+                owner: owner.as_deref().unwrap_or(&account_login),
+                repository: repository.as_deref(),
+                github_runner_id,
+            };
+            remove_registration(&app.database, &registration, now_millis()).await?;
+        }
+        placement::abandon_unstarted(
+            &app.database,
+            placement.id,
+            &PlacementFailure::runner_removed_before_start("deleted"),
+        )
+        .await?;
+        return Ok(());
+    }
     start_with_material(
         app,
         placement,
@@ -1468,6 +1503,9 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
             }
         }
     }
+    if placement.state == "cleaned" {
+        remove_own_registration(app, &placement.workload_id).await?;
+    }
     let left = sqlx::query(
         "UPDATE runners SET status='failed',updated_at=? WHERE id=? AND status NOT IN ('deleted','failed')",
     )
@@ -1495,6 +1533,37 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
         gitlab_lifecycle::fleet_start_failed(app, placement).await?;
     }
     Ok(retried)
+}
+
+/// A persistent runner registers itself with GitHub, from its container. One
+/// that was deleted while its machine started it (it never was in service) may
+/// have done so after the deletion looked for its registration (#412). Its
+/// container is gone now, so it is looked for once more, by its name.
+async fn remove_own_registration(app: &Reconciler, runner_id: &str) -> Result<()> {
+    let deleted: Option<(String, i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT r.name,COALESCE(repo.installation_id,p.installation_id),
+                COALESCE(repo.owner,inst.account_login),repo.name
+           FROM runners r JOIN runner_pools p ON p.id=r.pool_id
+           JOIN installations inst ON inst.id=p.installation_id
+           LEFT JOIN repositories repo ON repo.id=r.target_repository_id
+          WHERE r.id=? AND r.ci_platform='github' AND r.ephemeral=0
+            AND r.deleted_at IS NOT NULL AND r.registered_at IS NULL",
+    )
+    .bind(runner_id)
+    .fetch_optional(&app.database)
+    .await?;
+    if let Some((name, installation_id, owner, repository)) = deleted {
+        let registration = UnwantedRegistration {
+            runner_id,
+            runner_name: &name,
+            installation_id,
+            owner: &owner,
+            repository: repository.as_deref(),
+            github_runner_id: None,
+        };
+        remove_registration(&app.database, &registration, now_millis()).await?;
+    }
+    Ok(())
 }
 
 /// GitHub's system labels for where the runner actually runs, then the

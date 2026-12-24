@@ -1,7 +1,8 @@
 //! Shared provisioning decisions and lifecycle obligations.
 //!
 //! The API and reconciler own their I/O adapters, credentials, and persistence
-//! details. This module owns the decisions that must not drift between them.
+//! details. This module owns the decisions that must not drift between them, and
+//! the writes by which a start and a deletion of its runner learn of each other.
 
 use crate::fleet::CiPlatform;
 
@@ -301,6 +302,79 @@ pub fn failure_cleanup(
         remove_manager_runner: manager_runner_created,
     }
 }
+
+/// Records the GitHub registration of a runner that starts, if it has one yet,
+/// and answers whether the runner is still wanted: `false` when it was deleted,
+/// by itself or with its pool, since the start recorded its row (#412). The start
+/// then goes no further and undoes what it made, since the deletion could not
+/// find that on the row. Both kinds of write take turns, so either the start
+/// sees the deletion here, or the deletion sees what the start has recorded.
+pub async fn still_wanted(
+    database: &sqlx::SqlitePool,
+    runner_id: &str,
+    github_runner_id: Option<i64>,
+) -> Result<bool, sqlx::Error> {
+    let updated = sqlx::query(
+        "UPDATE runners SET github_runner_id=COALESCE(?,github_runner_id),updated_at=?
+          WHERE id=? AND deleted_at IS NULL",
+    )
+    .bind(github_runner_id)
+    .bind(crate::now_millis())
+    .bind(runner_id)
+    .execute(database)
+    .await?;
+    Ok(updated.rows_affected() > 0)
+}
+
+/// A GitHub registration that has to go, whether or not its runner's row is
+/// still there.
+#[derive(Debug, Clone, Copy)]
+pub struct UnwantedRegistration<'a> {
+    pub runner_id: &'a str,
+    pub runner_name: &'a str,
+    pub installation_id: i64,
+    /// The organization, or the owner of `repository`.
+    pub owner: &'a str,
+    pub repository: Option<&'a str>,
+    /// Looked up by the runner's name when it is not known.
+    pub github_runner_id: Option<i64>,
+}
+
+/// Has the reconciler remove a registration from `due` on: it does so at the
+/// start of a pass, and tries again until GitHub has removed it or doesn't know
+/// it. So a removal outlives the process that asked for it.
+pub async fn remove_registration(
+    database: &sqlx::SqlitePool,
+    registration: &UnwantedRegistration<'_>,
+    due: i64,
+) -> Result<(), sqlx::Error> {
+    let now = crate::now_millis();
+    sqlx::query(
+        "INSERT INTO github_runner_cleanup (id,installation_id,target_owner,target_repository,
+           github_runner_id,runner_name,next_attempt_at,created_at,updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+           github_runner_id=COALESCE(excluded.github_runner_id,github_runner_cleanup.github_runner_id),
+           next_attempt_at=excluded.next_attempt_at,updated_at=excluded.updated_at",
+    )
+    .bind(registration.runner_id)
+    .bind(registration.installation_id)
+    .bind(registration.owner)
+    .bind(registration.repository)
+    .bind(registration.github_runner_id)
+    .bind(registration.runner_name)
+    .bind(due)
+    .bind(now)
+    .bind(now)
+    .execute(database)
+    .await?;
+    Ok(())
+}
+
+/// How long the removal of a registration waits when the runner's container
+/// could not be removed: long enough for a persistent runner to have registered
+/// itself, so that its registration is found. Once that is removed the runner
+/// exits, and the clean-up of stopped containers takes the container.
+pub const REGISTRATION_AFTER_CONTAINER_MILLIS: i64 = 60_000;
 
 /// Wraps a runner launch so the job's console output reaches the container's
 /// stdout. `setup` runs first (registration, reading the secret); `launch`
