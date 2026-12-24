@@ -288,7 +288,7 @@ What each state counts for. "Before / after" is the 10-minute limit:
 
 | The runner's state | Covers a job of its run | Holds a place against a run | Holds the machine's budget | Leaves the pool room for a per-run job |
 |---|---|---|---|---|
-| Its request waits for a machine | yes | no | no | yes |
+| Its request waits for a machine | yes, unless its pool no longer counts the job (see below) | no | no | yes |
 | Preparing | yes / no | yes | yes | yes / no |
 | Registering | yes / given up | yes / no | yes / no | yes |
 | Starting, asked for under 5 minutes ago | yes | yes | yes | yes |
@@ -311,6 +311,13 @@ fell silent keeps a job from the other pools for at most 10 minutes. Two pools
 never both start a runner for one job: each start asks again, over all pools, in
 the statement that records it. If the silent runner comes back after that, there
 is one runner too many, which the clean-up removes.
+
+The same goes when several pools take the same label and the job is counted for
+another pool than the one where the run's request waits. The request then no
+longer covers the job. The pool that has the job starts the runner, and withdraws
+the waiting request in the same transaction that records the new runner (reason
+`served_by_another_pool`). As long as that pool has no machine with room, the
+request stays where it is, so the run never loses its turn for nothing.
 
 **Meanwhile GridOps may** withdraw a request that waits, give up a runner that
 could not be registered within 10 minutes (no start was sent, so none exists),
