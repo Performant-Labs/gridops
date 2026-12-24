@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { commands, parts, problems, testPrograms, workspacePackages } from "./rust-test-parts.mjs";
+import { commands, partNames, parts, problems, sliceFilters, sliceProblems, slices, testPrograms, workspacePackages } from "./rust-test-parts.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const packages = workspacePackages();
@@ -21,7 +21,7 @@ describe("the parts of the Rust tests", () => {
 
   it("a program left out of every part is a problem, whichever it is", () => {
     assert.ok(programs.length > 0);
-    for (const { name } of programs) {
+    for (const name of programs.flatMap((p) => partNames(p.name))) {
       const found = problems(without(name), programs);
       assert.equal(found.length, 1, name);
       assert.match(found[0], /is in no part/);
@@ -32,6 +32,51 @@ describe("the parts of the Rust tests", () => {
   it("a program in two parts, or a name that is no program, is a problem", () => {
     assert.match(problems({ ...parts, 9: ["test fleet_http"] }, programs).join("\n"), /test fleet_http is in parts 2 and 9/);
     assert.match(problems({ ...parts, 9: ["test gone"] }, programs).join("\n"), /part 9 names test gone, which is no test program/);
+  });
+});
+
+describe("the slices of a program", () => {
+  const program = "bin gridops-reconciler";
+  // What the test harness does with its arguments: a test runs when it contains one of the words (or there are none) and no skipped word.
+  const picks = (args, tests) => {
+    const skipped = args.filter((_, i) => args[i - 1] === "--skip");
+    const words = args.filter((word, i) => word !== "--skip" && args[i - 1] !== "--skip");
+    return tests.filter((test) => (words.length === 0 || words.some((w) => test.includes(w))) && !skipped.some((w) => test.includes(w)));
+  };
+
+  it("are each in one part, and a sliced program is in no part as a whole", () => {
+    assert.ok(Object.keys(slices).length > 0);
+    for (const name of Object.keys(slices)) {
+      assert.ok(programs.some((p) => p.name === name), name);
+      assert.ok(!Object.values(parts).flat().includes(name), name);
+      assert.match(problems({ ...parts, 9: [name] }, programs).join("\n"), /names bin .*, which is no test program/);
+    }
+  });
+
+  it("take every test exactly once, also one that has words of two slices and one that has none", () => {
+    const sliced = { p: [["::a::", "::b::"], ["per_run_"]] };
+    const tests = ["per_run_tests::a::x", "per_run_tests::b::x", "per_run_tests::x", "tests::a::x", "tests::x", "fleet::per_run_tests::x"];
+    const bySlice = new Map([...sliceFilters("p", sliced)].map(([name, args]) => [name, picks(args, tests)]));
+    assert.deepEqual([...bySlice], [
+      ["p 1", ["per_run_tests::a::x", "per_run_tests::b::x", "tests::a::x"]],
+      ["p 2", ["per_run_tests::x", "fleet::per_run_tests::x"]],
+      ["p rest", ["tests::x"]],
+    ]);
+    assert.deepEqual(sliceProblems(tests, bySlice), []);
+  });
+
+  it("pass the words of the earlier slices as skipped ones", () => {
+    assert.deepEqual([...sliceFilters("p", { p: [["a"], ["b", "c"]] }).values()], [["a"], ["b", "c", "--skip", "a"], ["--skip", "a", "--skip", "b", "--skip", "c"]]);
+    assert.deepEqual([...sliceFilters(program).keys()], partNames(program));
+  });
+
+  it("a test in no slice, in two, unknown to the program, or an empty slice is a problem", () => {
+    assert.deepEqual(sliceProblems(["x", "y"], new Map([["1", ["x"]], ["rest", ["y"]]])), []);
+    assert.match(sliceProblems(["x", "y"], new Map([["1", ["x"]]])).join("\n"), /y is in no slice/);
+    assert.match(sliceProblems(["x"], new Map([["1", ["x"]], ["rest", ["x"]]])).join("\n"), /x is in 1 and rest/);
+    assert.match(sliceProblems(["x"], new Map([["1", ["x"]], ["rest", ["z"]]])).join("\n"), /rest holds z/);
+    assert.match(sliceProblems(["x"], new Map([["1", ["x"]], ["rest", []]])).join("\n"), /rest holds no test/);
+    assert.match(sliceProblems([], new Map()).join("\n"), /lists no tests/);
   });
 });
 
