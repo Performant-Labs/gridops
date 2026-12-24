@@ -319,6 +319,122 @@ async fn the_background_processor_processes_an_acknowledged_delivery() -> Result
     Ok(())
 }
 
+/// #408: a revoked GitHub authorization is processed the first time for a
+/// user the fleet history names. It ends their sessions and their API tokens
+/// and keeps their row and the history.
+#[tokio::test]
+async fn a_revoked_authorization_signs_the_user_out_and_keeps_their_history() -> Result<()> {
+    use gridops_core::api_tokens::{ApiTokenError, ApiTokenScope, ApiTokenService};
+    let h = harness().await?;
+    h.sign_in_admin().await?;
+    let tokens = ApiTokenService::new(h.database.clone());
+    let token = tokens
+        .create(
+            "admin-1",
+            "ci",
+            &[ApiTokenScope::FleetRead],
+            now_millis() + HOUR,
+        )
+        .await?;
+    tokens.authenticate(token.expose()).await?;
+    sqlx::query(
+        "INSERT INTO fleet_events (id,actor_user_id,kind,created_at) VALUES ('event-1','admin-1','host_paused',1)",
+    )
+    .execute(&h.database)
+    .await?;
+    let _processor = h.state.start_webhook_processor();
+
+    let (status, body) = h
+        .post(
+            "revoked-1",
+            "github_app_authorization",
+            &json!({ "action": "revoked", "sender": { "id": 1, "login": "admin-1" } }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    h.settled("revoked-1").await?;
+    let delivery = h.delivery("revoked-1").await?;
+    assert_eq!(delivery.status, "processed", "{delivery:?}");
+    let left: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM users WHERE id='admin-1'),
+                (SELECT COUNT(*) FROM sessions WHERE user_id='admin-1'),
+                (SELECT COUNT(*) FROM fleet_events WHERE actor_user_id='admin-1')",
+    )
+    .fetch_one(&h.database)
+    .await?;
+    assert_eq!(left, (1, 0, 1), "user, sessions, events");
+    assert!(matches!(
+        tokens.authenticate(token.expose()).await,
+        Err(ApiTokenError::AuthenticationFailed)
+    ));
+    Ok(())
+}
+
+/// #408: a revocation that failed an hour ago and is retried now does not
+/// touch a user who has signed in again since.
+#[tokio::test]
+async fn a_revocation_retried_late_spares_a_user_who_signed_in_again() -> Result<()> {
+    use gridops_core::api_tokens::{ApiTokenScope, ApiTokenService};
+    let h = harness().await?;
+    h.sign_in_admin().await?;
+    let tokens = ApiTokenService::new(h.database.clone());
+    let token = tokens
+        .create(
+            "admin-1",
+            "ci",
+            &[ApiTokenScope::FleetRead],
+            now_millis() + HOUR,
+        )
+        .await?;
+    sqlx::query(
+        "INSERT INTO webhook_deliveries (id,event,action,signature_valid,status,payload,received_at,attempts)
+         VALUES ('late-1','github_app_authorization','revoked',1,'failed',?,?,1)",
+    )
+    .bind(json!({ "action": "revoked", "sender": { "id": 1, "login": "admin-1" } }).to_string())
+    .bind(now_millis() - HOUR)
+    .execute(&h.database)
+    .await?;
+
+    h.sweep().await?;
+
+    assert_eq!(h.status("late-1").await?, "processed");
+    let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id='admin-1'")
+        .fetch_one(&h.database)
+        .await?;
+    assert_eq!(sessions, 1);
+    tokens.authenticate(token.expose()).await?;
+    Ok(())
+}
+
+/// #408: whoever installed the App can revoke it without ever having signed
+/// in to `GridOps`. There is nothing to do, so the delivery ends `processed`.
+#[tokio::test]
+async fn a_revocation_by_an_unknown_user_is_processed_and_changes_nothing() -> Result<()> {
+    let h = harness().await?;
+    h.sign_in_admin().await?;
+    let _processor = h.state.start_webhook_processor();
+    let (status, body) = h
+        .post(
+            "unknown-1",
+            "github_app_authorization",
+            &json!({ "action": "revoked", "sender": { "id": 99, "login": "stranger" } }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    h.settled("unknown-1").await?;
+    let delivery = h.delivery("unknown-1").await?;
+    assert_eq!(delivery.status, "processed", "{delivery:?}");
+    let left: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM users),(SELECT COUNT(*) FROM sessions WHERE user_id='admin-1')",
+    )
+    .fetch_one(&h.database)
+    .await?;
+    assert_eq!(left, (1, 1), "users, the other user's sessions");
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // The sweep
 // ---------------------------------------------------------------------------
