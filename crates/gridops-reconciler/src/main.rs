@@ -1776,7 +1776,14 @@ async fn evict_idle_fleet_runner(
             GivesUp::Nothing => continue,
             GivesUp::ADeadRunner => {}
             GivesUp::AWarmRunner => {
-                match a_waiting_job_wants_its_place(app, &pool.id, &runner.id, &mut requests).await
+                match a_waiting_job_wants_its_place(
+                    app,
+                    &pool.id,
+                    &runner.id,
+                    a_run_waits,
+                    &mut requests,
+                )
+                .await
                 {
                     Ok(true) => {}
                     Ok(false) => continue,
@@ -1883,12 +1890,15 @@ async fn a_run_start_waits(connection: &mut SqliteConnection, pool_id: &str) -> 
 /// placed on the runner's machine, and has a job behind it. That the runner cannot take the job itself
 /// is known already: else it would be none of [`idle_fleet_runners`]. A request
 /// that waits because its own pool is full is helped only by a runner of that
-/// pool. What is in `requests` (by machine) is read once per pass of the eviction, and each
+/// pool. One of this pool whose place is already on its way back, while a run
+/// waits, needs no other ([`requests_with_a_place_coming`]).
+/// What is in `requests` (by machine) is read once per pass of the eviction, and each
 /// pool's demand once per pass of the reconciler ([`demands::PassDemands`]).
 async fn a_waiting_job_wants_its_place(
     app: &Reconciler,
     pool_id: &str,
     runner_id: &str,
+    a_run_waits: bool,
     requests: &mut std::collections::HashMap<String, Vec<warm_runner::QueuedRequest>>,
 ) -> Result<bool> {
     let Some(machine) = warm_runner::machine_of(&app.database, runner_id).await? else {
@@ -1896,9 +1906,17 @@ async fn a_waiting_job_wants_its_place(
     };
     if !requests.contains_key(&machine) {
         let mut queued = warm_runner::queued_requests_on(&app.database, &machine).await?;
+        let served: Vec<String> = {
+            let mut connection = app.database.acquire().await?;
+            let a_run_waits = a_run_waits || a_run_start_waits(&mut connection, pool_id).await?;
+            serde_json::from_str(
+                &requests_with_a_place_coming(&mut connection, pool_id, a_run_waits).await?,
+            )?
+        };
         queued.retain(|request| {
-            request.pool_id == pool_id
-                || request.reason.as_deref() != Some("pool_capacity_exhausted")
+            !served.contains(&request.id)
+                && (request.pool_id == pool_id
+                    || request.reason.as_deref() != Some("pool_capacity_exhausted"))
         });
         requests.insert(machine.clone(), queued);
     }

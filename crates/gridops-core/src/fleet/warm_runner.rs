@@ -14,6 +14,7 @@ use super::FleetError;
 /// A start request that waits for a machine.
 #[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub struct QueuedRequest {
+    pub id: String,
     /// The runner it is for.
     pub runner: String,
     pub pool_id: String,
@@ -50,7 +51,7 @@ pub async fn queued_requests_on(
 ) -> Result<Vec<QueuedRequest>, FleetError> {
     let now = crate::now_millis();
     Ok(sqlx::query_as(concat!(
-        "SELECT i.workload_id AS runner,i.pool_id,rp.queue_scale_factor,i.reason_code AS reason
+        "SELECT i.id,i.workload_id AS runner,i.pool_id,rp.queue_scale_factor,i.reason_code AS reason
            FROM workload_intents i JOIN runner_pools rp ON rp.id=i.pool_id
           WHERE i.status='queued' AND i.kind='ci_runner'
             AND COALESCE(i.reason_code,'') NOT IN ('machines_busy_preparing','machines_failing_starts') AND EXISTS (",

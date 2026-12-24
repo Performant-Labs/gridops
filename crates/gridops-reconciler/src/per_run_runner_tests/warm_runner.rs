@@ -7,6 +7,8 @@
 //! connected needs (see `idle_eviction_tests`).
 
 use super::blocked_starts::{removed, waiting_for, warm_fleet};
+use super::queued_jobs::{Full, full, left};
+use super::silent_machines::another_run;
 use super::*;
 use crate::idle_eviction_tests::a_job_of_another_pool_waits;
 
@@ -206,6 +208,50 @@ async fn a_job_two_manual_pools_could_run_counts_where_a_request_waits_for_it() 
     pass_after(&fleet, 5).await?;
     pass_after(&fleet, 5).await?;
     assert!(removed(database, &runners[0]).await?);
+    fleet.finish().await
+}
+
+/// One of two warm runners went for a run's request, and its place is on its way
+/// back. That request, though a job waits behind it, gives the other runner no
+/// reason to go, and neither does the request for the pool's minimum (#409).
+#[tokio::test]
+async fn a_request_whose_place_is_coming_back_wants_no_other_runners_place() -> Result<()> {
+    let (fleet, runners) = full(Full::Machine, 2).await?;
+    let app = &fleet.setup.app;
+    seen_listening(&fleet.setup).await?;
+    another_run(&app.database, 100, 1).await?;
+    fleet.pass().await?;
+    let [stays] = left(&app.database, &runners).await?[..] else {
+        anyhow::bail!("the setup: one warm runner goes for the run");
+    };
+    let machine = gridops_core::fleet::warm_runner::machine_of(&app.database, &runners[stays])
+        .await?
+        .context("the runner is placed on a machine")?;
+    let on_machine =
+        gridops_core::fleet::warm_runner::queued_requests_on(&app.database, &machine).await?;
+    app.demands.begin_pass().await;
+    let demand = app
+        .demands
+        .of(&app.database, "pool-gh", 1, &app.sightings.last_shown())
+        .await?;
+    assert!(
+        demand.queued_starts.iter().any(|start| start.for_a_job
+            && on_machine
+                .iter()
+                .any(|request| request.runner == start.runner)),
+        "the setup: the run's request still waits for the machine: {on_machine:?}"
+    );
+    assert!(
+        !a_waiting_job_wants_its_place(
+            app,
+            "pool-gh",
+            &runners[stays],
+            true,
+            &mut std::collections::HashMap::new()
+        )
+        .await?,
+        "a second warm runner for one place"
+    );
     fleet.finish().await
 }
 

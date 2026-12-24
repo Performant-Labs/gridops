@@ -1485,14 +1485,17 @@ async fn the_eviction_adds_little_to_a_pass_on_a_large_database() -> Result<()> 
         app.demands.begin_pass().await;
         let started = std::time::Instant::now();
         let shown = app.sightings.last_shown();
-        let (candidates, _) =
-            idle_fleet_runners(&app.database, "pool-gh", now_millis(), &shown).await?;
+        let (candidates, _) = {
+            let mut connection = app.database.acquire().await?;
+            idle_fleet_runners(&mut connection, "pool-gh", now_millis(), &shown, false).await?
+        };
         let found = started.elapsed();
         let mut requests = std::collections::HashMap::new();
         let mut wanted = 0;
         for (id, _) in &candidates {
-            wanted +=
-                i32::from(a_waiting_job_wants_its_place(app, "pool-gh", id, &mut requests).await?);
+            wanted += i32::from(
+                a_waiting_job_wants_its_place(app, "pool-gh", id, false, &mut requests).await?,
+            );
         }
         eprintln!(
             "MEASURE {what}: {} candidates in {found:?}; {wanted} wanted; all in {:?}; pool-two demand read {} time(s)",

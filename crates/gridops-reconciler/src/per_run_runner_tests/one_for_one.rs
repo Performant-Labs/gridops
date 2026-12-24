@@ -12,6 +12,7 @@ use super::blocked_starts::{number, removed};
 use super::queued_jobs::{BOTH, Full, full, left};
 use super::silent_machines::another_run;
 use super::*;
+use crate::idle_eviction_tests::a_job_of_another_pool_waits;
 
 /// How many of `runners` are left after each of `passes`, two minutes apart.
 async fn left_after_each(fleet: &Fleet, runners: &[String], passes: usize) -> Result<Vec<usize>> {
@@ -49,18 +50,28 @@ async fn the_request_for_the_minimum_costs_no_second_runner_while_a_run_waits() 
     fleet.finish().await
 }
 
-/// The same with no run waiting: one warm runner goes per pass for the requests
-/// that wait, as before there were runners for one run.
+/// The same with no run waiting, but a job of another pool that the warm runners
+/// cannot take: one of them goes per pass while its request waits, as before there
+/// were runners for one run. The request for the minimum alone, with no job
+/// behind it, costs none (`warm_runner`, #405).
 #[tokio::test]
 async fn without_a_run_a_warm_runner_goes_in_each_pass_as_before() -> Result<()> {
     let (fleet, runners) = full(Full::Machine, 3).await?;
     let database = &fleet.setup.app.database;
-    seen_listening(&fleet.setup).await?;
     sql(
         database,
         "UPDATE runner_pools SET min_count=4,desired_count=4 WHERE id='pool-gh'",
     )
     .await?;
+    a_job_of_another_pool_waits(database).await?;
+    github_shows(&fleet.setup, "online", false).await?;
+    fleet.pass().await?;
+    assert_eq!(
+        left(database, &runners).await?.len(),
+        3,
+        "the setup: no runner has listened for long enough yet"
+    );
+    seen_listening(&fleet.setup).await?;
     let counts = left_after_each(&fleet, &runners, 3).await?;
     assert_eq!(counts, [2, 1, 0], "warm runners left after each pass");
     fleet.finish().await
