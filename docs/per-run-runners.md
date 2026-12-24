@@ -112,7 +112,7 @@ It starts in another pool with room, or here once a machine is back.
 
 **A run that can't be served now keeps its turn but holds no place,** so the
 jobs behind it go on. The exception is a place that a warm runner on a machine left
-for it: that one is kept for half an hour at most (see [Known limits](#known-limits)). A start that is refused or put off, because the Mac's
+for it: that one is kept for half an hour or longer (see [Known limits](#known-limits)). A start that is refused or put off, because the Mac's
 slots are taken for example, stops only the jobs that need the same provider.
 On machines a pool has at most one start request waiting per platform for its
 runs, for the run it serves next. When a run with an earlier turn arrives, a
@@ -205,9 +205,10 @@ platforms.
 - **A run on the built-in host can cost an idle runner on a machine and still
   wait for the host.** In a full pool the idle runner's place comes free only when
   its machine has proved it gone, and the host may be full by then. The run keeps
-  the place for half an hour at most, or until the host refuses it for another
+  the place for half an hour the first time, or until the host refuses it for another
   reason than a lack of room. No other job of the pool gets the place meanwhile.
-  After that a further idle runner goes only once the host has admitted a run. On
+  After that a further idle runner goes only once the host has admitted a run, and
+  the run keeps that place twice as long as the last one, up to 32 hours. On
   the built-in Docker host, which has no line, that is so from the start. A
   reconciler that restarts forgets the kept place, so the run can cost one more
   runner.

@@ -245,8 +245,8 @@ Known problems in the current release are in the README's
   migration. (#405, #409)
 - **In a pool that mixes fleet machines with the built-in host, a waiting run no
   longer loses its place again and again.** When an idle runner on a machine makes
-  way for a run on the built-in host, the run keeps that place for up to 30
-  minutes. For the Mac the idle runner leaves before the pool's turn comes, and the
+  way for a run on the built-in host, the run keeps that place for 30
+  minutes, and longer if that was not enough. For the Mac the idle runner leaves before the pool's turn comes, and the
   pool goes on asking for a slot meanwhile. An idle runner on the built-in host
   leaves before one on a machine. A plain job that waited longer than the run goes
   before it. No migration. (#432)

@@ -3550,9 +3550,11 @@ async fn provision(
             Ok(ProvisionAttempt::NoDemand)
         };
     }
+    let for_the_host = per_run::is_for_the_host(starting, run, behind);
     match placement {
         Placement::Machines | Placement::MachinesFirst => {
-            if fleet::machine_ready(app, pool, profile, run).await?
+            if !for_the_host
+                && fleet::machine_ready(app, pool, profile, run).await?
                 && per_run::make_way_on_machines(app, view, pool, profile, run, starting).await?
             {
                 on_machine(starting).await
@@ -3567,6 +3569,7 @@ async fn provision(
                 attempt,
                 ProvisionAttempt::Deferred { .. } | ProvisionAttempt::Refused
             ) || (run.is_some() && matches!(attempt, ProvisionAttempt::NoDemand)))
+                && !for_the_host
                 && fleet::machine_ready(app, pool, profile, run).await?
                 && per_run::make_way_on_machines(app, view, pool, profile, run, starting).await?
             {
@@ -3886,6 +3889,9 @@ async fn provision_on_host(
             provider: Some(provider),
         });
     };
+    if run.is_some() {
+        app.kept_places.host_admits(pool);
+    }
     if starting.makes_way {
         let made = per_run::make_way(app, view, pool, run, per_run::Room::Anywhere, starting).await;
         if !matches!(made, Ok(true)) {
