@@ -599,7 +599,7 @@ async fn a_warm_runner_makes_way(places: i64) -> Result<()> {
 /// What the first pool wants, as its pass reads it.
 async fn demand(fleet: &Fleet) -> Result<gridops_core::PoolDemand> {
     let app = &fleet.setup.app;
-    Ok(pool_demand(
+    Ok(gridops_core::pool_demand(
         &app.database,
         "pool-gh",
         1,
