@@ -8,7 +8,8 @@
 //! the parent module.
 
 use super::blocked_starts::{
-    SECOND_HOST, add_platform, heard, job_on, last_heard, number, warm_fleet, written,
+    SECOND_HOST, add_platform, heard, job_on, last_heard, number, rows_in_service, warm_fleet,
+    written,
 };
 use super::place_kept::{placed, placement_of, plain_requests};
 use super::silent_machines::another_run;
@@ -309,6 +310,78 @@ async fn when_the_machine_is_back_the_run_goes_before_the_plain_jobs_behind_it()
         let order = taken(database).await?;
         if order.first() != Some(&Some(100)) {
             wrong.push(format!("{what}: taken when back: {order:?}"));
+        }
+        fleet.finish().await?;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The machine was away for long and three plain jobs wait for it, for a label only
+/// this pool has. No run waits any more when it comes back: there never was one,
+/// it was cancelled, or another pool served it. In the first pass with the machine
+/// the jobs have their requests and it takes as many as it prepares at once, so
+/// the pool doesn't stay empty.
+#[tokio::test]
+async fn without_a_waiting_run_the_plain_jobs_start_as_soon_as_the_machine_is_back() -> Result<()> {
+    let mut wrong = Vec::new();
+    for case in ["no run", "the run was cancelled", "another pool served it"] {
+        let plain = (2000..)
+            .zip([3, 2, 1])
+            .map(|(id, minutes)| job(id, 200, minutes, "shared"))
+            .collect::<String>();
+        let run = if case == "no run" {
+            String::new()
+        } else {
+            waiting_run(100, 1, 8)
+        };
+        let fleet = machine(
+            2,
+            &format!("{}{plain}{run}", super::run(200, "pull_request", "topic")),
+        )
+        .await?;
+        let database = &fleet.setup.app.database;
+        room(database, 0).await?;
+        fleet.pass().await?;
+        if case == "another pool served it" {
+            sql(
+                database,
+                &format!(
+                    "{} UPDATE runner_pools SET labels='[\"{LABEL}\"]' WHERE id='ci'",
+                    pool("ci", 5, 99)
+                ),
+            )
+            .await?;
+        }
+        for round in 1..=4 {
+            last_heard(database, HOST, 11).await?;
+            // Requests from before are given up after ten minutes.
+            sql(
+                database,
+                "UPDATE workload_intents SET created_at=created_at-660000 WHERE status='queued'",
+            )
+            .await?;
+            pass(&fleet.setup).await?;
+            if case == "the run was cancelled" && round == 4 {
+                assert!(
+                    asked_for(database).await?.is_empty(),
+                    "the setup: held back"
+                );
+                cancel(database, 1000).await?;
+            }
+        }
+        if case == "another pool served it" {
+            assert_eq!(
+                rows_in_service(database, "ci", Some(100)).await?,
+                1,
+                "the setup"
+            );
+        }
+        room(database, 8).await?;
+        fleet.pass().await?;
+        let (asked, taken) = (asked_for(database).await?, taken(database).await?);
+        if (asked.as_slice(), taken.as_slice()) != (&[None; 3][..], &[None; 2][..]) {
+            wrong.push(format!("{case}: asked for {asked:?}, taken {taken:?}"));
         }
         fleet.finish().await?;
     }
