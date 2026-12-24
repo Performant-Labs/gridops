@@ -783,10 +783,18 @@ async fn delete_sessions(
         .rows_affected())
 }
 
-const FORGET_GITHUB_TOKENS: &str = "DELETE FROM users WHERE github_id = ?";
+/// Leaves an access token that has expired and no refresh token, which
+/// [`user_access_token`] answers as signed out. A `NULL` expiry would mean a
+/// token that never expires. The empty token cannot be unsealed either.
+const FORGET_GITHUB_TOKENS: &str = "UPDATE users SET access_token = '', \
+     access_token_expires_at = 0, refresh_token = NULL, refresh_token_expires_at = NULL, \
+     updated_at = ?2 WHERE github_id = ?1";
 
 /// Signs out the account with this GitHub id after its owner revoked their
-/// GitHub authorization (#408).
+/// GitHub authorization (#408): deletes its sessions and its stored GitHub
+/// tokens. The user row stays, since the fleet history names it and deleting
+/// it would read that history under the write lock; signing in again fills it
+/// with new tokens. An unknown account is no error.
 #[cfg_attr(
     not(test),
     expect(
@@ -802,6 +810,7 @@ pub(crate) async fn sign_out_revoked_user(
     delete_sessions(&mut *transaction, github_id).await?;
     sqlx::query(FORGET_GITHUB_TOKENS)
         .bind(github_id)
+        .bind(now_millis())
         .execute(&mut *transaction)
         .await?;
     transaction.commit().await?;
