@@ -1601,7 +1601,8 @@ pub struct QueuedStart {
     /// The runner it is for.
     pub runner: String,
     /// How many of [`PoolDemand::wanted`] the pool serves before the job this
-    /// request is for: all of them when it is for none.
+    /// request is for: all of them when it is for none. The job may be one that
+    /// another pool counts by now, while its run still waits here too (#439).
     pub after: usize,
     /// A job waits for this runner. `false` for a pool's own replacement of a
     /// runner that finished, one that no job wants, and the further runners a
@@ -1631,11 +1632,12 @@ pub async fn pool_demand(
             .iter()
             .filter(|candidate| candidate.standing.scaler_counts()),
     );
-    // The per-run jobs no platform of the pool can take now, by their turn here.
-    let out_of_reach = offers
+    // The per-run jobs that wait for the pool's label: their turn here, and whether
+    // a platform of the pool can take them now.
+    let offered = offers
         .iter()
-        .filter(|offer| offer.pool == pool_id && offer.per_run && !offer.eligible)
-        .map(|offer| (offer.job.clone(), offer.turn))
+        .filter(|offer| offer.pool == pool_id && offer.per_run)
+        .map(|offer| (offer.job.clone(), (offer.turn, offer.eligible)))
         .collect::<std::collections::HashMap<_, _>>();
     let mut served_elsewhere = Vec::<(QueuedJobKey, String)>::new();
     let mut owned = assign_queued_jobs(offers)
@@ -1645,7 +1647,7 @@ pub async fn pool_demand(
                 if owner.per_run && !owner.over_capacity {
                     served_elsewhere.push((owner.job.clone(), owner.pool_id.clone()));
                 }
-                owner.turn = *out_of_reach.get(&owner.job)?;
+                (owner.turn, _) = *offered.get(&owner.job)?;
             }
             Some(owner)
         })
@@ -1763,6 +1765,12 @@ pub async fn pool_demand(
         .map(|runner| runner.id.clone())
         .collect::<Vec<_>>();
     let mut queued_for_runs = queued_run_starts(database, pool_id).await?;
+    // Per run and label: the requests that wait for a machine, in every pool.
+    let mut queued_everywhere = queued_elsewhere;
+    for (key, requests) in &queued_for_runs {
+        *queued_everywhere.entry(key.clone()).or_default() +=
+            i64::try_from(requests.len()).unwrap_or(i64::MAX);
+    }
     for owner in &owned {
         let github = jobs.get(&owner.job).copied();
         if let (Some(github), Some(key)) = (github, run_key(owner)) {
@@ -1773,12 +1781,24 @@ pub async fn pool_demand(
                 labels: github.labels.pool_labels.clone(),
             };
             if owner.pool_id != pool_id {
-                // A request that waits elsewhere may still be served here first.
+                // The run waits here too, until each of its jobs has a runner that
+                // is up or placed: the first machine with room decides.
                 let (_, everywhere) = coming.get(&key).copied().unwrap_or_default();
-                let placed = everywhere - queued_elsewhere.get(&key).copied().unwrap_or_default();
-                if waiting.get(&key).is_some_and(|jobs| *jobs > placed)
-                    && let Some(label) = &github.labels.run_label
-                {
+                let placed = everywhere - queued_everywhere.get(&key).copied().unwrap_or_default();
+                if waiting.get(&key).is_none_or(|jobs| *jobs <= placed) {
+                    continue;
+                }
+                // So a request it still has here keeps the run's turn.
+                if let Some(runner) = queued_for_runs.get_mut(&key).and_then(Vec::pop) {
+                    demand.queued_starts.push(QueuedStart {
+                        runner,
+                        after: demand.wanted.len(),
+                    });
+                }
+                let in_reach = offered
+                    .get(&owner.job)
+                    .is_some_and(|(_, eligible)| *eligible);
+                if !in_reach && let Some(label) = &github.labels.run_label {
                     demand.out_of_reach.push(RunOutOfReach {
                         run: target(label),
                         after_wanted: demand.wanted.len(),
