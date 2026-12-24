@@ -21,6 +21,7 @@ mod two_pools;
 // A warm runner is not swapped for a cold one (#405).
 mod warm_runner;
 mod who_stays;
+mod without_a_host;
 
 use std::collections::{BTreeMap, HashMap};
 
