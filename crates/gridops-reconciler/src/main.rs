@@ -1654,6 +1654,8 @@ enum GivesUp {
 struct Lookups {
     left: usize,
     time_left: Duration,
+    /// What it may ask besides, about GitHub itself, once a question fails.
+    doubt: unanswered::Doubt,
 }
 
 impl Lookups {
@@ -1661,6 +1663,7 @@ impl Lookups {
         Self {
             left: FLEET_EVICTION_LOOKUPS,
             time_left: FLEET_EVICTION_LOOKUP_LIMIT,
+            doubt: unanswered::Doubt::new(),
         }
     }
 
@@ -1686,9 +1689,8 @@ impl Lookups {
         self.left -= 1;
         app.sightings.asking(&runner.id);
         let asked = tokio::time::Instant::now();
-        let other = unanswered::ask_something_else(app, pool, runner);
-        let _ = tokio::time::timeout(self.time_left, other).await;
-        let time = self.time_left.saturating_sub(asked.elapsed());
+        let worked = app.sightings.unanswered.works(runner.installation_id);
+        let time = self.time_left;
         let answer = gives_up_its_place(app, pool, runner, running_since);
         let answer = tokio::time::timeout(time, answer).await;
         self.time_left = self.time_left.saturating_sub(asked.elapsed());
@@ -1698,12 +1700,14 @@ impl Lookups {
                 gives_up
             }
             Ok(Err(error)) => {
-                unanswered::failed(app, pool, runner, unanswered::Failure::Error(&error)).await;
+                let failure = unanswered::Failure::Error(&error);
+                unanswered::failed(app, pool, runner, failure, worked, &mut self.doubt).await;
                 tracing::warn!(runner_id = %runner.id, error = ?error, "could not ask GitHub whether a fleet runner is idle; keeping it");
                 GivesUp::Nothing
             }
             Err(_) => {
-                unanswered::failed(app, pool, runner, unanswered::Failure::NoAnswerIn(time)).await;
+                let failure = unanswered::Failure::NoAnswerIn(time);
+                unanswered::failed(app, pool, runner, failure, worked, &mut self.doubt).await;
                 tracing::warn!(pool = %pool.id, runner_id = %runner.id, "GitHub did not say in time which fleet runners are idle; keeping them");
                 self.left = 0;
                 GivesUp::Nothing
@@ -1991,8 +1995,9 @@ async fn gives_up_its_place(
     use sightings::Shown;
 
     let token = installation_token(app, runner.installation_id)
-        .await?
-        .context("GitHub App credentials are unavailable")?;
+        .await
+        .context(unanswered::NoToken)?
+        .context(unanswered::NoToken)?;
     let target = registration_target(pool, runner);
     let answer = match runner.github_runner_id {
         Some(id) => app.github.runner(target, &token, id).await?,

@@ -57,7 +57,7 @@ const ALL: i64 = 15;
 /// more; once each. The runner stays. When GitHub answers again, it counts again.
 #[tokio::test]
 async fn a_runner_github_fails_about_stops_being_room_after_ten_minutes_and_stays() -> Result<()> {
-    for status in [500, 502, 403, 401] {
+    for status in [500, 502, 403] {
         let full = waiting(1).await?;
         fails(&full, 0, status);
         minutes(&full, 4).await?;
@@ -189,7 +189,12 @@ async fn a_restart_goes_on_from_the_last_event() -> Result<()> {
 /// not waited for. The text of the refusal alone is not enough.
 #[tokio::test]
 async fn a_suspended_installation_is_known_from_its_status_not_from_the_error() -> Result<()> {
-    for (source, at_once) in [("GitHub", true), ("the webhook", true), ("the text", false)] {
+    for (source, at_once) in [
+        ("GitHub", true),
+        ("the webhook", true),
+        ("the text", false),
+        ("a webhook GitHub contradicts", false),
+    ] {
         let full = waiting(1).await?;
         locked(&full.github().runner_answers).insert(
             full.runners[0].path.clone(),
@@ -213,7 +218,19 @@ async fn a_suspended_installation_is_known_from_its_status_not_from_the_error() 
                 )
                 .await?;
             }
-            _ => {}
+            "the text" => {}
+            _ => {
+                sql(
+                    full.database(),
+                    "UPDATE installations SET suspended_at=1 WHERE id=1",
+                )
+                .await?;
+                locked(&full.github().pages).insert(
+                    "/app/installations/1".into(),
+                    json!({ "id": 1, "account": null, "target_type": "Organization",
+                        "repository_selection": "all", "suspended_at": null }),
+                );
+            }
         }
         minutes(&full, 2).await?;
         let told = events(&full, 0).await?;
@@ -283,5 +300,73 @@ async fn a_marked_runner_whose_container_is_gone_leaves_as_any_other() -> Result
     minutes(&full, 1).await?;
     assert_eq!(holds().await?, 0);
     assert_eq!(room(&full).await?, ALL);
+    full.finish().await
+}
+
+/// GitHub doesn't accept `GridOps` itself: the question gets a `401`, or there is no
+/// token to ask with. That concerns every runner, so it marks none.
+#[tokio::test]
+async fn credentials_github_does_not_accept_mark_no_runner() -> Result<()> {
+    for what in ["the question", "the token"] {
+        let full = waiting(2).await?;
+        if what == "the question" {
+            fails(&full, 0, 401);
+            fails(&full, 1, 401);
+        } else {
+            // Another App, so that the token of the first one is not used.
+            sql(
+                full.database(),
+                "UPDATE runtime_secrets SET value='2' WHERE key='github.app_id'",
+            )
+            .await?;
+            *locked(&full.github().outage) =
+                Some(("/app/installations/1/access_tokens", 403, false));
+        }
+        minutes(&full, 20).await?;
+        for runner in 0..2 {
+            assert_eq!(events(&full, runner).await?, Vec::<String>::new(), "{what}");
+        }
+        assert_eq!(room(&full).await?, ALL, "{what}");
+        assert_eq!(full.in_service().await?, [0, 1], "{what}");
+        full.finish().await?;
+    }
+    Ok(())
+}
+
+/// The question whether GitHub works hangs. That takes nothing from the question
+/// about the runner, whose own answer ends the matter.
+#[tokio::test]
+async fn a_list_that_hangs_does_not_keep_the_runner_from_being_asked_about() -> Result<()> {
+    let full = waiting(1).await?;
+    fails(&full, 0, 500);
+    locked(&full.github().hangs_about).push("/orgs/octo-org/actions/runners".into());
+    minutes(&full, 2).await?;
+    let asked = || locked(&full.github().runners_asked).len();
+    let before = asked();
+    shows(full.github(), &full.runners[0], "online", false);
+    minutes(&full, 1).await?;
+    assert_eq!(asked(), before + 1);
+    assert!(
+        full.fleet.setup.app.sightings.listens(&full.runners[0].id),
+        "its answer was heard"
+    );
+    full.finish().await
+}
+
+/// Nobody has asked about a runner for hours after the first warning. The next
+/// failures start from the beginning, with a warning of their own.
+#[tokio::test]
+async fn an_old_warning_does_not_shorten_the_next_limit() -> Result<()> {
+    let full = waiting(1).await?;
+    fails(&full, 0, 500);
+    minutes(&full, 8).await?;
+    assert_eq!(events(&full, 0).await?, [LATE]);
+    wait(full.database(), 180).await?;
+    minutes(&full, 4).await?;
+    assert_eq!(events(&full, 0).await?, [LATE], "4 minutes");
+    minutes(&full, 4).await?;
+    assert_eq!(events(&full, 0).await?, [LATE, LATE], "8 minutes");
+    minutes(&full, 5).await?;
+    assert_eq!(events(&full, 0).await?, [LATE, LATE, LIMIT], "13 minutes");
     full.finish().await
 }

@@ -523,8 +523,8 @@ struct InstallationToken {
 pub struct GitHubAnswer {
     pub status: StatusCode,
     /// A rate limit: a 429, or a 403 with `x-ratelimit-remaining: 0` (the
-    /// primary limit) or a `retry-after` (a secondary one). A 403 with
-    /// requests to spare is a refusal, not a limit.
+    /// primary limit) or a `retry-after` (a secondary one), or whose text says
+    /// so. Any other 403 is a refusal, not a limit.
     pub rate_limited: bool,
     pub body: Vec<u8>,
 }
@@ -539,11 +539,15 @@ impl GitHubAnswer {
                 .and_then(|value| value.to_str().ok())
                 .map(str::trim)
         };
+        let limit_headers =
+            header("x-ratelimit-remaining") == Some("0") || header("retry-after").is_some();
+        let body = response.bytes().await?.to_vec();
         let rate_limited = status == StatusCode::TOO_MANY_REQUESTS
             || (status == StatusCode::FORBIDDEN
-                && (header("x-ratelimit-remaining") == Some("0")
-                    || header("retry-after").is_some()));
-        let body = response.bytes().await?.to_vec();
+                && (limit_headers
+                    || String::from_utf8_lossy(&body)
+                        .to_lowercase()
+                        .contains("rate limit")));
         Ok(Self {
             status,
             rate_limited,
@@ -551,21 +555,10 @@ impl GitHubAnswer {
         })
     }
 
-    /// Whether this is a rate limit: as [`Self::rate_limited`] says, or a 403
-    /// that says so only in its text, as a secondary limit's may.
-    #[must_use]
-    pub fn is_rate_limit(&self) -> bool {
-        self.rate_limited
-            || (self.status == StatusCode::FORBIDDEN
-                && String::from_utf8_lossy(&self.body)
-                    .to_lowercase()
-                    .contains("rate limit"))
-    }
-
     fn refused(&self, message: String) -> GitHubRefused {
         GitHubRefused {
             status: self.status,
-            rate_limited: self.is_rate_limit(),
+            rate_limited: self.rate_limited,
             message,
         }
     }
@@ -598,7 +591,7 @@ impl GitHubAnswer {
 #[derive(Debug)]
 pub struct GitHubRefused {
     pub status: StatusCode,
-    /// See [`GitHubAnswer::is_rate_limit`].
+    /// See [`GitHubAnswer::rate_limited`].
     pub rate_limited: bool,
     message: String,
 }

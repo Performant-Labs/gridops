@@ -488,7 +488,7 @@ pub(crate) struct GitHubRegistrations {
     /// While set, an answer about one runner never comes (within an hour on
     /// `tokio`'s clock), as when GitHub hangs (#405).
     pub(crate) lookups_hang: Mutex<bool>,
-    /// The runners, by path, about which alone an answer never comes (#434).
+    /// The paths of `GET`s to which alone an answer never comes (#434).
     pub(crate) hangs_about: Mutex<Vec<String>>,
     /// While set, every request whose path starts with the text gets this status,
     /// with GitHub's headers of a used-up rate limit if the flag is set (#434).
@@ -532,12 +532,7 @@ impl GitHubRegistrations {
             .lookups_hang
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let about_this = self
-            .hangs_about
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&path);
-        if hang || about_this {
+        if hang {
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
         let (status, body) = self
@@ -736,8 +731,18 @@ async fn fake_github() -> Result<(String, GitHubRemovals, Arc<GitHubRegistration
                     .outage
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let hangs = request.method() == axum::http::Method::GET
+                    && failing
+                        .hangs_about
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .iter()
+                        .any(|path| path == request.uri().path());
                 async move {
                     use axum::response::IntoResponse as _;
+                    if hangs {
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }
                     match outage {
                         Some((prefix, status, limited))
                             if request.uri().path().starts_with(prefix) =>

@@ -179,7 +179,8 @@ next time. If the failures last:
 
 - The time runs only while GitHub answers other questions about the same
   installation, or refuses this one (such as `403`). During an outage or a rate
-  limit it stands still, so neither marks a runner. A restart of the reconciler
+  limit, or while GitHub doesn't accept the App's credentials, it stands still, so
+  none of these marks a runner. A restart of the reconciler
   goes on from the last event.
 - If GitHub says that the runner's installation is suspended, its place stops
   counting at once.
