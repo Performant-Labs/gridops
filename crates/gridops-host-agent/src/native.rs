@@ -426,20 +426,26 @@ async fn signal(identity: &LocalResourceIdentity, kill: bool) {
 }
 
 /// Signals every process of the process group `id`: to end, or killed at once
-/// with `kill`. The Git cache's `git fetch` is given up with it too.
+/// with `kill`. The Git cache's `git fetch` is given up with it too. A signal
+/// that fails is only a warning: the caller goes on.
 #[cfg(not(windows))]
 pub(crate) async fn signal_group(id: u64, kill: bool) {
-    let _ = Command::new("kill")
-        .args([
-            if kill { "-KILL" } else { "-TERM" },
-            "--",
-            &format!("-{id}"),
-        ])
+    let signal = if kill { "-KILL" } else { "-TERM" };
+    let sent = Command::new("kill")
+        .args([signal, "--", &format!("-{id}")])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .output()
         .await;
+    match sent {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => tracing::warn!(
+            "couldn't send {signal} to process group {id}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        Err(error) => {
+            tracing::warn!("couldn't run `kill` to send {signal} to process group {id}: {error}");
+        }
+    }
 }
 
 async fn latest_release() -> Result<(String, String, Option<String>)> {
