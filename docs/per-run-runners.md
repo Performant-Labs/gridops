@@ -329,7 +329,7 @@ What each state counts for. "Before / after" is the 10-minute limit:
 | Starting, asked for under 5 minutes ago | yes | yes | yes | yes |
 | Running, idle | yes / no | yes | yes | yes / no |
 | Running, with a job | no, the job no longer waits | yes | yes | no |
-| Running, its job over | no, it takes no other | yes | yes | yes / no |
+| Running, its job over | no, if ephemeral: it takes no other | yes | yes | yes / no |
 | Start not confirmed within 5 minutes | no | yes | yes | yes / no |
 | Out of service, not proven gone | no | yes | yes | yes (leaving) / no (stuck, or held by a job) |
 | Proven gone | no | no | no | yes |
