@@ -120,6 +120,8 @@ job behind a run that waits there for its turn or its place, plain or of a later
 run, gets or keeps a request, even when another place is left. That also holds
 while no machine of the platform takes work: the run's own request is withdrawn
 so that another pool can serve it, and when a machine is back the run goes first.
+Only while the pool starts nothing at all, because it waits to try again after a
+failed start, do plain requests made before stay.
 Other platforms and the built-in host go on.
 
 **A runner whose start fails on a machine keeps its turn.** Its replacement
@@ -395,6 +397,8 @@ server comes first.
    (#432).
 
    Each of these pools is also organization-wide and has a minimum of 0 (#437).
+   The list in step 2 doesn't show the scope, the minimum or the platforms: look
+   at `scope`, `minCount` and the pool's fleet platforms as well.
 
    No two pools that carry the same label in `CI_RUNNER_PER_RUN` share a machine. Each pool serves its own waiting jobs in order; two pools with one
    label that compete for the same machine have no common order. If two of them

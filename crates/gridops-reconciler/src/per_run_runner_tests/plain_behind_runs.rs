@@ -342,6 +342,8 @@ async fn without_a_waiting_run_the_plain_jobs_start_as_soon_as_the_machine_is_ba
         .await?;
         let database = &fleet.setup.app.database;
         room(database, 0).await?;
+        // The age of a request counts from its operation, whose time is fixed.
+        sql(database, "DROP TRIGGER fleet_operations_immutable_request").await?;
         fleet.pass().await?;
         if case == "another pool served it" {
             sql(
@@ -358,10 +360,22 @@ async fn without_a_waiting_run_the_plain_jobs_start_as_soon_as_the_machine_is_ba
             // Requests from before are given up after ten minutes.
             sql(
                 database,
-                "UPDATE workload_intents SET created_at=created_at-660000 WHERE status='queued'",
+                "UPDATE workload_intents SET created_at=created_at-660000 WHERE status='queued';
+                 UPDATE fleet_operations SET created_at=created_at-660000
+                  WHERE id IN (SELECT id FROM workload_intents WHERE status='queued')",
             )
             .await?;
+            let old = asked_for(database).await?.len();
             pass(&fleet.setup).await?;
+            let given_up: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM workload_intents WHERE status='cancelled'",
+            )
+            .fetch_one(database)
+            .await?;
+            assert!(
+                old == 0 || given_up > 0,
+                "the setup: an old request is given up"
+            );
             if case == "the run was cancelled" && round == 4 {
                 assert!(
                     asked_for(database).await?.is_empty(),
