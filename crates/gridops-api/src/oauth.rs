@@ -322,24 +322,40 @@ pub async fn user_access_token(state: &AppState, user_id: &str) -> ApiResult<Str
         .vault
         .open(&sealed_refresh)
         .map_err(ApiError::Internal)?;
-    let refreshed = refresh_access_token(state, &refresh_token).await?;
+    let mut refreshed = refresh_access_token(state, &refresh_token).await?;
     let access_token = refreshed
         .access_token
+        .take()
         .ok_or_else(|| ApiError::BadRequest("GitHub rejected the refresh token.".into()))?;
+    refreshed.refresh_token.get_or_insert(refresh_token);
+    save_refreshed_tokens(state, user_id, &sealed_refresh, &access_token, &refreshed).await?;
+    Ok(access_token)
+}
+
+/// Stores the tokens GitHub gave for the refresh token the row held, sealed,
+/// as `sealed_refresh`.
+async fn save_refreshed_tokens(
+    state: &AppState,
+    user_id: &str,
+    _sealed_refresh: &str,
+    access_token: &str,
+    refreshed: &TokenResponse,
+) -> ApiResult<()> {
     let now = now_millis();
-    let next_refresh = refreshed.refresh_token.as_deref().unwrap_or(&refresh_token);
     sqlx::query(
         r#"UPDATE users SET access_token=?,access_token_expires_at=?,refresh_token=?,
            refresh_token_expires_at=COALESCE(?,refresh_token_expires_at),updated_at=? WHERE id=?"#,
     )
+    .bind(state.vault.seal(access_token).map_err(ApiError::Internal)?)
+    .bind(refreshed.expires_in.map(|seconds| now + seconds * 1_000))
     .bind(
-        state
-            .vault
-            .seal(&access_token)
+        refreshed
+            .refresh_token
+            .as_deref()
+            .map(|value| state.vault.seal(value))
+            .transpose()
             .map_err(ApiError::Internal)?,
     )
-    .bind(refreshed.expires_in.map(|seconds| now + seconds * 1_000))
-    .bind(state.vault.seal(next_refresh).map_err(ApiError::Internal)?)
     .bind(
         refreshed
             .refresh_token_expires_in
@@ -349,7 +365,7 @@ pub async fn user_access_token(state: &AppState, user_id: &str) -> ApiResult<Str
     .bind(user_id)
     .execute(&state.database)
     .await?;
-    Ok(access_token)
+    Ok(())
 }
 
 pub async fn control_token(
@@ -1204,6 +1220,77 @@ mod tests {
         .fetch_one(&users.state.database)
         .await?;
         assert_eq!(left, (None, None, None));
+        Ok(())
+    }
+
+    /// A refresh asks GitHub between reading the row and writing it, so the
+    /// revocation can come first. What GitHub answered must not come back.
+    #[tokio::test]
+    async fn a_refresh_that_ends_after_the_revocation_stores_no_tokens() -> anyhow::Result<()> {
+        let users = SignedIn::new(1).await?;
+        let (state, octocat) = (&users.state, &users.octocat);
+        let sealed_refresh = async || -> anyhow::Result<String> {
+            Ok(
+                sqlx::query_scalar("SELECT refresh_token FROM users WHERE id=?")
+                    .bind(octocat)
+                    .fetch_one(&state.database)
+                    .await?,
+            )
+        };
+        let next = tokens(Some("next-refresh"));
+        save_refreshed_tokens(state, octocat, &sealed_refresh().await?, "refreshed", &next).await?;
+        assert_eq!(user_access_token(state, octocat).await?, "refreshed");
+        assert_eq!(
+            state.vault.open(&sealed_refresh().await?)?,
+            "next-refresh",
+            "a refresh in time is stored"
+        );
+
+        let read_before = sealed_refresh().await?;
+        sign_out_revoked_user(&state.database, 7).await?;
+        let late = save_refreshed_tokens(state, octocat, &read_before, "late", &next).await;
+        users.assert_only_octocat_is_signed_out().await?;
+        assert!(matches!(late, Err(ApiError::Unauthorized)), "{late:?}");
+        Ok(())
+    }
+
+    /// A sign-in under way stores its tokens, syncs with GitHub and only then
+    /// makes its session, so the revocation can come in between.
+    #[tokio::test]
+    async fn a_sign_in_that_ends_after_the_revocation_gets_no_session() -> anyhow::Result<()> {
+        let users = SignedIn::new(1).await?;
+        let user =
+            save_signed_in_user(&users.state, &profile(), "new-token", &tokens(None)).await?;
+        sign_out_revoked_user(&users.state.database, 7).await?;
+        let cookie = create_session(&users.state, &user, None).await;
+        users.assert_only_octocat_is_signed_out().await?;
+        assert!(matches!(cookie, Err(ApiError::Unauthorized)));
+        Ok(())
+    }
+
+    /// Revoking the GitHub authorization is not revoking the `GridOps` API
+    /// tokens: they and the user's role stay as they are.
+    #[tokio::test]
+    async fn revoking_leaves_the_users_api_tokens_valid() -> anyhow::Result<()> {
+        use gridops_core::api_tokens::{ApiTokenScope, ApiTokenService};
+        let users = SignedIn::new(1).await?;
+        let service = ApiTokenService::new(users.state.database.clone());
+        let receipt = service
+            .create(
+                &users.octocat,
+                "ci",
+                &[ApiTokenScope::FleetRead],
+                now_millis() + 86_400_000,
+            )
+            .await?;
+        sign_out_revoked_user(&users.state.database, 7).await?;
+        let token = service.authenticate(receipt.expose()).await?;
+        assert_eq!(token.user_id, users.octocat);
+        let role: String = sqlx::query_scalar("SELECT role FROM users WHERE id=?")
+            .bind(&users.octocat)
+            .fetch_one(&users.state.database)
+            .await?;
+        assert_eq!(role, "admin");
         Ok(())
     }
 
