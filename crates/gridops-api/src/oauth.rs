@@ -785,22 +785,24 @@ async fn enforce_org_gate(
     else {
         return Ok(None);
     };
-    let revoked = delete_sessions(database, profile.id).await?;
+    let revoked = delete_sessions(database, profile.id, i64::MAX).await?;
     tracing::warn!(user = %profile.login, github_id = profile.id, reason = ?denial, revoked_sessions = revoked, "sign-in refused: not an active member of an allowed organization");
     Ok(Some(denial))
 }
 
-const DELETE_SESSIONS: &str =
-    "DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE github_id = ?)";
+const DELETE_SESSIONS: &str = "DELETE FROM sessions \
+     WHERE user_id IN (SELECT id FROM users WHERE github_id = ?) AND created_at <= ?";
 
-/// Deletes every session of the account with this GitHub id and returns how
-/// many it had.
+/// Deletes the sessions of the account with this GitHub id made up to
+/// `until` and returns how many there were.
 async fn delete_sessions(
     executor: impl sqlx::SqliteExecutor<'_>,
     github_id: i64,
+    until: i64,
 ) -> sqlx::Result<u64> {
     Ok(sqlx::query(DELETE_SESSIONS)
         .bind(github_id)
+        .bind(until)
         .execute(executor)
         .await?
         .rows_affected())
@@ -812,7 +814,7 @@ async fn delete_sessions(
 /// `ApiTokenService::create_admin` knows a revoked user by these two values.
 const FORGET_GITHUB_TOKENS: &str = "UPDATE users SET access_token = '', \
      access_token_expires_at = 0, refresh_token = NULL, refresh_token_expires_at = NULL, \
-     updated_at = ?2 WHERE github_id = ?1";
+     updated_at = ?2 WHERE github_id = ?1 AND last_login_at <= ?3";
 
 /// Signs out the account with this GitHub id after its owner revoked their
 /// GitHub authorization (#408): deletes its sessions and its stored GitHub
@@ -820,6 +822,11 @@ const FORGET_GITHUB_TOKENS: &str = "UPDATE users SET access_token = '', \
 /// fleet history names it and deleting it would read that history under the
 /// write lock; signing in again fills it with new GitHub tokens, but the API
 /// tokens stay revoked. An unknown account is no error.
+///
+/// `received_at` is when GitHub's event arrived, which can be long before it
+/// is processed. A user who has signed in again since then has authorized
+/// `GridOps` anew: their new GitHub tokens, and the sessions and API tokens
+/// made after `received_at`, stay.
 ///
 /// Nothing else changes: the user keeps their role and their access to
 /// installations.
@@ -833,17 +840,22 @@ const FORGET_GITHUB_TOKENS: &str = "UPDATE users SET access_token = '', \
 pub(crate) async fn sign_out_revoked_user(
     database: &sqlx::SqlitePool,
     github_id: i64,
-    _received_at: i64,
+    received_at: i64,
 ) -> ApiResult<()> {
     let now = now_millis();
     let mut transaction = database.begin().await?;
-    delete_sessions(&mut *transaction, github_id).await?;
-    sqlx::query(FORGET_GITHUB_TOKENS)
+    let forgotten = sqlx::query(FORGET_GITHUB_TOKENS)
         .bind(github_id)
         .bind(now)
+        .bind(received_at)
         .execute(&mut *transaction)
-        .await?;
-    revoke_all_of_github_user(&mut transaction, github_id, now)
+        .await?
+        .rows_affected();
+    // Without a new sign-in, what was made since rests on the revoked
+    // authorization too.
+    let until = if forgotten > 0 { i64::MAX } else { received_at };
+    delete_sessions(&mut *transaction, github_id, until).await?;
+    revoke_all_of_github_user(&mut transaction, github_id, until, now)
         .await
         .map_err(|error| ApiError::Internal(error.into()))?;
     transaction.commit().await?;

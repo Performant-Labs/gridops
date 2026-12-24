@@ -245,24 +245,29 @@ fn normalize_scopes(scopes: &[ApiTokenScope]) -> Result<Vec<ApiTokenScope>, ApiT
     Ok(sorted)
 }
 
-/// Revokes the tokens of the user with GitHub id `?1` that are not revoked yet.
+/// Revokes the tokens of the user with GitHub id `?1` that were created up to
+/// `?3` and are not revoked yet.
 pub const REVOKE_ALL_OF_GITHUB_USER: &str = "UPDATE api_tokens SET revoked_at=?2 \
      WHERE revoked_at IS NULL AND user_id IN (SELECT id FROM users WHERE github_id=?1) \
+       AND created_at<=?3 \
      RETURNING id,user_id,name";
 
-/// Revoke every token of the user with this GitHub id, in the caller's
-/// transaction: they revoked their GitHub authorization (#408). As with
+/// Revoke every token of the user with this GitHub id that was created up to
+/// `until`, in the caller's transaction: they revoked their GitHub
+/// authorization (#408). As with
 /// [`ApiTokenService::revoke_admin`], each token gets its
 /// `api_token.revoked` audit event, and one revoked earlier stays as it is.
 /// An unknown id revokes nothing.
 pub async fn revoke_all_of_github_user(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     github_id: i64,
+    until: i64,
     now: i64,
 ) -> Result<(), ApiTokenError> {
     let revoked: Vec<(String, String, String)> = sqlx::query_as(REVOKE_ALL_OF_GITHUB_USER)
         .bind(github_id)
         .bind(now)
+        .bind(until)
         .fetch_all(&mut **tx)
         .await?;
     for (token_id, user_id, name) in revoked {
