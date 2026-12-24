@@ -727,3 +727,345 @@ async fn no_second_warm_runner_goes_while_the_place_of_the_first_comes_back() ->
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// What the kept place and the kept turn must not cost others
+// ---------------------------------------------------------------------------
+
+/// A pool of the Mac alone, with `jobs` waiting plain jobs. `created` sets where it
+/// comes in a pass.
+fn mac_pool(id: &str, created: i64, run_id: i64, jobs: i64) -> String {
+    let jobs = (0..jobs)
+        .map(|index| job(run_id * 10 + index, run_id, 30, &format!("{id}\",\"macos")))
+        .collect::<String>();
+    format!(
+        "{} UPDATE runner_pools SET provider='tart',providers='[\"tart\"]',tart_image='base',image='base' WHERE id='{id}';
+         {}{jobs}",
+        pool(id, 5, created).replace(LABEL, id),
+        run(run_id, "pull_request", "topic"),
+    )
+}
+
+fn in_line(setup: &Setup) -> Vec<String> {
+    line(setup).as_ref().map(MacLine::pools).unwrap_or_default()
+}
+
+fn a_slot_is_free(setup: &Setup) {
+    if let Some(line) = line(setup).as_mut() {
+        line.freed();
+    }
+}
+
+/// One pass over all pools, and the Mac's start it made has ended.
+async fn whole_pass(setup: &Setup, fleet: Option<&Fleet>) -> Result<()> {
+    match fleet {
+        Some(fleet) => fleet.pass().await?,
+        None => pass(setup).await?,
+    }
+    setup.tart_start_ended().await
+}
+
+/// How many passes it takes until each of three slots that come free is used.
+async fn passes_per_slot(setup: &Setup, fleet: Option<&Fleet>) -> Result<Vec<usize>> {
+    let mut needed = Vec::new();
+    for slot in 1..=3 {
+        a_slot_is_free(setup);
+        let mut passes = 0;
+        while setup.manager.starts("tart").len() < slot && passes < 6 {
+            whole_pass(setup, fleet).await?;
+            passes += 1;
+        }
+        needed.push(passes);
+        for _ in 0..2 {
+            whole_pass(setup, fleet).await?;
+        }
+    }
+    Ok(needed)
+}
+
+/// The pool's one place is a busy runner's, which may work for hours, and a macOS
+/// run waits. The pool has no use for a slot of the Mac, so another pool gets each
+/// one in the pass it comes free. So it is in a pool of the Mac alone too.
+#[tokio::test]
+async fn a_busy_pool_delays_no_slot_of_the_mac() -> Result<()> {
+    let (fleet, warm) = mixed(1).await?;
+    let (mixed_setup, database) = (&fleet.setup, &fleet.setup.app.database);
+    let waiting = format!(
+        "{}{}",
+        run(100, "pull_request", "topic"),
+        job_on(1000, 100, 20, "macos")
+    );
+    sql(
+        database,
+        &format!(
+            "UPDATE runners SET status='busy',busy=1 WHERE id='{warm}';
+             UPDATE runner_pools SET min_count=0,desired_count=0 WHERE id='pool-gh'; {waiting}"
+        ),
+    )
+    .await?;
+    let alone = setup(&format!(
+        "{} UPDATE runner_pools SET provider='tart',providers='[\"tart\"]',tart_image='base',image='base' WHERE id='mac-a';
+         INSERT INTO runners (id,pool_id,name,status,busy,target_run_id,created_at,updated_at)
+           VALUES ('at-work','mac-a','at-work','busy',1,50,unixepoch()*1000,unixepoch()*1000);
+         {waiting}",
+        pool("mac-a", 1, 1)
+    ))
+    .await?;
+    switch(&alone.app.database, true).await?;
+    alone.manager.tart_gate.add_permits(50);
+    for (what, setup, fleet) in [
+        ("machines and the Mac", mixed_setup, Some(&fleet)),
+        ("the Mac alone", &alone, None),
+    ] {
+        mac(setup, 0);
+        whole_pass(setup, fleet).await?;
+        sql(&setup.app.database, &mac_pool("mac-b", 5, 901, 9)).await?;
+        for _ in 0..2 {
+            whole_pass(setup, fleet).await?;
+        }
+        assert_eq!(passes_per_slot(setup, fleet).await?, [1, 1, 1], "{what}");
+    }
+    alone.finish().await?;
+    fleet.finish().await
+}
+
+/// The line is `mac-first`, `pool-gh`, `mac-third`, and `pool-gh`'s place is still
+/// to come back. The slot that comes free is `mac-first`'s, or nobody's because the
+/// Mac's budget is full. `pool-gh` stays ahead of `mac-third`, wherever it comes in
+/// the pass.
+#[tokio::test]
+async fn a_slot_for_the_pool_ahead_costs_no_turn() -> Result<()> {
+    let mut wrong = Vec::new();
+    for (created, budget_full) in [(0, false), (5, false), (5, true)] {
+        let (fleet, warm) = mixed(1).await?;
+        let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+        mac(setup, 0);
+        sql(database, &mac_pool("mac-first", created, 901, 1)).await?;
+        fleet.pass().await?;
+        sql(
+            database,
+            &format!(
+                "UPDATE runners SET status='deleted',deleted_at=unixepoch()*1000,updated_at=unixepoch()*1000 WHERE id='{warm}';
+                 UPDATE runner_pools SET min_count=0,desired_count=0 WHERE id='pool-gh'; {}{}",
+                run(100, "pull_request", "topic"),
+                job_on(1000, 100, 20, "macos")
+            ),
+        )
+        .await?;
+        fleet.pass().await?;
+        let third = mac_pool("mac-third", if created == 0 { 6 } else { 0 }, 902, 3);
+        sql(database, &third).await?;
+        fleet.pass().await?;
+        let what = format!("mac-first created at {created}, budget full: {budget_full}");
+        assert_eq!(
+            in_line(setup),
+            ["mac-first", "pool-gh", "mac-third"],
+            "the setup: {what}"
+        );
+        if let Some(line) = line(setup).as_mut() {
+            line.freed();
+            line.budget_full = budget_full;
+        }
+        for _ in 0..3 {
+            whole_pass(setup, Some(&fleet)).await?;
+        }
+        let after = in_line(setup);
+        let at = |pool: &str| after.iter().position(|waits| waits == pool);
+        if at("pool-gh").is_none() || at("pool-gh") > at("mac-third") {
+            wrong.push(format!("{what}: {after:?}"));
+        }
+        fleet.finish().await?;
+    }
+    assert!(
+        wrong.is_empty(),
+        "the line afterwards\n{}",
+        wrong.join("\n")
+    );
+    Ok(())
+}
+
+/// The built-in Docker host refuses every start, for its disk is full. The run for
+/// it costs no warm runner, and a job for the machine is served.
+#[tokio::test]
+async fn a_host_that_refuses_every_start_takes_no_place_from_the_machines() -> Result<()> {
+    let (fleet, _) = warm_fleet(0, 1, 0).await?;
+    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+    switch(database, true).await?;
+    let (own, other) = architectures();
+    sql(
+        database,
+        &format!(
+            "UPDATE fleet_hosts SET architecture='{other}';
+             UPDATE host_backends SET architecture='{other}',capabilities_json=json_set(capabilities_json,'$.architecture','{other}');
+             UPDATE pool_execution_profiles SET architecture='{other}',placement='machines_first' WHERE pool_id='pool-gh';
+             UPDATE runner_pools SET min_count=1,desired_count=1 WHERE id='pool-gh';"
+        ),
+    )
+    .await?;
+    setup.manager.refuse_docker.store(true, Ordering::SeqCst);
+    for _ in 0..3 {
+        round(&fleet).await?;
+    }
+    assert_eq!(plain_ever(database).await?, 1, "the setup: a warm runner");
+    sql(
+        database,
+        &format!(
+            "{}{}",
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 1, own)
+        ),
+    )
+    .await?;
+    for _ in 0..8 {
+        round(&fleet).await?;
+    }
+    assert_eq!(rows_in_service(database, "pool-gh", None).await?, 1);
+    assert_eq!(plain_ever(database).await?, 1, "the same runner as before");
+    fleet.finish().await
+}
+
+/// The Mac admits the run's start, and then loses it. The place stays the run's, so
+/// the next try costs no second warm runner.
+#[tokio::test]
+async fn a_start_on_the_mac_that_fails_costs_no_second_warm_runner() -> Result<()> {
+    let (fleet, _) = mixed(1).await?;
+    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+    sql(
+        database,
+        &format!(
+            "UPDATE runner_pools SET idle_timeout_minutes=100000000 WHERE id='pool-gh'; {}{}",
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 1, "macos")
+        ),
+    )
+    .await?;
+    seen_listening(setup).await?;
+    mac(setup, 1);
+    setup.manager.tart_start_drops.store(true, Ordering::SeqCst);
+    let mut trace = Vec::new();
+    for pass in 1..=14 {
+        if setup.manager.starts("tart").len() == 1 {
+            setup
+                .manager
+                .tart_start_drops
+                .store(false, Ordering::SeqCst);
+        }
+        if pass == 9 {
+            a_slot_is_free(setup);
+        }
+        round(&fleet).await?;
+        trace.push((
+            setup.manager.starts("tart").len(),
+            plain_ever(database).await?,
+            rows_in_service(database, "pool-gh", Some(100)).await?,
+        ));
+    }
+    assert!(
+        trace.iter().any(|(starts, _, _)| *starts == 2)
+            && trace.iter().all(|(_, plain, _)| *plain == 1),
+        "pass by pass (starts on the Mac, plain runners so far, runners for the run): {trace:?}"
+    );
+    fleet.finish().await
+}
+
+/// The Mac stays full, with VMs of other software. A place kept for the run serves
+/// the pool's other jobs again after half an hour, and no second warm runner goes
+/// before the Mac has admitted a run.
+#[tokio::test]
+async fn a_place_is_kept_for_half_an_hour_at_most() -> Result<()> {
+    let (fleet, _) = mixed(1).await?;
+    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+    sql(
+        database,
+        &format!(
+            "UPDATE runner_pools SET idle_timeout_minutes=100000000 WHERE id='pool-gh'; {}{}",
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 1, "macos")
+        ),
+    )
+    .await?;
+    seen_listening(setup).await?;
+    mac(setup, 0);
+    for _ in 0..6 {
+        round(&fleet).await?;
+    }
+    assert_eq!(
+        rows_in_service(database, "pool-gh", None).await?,
+        0,
+        "the setup: the warm runner made way, and the run keeps the place"
+    );
+    setup.app.kept_places.age(31);
+    for _ in 0..8 {
+        round(&fleet).await?;
+    }
+    assert_eq!(
+        (
+            rows_in_service(database, "pool-gh", None).await?,
+            plain_ever(database).await?
+        ),
+        (1, 2),
+        "a warm runner again, and it stays"
+    );
+    a_slot_is_free(setup);
+    for _ in 0..8 {
+        round(&fleet).await?;
+        if rows_in_service(database, "pool-gh", Some(100)).await? == 0 && in_line(setup).is_empty()
+        {
+            a_slot_is_free(setup);
+        }
+    }
+    assert_eq!(
+        rows_in_service(database, "pool-gh", Some(100)).await?,
+        1,
+        "the run starts once the Mac admits it"
+    );
+    fleet.finish().await
+}
+
+/// An older plain macOS job is ahead of the run. The place a warm runner leaves is
+/// that job's, so it is kept for no run.
+#[tokio::test]
+async fn no_place_is_kept_for_a_run_behind_an_older_job() -> Result<()> {
+    let (fleet, _) = mixed(1).await?;
+    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+    an_older_job_and_a_younger_run(database, "x64", "macos").await?;
+    sql(
+        database,
+        &format!("UPDATE workflow_jobs SET labels='[\"{LABEL}\",\"macos\"]' WHERE id=2000"),
+    )
+    .await?;
+    seen_listening(setup).await?;
+    mac(setup, 1);
+    for pass in 1..=3 {
+        fleet.pass().await?;
+        assert_eq!(setup.app.kept_places.run("pool-gh"), None, "pass {pass}");
+        setup.tart_start_ended().await?;
+    }
+    fleet.finish().await
+}
+
+/// In a full pool a plain job that no idle runner can take is listed ahead of a run,
+/// one for each warm runner that may go. Behind the last run, and in a pool with
+/// room, the desired count alone decides.
+#[test]
+fn a_plain_job_beyond_the_desired_count_is_listed_only_ahead_of_a_run_in_a_full_pool() {
+    use gridops_core::{PoolDemand, RunTarget, RunnerPurpose};
+    let run = RunnerPurpose::Run(RunTarget {
+        run_id: 100,
+        label: "label--run-100".to_owned(),
+        repository_id: 1,
+        labels: Vec::new(),
+    });
+    let plain = RunnerPurpose::Plain;
+    let demand = |wanted: &[&RunnerPurpose]| PoolDemand {
+        wanted: wanted.iter().map(|purpose| (*purpose).clone()).collect(),
+        spare_plain: vec!["warm".to_owned()],
+        ..PoolDemand::default()
+    };
+    let starts = crate::per_run::starts;
+    let mixed = demand(&[&plain, &plain, &run, &plain]);
+    assert_eq!(starts(&mixed, 0, true), [plain.clone(), run.clone()]);
+    assert_eq!(starts(&mixed, 0, false), std::slice::from_ref(&run));
+    assert_eq!(starts(&demand(&[&run, &plain]), 0, true), [run]);
+    assert!(starts(&demand(&[&plain]), 0, true).is_empty());
+}

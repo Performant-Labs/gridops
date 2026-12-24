@@ -31,8 +31,9 @@ use sqlx::SqliteConnection;
 use super::{
     GivesUp, Lookups, ManagerView, Pool, ProvisionAttempt, Reconciler, RunStart, Runner,
     active_status, builtin_host, cleanup_unrecorded_manager_runner, compatible_runner_provider,
-    delete_runner, fleet, host_may_admit, note_line_wait, platform_placement, reachable_providers,
-    release_runner_capacity, reserve_runner_capacity, run_start, runners, system_event,
+    delete_runner, fleet, host_may_admit, platform_placement, reachable_providers,
+    release_runner_capacity, reserve_runner_capacity, run_start, runners, system_event, tart_lane,
+    vm_slots_report,
 };
 
 /// How long a runner must have been connected, and its run without a waiting
@@ -68,47 +69,162 @@ pub(super) fn active_for_runs(runners: &[Runner]) -> i64 {
     i64::try_from(active).unwrap_or(i64::MAX)
 }
 
+/// How long a run keeps a place that a warm runner left for it. The built-in host
+/// may be full for hours, and the place could serve other jobs.
+const KEPT_FOR_MILLIS: i64 = 30 * 60_000;
+
 /// The place each pool keeps for one run, by pool (#432): a warm runner on a
 /// machine was given up for a run that the built-in host is to start. The place
 /// comes free only passes later, and the host may be busy then. The run keeps it
-/// until it starts; otherwise the pool's minimum or a job behind the run would
-/// fill it with a runner that the run costs again.
+/// until its runner is up; otherwise the pool's minimum or a job behind the run
+/// would fill it with a runner that the run costs again.
 ///
 /// Kept in memory only: after a restart such a run may cost one more.
 #[derive(Debug, Default)]
-pub(super) struct KeptPlaces(Mutex<HashMap<String, RunTarget>>);
+pub(super) struct KeptPlaces(Mutex<HashMap<String, OfPool>>);
+
+#[derive(Debug, Default)]
+struct OfPool {
+    run: Option<Kept>,
+    /// The host took no run in the time a place was kept, or refused one for good:
+    /// until it admits one, no runner is given up for it before it has.
+    once_admitted: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Kept {
+    run: RunTarget,
+    since: i64,
+    /// A start for the run was made, and has the place unless it fails.
+    started: bool,
+}
 
 impl KeptPlaces {
-    fn places(&self) -> MutexGuard<'_, HashMap<String, RunTarget>> {
+    fn pools(&self) -> MutexGuard<'_, HashMap<String, OfPool>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn keep(&self, pool: &Pool, run: &RunTarget) {
+        let kept = OfPool {
+            run: Some(Kept {
+                run: run.clone(),
+                since: now_millis(),
+                started: false,
+            }),
+            once_admitted: false,
+        };
+        self.pools().insert(pool.id.clone(), kept);
+    }
+
+    fn started(&self, pool: &Pool, started: bool) {
+        if let Some(kept) = self
+            .pools()
+            .get_mut(&pool.id)
+            .and_then(|kept| kept.run.as_mut())
+        {
+            kept.started = started;
+        }
+    }
+
+    /// The place is no run's any more. `in_vain`: the host did not take the run.
+    fn let_go(&self, pool: &Pool, in_vain: bool) {
+        let kept = OfPool {
+            run: None,
+            once_admitted: in_vain,
+        };
+        self.pools().insert(pool.id.clone(), kept);
+    }
+
+    fn once_admitted(&self, pool: &Pool) -> bool {
+        self.pools()
+            .get(&pool.id)
+            .is_some_and(|kept| kept.once_admitted)
+    }
+
+    /// The run that keeps a place in the pool.
+    #[cfg(test)]
+    pub(super) fn run(&self, pool: &str) -> Option<i64> {
+        let pools = self.pools();
+        Some(pools.get(pool)?.run.as_ref()?.run.run_id)
+    }
+
+    /// Makes every kept place older, as time does.
+    #[cfg(test)]
+    pub(super) fn age(&self, minutes: i64) {
+        for kept in self.pools().values_mut() {
+            if let Some(kept) = &mut kept.run {
+                kept.since -= minutes * 60_000;
+            }
+        }
     }
 }
 
-/// The run `pool` keeps a place for. It lets the place go once the run waits here
-/// no more, or while nothing of the built-in host that is in reach runs its jobs.
-pub(super) fn kept_place(
+/// The run `pool` keeps a place for now: none while its runner starts, which has
+/// the place, and it is the run's again when that start fails. The place is let go
+/// once the runner is up, when the run waits here no more, when nothing of the
+/// built-in host that is in reach runs its jobs, and after [`KEPT_FOR_MILLIS`].
+pub(super) async fn kept_place(
     app: &Reconciler,
     view: &ManagerView,
     pool: &Pool,
     builtin_enabled: bool,
     demand: &PoolDemand,
-) -> Option<RunTarget> {
-    let mut places = app.kept_places.places();
-    let run = places.get(&pool.id)?.clone();
+) -> Result<Option<RunTarget>> {
+    let kept = app
+        .kept_places
+        .pools()
+        .get(&pool.id)
+        .and_then(|kept| kept.run.clone());
+    let Some(Kept {
+        run,
+        since,
+        started,
+    }) = kept
+    else {
+        return Ok(None);
+    };
+    if started {
+        // The run's newest runner in the pool is that start's.
+        let newest: Option<(String, bool)> = sqlx::query_as(
+            "SELECT status,registered_at IS NOT NULL FROM runners
+              WHERE pool_id=? AND target_run_id=? AND lower(target_run_label)=lower(?)
+              ORDER BY created_at DESC,id LIMIT 1",
+        )
+        .bind(&pool.id)
+        .bind(run.run_id)
+        .bind(&run.label)
+        .fetch_optional(&app.database)
+        .await?;
+        match newest {
+            Some((_, true)) => {
+                app.kept_places.let_go(pool, false);
+                return Ok(None);
+            }
+            Some((status, _)) if status == "starting" => return Ok(None),
+            Some((status, _)) if active_status(&status) => {
+                app.kept_places.let_go(pool, false);
+                return Ok(None);
+            }
+            _ => app.kept_places.started(pool, false),
+        }
+    }
+    if pool.paused || !demand.wanted.contains(&RunnerPurpose::Run(run.clone())) {
+        app.kept_places.let_go(pool, false);
+        return Ok(None);
+    }
     let labels = serde_json::from_str::<Vec<String>>(&pool.labels).unwrap_or_default();
     let (providers, _) = reachable_providers(view, pool, builtin_enabled);
-    let waits = !pool.paused
-        && demand.wanted.contains(&RunnerPurpose::Run(run.clone()))
-        && compatible_runner_provider(&providers, &run.labels, &labels, pool.exclusive_labels)
+    let in_reach =
+        compatible_runner_provider(&providers, &run.labels, &labels, pool.exclusive_labels)
             .is_some();
-    if !waits {
-        places.remove(&pool.id);
-        return None;
+    if !in_reach || now_millis().saturating_sub(since) >= KEPT_FOR_MILLIS {
+        app.kept_places.let_go(pool, true);
+        return Ok(None);
     }
-    Some(run)
+    Ok(Some(run))
 }
 
-/// Notes that a start for `purpose` was made: the place kept for that run is used.
+/// Notes that a start for `purpose` was made: the place kept for that run is in use.
 pub(super) fn place_is_used(
     app: &Reconciler,
     pool: &Pool,
@@ -118,8 +234,26 @@ pub(super) fn place_is_used(
     if let RunnerPurpose::Run(run) = purpose
         && starting.keeps_place_for(run)
     {
+        app.kept_places.started(pool, true);
         starting.kept_place = None;
-        app.kept_places.places().remove(&pool.id);
+    }
+}
+
+/// The built-in host refused a start for `purpose`. The run keeps its place while
+/// the host is only full; any other refusal says nothing about when it could start.
+pub(super) fn host_refused(
+    app: &Reconciler,
+    pool: &Pool,
+    purpose: &RunnerPurpose,
+    waits_for_room: bool,
+    starting: &mut Starting<'_>,
+) {
+    if let RunnerPurpose::Run(run) = purpose
+        && !waits_for_room
+        && starting.keeps_place_for(run)
+    {
+        starting.kept_place = None;
+        app.kept_places.let_go(pool, true);
     }
 }
 
@@ -152,6 +286,10 @@ pub(super) struct Starting<'a> {
     pub(super) kept_place: Option<RunTarget>,
     /// Its place among [`starts`].
     pub(super) kept_turn: Option<usize>,
+    /// The pool asked the Mac in this pass only to keep its turn.
+    asked_for_a_turn: bool,
+    /// Why the Mac then had no slot for it.
+    pub(super) host_waits: Option<String>,
     /// What it may still ask GitHub about the pool's machine runners (#405).
     pub(super) lookups: Lookups,
 }
@@ -170,6 +308,8 @@ impl<'a> Starting<'a> {
             kept: 0,
             kept_place: None,
             kept_turn: None,
+            asked_for_a_turn: false,
+            host_waits: None,
             lookups: Lookups::new(),
         }
     }
@@ -856,11 +996,11 @@ async fn wait_for_place(
         RunStart::Impossible => false,
         RunStart::Possible => true,
         RunStart::PossibleOnHost(provider) => {
-            let admits = host_may_admit(app, pool, &provider).await;
-            if !admits {
-                stay_in_line(app, pool, &provider).await?;
+            // Not while the place is a busy runner's: it may work for hours.
+            if coming_back > 0 {
+                stay_in_line(app, pool, &provider, starting).await;
             }
-            admits || starting.keeps_place_for(run)
+            host_may_admit(app, pool, &provider).await
         }
         // The first place to come free is the run's, though others are to come: a
         // request behind it that waits on a machine would take that one.
@@ -878,19 +1018,31 @@ async fn wait_for_place(
     keep_place(app, pool, run, coming_back, starting).await
 }
 
-/// Asks for a VM slot of the Mac while none is free, for a run that has no place
-/// yet: a pool that misses a whole pass leaves the Mac's line, and would join it
-/// again at the end (#432). A slot that came free since goes back at once.
-async fn stay_in_line(app: &Reconciler, pool: &Pool, provider: &str) -> Result<()> {
-    if provider != "tart" || pool.macos_runtime == "native" {
-        return Ok(());
+/// Asks for a VM slot of the Mac for a run whose place is still to come back: a
+/// pool that misses a whole pass leaves the Mac's line, and would join it again at
+/// the end (#432). When it is the pool's turn already, the slot goes back at once
+/// and serves the next in line.
+async fn stay_in_line(app: &Reconciler, pool: &Pool, provider: &str, starting: &mut Starting<'_>) {
+    if provider != "tart" || pool.macos_runtime == "native" || starting.asked_for_a_turn {
+        return;
     }
-    // While another start runs there the manager answers nobody, and the line
-    // waits with it.
+    starting.asked_for_a_turn = true;
+    // While another start runs there the manager answers nobody. The round stays
+    // open, so no pool loses its turn meanwhile.
     let Some(_claim) = app.tart.claim() else {
-        return Ok(());
+        app.tart.hold_back();
+        return;
     };
-    let admission = reserve_runner_capacity(
+    // It only keeps a turn, so an error here must not end the pool's pass.
+    match vm_slots_report(app).await {
+        Ok(report) if tart_lane::asking_keeps_a_turn(&report, &pool.id) => {}
+        Ok(_) => return,
+        Err(error) => {
+            tracing::debug!(error = ?error, "could not read the Mac's line");
+            return;
+        }
+    }
+    let asked = reserve_runner_capacity(
         app,
         &uuid::Uuid::new_v4().to_string(),
         &pool.id,
@@ -899,12 +1051,19 @@ async fn stay_in_line(app: &Reconciler, pool: &Pool, provider: &str) -> Result<(
         pool.cpu_limit,
         pool.memory_limit_mb,
     )
-    .await?;
-    if let Some(lease) = admission.lease_id {
-        release_runner_capacity(app, &lease).await;
+    .await;
+    match asked {
+        Ok(admission) => {
+            if let Some(lease) = admission.lease_id {
+                release_runner_capacity(app, &lease).await;
+            } else {
+                starting.host_waits = admission.reason;
+            }
+        }
+        Err(error) => {
+            tracing::warn!(pool_id = %pool.id, error = ?error, "could not keep the pool's turn on the Mac");
+        }
     }
-    note_line_wait(app, admission.reason.as_deref(), None);
-    Ok(())
 }
 
 /// The rest of [`wait_for_place`], for a run that can start.
@@ -1010,9 +1169,16 @@ async fn make_place(
                     continue;
                 }
                 let settled = settled_spares(app, demand).await?;
+                // Only the Mac has a line, in which a turn is lost with an admission
+                // that goes back.
+                let has_a_line = provider == "tart" && pool.macos_runtime != "native";
                 if settled.is_empty() {
                     Freed::Soon
-                } else if at > 0 || one_is_on_the_host(app, view, pool, &settled).await? {
+                } else if at > 0
+                    || !has_a_line
+                    || app.kept_places.once_admitted(pool)
+                    || one_is_on_the_host(app, view, pool, &settled).await?
+                {
                     return Ok(Made::OnceAdmitted);
                 } else {
                     // Its place comes free only once its machine has proved it
@@ -1023,8 +1189,7 @@ async fn make_place(
                         Freed::One => {
                             starting.kept_place = Some(run.clone());
                             starting.kept_turn = Some(starting.at);
-                            let mut places = app.kept_places.places();
-                            places.insert(pool.id.clone(), run.clone());
+                            app.kept_places.keep(pool, run);
                             Freed::One
                         }
                         Freed::Soon | Freed::None => Freed::Soon,
@@ -1090,9 +1255,9 @@ pub(super) async fn make_way(
     let (demand, lookups) = (starting.demand, &mut starting.lookups);
     let purpose = run.map_or(RunnerPurpose::Plain, |run| RunnerPurpose::Run(run.clone()));
     let for_place = Some(&purpose);
-    if places.coming_back == 0
-        && make_room(app, view, pool, demand, room, for_place, lookups).await? == Freed::One
-    {
+    let gave_one_up = places.coming_back == 0
+        && make_room(app, view, pool, demand, room, for_place, lookups).await? == Freed::One;
+    if gave_one_up {
         starting.made_places += 1;
     }
     places = pool_places(&app.database, &pool.id).await?;
@@ -1100,6 +1265,12 @@ pub(super) async fn make_way(
         return Ok(true);
     }
     if let Some(run) = run {
+        // It was a machine's, and the host is asked again once it is gone (#432).
+        if gave_one_up {
+            starting.kept_place = Some(run.clone());
+            starting.kept_turn = Some(starting.at);
+            app.kept_places.keep(pool, run);
+        }
         keep_place(app, pool, run, places.coming_back, starting).await?;
     }
     Ok(false)

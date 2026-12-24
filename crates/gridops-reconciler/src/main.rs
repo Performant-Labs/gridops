@@ -1192,7 +1192,7 @@ async fn reconcile_pool(
     let mut capacity_deferred = false;
     let mut held_back = false;
     let mut starting = per_run::Starting::new(&demand);
-    starting.kept_place = per_run::kept_place(app, view, pool, builtin_enabled, &demand);
+    starting.kept_place = per_run::kept_place(app, view, pool, builtin_enabled, &demand).await?;
     starting.kept_turn = starts.iter().position(|purpose| {
         matches!(purpose, RunnerPurpose::Run(run) if starting.kept_place.as_ref() == Some(run))
     });
@@ -1294,6 +1294,9 @@ async fn reconcile_pool(
                 provider,
             } => {
                 note_line_wait(app, reason.as_deref(), full_provider.as_deref());
+                let waits_for_room = full_provider.is_some()
+                    || in_tart_line(reason.as_deref(), full_provider.as_deref());
+                per_run::host_refused(app, pool, purpose, waits_for_room, &mut starting);
                 starting.refused.extend(provider);
                 starting.done.push(purpose.clone());
                 Refusal {
@@ -1311,6 +1314,17 @@ async fn reconcile_pool(
         // A start asked for just now may wait for a machine, with a job behind
         // it: an eviction later in this pass has to see it (#405).
         app.demands.forget(&pool.id).await;
+    }
+    // The pool also waits in the Mac's line while one of its places comes back.
+    let reason = starting.host_waits.take();
+    if reason.is_some() {
+        let full_provider = host_capacity_exhausted(reason.as_deref()).then(|| "tart".to_owned());
+        note_line_wait(app, reason.as_deref(), full_provider.as_deref());
+        Refusal {
+            reason,
+            full_provider,
+        }
+        .note(&mut refusal);
     }
     if starting.made_places > 0 {
         rebalanced += starting.made_places;
@@ -3664,10 +3678,16 @@ async fn host_may_admit(app: &Reconciler, pool: &Pool, provider: &str) -> bool {
 
 /// The Mac's VM slots as the manager reports them; `None` without a report.
 async fn vm_slots(app: &Reconciler) -> Result<Option<tart_lane::SlotView>> {
-    let view = manager_request::<Value>(app, Method::GET, "v1/vm-slots", None).await?;
-    Ok(view
-        .get("vmSlots")
-        .and_then(tart_lane::SlotView::from_report))
+    Ok(tart_lane::SlotView::from_report(
+        &vm_slots_report(app).await?,
+    ))
+}
+
+/// The manager's report of the Mac's VM slots and the line for them; `Null`
+/// without one.
+async fn vm_slots_report(app: &Reconciler) -> Result<Value> {
+    let mut view = manager_request::<Value>(app, Method::GET, "v1/vm-slots", None).await?;
+    Ok(view.get_mut("vmSlots").map(Value::take).unwrap_or_default())
 }
 
 /// Where a platform's runners start now, and whether the built-in host can start
