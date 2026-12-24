@@ -100,7 +100,8 @@ the other, until the run has a place.
 that are stuck, out of sight or idle on a machine that can't clean up hold the
 pool's whole maximum (see
 [Runners on machines that say nothing](#runners-on-machines-that-say-nothing)).
-The run then holds back no plain job in that pool and costs it no warm runner.
+The run then holds back no plain job in that pool, except on a platform whose
+machines all take no work (below), and costs it no warm runner.
 It starts in another pool with room, or here once a machine is back.
 
 **A run that can't be served now keeps its turn but holds no place,** so the
@@ -114,8 +115,10 @@ room left for a run or its machines went offline, is withdrawn at once. While a
 run waits, for a place or for a machine, the pool also has at most one new plain
 start request waiting per platform. On a platform that runs on machines only, no
 job behind a run that waits there for its turn or its place, plain or of a later
-run, gets or keeps a request, even when another place is left. Other platforms go
-on, and a run no machine can take now holds nothing back.
+run, gets or keeps a request, even when another place is left. That also holds
+while no machine of the platform takes work: the run's own request is withdrawn
+so that another pool can serve it, and when a machine is back the run goes first.
+Other platforms and the built-in host go on.
 
 **The pool's desired count means its plain runners.** Those for one run come on
 top, and all of them together stay within the pool's maximum. The same goes for

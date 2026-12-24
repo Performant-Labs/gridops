@@ -27,8 +27,8 @@ use sqlx::SqliteConnection;
 
 use super::{
     Lookups, ManagerView, Pool, ProvisionAttempt, Reconciler, RunStart, Runner, active_status,
-    builtin_host, cleanup_unrecorded_manager_runner, delete_runner, host_may_admit, run_start,
-    runners, system_event,
+    builtin_host, cleanup_unrecorded_manager_runner, delete_runner, fleet, host_may_admit,
+    platform_placement, run_start, runners, system_event,
 };
 
 /// How long a runner must have been connected, and its run without a waiting
@@ -70,8 +70,8 @@ pub(super) struct Starting<'a> {
     /// The turn of the start being made: its place among [`starts`], which is
     /// that in [`PoolDemand::wanted`] for every plain start of a waiting job.
     pub(super) at: usize,
-    /// The platforms a run waits for a machine of, each with the turn of the
-    /// first that does. No start with a later turn asks for one there.
+    /// The platforms a run waits for a machine of, each with the first turn after
+    /// that run's. No start from that turn on asks for one there.
     waited_for: HashMap<String, usize>,
     /// The built-in host's providers that refused, deferred or held back a
     /// start: the pass asks them for no other, and goes on with the rest.
@@ -125,7 +125,13 @@ impl<'a> Starting<'a> {
     fn waited_for_before(&self, platform: &str, turn: usize) -> bool {
         self.waited_for
             .get(platform)
-            .is_some_and(|first| *first < turn)
+            .is_some_and(|first| *first <= turn)
+    }
+
+    /// Lets no start from turn `first` on ask for `platform`.
+    fn hold(&mut self, platform: &str, first: usize) {
+        let held = self.waited_for.entry(platform.to_owned()).or_insert(first);
+        *held = first.min(*held);
     }
 
     /// Notes that `run` waits for `platform`, and withdraws the requests
@@ -139,8 +145,7 @@ impl<'a> Starting<'a> {
         behind: &[String],
     ) -> Result<()> {
         if let Some(turn) = self.turn(run) {
-            let first = self.waited_for.entry(platform.to_owned()).or_insert(turn);
-            *first = turn.min(*first);
+            self.hold(platform, turn + 1);
         }
         give_way(app, behind).await
     }
@@ -355,7 +360,8 @@ fn after(demand: &PoolDemand, runner: &str) -> Option<usize> {
 /// ([`Starting::waits_for`]), or two places that come free before the next pass
 /// would go to the earlier request and to one behind the run. That holds for the
 /// rest of the pass, also when a machine takes the earlier request meanwhile.
-/// Where no machine takes work the run holds nothing.
+/// Where no machine takes work the platform is held already
+/// ([`hold_platforms_without_machines`]).
 pub(super) async fn requests_behind(
     app: &Reconciler,
     pool: &Pool,
@@ -394,6 +400,81 @@ pub(super) async fn requests_behind(
         return Ok(None);
     }
     Ok(Some(behind))
+}
+
+/// Holds each platform that runs on machines only, and has none that takes work
+/// now, against every turn after the first run that waits for it, before the pass
+/// starts anything. The plain requests behind that run are withdrawn: a machine
+/// that comes back takes the requests that wait before a pass asks for the run,
+/// whose own is withdrawn meanwhile ([`clean_up`]) so that another pool can serve
+/// it. A pool may not even count the run's job then
+/// ([`PoolDemand::out_of_reach`]).
+///
+/// A run waits for such a platform when it runs the run's jobs and no platform of
+/// the pool that can start a runner now does.
+pub(super) async fn hold_platforms_without_machines(
+    app: &Reconciler,
+    pool: &Pool,
+    builtin_enabled: bool,
+    starting: &mut Starting<'_>,
+) -> Result<()> {
+    let demand = starting.demand;
+    let in_demand = demand.wanted.iter().enumerate();
+    // Each run with the first turn behind it, and the requests there.
+    let runs: Vec<(&RunTarget, usize, Vec<&str>)> = in_demand
+        .filter_map(|(at, purpose)| {
+            let RunnerPurpose::Run(run) = purpose else {
+                return None;
+            };
+            let behind = demand.queued_starts.iter().filter(|start| start.after > at);
+            Some((run, at + 1, behind.map(|start| &*start.runner).collect()))
+        })
+        .chain(demand.out_of_reach.iter().map(|waiting| {
+            let behind = demand.queued_starts.iter().skip(waiting.after_starts);
+            let behind = behind.map(|start| &*start.runner).collect();
+            (&waiting.run, waiting.after_wanted, behind)
+        }))
+        .collect();
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let (mut dark, mut open) = (Vec::new(), Vec::new());
+    for profile in fleet::profiles(app, &pool.id).await? {
+        let (placement, host) = platform_placement(pool, builtin_enabled, &profile);
+        let host = host && placement != targets::Placement::Machines;
+        if host || targets::platform_eligible(&app.database, &profile.id).await? {
+            open.push(profile);
+        } else {
+            dark.push(profile);
+        }
+    }
+    if dark.is_empty() {
+        return Ok(());
+    }
+    let labels = serde_json::from_str::<Vec<String>>(&pool.labels).unwrap_or_default();
+    let serves = |profile: &targets::Profile, run: &RunTarget| {
+        let (os, architecture) = (profile.input.execution_os, profile.input.architecture);
+        targets::platform_supports_labels(os, architecture, &run.labels, &labels, false)
+    };
+    let queued = queued_plain_starts(app, pool).await?;
+    for platform in &dark {
+        let mut withdrawn = HashSet::<&str>::new();
+        for (run, first, behind) in &runs {
+            if serves(platform, run) && !open.iter().any(|profile| serves(profile, run)) {
+                starting.hold(&platform.id, *first);
+                withdrawn.extend(behind);
+            }
+        }
+        let withdrawn: Vec<String> = queued
+            .iter()
+            .filter(|(_, asked, runner)| {
+                *asked == platform.id && withdrawn.contains(runner.as_str())
+            })
+            .map(|(request, ..)| request.clone())
+            .collect();
+        give_way(app, &withdrawn).await?;
+    }
+    Ok(())
 }
 
 /// Withdraws the requests [`requests_behind`] found. Their jobs wait again, and

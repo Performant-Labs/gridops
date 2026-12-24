@@ -1172,6 +1172,9 @@ async fn reconcile_pool(
     let mut capacity_deferred = false;
     let mut held_back = false;
     let mut starting = per_run::Starting::new(&demand);
+    if !provisioning_blocked && !pool.paused {
+        per_run::hold_platforms_without_machines(app, pool, builtin_enabled, &mut starting).await?;
+    }
     // The deferral this pass records, once, however many starts were refused.
     let mut refusal: Option<Refusal> = None;
     // A Tart start that ran beside an earlier pass is recorded now, as the

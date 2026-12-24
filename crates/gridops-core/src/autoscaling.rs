@@ -1564,6 +1564,20 @@ pub struct PoolDemand {
     pub kept_for_older_jobs: Vec<String>,
     /// The pool's start requests that still wait for a machine.
     pub queued_starts: Vec<QueuedStart>,
+    /// The runs that wait for the pool's label too, but whose jobs another pool
+    /// counts while no platform of this one can take them.
+    pub out_of_reach: Vec<RunOutOfReach>,
+}
+
+/// A run in [`PoolDemand::out_of_reach`], and where it stands in the order the
+/// pool serves its jobs in.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunOutOfReach {
+    pub run: RunTarget,
+    /// How many of [`PoolDemand::wanted`] come before it.
+    pub after_wanted: usize,
+    /// How many of [`PoolDemand::queued_starts`] come before it.
+    pub after_starts: usize,
 }
 
 /// A start request that still waits for a machine, set against the pool's
@@ -1592,14 +1606,26 @@ pub async fn pool_demand(
     shown: &crate::idle_runner::LastShown,
 ) -> Result<PoolDemand, sqlx::Error> {
     let candidates = queued_job_candidates(database, false).await?;
-    let mut owned = assign_queued_jobs(offers(
+    let offers = offers(
         candidates
             .iter()
             .filter(|candidate| candidate.standing.scaler_counts()),
-    ))
-    .into_iter()
-    .filter(|owner| owner.pool_id == pool_id)
-    .collect::<Vec<_>>();
+    );
+    // The per-run jobs no platform of the pool can take now, by their turn here.
+    let out_of_reach = offers
+        .iter()
+        .filter(|offer| offer.pool == pool_id && offer.per_run && !offer.eligible)
+        .map(|offer| (offer.job.clone(), offer.turn))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut owned = assign_queued_jobs(offers)
+        .into_iter()
+        .filter_map(|mut owner| {
+            if owner.pool_id != pool_id {
+                owner.turn = *out_of_reach.get(&owner.job)?;
+            }
+            Some(owner)
+        })
+        .collect::<Vec<_>>();
     if owned.is_empty() {
         return Ok(PoolDemand::default());
     }
@@ -1647,7 +1673,8 @@ pub async fn pool_demand(
         ))
     };
     let mut owned_by_run = std::collections::HashMap::<(i64, String), i64>::new();
-    for key in owned.iter().filter_map(run_key) {
+    let own = |owner: &&KeyedJobOwner| owner.pool_id == pool_id;
+    for key in owned.iter().filter(own).filter_map(run_key) {
         *owned_by_run.entry(key).or_default() += 1;
     }
     let mut demand = PoolDemand::default();
@@ -1670,7 +1697,24 @@ pub async fn pool_demand(
     for owner in &owned {
         let github = jobs.get(&owner.job).copied();
         if let (Some(github), Some(key)) = (github, run_key(owner)) {
-            if let Some(covered) = covered.get_mut(&key)
+            let target = |label: &String| RunTarget {
+                run_id: github.run_id,
+                label: label.clone(),
+                repository_id: github.repository_id,
+                labels: github.labels.pool_labels.clone(),
+            };
+            if owner.pool_id != pool_id {
+                let (_, everywhere) = coming.get(&key).copied().unwrap_or_default();
+                if waiting.get(&key).is_some_and(|jobs| *jobs > everywhere)
+                    && let Some(label) = &github.labels.run_label
+                {
+                    demand.out_of_reach.push(RunOutOfReach {
+                        run: target(label),
+                        after_wanted: demand.wanted.len(),
+                        after_starts: demand.queued_starts.len(),
+                    });
+                }
+            } else if let Some(covered) = covered.get_mut(&key)
                 && *covered > 0
             {
                 // The runners that are up or placed are for the run's first
@@ -1686,12 +1730,7 @@ pub async fn pool_demand(
                 }
                 *covered -= 1;
             } else if let Some(label) = &github.labels.run_label {
-                demand.wanted.push(RunnerPurpose::Run(RunTarget {
-                    run_id: github.run_id,
-                    label: label.clone(),
-                    repository_id: github.repository_id,
-                    labels: github.labels.pool_labels.clone(),
-                }));
+                demand.wanted.push(RunnerPurpose::Run(target(label)));
             }
             continue;
         }
