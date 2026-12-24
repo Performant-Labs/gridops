@@ -88,6 +88,14 @@ Known problems in the current release are in the README's
   migration. (#394)
 
 ### Added
+- **One pool can go first on the machines it shares with others.** With the new
+  `firstOnSharedMachines` in a pool's fleet profile (API only, off by default), a
+  place that comes free goes to that pool's waiting runners first, so that merge
+  queue jobs don't wait behind long pull request jobs. Nothing running is
+  stopped, no place is held empty, and the other pools' next runners come level
+  after an hour. No migration and no agent change. Switch it off before a
+  rollback. See
+  [First on shared machines](docs/fleet-api.md#first-on-shared-machines). (#461)
 - **A machine can be renamed.** `PUT /api/v1/fleet/hosts/{host_id}/name`
   (`fleet:operate`) changes the name shown for a machine without a new
   enrollment, and nothing else about it: its jobs go on, its agent needs no

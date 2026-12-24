@@ -328,6 +328,7 @@ async fn record_profile_saved(
             "hostIds": body.host_ids,
             "exclusiveLabels": body.exclusive_labels,
             "inMemoryTmp": body.in_memory_tmp,
+            "firstOnSharedMachines": body.first_on_shared_machines,
         })
         .to_string(),
     )
