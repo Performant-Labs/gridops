@@ -1870,6 +1870,8 @@ pub(crate) struct PinnedRoom {
     pub(crate) all: i64,
     /// Jobs that ask for a runner of their own run.
     pub(crate) for_runs: i64,
+    /// The other jobs, which can't take the place of a runner started for a run.
+    pub(crate) plain: i64,
 }
 
 /// A pool whose runners all go to machines it is pinned to.
@@ -1894,6 +1896,8 @@ struct Jobless {
     architecture: String,
     /// It takes a job of a run, or makes way for a runner that does.
     for_a_run: bool,
+    /// It takes a job that asks for no runner of its own run: it wasn't started for one.
+    plain: bool,
 }
 
 /// What the machines of a pinned pool can serve now; see [`pinned_rooms`].
@@ -1937,6 +1941,7 @@ impl PinnedMachines {
         let mut jobs = PinnedRoom {
             all: new,
             for_runs: new,
+            plain: new,
         };
         for runner in &self.jobless {
             let there = platforms.is_none()
@@ -1947,6 +1952,7 @@ impl PinnedMachines {
                 });
             jobs.all += i64::from(there);
             jobs.for_runs += i64::from(there && runner.for_a_run);
+            jobs.plain += i64::from(there && runner.plain);
         }
         jobs
     }
@@ -2092,6 +2098,7 @@ pub(crate) async fn pinned_rooms(
                 |(_, _, machine, for_a_run, answered, os, architecture)| Jobless {
                     os: os.clone(),
                     architecture: architecture.clone(),
+                    plain: !*for_a_run,
                     for_a_run: *for_a_run
                         || (*answered
                             && room

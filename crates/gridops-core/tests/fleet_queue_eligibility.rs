@@ -875,3 +875,17 @@ async fn a_place_that_does_not_come_back_is_no_room() -> Result<()> {
     assert_eq!(queue.demand().await?, (0, 1), "stuck");
     queue.close().await
 }
+
+/// A runner that was started for a run takes no other jobs, so its place is no room for
+/// a plain job while it has none.
+#[tokio::test]
+async fn a_runner_for_a_run_is_no_room_for_a_plain_job() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    for number in 0..3 {
+        queue.placed(number, HOST_I, true, None).await?;
+    }
+    queue.placed(3, HOST_I, false, Some(20)).await?;
+    queue.linux_jobs(1).await?;
+    assert_eq!(queue.demand().await?, (0, 1));
+    queue.close().await
+}

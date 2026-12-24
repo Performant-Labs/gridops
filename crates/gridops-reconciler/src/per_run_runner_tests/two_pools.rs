@@ -438,9 +438,10 @@ pub(super) async fn same_request_in(
 async fn requests_in_two_other_pools_cost_the_run_no_place() -> Result<()> {
     let fleet = two_pools(1).await?;
     let database = &fleet.setup.app.database;
+    // A third pool with room would get the run at once (#400), so it comes later.
+    let waiting = moved_there_and_back(&fleet, 1).await?;
     sql(database, &pool("pool-three", 5, 30)).await?;
     switch(database, true).await?;
-    let waiting = moved_there_and_back(&fleet, 1).await?;
     same_request_in(database, &waiting[0], "pool-three").await?;
     fleet.fresh().await?;
     assert_eq!(
@@ -866,9 +867,10 @@ async fn of_three_pools_the_one_that_counts_a_job_keeps_its_request() -> Result<
     let fleet = two_pools(2).await?;
     let database = &fleet.setup.app.database;
     room(database, HOST, 0).await?;
+    // A third pool with room would get the run at once (#400), so it comes later.
+    let waiting = moved_there_and_back(&fleet, 0).await?;
     sql(database, &pool("pool-three", 5, 30)).await?;
     switch(database, true).await?;
-    let waiting = moved_there_and_back(&fleet, 0).await?;
     same_request_in(database, &waiting[0], "pool-three").await?;
     sql(
         database,

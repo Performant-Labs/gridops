@@ -390,6 +390,16 @@ struct PoolRoom {
     all: i64,
     /// For jobs that ask for a runner of their own run: never more than `all`.
     for_runs: i64,
+    /// For the other jobs, which can't take the place of a runner started for a run:
+    /// less than `all` only in a pinned pool (#400).
+    plain: i64,
+}
+
+impl PoolRoom {
+    /// For a job that asks for a runner of its own run, or for one that doesn't.
+    fn for_a(self, per_run: bool) -> i64 {
+        if per_run { self.for_runs } else { self.plain }
+    }
 }
 
 /// Every pool's room, by pool id; for runs only when `runs_wait`.
@@ -408,7 +418,16 @@ async fn pool_rooms(
     .fetch_all(database)
     .await?
     .into_iter()
-    .map(|(pool, all, for_runs)| (pool, PoolRoom { all, for_runs }))
+    .map(|(pool, all, for_runs)| {
+        (
+            pool,
+            PoolRoom {
+                all,
+                for_runs,
+                plain: all,
+            },
+        )
+    })
     .collect())
 }
 
@@ -1161,6 +1180,7 @@ async fn queued_job_candidates(
                         PoolRoom {
                             all: room.all.min(machines.all),
                             for_runs: room.for_runs.min(machines.for_runs),
+                            plain: room.plain.min(machines.plain),
                         }
                     })
             };
@@ -1425,6 +1445,7 @@ impl From<(QueuedJobKey, String, i64, bool)> for Offer {
             room: PoolRoom {
                 all: room,
                 for_runs: room,
+                plain: room,
             },
             on_platforms: None,
             under_maximum: None,
@@ -1532,10 +1553,11 @@ fn assign_queued_jobs<O: Into<Offer>>(
         turn: Turn,
     }
     /// How many of a pool's jobs it keeps: of those only `platforms` run, or of all,
-    /// and of those that ask for a runner of their own run, or of all.
+    /// and of those that ask for a runner of their own run, of the others, or of both.
     struct Limit<'a> {
         platforms: Option<&'a Vec<bool>>,
-        runs_only: bool,
+        /// Only the jobs that do, or that don't, ask for a runner of their own run.
+        per_run: Option<bool>,
         room: i64,
     }
     let mut room = std::collections::HashMap::<String, PoolRoom>::new();
@@ -1584,7 +1606,7 @@ fn assign_queued_jobs<O: Into<Offer>>(
                 let counts = |kept: usize, owner: &[Option<usize>], limit: &Limit| {
                     let (_, per_run, pools) = &jobs[kept];
                     let on = owner[kept].and_then(|index| pools[index].on_platforms.as_ref());
-                    (*per_run || !limit.runs_only)
+                    limit.per_run.is_none_or(|only| only == *per_run)
                         && limit.platforms.is_none_or(|limited| {
                             // Every platform that runs the job is one of the limit's.
                             on.is_some_and(|(runs, _)| {
@@ -1595,9 +1617,14 @@ fn assign_queued_jobs<O: Into<Offer>>(
                         })
                 };
                 let limits = |platforms, room: PoolRoom| {
-                    [(false, room.all), (true, room.for_runs)].map(|(runs_only, room)| Limit {
+                    [
+                        (None, room.all),
+                        (Some(true), room.for_runs),
+                        (Some(false), room.plain),
+                    ]
+                    .map(|(per_run, room)| Limit {
                         platforms,
-                        runs_only,
+                        per_run,
                         room,
                     })
                 };
@@ -1605,11 +1632,7 @@ fn assign_queued_jobs<O: Into<Offer>>(
                     .on_platforms
                     .as_ref()
                     .map_or(whole, |(_, room)| *room);
-                if !choice.eligible
-                    || [whole, own]
-                        .iter()
-                        .any(|room| (if per_run { room.for_runs } else { room.all }) <= 0)
-                {
+                if !choice.eligible || [whole, own].iter().any(|room| room.for_a(per_run) <= 0) {
                     continue;
                 }
                 let keeps = kept.entry(&choice.pool).or_default();
@@ -2707,6 +2730,7 @@ mod tests {
         let plenty = PoolRoom {
             all: 100,
             for_runs: 100,
+            plain: 100,
         };
         [
             offer("pinned", whole, Some((platforms.to_vec(), room))),
@@ -2728,14 +2752,17 @@ mod tests {
         let whole = PoolRoom {
             all: 5,
             for_runs: 2,
+            plain: 5,
         };
         let linux = PoolRoom {
             all: 2,
             for_runs: 2,
+            plain: 2,
         };
         let mac = PoolRoom {
             all: 3,
             for_runs: 2,
+            plain: 3,
         };
         assert_eq!(
             passed_on(vec![
@@ -2752,7 +2779,11 @@ mod tests {
     /// common, whichever kind is queued first.
     #[test]
     fn jobs_with_overlapping_platforms_share_their_room() {
-        let room = |all| PoolRoom { all, for_runs: all };
+        let room = |all| PoolRoom {
+            all,
+            for_runs: all,
+            plain: all,
+        };
         let either = |id| on_platforms(id, &[true, true, false], room(2), room(6), id, false);
         let arm = |id| on_platforms(id, &[false, true, false], room(2), room(6), id, false);
         assert_eq!(
@@ -2765,11 +2796,33 @@ mod tests {
         );
     }
 
+    /// The place of a runner started for a run is none for a plain job, however old.
+    #[test]
+    fn a_plain_job_takes_no_place_of_a_runner_for_a_run() {
+        let whole = PoolRoom {
+            all: 2,
+            for_runs: 2,
+            plain: 1,
+        };
+        assert_eq!(
+            passed_on(vec![
+                on_platforms(1, &[true, false], whole, whole, 1, false),
+                on_platforms(2, &[true, false], whole, whole, 2, false),
+                on_platforms(3, &[true, false], whole, whole, 3, true),
+            ]),
+            [github(2)]
+        );
+    }
+
     /// Jobs no machine has room for wait in the pinned pool, the earliest turn first, up
     /// to its maximum. They cost no job with room its place.
     #[test]
     fn a_job_no_machine_has_room_for_waits_in_the_pinned_pool() {
-        let room = |all, for_runs| PoolRoom { all, for_runs };
+        let room = |all, for_runs| PoolRoom {
+            all,
+            for_runs,
+            plain: all,
+        };
         let offer = |id, since| Offer {
             job: github(id),
             pool: "pinned".to_owned(),
