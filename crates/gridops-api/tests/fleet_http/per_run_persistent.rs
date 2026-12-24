@@ -85,7 +85,7 @@ async fn edit(f: &Fixture, id: &str, delta: &Value) -> Result<()> {
 }
 
 /// The fleet save is refused with the text in the fleet error's own contract,
-/// which the web app parses, and stores nothing.
+/// which the web app parses, and changes neither the pool nor its platforms.
 async fn platforms_are_refused(f: &Fixture, id: &str, body: &Value) -> Result<()> {
     let before = stored(f, id).await?;
     let (status, answer) = save_platforms(f, id, body).await?;

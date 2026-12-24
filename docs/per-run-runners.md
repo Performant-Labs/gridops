@@ -433,7 +433,10 @@ job is under its pool on the Overview and in Queued jobs, as any job is.
 A runner for one run is meant to take one job and go, so the setting can't be
 on in a pool with a persistent mode. Two places hold a mode: the pool itself,
 and its machine platforms (fleet execution). Each way to save a pool answers
-`400` and leaves the pool as it was when it would bring the two together:
+`400` when it would bring the two together, and leaves the pool, its platforms and
+their targets as they were. (A repository or organization that the refused save
+named for the first time can stay in the list of known targets; no pool uses it.)
+Refused are:
 
 - creating a pool with the setting on and `mode` `persistent`;
 - turning the setting on while the pool's mode, or that of its machine
