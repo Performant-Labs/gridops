@@ -148,6 +148,9 @@ pub struct NeededRunners {
     pub by_new_jobs: BTreeSet<String>,
     /// The others can't take as many of the older jobs without it.
     pub by_older_jobs: BTreeSet<String>,
+    /// Every idle plain runner that could take a queued plain job, needed or not:
+    /// while no run waits, all of these stay (#405).
+    pub could_take_a_job: BTreeSet<String>,
 }
 
 impl NeededRunners {
@@ -191,6 +194,9 @@ pub async fn runners_jobs_need(
     let mut answers = BTreeMap::new();
     for runner in &runners {
         let kinds = &takes[&runner.class];
+        if !kinds.is_empty() {
+            needed.could_take_a_job.insert(runner.id.clone());
+        }
         if kinds.iter().any(|kind| jobs[*kind].new) {
             needed.by_new_jobs.insert(runner.id.clone());
         } else if !shown.offline.contains(&runner.id)

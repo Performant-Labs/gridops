@@ -88,8 +88,10 @@ Known problems in the current release are in the README's
   the run that has waited longest, and removes a cancelled run's idle runners
   after about 2 minutes. A run never gets more runners than it has waiting jobs,
   over all pools. A run that can't be served now, because its Mac is full or
-  away for example, holds up no other job. Off by default. See [Runners for one
-  workflow run](docs/per-run-runners.md) for how to switch it on, and
+  away for example, holds up no other job. Off by default. **Use it only for
+  labels whose pools are organization-wide with a minimum of 0, have one platform
+  each, on fleet machines, and share no machine** ([known limits](docs/per-run-runners.md#known-limits), #432). See
+  [Runners for one workflow run](docs/per-run-runners.md) for how to switch it on, and
   [Changes for every pool](docs/per-run-runners.md#changes-for-every-pool) for
   what changes without it. (#409)
 - **The Git cache can check its mirrors in memory.** Each check of a mirror's

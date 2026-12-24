@@ -3,92 +3,86 @@
 **Date:** 2026-12-23
 **Branch:** issue-409-oldest-run-first
 **Issue:** #409
-**Diff base:** 158b5c19704bd9e78a9b6666f98508b9fae65282 (where #409 starts)   **Diff head:** ee1c6549ff027db95f10d17f99ffc81589e6844c
-**Reuse map:** `docs/handoffs/0409-oldest-run-first/brief.md` (the code map in "Behaviour" and "Code to read")
+**Diff base:** 872975e3668911fe442d4bf52941f63bb9e7f6f6 (merge base with `master`; this run's own change starts at 434c07a)   **Diff head:** 87ac965b816253211d9d8bb499461400267693d8
+**Reuse map:** `docs/handoffs/0409-oldest-run-first/brief.md` ("Behaviour", "Code to read", "Fresh run")
 **Handoff-T reviewed:** `docs/handoffs/0409-oldest-run-first/handoff-T-green.md`
 **Handoff-F reviewed:** `docs/handoffs/0409-oldest-run-first/handoff-F.md`
-**Verdict:** REWORK
+**Verdict:** PASS
 
-Second review round.
+Second review of the fresh run. It reads what changed since the first (head 293d217); the first review is in the git history.
 
 ## Summary
 
-Both blocking findings of the first round are fixed. I also ran the four-pool, 20-pass autoscale tests named in the
-latest comment on #409 (held on the branch `issue-409-prep`) against this diff head, on a scratch copy: both pass.
-F extended the objects the brief named and built no parallel path.
-
-One blocking fault is left, in the same pass code. The list of runners to start is cut to the pool's free places
-before the starts are tried, so a start that cannot be made (`NoDemand`) still uses a place. One run that the pool
-cannot serve for now stops every younger job behind it, plain ones too, with the setting on or off. A plain job in
-the same position is served as before, so this is a regression a single per-run job can cause.
-
-The third insert (the API's `provision`) is as the operator asked: unchanged but for a comment, no run id, the
-pool's plain labels, the `WHERE EXISTS` guard and the 409, with a test.
+The blocking fault of the first review is fixed, and F built no parallel path. The warm runner still goes through
+`make_way` and `make_room`; the new `make_way_on_machines` only chooses which warm runners may go, then calls them. Every
+route of `provision` that reaches a machine now asks it first: machines only or no built-in host, `machines_first`, and
+the `host_first` fallback. So the older plain job gets the place, or, where neither its machines nor the built-in host
+can start it, the run behind goes on. With `makes_way` unset the new function answers yes at once, so a pool with no run
+waiting takes the same routes as before.
 
 ## T precondition
 
-Confirmed: the third T-green round reports zero blocking issues.
+Confirmed: T-green reports PASS with zero blocking issues.
 
 ## Findings
 
 | # | Tag | Severity | File:line | Finding | Required change |
 |---|---|---|---|---|---|
-| 1 | spec | block | `crates/gridops-reconciler/src/main.rs:1185`, `:1268` | **A start that cannot be made uses up a place, and the jobs behind it starve.** `starts.truncate(room + made)` cuts the list first; a `NoDemand` then only skips that purpose. Probe: a `docker`+`tart` pool, `max_count` 1, the Tart agent out of reach, an older per-run job that needs macOS and a younger Linux job. No runner is started for the Linux job, whether it is per-run (setting on or off) or plain. With a plain macOS job in place of the per-run one, the Linux runner starts. The code says the pool's other jobs go on (`main.rs:2830`), and the brief that neither kind starves the other and no job waits for ever. The same pool with `min_count` 1 and `max_count` 1: `make_room` removes the warm plain runner for the run that cannot start, and passes 1 to 4 end with no runner. By the code, `run_profile` returning `None` for a pool with a machines platform behaves the same (not probed) | Do not cut the list up front: stop once `room + made` runners have been started, so that a `NoDemand` leaves its place to the next purpose. Make room only for a run this pool can start now, so that a warm runner is not removed again and again. Add the tests |
-| 2 | spec | warn | `crates/gridops-core/src/per_run.rs:181`, `:284` | The plain idle check does not name the open-job index. With statistics that make that index look as large as the table, `SETTLED_RUNNERS` plans `SCAN taken` on `workflow_jobs` (the plan test from `issue-409-prep`, run here, fails on this). GridOps runs no `ANALYZE`, and without statistics the plan is right | The fix is on `issue-409-prep` (52d2ff9, `INDEXED BY` and a plan test): take it with this rework or keep it there |
-| 3 | spec | warn | `crates/gridops-reconciler/src/per_run_runner_tests.rs:1027` | The autoscale test covers one kind of pool over six passes. The latest comment on #409 asks for four kinds over 20 passes and for a real rise recorded once. Those tests are on `issue-409-prep` and pass on this code | Make sure they are in the branch that becomes the pull request |
+| 1 | spec | warn | `crates/gridops-reconciler/src/main.rs` (`run_start`), `docs/per-run-runners.md` | M1 stays open where a platform runs both on a Mac machine and on the built-in Mac and both are full: the warm Docker runner is replaced about once per 10-minute queue timeout, and the run can be placed about 10 minutes late. The document states the exception. The brief's sequence and required test are the built-in Mac, so this does not block | Follow-up issue (`targets::machine_ready` does not look at room), named in the PR body |
+| 2 | spec | warn | `crates/gridops-reconciler/src/per_run.rs` (`make_way`, `make_way_on_machines`) | Two branches of the fix have no test: `make_way` giving up no second runner while a place is coming back, and a warm runner on a full machine making way for a plain start. T says so. The first only removes fewer runners | Follow-up: a test with a pool that has a third platform |
 
 ## Spec compliance
 
 | Requirement | Compliant | Note |
 |---|---|---|
-| Label contract: last `--run-`, own run id, one parser, SQL and Rust on one table | YES | |
-| Runner registered with the per-run label only, on every path | YES | |
-| Setting off serves per-run jobs; no per-run labels means behaviour as before | PARTLY | Without per-run labels, as before. A waiting per-run job can stop plain jobs (finding 1) |
-| Order: merge queue by event, priority window, then age; one order for plain and per-run | PARTLY | The order holds; a place is held for a start that cannot be made (finding 1) |
-| Plain and per-run jobs share the room, neither starves; no job waits for ever for its label | NO | Finding 1 |
-| Count per run across pools, hosts and passes, in the insert statement; #402 guard | YES | |
-| The third insert (API) and the fourth (retry) | YES | |
-| Clean-up never removes a connecting or job-holding runner | YES | |
-| Each pool keeps its maximum; `max_count = 0` starts nothing | YES | First round's finding 1, fixed and tested |
-| A full pool records no autoscale pass after pass | YES | First round's finding 2; four kinds of pool, 20 passes |
-| #405 left out; per-run runners excluded from today's eviction | YES | |
-| Migration adds columns and an index only; plan tests | YES | Finding 2 is hardening. No number clash with `master` |
-| Document with switch-on, switch-off, waiting table, rollback; CHANGELOG | YES | First round's findings 3 and 4 are now said in the document |
+| One order for plain and per-run jobs; no run starts ahead of an older waiting job that can start | YES | The first review's finding 1. `an_older_plain_job_for_a_machine_goes_before_a_younger_run` covers six cases by whole passes, `host_first` among them; T saw it fail on the production files of 359523a |
+| B1: a run that can never get a place holds back no plain job and costs no warm runner | YES | Unchanged since the first review |
+| M1: a full built-in Mac costs no warm Docker runner | YES | Unchanged; finding 1 for a Mac machine beside it |
+| A warm runner is not given up for a start no machine can take | YES | With every machine full, only a runner on one of them can go; with none taking work, none goes |
+| `docs/per-run-runners.md`, the new paragraph on the older plain job | YES | Agrees with the code. The paragraph above it already covers a warm runner on a full machine |
+| Migration `0068` byte-identical; no other migration; host agent and protocol unchanged | YES | sha256 `4efc08fc...` matches |
+
+Two items left open by F and T, checked by reading:
+
+- A warm runner can go for a run before an older plain job for a full or unreachable machine is looked at, and that
+  job's request then waits. The request holds no place against a run (`pool_places!` for a run leaves out a plain runner
+  whose request is queued), so the run still gets the place. No finding.
+- The first review's finding 3 (a waiting run request holding back plain jobs for up to 10 minutes) is withdrawn.
+  `clean_up` runs on every pass and withdraws the request once `pool_room_for_runs` is 0 or less. That room is never
+  more than `to_come`, so it lasts until the next pass at most. Don't put "up to 10 minutes" in the PR body.
+
+Label contract, registration paths, the four runner inserts and the clean-up predicate are unchanged since the earlier
+rounds; I did not re-audit them line by line.
 
 ## Quality audit
 
 | Area | Result | Notes |
-|---|---|---|
-| API consistency | PASS | `reconcile` now leaves per-run runners out of the count it fills; `scale` is documented |
-| Error handling | FAIL | Finding 1: a start that cannot be made is not passed over |
+|------|--------|-------|
+| API consistency | N/A | No API change in this round |
+| Error handling | PASS | An error from `make_way_on_machines` is returned before any start is recorded |
 | UI/UX match to spec | N/A | `uiSurface: false` |
 | Accessibility | N/A | |
-| Architecture gate | PASS | No duplication and no drift found. The two forms of the idle check are one macro |
-| Code organization | PASS | |
-| Security | PASS | A job can name only its own run; the merge queue tier reads the event |
-| Performance | PASS | Finding 2 is a warning |
+| Architecture gate | PASS | No drift and no duplication that needs a change |
+| Code organization | PASS | The routing for no built-in host is handled once, ahead of the placement match. `makes_way` says in its comment that every route must ask |
+| Security | PASS | Nothing here touches authorization, input handling or secrets |
+| Performance | PASS | One more read of the platform's machines, only for a start that has no place yet |
 | Visual regression | N/A | |
 | Naming consistency | PASS | |
-| Test quality | PASS | Behaviour-level tests on real database files. No test has a start that cannot be made in a pool short of room (finding 1) |
+| Test quality | PASS | The new test asserts who gets the place and that exactly one warm runner goes, on a real database file, and T checked two mutations against it. Finding 2 |
 
 ## Scope check
 
-The scope is the brief's. `master` has moved: #402 is merged there (#411, with commits later than `158b5c1`), as are
-#403 and #407. This branch needs `master` merged before its pull request; `issue-409-prep` holds such a merge. The
-brief's note that the diff also shows #402's commits then changes.
-
-## Rework (REWORK only)
-
-Rework kind: production
-Files:
-- crates/gridops-reconciler/src/main.rs
-- crates/gridops-reconciler/src/per_run_runner_tests.rs
+The change is the fix for the first review's finding 1, its test and one paragraph of documentation. No over-delivery.
 
 ## Advisory notes
 
-- A prototype of the change to `main.rs` (a count of places left in the start loop, in place of the truncate) passed
-  all 230 reconciler tests of the scratch copy and served the Linux job in each probe. It did not change `make_room`,
-  so the warm runner came back on the next pass but would be removed again once past the grace period (from the code).
-- `plain_share` can drop warm plain runners above those in service early, never below the minimum (known to F and T).
-- I did not rerun the whole suite; T's results stand. The probes ran on a copy of the tree, removed afterwards; I then
-  cleaned the workspace crates' build output in the run's target directory, so the next build compiles them again.
+- **The branch conflicts with `master`** (2c25305): a trial merge reports conflicts in `CHANGELOG.md`,
+  `crates/gridops-api/src/resources.rs`, `resources/pool_deletion.rs` and others. `master` has to be merged, and the
+  suite run again, before the pull request can merge. The brief's note that the diff also shows #402's commits then
+  needs checking.
+- PR body: finding 1 and its follow-up; the warm-runner item went to #405; S2 and S3 as existing behaviour; #420, #421
+  and #422; the sentence that the freed place goes to its own pool's earlier request; the known limits listed in
+  `handoff-F.md`, mixed system labels under one run label among them, since it can leave a job waiting. Copy the text of
+  `docs/per-run-runners.md` again.
+- I did not rerun the tests or probe this round: the machine sentinel was YELLOW. T's results stand (1849 passed, 0
+  failed, 11 ignored).

@@ -873,7 +873,7 @@ async fn the_pick_and_the_claim_read_runners_and_jobs_through_indexes() -> Resul
             "IDLE_FLEET_RUNNERS",
             IDLE_FLEET_RUNNERS,
             "runners_pool_status_idx",
-            [RUNNERS, JOBS].concat(),
+            RUNNERS.to_vec(),
         ),
         (
             "CLAIM_IDLE_FLEET_RUNNER",

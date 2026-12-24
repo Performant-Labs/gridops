@@ -14,7 +14,7 @@
 
 use anyhow::{Context as _, Result};
 use gridops_core::{
-    JitRequest, PoolDemand, RunTarget, RunnerTarget,
+    JitRequest, RunTarget, RunnerTarget,
     fleet::{
         CiTarget, ExternalId, FleetService, Principal, SubmitIntent, WorkloadKind,
         failure::PlacementFailure,
@@ -310,10 +310,10 @@ pub(super) async fn provision(
     profiles: &[Profile],
     profile: &Profile,
     run: Option<&RunTarget>,
-    demand: &PoolDemand,
+    starting: &mut per_run::Starting<'_>,
 ) -> Result<ProvisionAttempt> {
     if let Some(run) = run {
-        let Some(behind) = per_run::requests_behind(app, pool, &profile.id, demand, run).await?
+        let Some(behind) = per_run::requests_behind(app, pool, &profile.id, run, starting).await?
         else {
             return Ok(ProvisionAttempt::NoDemand);
         };
@@ -433,14 +433,36 @@ pub(super) async fn provision(
             .await?;
         return Err(error.into());
     }
-    service.admit_queued(&Principal::Reconciler, 100).await?;
+    admit_waiting(app).await?;
     Ok(ProvisionAttempt::Provisioned)
+}
+
+/// Places the requests that wait for a machine, in their turn. Where a run is
+/// concerned, a start that failed gets its replacement first (#409): that has
+/// the turn of the failed request, but the room it left is already free. No
+/// other failed start is looked at, so a pool without such runs is served as
+/// before. A failure recorded while this runs is too late for it.
+async fn admit_waiting(app: &Reconciler) -> Result<()> {
+    for placement in placement::failed_before_admission(&app.database).await? {
+        // Another caller may be finishing it.
+        let Some(_claim) = EndClaim::take(&placement) else {
+            continue;
+        };
+        // It stays on the finish queue: the pass takes it off.
+        if let Err(error) = finish(app, &placement).await {
+            tracing::warn!(placement = %placement.id, error = ?error, "could not finish fleet runner");
+        }
+    }
+    FleetService::new(app.database.clone())
+        .admit_queued(&Principal::Reconciler, 100)
+        .await?;
+    Ok(())
 }
 
 /// One fleet pass: admit waiting work, then move every placement forward.
 pub(super) async fn tick(app: &Reconciler) -> Result<()> {
     let service = FleetService::new(app.database.clone());
-    service.admit_queued(&Principal::Reconciler, 100).await?;
+    admit_waiting(app).await?;
     retire_superseded_intents(&app.database, &service).await?;
     expire_queued(app, &service).await?;
     start_registering(app, AfterRefusal::RetryNow).await?;
@@ -488,7 +510,7 @@ pub(super) async fn tick(app: &Reconciler) -> Result<()> {
     }
     if retried {
         // Place the replacements now rather than on the next pass.
-        service.admit_queued(&Principal::Reconciler, 100).await?;
+        admit_waiting(app).await?;
     }
     Ok(())
 }
@@ -855,9 +877,7 @@ async fn refill(app: &Reconciler, now: i64) -> Result<()> {
         }
     }
     if finished {
-        FleetService::new(app.database.clone())
-            .admit_queued(&Principal::Reconciler, 100)
-            .await?;
+        admit_waiting(app).await?;
     }
     Ok(())
 }
@@ -938,9 +958,7 @@ async fn start_registering(app: &Reconciler, after_refusal: AfterRefusal) -> Res
         started |= left;
     }
     if started {
-        FleetService::new(app.database.clone())
-            .admit_queued(&Principal::Reconciler, 100)
-            .await?;
+        admit_waiting(app).await?;
     }
     Ok(())
 }
@@ -955,11 +973,14 @@ async fn placement_state(app: &Reconciler, placement: &Placement) -> Result<Opti
     )
 }
 
-/// Runners whose intent never found a host give up, so the pool can retry.
+/// Runners whose intent never found a host give up, so the pool can retry. The
+/// time counts from the operation: a retry's intent may have the turn, and so
+/// the time, of the request before it (#409).
 async fn expire_queued(app: &Reconciler, service: &FleetService) -> Result<()> {
     let stale = sqlx::query(
         "SELECT i.id,i.workload_id FROM workload_intents i JOIN runners r ON r.id=i.workload_id
-          WHERE i.status='queued' AND i.created_at<? AND r.status='starting'",
+           JOIN fleet_operations made ON made.id=i.id
+          WHERE i.status='queued' AND made.created_at<? AND r.status='starting'",
     )
     .bind(now_millis() - QUEUE_TIMEOUT_MILLIS)
     .fetch_all(&app.database)

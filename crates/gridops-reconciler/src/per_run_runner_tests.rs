@@ -9,8 +9,12 @@
 // Starts that cannot be made, and the limits a pool and a machine keep.
 mod blocked_starts;
 mod idle_cost;
+mod machines_route;
+mod one_for_one;
 mod place_kept;
+mod plain_behind_runs;
 mod queued_jobs;
+mod retried_starts;
 mod silent_machines;
 mod who_stays;
 

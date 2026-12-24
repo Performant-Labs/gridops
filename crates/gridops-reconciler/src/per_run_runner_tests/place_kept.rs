@@ -16,8 +16,15 @@ use super::silent_machines::{add_a_way_out, another_run, one_place};
 use super::*;
 
 /// The row of plain runner `runner` went eleven minutes ago and its machine has
-/// not proved it gone: it holds its place, and never comes back by itself.
-async fn stuck(database: &SqlitePool, runner: &str) -> Result<()> {
+/// not proved it gone, though it was asked to clean it up then: it holds its
+/// place, and never comes back by itself.
+pub(super) async fn stuck(database: &SqlitePool, runner: &str) -> Result<()> {
+    left_long_ago(database, runner).await?;
+    asked_when_it_left(database).await
+}
+
+/// The row of plain runner `runner` went eleven minutes ago.
+async fn left_long_ago(database: &SqlitePool, runner: &str) -> Result<()> {
     let then = now_millis() - 11 * MINUTE;
     sql(
         database,
@@ -28,7 +35,20 @@ async fn stuck(database: &SqlitePool, runner: &str) -> Result<()> {
     .await
 }
 
-async fn placement_of(database: &SqlitePool, runner: &str) -> Result<PlacementId> {
+/// A pass that asks a machine to clean up after a deleted runner did so when the
+/// runner's row went, as in production, though the test has moved that time.
+pub(super) async fn asked_when_it_left(database: &SqlitePool) -> Result<()> {
+    sql(
+        database,
+        "DROP TRIGGER IF EXISTS host_commands_immutable_envelope;
+         CREATE TRIGGER IF NOT EXISTS asked_when_it_left AFTER INSERT ON host_commands WHEN NEW.kind='cleanup'
+           BEGIN UPDATE host_commands SET issued_at=COALESCE((SELECT gone.deleted_at FROM workload_placements placed
+                   JOIN runners gone ON gone.id=placed.workload_id WHERE placed.id=NEW.placement_id),issued_at) WHERE id=NEW.id; END",
+    )
+    .await
+}
+
+pub(super) async fn placement_of(database: &SqlitePool, runner: &str) -> Result<PlacementId> {
     let id: String = sqlx::query_scalar("SELECT id FROM workload_placements WHERE workload_id=?")
         .bind(runner)
         .fetch_one(database)
@@ -37,7 +57,7 @@ async fn placement_of(database: &SqlitePool, runner: &str) -> Result<PlacementId
 }
 
 /// The runners of `run` that a machine has taken.
-async fn placed(database: &SqlitePool, run: i64) -> Result<i64> {
+pub(super) async fn placed(database: &SqlitePool, run: i64) -> Result<i64> {
     number(
         database,
         &format!(
@@ -49,7 +69,7 @@ async fn placed(database: &SqlitePool, run: i64) -> Result<i64> {
 }
 
 /// `pool-gh`'s start requests for plain runners that wait for a machine.
-async fn plain_requests(database: &SqlitePool) -> Result<i64> {
+pub(super) async fn plain_requests(database: &SqlitePool) -> Result<i64> {
     number(
         database,
         "SELECT COUNT(*) FROM workload_intents i JOIN runners r ON r.id=i.workload_id
@@ -288,6 +308,36 @@ async fn a_run_that_can_never_get_a_place_holds_back_no_plain_job() -> Result<()
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     Ok(())
+}
+
+/// Nor does a job that still names the runner on the dead machine make its place
+/// one to come: when the job ends, nothing proves the runner gone.
+#[tokio::test]
+async fn a_job_on_a_dead_machine_keeps_no_run_waiting_for_its_place() -> Result<()> {
+    let fleet = no_place_left(1, 0).await?;
+    let database = &fleet.setup.app.database;
+    another_run(database, 100, 5).await?;
+    sql(
+        database,
+        &format!(
+            "{}{}{}{} UPDATE workflow_jobs SET status='in_progress',started_at=updated_at,
+               runner_name=(SELECT name FROM runners WHERE pool_id='pool-gh' AND target_run_id IS NULL) WHERE id=3000",
+            run(200, "pull_request", "topic"),
+            job(2000, 200, 1, LABEL),
+            run(300, "pull_request", "topic"),
+            job(3000, 300, 30, LABEL),
+        ),
+    )
+    .await?;
+    for _ in 0..3 {
+        dead_machine_pass(&fleet).await?;
+    }
+    assert_eq!(
+        fleet.setup.manager.starts("docker").len(),
+        1,
+        "plain runners started"
+    );
+    fleet.finish().await
 }
 
 /// The same where the pool's two places are held by a stuck runner and an idle
@@ -569,7 +619,7 @@ async fn two_warm_runners_and_a_run() -> Result<(Fleet, Vec<String>)> {
 
 /// GitHub answers a question about a runner once `count` of them are asked, or
 /// after two seconds.
-fn answers_wait_for(setup: &Setup, count: Option<usize>) {
+pub(super) fn answers_wait_for(setup: &Setup, count: Option<usize>) {
     *setup
         .github_registrations
         .lookups_meet
@@ -578,7 +628,7 @@ fn answers_wait_for(setup: &Setup, count: Option<usize>) {
         count.map(|count| Arc::new(tokio::sync::Barrier::new(count)));
 }
 
-fn asked(setup: &Setup) -> usize {
+pub(super) fn asked(setup: &Setup) -> usize {
     setup
         .github_registrations
         .runners_asked
@@ -742,6 +792,124 @@ async fn a_place_held_by_a_job_of_a_failed_runner_is_not_on_its_way_back() -> Re
     Ok(())
 }
 
+/// The pool's one place is held by a runner that left service eleven minutes ago
+/// and whose job still runs. The job ends some time, so the place is still one to
+/// come: the older run waits for it, and the younger plain job doesn't get it,
+/// neither while the job runs nor when it ends.
+#[tokio::test]
+async fn a_place_held_by_a_long_job_is_still_the_waiting_runs() -> Result<()> {
+    let mut wrong = Vec::new();
+    for status in ["failed", "deleted"] {
+        let (fleet, runners) = warm_fleet(1, 1, 1).await?;
+        let database = &fleet.setup.app.database;
+        switch(database, true).await?;
+        let working = &runners[0];
+        let then = now_millis() - 11 * MINUTE;
+        let deleted_at = if status == "deleted" {
+            "updated_at"
+        } else {
+            "NULL"
+        };
+        sql(
+            database,
+            &format!(
+                "UPDATE runner_pools SET min_count=0,desired_count=0 WHERE id='pool-gh';
+                 {}{} UPDATE workflow_jobs SET status='in_progress',started_at=updated_at,
+                   runner_name=(SELECT name FROM runners WHERE id='{working}') WHERE id=2000;
+                 UPDATE runners SET status='{status}',updated_at={then} WHERE id='{working}';
+                 UPDATE runners SET deleted_at={deleted_at} WHERE id='{working}';
+                 {}{}",
+                run(200, "pull_request", "topic"),
+                job(2000, 200, 30, LABEL),
+                run(300, "pull_request", "topic"),
+                job(3000, 300, 1, LABEL),
+            ),
+        )
+        .await?;
+        another_run(database, 100, 5).await?;
+        for round in 1..=2 {
+            fleet.pass().await?;
+            let plain = rows_in_service(database, "pool-gh", None).await?;
+            if plain != 0 {
+                wrong.push(format!(
+                    "{status}, pass {round} while the job runs: {plain} plain starts"
+                ));
+                break;
+            }
+        }
+        cancel(database, 2000).await?;
+        proven_gone(&fleet, working).await?;
+        let served = (
+            placed(database, 100).await?,
+            rows_in_service(database, "pool-gh", None).await?,
+        );
+        if served != (1, 0) {
+            wrong.push(format!(
+                "{status}, the job ended: (runners for the run, plain runners) is {served:?}"
+            ));
+        }
+        fleet.finish().await?;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A long job has ended, of a runner that left service more than ten minutes ago.
+/// Its machine is only now asked to clean it up, so the place is about to come
+/// free: a run that arrives waits for it, and costs no warm runner.
+#[tokio::test]
+async fn the_place_of_a_long_job_that_ended_costs_no_warm_runner() -> Result<()> {
+    let (fleet, runners) = warm_fleet(2, 2, 2).await?;
+    let database = &fleet.setup.app.database;
+    switch(database, true).await?;
+    later(database, 5).await?;
+    let (warm_runner, working) = (&runners[0], &runners[1]);
+    sql(
+        database,
+        &format!(
+            "UPDATE runner_pools SET min_count=1,desired_count=1 WHERE id='pool-gh';
+             {}{} UPDATE workflow_jobs SET status='in_progress',started_at=updated_at,
+               runner_name=(SELECT name FROM runners WHERE id='{working}') WHERE id=2000;",
+            run(200, "pull_request", "topic"),
+            job(2000, 200, 30, LABEL),
+        ),
+    )
+    .await?;
+    left_long_ago(database, working).await?;
+    seen_listening(&fleet.setup).await?;
+    fleet.pass().await?;
+    cancel(database, 2000).await?;
+    fleet.pass().await?;
+    let placement = placement_of(database, working).await?;
+    assert_eq!(
+        fleet.commands(placement, "cleanup").await?,
+        1,
+        "the setup: the machine is asked to clean up"
+    );
+    another_run(database, 100, 1).await?;
+    for round in 1..=3 {
+        fleet.pass().await?;
+        assert!(
+            !removed(database, warm_runner).await?,
+            "pass {round}: the warm runner went"
+        );
+        the_clock_moves(2).await;
+    }
+    fleet.cleaned(placement).await?;
+    for _ in 0..2 {
+        fleet.pass().await?;
+    }
+    assert_eq!(
+        (
+            placed(database, 100).await?,
+            removed(database, warm_runner).await?
+        ),
+        (1, false),
+        "(the run's runners placed, the warm runner went)"
+    );
+    fleet.finish().await
+}
+
 /// The run can only go on a machine that is full, whose warm runner GitHub has
 /// not shown idle for long enough yet. The run waits for that place like any
 /// other: a younger plain start, which could go on another machine, doesn't take
@@ -856,6 +1024,8 @@ async fn the_eviction_reads_live_placements_and_walks_no_pools_history() -> Resu
         IDLE_FLEET_RUNNERS,
         CLAIM_IDLE_FLEET_RUNNER,
         IDLE_OTHER_FLEET_RUNNER,
+        REQUESTS_WITH_A_PLACE_COMING,
+        PLACES_COMING_BACK,
     ] {
         let steps: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {statement}"
@@ -1181,6 +1351,199 @@ async fn a_run_for_a_full_mac_holds_back_no_younger_plain_job() -> Result<()> {
         );
         fleet.finish().await?;
     }
+    Ok(())
+}
+
+/// The pool has two places, one busy and one held by a warm macOS runner of the
+/// built-in Mac. A plain Linux job has waited for eight minutes and a macOS run
+/// for one. The plain job goes to a machine: at once, or after the built-in
+/// Docker host refused it. It is the older one, so it gets the place the warm
+/// runner leaves, and the run waits.
+#[tokio::test]
+async fn an_older_plain_job_that_goes_to_a_machine_is_served_before_a_younger_run() -> Result<()> {
+    let mut wrong = Vec::new();
+    for placement in ["machines_first", "host_first"] {
+        let (fleet, _) = warm_fleet(0, 2, 0).await?;
+        let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+        switch(database, true).await?;
+        // The warm runner comes from a plain macOS job that is gone since.
+        sql(
+            database,
+            &format!(
+                "UPDATE runner_pools SET providers='[\"docker\",\"tart\"]',tart_image='base' WHERE id='pool-gh';
+                 UPDATE pool_execution_profiles SET placement='{placement}',enabled=0 WHERE pool_id='pool-gh';
+                 {}{}",
+                run(300, "pull_request", "topic"),
+                job(3000, 300, 1, &format!("{LABEL}\",\"macos")),
+            ),
+        )
+        .await?;
+        setup.manager.tart_gate.add_permits(2);
+        fleet.pass().await?;
+        setup.tart_start_ended().await?;
+        fleet.pass().await?;
+        cancel(database, 3000).await?;
+        assert_eq!(setup.manager.starts("tart").len(), 1, "the setup");
+        later(database, PAST_GRACE).await?;
+        sql(
+            database,
+            &format!(
+                "UPDATE pool_execution_profiles SET enabled=1 WHERE pool_id='pool-gh';
+                 UPDATE runner_pools SET min_count=2,desired_count=2 WHERE id='pool-gh';
+                 INSERT INTO runners (id,pool_id,name,status,busy,target_run_id,created_at,updated_at)
+                   VALUES ('at-work','pool-gh','at-work','busy',1,50,unixepoch()*1000,unixepoch()*1000);
+                 {}{}{}{}",
+                run(200, "pull_request", "topic"),
+                job(2000, 200, 8, &format!("{LABEL}\",\"linux")),
+                run(100, "pull_request", "topic"),
+                job_on(1000, 100, 1, "macos"),
+            ),
+        )
+        .await?;
+        setup
+            .manager
+            .refuse_docker
+            .store(placement == "host_first", Ordering::SeqCst);
+        for _ in 0..3 {
+            fleet.pass().await?;
+            setup.tart_start_ended().await?;
+        }
+        let served = (
+            number(
+                database,
+                "SELECT COUNT(*) FROM runners r JOIN workload_placements p ON p.workload_id=r.id
+                  WHERE r.pool_id='pool-gh' AND r.target_run_id IS NULL AND r.deleted_at IS NULL",
+            )
+            .await?,
+            rows_in_service(database, "pool-gh", Some(100)).await?,
+        );
+        if served != (1, 0) {
+            wrong.push(format!(
+                "{placement}: (plain runners on the machine, runners for the run) is {served:?}"
+            ));
+        }
+        assert_eq!(
+            setup.manager.removed().len(),
+            1,
+            "{placement}: warm runners gone"
+        );
+        fleet.finish().await?;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A full `pool-gh` of two places, with a machine for Linux (`placement`) and
+/// the built-in host (`providers`): one place is a busy runner of an earlier run,
+/// the other the warm macOS runner the pool keeps on the built-in Mac, past every
+/// grace period. A plain Linux job has waited eight minutes, a macOS run one.
+async fn full_with_an_older_plain_job(placement: &str, providers: &str) -> Result<Fleet> {
+    let (fleet, _) = warm_fleet(0, 2, 0).await?;
+    let database = &fleet.setup.app.database;
+    switch(database, true).await?;
+    // With no platform on the machine yet, the warm runner starts on the Mac.
+    sql(
+        database,
+        &format!(
+            "UPDATE runner_pools SET providers='{providers}',tart_image='base' WHERE id='pool-gh';
+             UPDATE pool_execution_profiles SET enabled=0,placement='{placement}' WHERE pool_id='pool-gh';
+             {}{}",
+            run(300, "pull_request", "topic"),
+            job(3000, 300, 1, &format!("{LABEL}\",\"macos")),
+        ),
+    )
+    .await?;
+    fleet.setup.manager.tart_gate.add_permits(1);
+    fleet.pass().await?;
+    fleet.setup.tart_start_ended().await?;
+    assert_eq!(
+        rows_in_service(database, "pool-gh", None).await?,
+        1,
+        "the setup: the warm macOS runner"
+    );
+    cancel(database, 3000).await?;
+    later(database, PAST_GRACE).await?;
+    sql(
+        database,
+        &format!(
+            "UPDATE pool_execution_profiles SET enabled=1 WHERE pool_id='pool-gh';
+             UPDATE runner_pools SET min_count=2,desired_count=2 WHERE id='pool-gh';
+             INSERT INTO runners (id,pool_id,name,status,busy,target_run_id,created_at,updated_at)
+               VALUES ('at-work','pool-gh','at-work','busy',1,50,unixepoch()*1000,unixepoch()*1000);
+             {}{}{}{}",
+            run(200, "pull_request", "topic"),
+            job(2000, 200, 8, &format!("{LABEL}\",\"linux")),
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 1, "macos"),
+        ),
+    )
+    .await?;
+    Ok(fleet)
+}
+
+/// The warm runner makes way for an older plain job too when that job's runner
+/// goes to a machine, and the younger run does not get the place instead. Where
+/// the job can't start, its machine full or silent and the built-in host without
+/// Docker, the run gets it.
+#[tokio::test]
+async fn an_older_plain_job_for_a_machine_goes_before_a_younger_run() -> Result<()> {
+    const BOTH: &str = r#"["docker","tart"]"#;
+    const NO_DOCKER: &str = r#"["tart"]"#;
+    // What the plain job and the run get: (the plain job's runners on the
+    // machine, its runners on the built-in host, the run's runners).
+    let cases = [
+        ("machines_first", BOTH, "room", (1, 0, 0)),
+        ("machines_first", NO_DOCKER, "room", (1, 0, 0)),
+        ("host_first", BOTH, "Docker full", (1, 0, 0)),
+        ("machines_first", BOTH, "machine full", (0, 1, 0)),
+        ("machines_first", NO_DOCKER, "machine full", (0, 0, 1)),
+        ("machines_first", NO_DOCKER, "machine silent", (0, 0, 1)),
+    ];
+    let mut wrong = Vec::new();
+    for (placement, providers, state, expected) in cases {
+        let what = format!("{placement}, built-in host {providers}, {state}");
+        let fleet = full_with_an_older_plain_job(placement, providers).await?;
+        let database = &fleet.setup.app.database;
+        match state {
+            "Docker full" => fleet
+                .setup
+                .manager
+                .refuse_docker
+                .store(true, Ordering::SeqCst),
+            "machine full" => {
+                sql(database, "UPDATE host_resource_domains SET cpu_millis=0").await?;
+            }
+            _ => {}
+        }
+        for _ in 0..3 {
+            fleet.setup.manager.tart_gate.add_permits(1);
+            if state == "machine silent" {
+                last_heard(database, HOST, 11).await?;
+                pass(&fleet.setup).await?;
+            } else {
+                fleet.pass().await?;
+            }
+            fleet.setup.tart_start_ended().await?;
+        }
+        let got = (
+            number(
+                database,
+                "SELECT COUNT(*) FROM runners r JOIN workload_placements p ON p.workload_id=r.id
+                  WHERE r.target_run_id IS NULL AND r.deleted_at IS NULL",
+            )
+            .await?,
+            i64::try_from(fleet.setup.manager.starts("docker").len())?,
+            rows_in_service(database, "pool-gh", Some(100)).await?,
+        );
+        let gone = fleet.setup.manager.removed().len();
+        if got != expected || gone != 1 {
+            wrong.push(format!(
+                "{what}: got {got:?}, expected {expected:?}; {gone} warm runners gone"
+            ));
+        }
+        fleet.finish().await?;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     Ok(())
 }
 

@@ -844,7 +844,7 @@ its retention cleanup on each pass.
   could take it only for its first 2 minutes in the queue, counted from when
   GridOps learned that it is queued. After that one idle runner stays for each
   such job, and the others may make room for the run. The one that stays is one
-  GitHub was last seen showing online and not busy. A runner GitHub shows offline
+  GitHub showed online and not busy in the last 5 minutes. A runner GitHub shows offline
   doesn't stay for such a job, and goes by the limits above. So GitHub is asked
   about the runners that stay as well, after those that may go. A job queued for
   longer that GitHub hands out at just that moment can lose its runner. See

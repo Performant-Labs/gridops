@@ -147,6 +147,8 @@ enum Read {
     /// a full pool, and for work that waits for a full machine.
     ClaimForAPlace,
     ClaimForWaitingWork,
+    /// [`jobs_need_runner`], the part of a claim that reads the jobs.
+    ClaimedRunnersJobs,
 }
 
 impl Read {
@@ -167,23 +169,8 @@ impl Read {
                 .count()
                 .to_string(),
             Self::Pick => {
-                let (arch, cutoff, now) = label_binds();
-                sqlx::query(IDLE_FLEET_RUNNERS)
-                    .bind("pool-gh")
-                    .bind(grace)
-                    .bind(grace)
-                    .bind(cutoff)
-                    .bind(now)
-                    .bind(arch)
-                    .bind(cutoff)
-                    .bind(now)
-                    .bind(cutoff)
-                    .bind(now)
-                    .bind("[]")
-                    .fetch_all(connection)
-                    .await?
-                    .len()
-                    .to_string()
+                let picked = idle_fleet_runners(connection, "pool-gh", now_millis(), &shown, false);
+                picked.await?.0.len().to_string()
             }
             Self::ClaimForAPlace => {
                 let run = RunnerPurpose::Run(RunTarget {
@@ -196,8 +183,12 @@ impl Read {
                     per_run::claim_for_a_place(connection, "pool-gh", runner, Some(&run), &shown);
                 format!("{:?}", claim.await?)
             }
+            Self::ClaimedRunnersJobs => {
+                let needed = jobs_need_runner(connection, "pool-gh", runner, grace, &shown);
+                needed.await?.to_string()
+            }
             Self::ClaimForWaitingWork => {
-                let claim = claim_for_waiting_work(connection, "pool-gh", runner, &shown);
+                let claim = claim_for_waiting_work(connection, "pool-gh", runner, &shown, false);
                 format!("{:?}", claim.await?)
             }
         })
@@ -224,59 +215,71 @@ async fn instructions(database: &SqlitePool, read: Read) -> Result<(u64, String)
 }
 
 /// A runner more costs less than a look at each open job, and a job more costs
-/// the same whether ten runners could take it or sixty: for the read, and for
-/// all that either claim does under the write lock.
+/// the same with ten runners as with sixty: for the reads outside the lock, and
+/// for all that either claim does under it. With jobs that every runner could
+/// take, so that a claim ends because the runner is needed, and with jobs that
+/// none could take, so that it succeeds.
 #[tokio::test]
 async fn the_open_jobs_are_not_read_again_for_every_runner() -> Result<()> {
     const JOBS: usize = 300;
-    const READS: [Read; 3] = [
+    const READS: [Read; 4] = [
         Read::Needed,
+        Read::Pick,
         Read::ClaimForAPlace,
         Read::ClaimForWaitingWork,
     ];
-    let mut costs = Vec::new();
-    for runners in [10, 60] {
-        let fleet = idle_runners(runners).await?;
-        let database = &fleet.setup.app.database;
-        open_jobs(database, 0, JOBS, JOBS).await?;
-        let mut some = Vec::new();
-        for read in READS {
-            some.push(instructions(database, read).await?.0);
-        }
-        open_jobs(database, JOBS, JOBS, JOBS).await?;
-        for (read, some) in READS.into_iter().zip(some) {
-            let (many, answer) = instructions(database, read).await?;
-            let expected = if read == Read::Needed {
-                runners.to_string()
-            } else {
-                "Needed".to_owned()
-            };
-            assert_eq!(answer, expected, "the setup, {read:?}");
-            costs.push((some, many));
-        }
-        fleet.finish().await?;
-    }
-    let jobs = JOBS as u64;
     let mut wrong = Vec::new();
-    let (few, more) = costs.split_at(READS.len());
-    for ((read, few), more) in READS.iter().zip(few).zip(more) {
-        let per_runner = more.1.saturating_sub(few.1) / 50;
-        let per_job = [few, more].map(|(some, many)| many.saturating_sub(*some) / jobs);
-        if per_runner >= 2 * jobs || per_job[1] > per_job[0] + per_job[0] / 10 + 1 {
-            wrong.push(format!(
-                "{read:?}: {per_runner} instructions for a runner more beside {} jobs, and for a job more {} with 10 runners, {} with 60",
-                2 * JOBS,
-                per_job[0],
-                per_job[1]
-            ));
+    for takeable in [JOBS, 0] {
+        let mut costs = Vec::new();
+        for runners in [10, 60] {
+            let fleet = idle_runners(runners).await?;
+            let database = &fleet.setup.app.database;
+            open_jobs(database, 0, JOBS, takeable).await?;
+            let mut some = Vec::new();
+            for read in READS {
+                some.push(instructions(database, read).await?.0);
+            }
+            open_jobs(database, JOBS, JOBS, takeable).await?;
+            for (read, some) in READS.into_iter().zip(some) {
+                let (many, answer) = instructions(database, read).await?;
+                let expected = match read {
+                    Read::Needed => runners.min(takeable).to_string(),
+                    Read::Pick => (if takeable == 0 { runners } else { 0 }).to_string(),
+                    _ if takeable == 0 => "Taken".to_owned(),
+                    _ => "Needed".to_owned(),
+                };
+                assert_eq!(answer, expected, "the setup, {read:?}, {takeable} takeable");
+                costs.push((some, many));
+            }
+            fleet.finish().await?;
+        }
+        let jobs = JOBS as u64;
+        let (few, more) = costs.split_at(READS.len());
+        for ((read, few), more) in READS.iter().zip(few).zip(more) {
+            let per_runner = more.1.saturating_sub(few.1) / 50;
+            let per_job = [few, more].map(|(some, many)| many.saturating_sub(*some) / jobs);
+            // The pick also looks at the requests each runner's machine could
+            // take, whatever the number of jobs.
+            let for_its_machine = if *read == Read::Pick { 8_000 } else { 0 };
+            if per_runner >= 2 * jobs + for_its_machine
+                || per_job[1] > per_job[0] + per_job[0] / 10 + 1
+            {
+                wrong.push(format!(
+                    "{read:?}, {takeable} of {JOBS} takeable: {per_runner} instructions for a runner more beside {} jobs, and for a job more {} with 10 runners, {} with 60",
+                    2 * JOBS,
+                    per_job[0],
+                    per_job[1]
+                ));
+            }
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     Ok(())
 }
 
-/// A claim of a runner that no waiting job fits doesn't read the pool's other
-/// runners.
+/// A claim of a runner that no waiting job fits doesn't look at what the pool's
+/// other runners could take. The whole claim only walks over their placements, to
+/// see whether a place is on its way back.
 #[tokio::test]
 async fn a_claim_looks_at_the_other_runners_only_for_a_runner_with_jobs() -> Result<()> {
     let mut costs = Vec::new();
@@ -284,14 +287,19 @@ async fn a_claim_looks_at_the_other_runners_only_for_a_runner_with_jobs() -> Res
         let fleet = idle_runners(runners).await?;
         let database = &fleet.setup.app.database;
         open_jobs(database, 0, 100, 0).await?;
-        let (cost, answer) = instructions(database, Read::ClaimForWaitingWork).await?;
-        assert_eq!(answer, "Taken", "the setup");
-        costs.push(cost);
+        let (jobs, needed) = instructions(database, Read::ClaimedRunnersJobs).await?;
+        let (claim, answer) = instructions(database, Read::ClaimForWaitingWork).await?;
+        assert_eq!(
+            (needed.as_str(), answer.as_str()),
+            ("false", "Taken"),
+            "the setup"
+        );
+        costs.push((jobs, claim));
         fleet.finish().await?;
     }
     assert!(
-        costs[1] < costs[0] + 50 * 100,
-        "instructions with 10 and with 60 runners: {costs:?}"
+        costs[1].0 < costs[0].0 + 50 * 30 && costs[1].1 < costs[0].1 + 50 * 150,
+        "instructions (for the jobs, for the claim) with 10 and with 60 runners: {costs:?}"
     );
     Ok(())
 }

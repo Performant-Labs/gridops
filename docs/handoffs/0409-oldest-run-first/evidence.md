@@ -11,7 +11,7 @@ Facts in unchanged code that the change relies on.
   >                 Ok(false)
   >             }
 - **Fact:** A runner GitHub refuses to remove is kept and marked busy, unless its container is already known to be gone: the last line behind the clean-up's own test.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3633`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3641`
   **Verbatim excerpt:**
   >                     Ok(false) if runner.status != "failed" => {
 - **Fact:** A run known only from a job event has the event `unknown`, so it is an ordinary run until GitHub's own run event arrives.
@@ -48,7 +48,7 @@ Facts in unchanged code that the change relies on.
   >         if let Some(container_id) = &runner.container_id {
   >             let docker_state = view
 - **Fact:** Only stopped containers without a runner row are swept as orphans, so a lost start's container has to be looked for by the runner's id.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3854`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3862`
   **Verbatim excerpt:**
   >             matches!(runner.state.as_str(), "created" | "exited" | "dead")
 - **Fact:** A run's jobs are read by an index that starts with the run id.
@@ -155,14 +155,14 @@ Facts in unchanged code that the change relies on.
   **Verbatim excerpt:**
   > pub const DEFAULT_MAX_PENDING_PREPARES: i64 = 1;
 - **Fact:** A refused admission names the full provider only for `host_capacity_exhausted`, so a `vm_slot_busy` refusal of Tart has no `full_provider`; the pass blocks by the new `provider` instead.
-  **Source:** `crates/gridops-reconciler/src/main.rs:3144-3147`
+  **Source:** `crates/gridops-reconciler/src/main.rs:3152-3155`
   **Verbatim excerpt:**
   >             full_provider: host_capacity_exhausted(admission.reason.as_deref())
   >                 .then(|| provider.clone()),
   >             reason: admission.reason,
   >             provider: Some(provider),
 - **Fact:** An unreachable Tart agent defers a start and is not a failure; the background-start test uses it.
-  **Source:** `crates/gridops-reconciler/src/main.rs:4370-4373`
+  **Source:** `crates/gridops-reconciler/src/main.rs:4378-4381`
   **Verbatim excerpt:**
   >         // The Mac went to sleep, or its agent stopped, during the admission
   >         // or the start: the Mac is away, the pool's start is not broken
@@ -175,7 +175,7 @@ Facts in unchanged code that the change relies on.
   >         < max_count)
   > }
 - **Fact:** A start that waits for one of the Mac's slots leaves no time to ask again, also while the circuit is open: such a pool is `waiting` and asks on every pass.
-  **Source:** `crates/gridops-reconciler/src/main.rs:4418-4422`
+  **Source:** `crates/gridops-reconciler/src/main.rs:4426-4430`
   **Verbatim excerpt:**
   >     let retry_after_ms = if in_tart_line(reason, full_provider) {
   >         None
@@ -265,7 +265,7 @@ Facts in unchanged code that the change relies on.
   **Verbatim excerpt:**
   > CREATE INDEX workload_intents_queue_idx ON workload_intents(status,pool_id,profile_id,created_at,id);
 - **Fact:** A start that failed sets the pool's own pause and ends the wait shown before it, so a deferral of the same pass is only told of beside it.
-  **Source:** `crates/gridops-reconciler/src/main.rs:4573-4575`
+  **Source:** `crates/gridops-reconciler/src/main.rs:4581-4583`
   **Verbatim excerpt:**
   >     // A start that failed ends any wait before it: the pause now is the
   >     // failure's, and the pool is shown backing off or blocked.
@@ -298,7 +298,7 @@ Facts in unchanged code that the change relies on.
   >         self.provider == "tart" && self.runtime.as_deref() != Some("native")
   >     }
 - **Fact:** A start that waits in the Mac's line sets no pause, so the pool asks again on the next pass.
-  **Source:** `crates/gridops-reconciler/src/main.rs:4418-4422`
+  **Source:** `crates/gridops-reconciler/src/main.rs:4426-4430`
   **Verbatim excerpt:**
   >     let retry_after_ms = if in_tart_line(reason, full_provider) {
   >         None
@@ -306,7 +306,7 @@ Facts in unchanged code that the change relies on.
   >         Some(30_000)
   >     };
 - **Fact:** A capacity admission is given back with `DELETE /v1/admissions/{leaseId}`. The test of a warm runner on a machine reads that request from the stand-in manager.
-  **Source:** `crates/gridops-reconciler/src/main.rs:4345-4356`
+  **Source:** `crates/gridops-reconciler/src/main.rs:4353-4364`
   **Verbatim excerpt:**
   > async fn release_runner_capacity(app: &Reconciler, lease_id: &str) {
   >     if let Err(error) = manager_request::<Value>(
@@ -330,3 +330,27 @@ Facts in unchanged code that the change relies on.
   >                 Some(&pool.id),
   >                 "error",
   >                 "Pool reconciliation failed",
+- **Fact:** The machines a platform's start can go to are only those that take work now, and the same read says whether one has room.
+  **Source:** `crates/gridops-core/src/fleet/targets.rs:1803-1808`
+  **Verbatim excerpt:**
+  >     let mut room = Room::load(pool, std::slice::from_ref(profile)).await?;
+  >     for backends in &mut room.backends {
+  >         backends.retain(|(machine, _)| machines.contains(machine));
+  >     }
+  >     let has_room = room.slots(0) > 0;
+  >     Ok((machines, has_room))
+- **Fact:** A Linux platform is served by the built-in host only if the pool has the Docker provider. Without it, its starts go to machines alone: the routing test's cases with a `tart`-only host use this.
+  **Source:** `crates/gridops-reconciler/src/fleet.rs:263-267`
+  **Verbatim excerpt:**
+  >     match profile.input.execution_os {
+  >         ExecutionOs::Linux => has("docker") && gridops_core::runner_arch_label() == host_arch,
+  >         ExecutionOs::Macos => has("tart") && profile.input.architecture == Architecture::Arm64,
+  >         ExecutionOs::Windows => false,
+  >     }
+- **Fact:** Whether a machine is ready for a start does not look at room: a full machine with no request waiting on it counts as ready. The routing test's `machine full` cases rely on the room check that follows.
+  **Source:** `crates/gridops-core/src/fleet/targets.rs:1739-1742`
+  **Verbatim excerpt:**
+  >     Ok(sqlx::query_scalar(concat!(
+  >         "SELECT NOT EXISTS (SELECT 1 FROM workload_intents WHERE pool_id=? AND profile_id=? AND status='queued') AND ",
+  >         authorized_machine!()
+  >     ))

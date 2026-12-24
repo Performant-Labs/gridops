@@ -27,8 +27,8 @@ use sqlx::SqliteConnection;
 
 use super::{
     Lookups, ManagerView, Pool, ProvisionAttempt, Reconciler, RunStart, Runner, active_status,
-    builtin_host, cleanup_unrecorded_manager_runner, delete_runner, host_may_admit, run_start,
-    runners, system_event,
+    builtin_host, cleanup_unrecorded_manager_runner, delete_runner, fleet, host_may_admit,
+    platform_placement, run_start, runners, system_event,
 };
 
 /// How long a runner must have been connected, and its run without a waiting
@@ -67,6 +67,12 @@ pub(super) fn active_for_runs(runners: &[Runner]) -> i64 {
 /// What a pass knows while it starts a pool's runners.
 pub(super) struct Starting<'a> {
     pub(super) demand: &'a PoolDemand,
+    /// The turn of the start being made: its place among [`starts`], which is
+    /// that in [`PoolDemand::wanted`] for every plain start of a waiting job.
+    pub(super) at: usize,
+    /// The platforms a run waits for a machine of, each with the first turn after
+    /// that run's. No start from that turn on asks for one there.
+    waited_for: HashMap<String, usize>,
     /// The built-in host's providers that refused, deferred or held back a
     /// start: the pass asks them for no other, and goes on with the rest.
     pub(super) refused: HashSet<String>,
@@ -75,7 +81,8 @@ pub(super) struct Starting<'a> {
     /// How many warm runners it has given up for a run.
     pub(super) made_places: i64,
     /// The start being made has no place yet: a warm runner gives way for it once
-    /// the built-in host has admitted it ([`make_way`]).
+    /// the built-in host has admitted it ([`make_way`]), or a machine can take it
+    /// ([`make_way_on_machines`]). Every route of `provision` has to ask for that.
     pub(super) makes_way: bool,
     /// Set once a run that could start waits for a place: how many are on their
     /// way back.
@@ -90,6 +97,8 @@ impl<'a> Starting<'a> {
     pub(super) fn new(demand: &'a PoolDemand) -> Self {
         Self {
             demand,
+            at: 0,
+            waited_for: HashMap::new(),
             refused: HashSet::new(),
             done: Vec::new(),
             made_places: 0,
@@ -98,6 +107,47 @@ impl<'a> Starting<'a> {
             kept: 0,
             lookups: Lookups::new(),
         }
+    }
+
+    /// Where the next start for `run` stands among the jobs the pool still starts
+    /// runners for.
+    fn turn(&self, run: &RunTarget) -> Option<usize> {
+        self.demand
+            .wanted
+            .iter()
+            .enumerate()
+            .skip(self.at)
+            .find(|(_, purpose)| matches!(purpose, RunnerPurpose::Run(wanted) if wanted == run))
+            .map(|(turn, _)| turn)
+    }
+
+    /// Whether a run with an earlier turn than `turn` waits for `platform`.
+    fn waited_for_before(&self, platform: &str, turn: usize) -> bool {
+        self.waited_for
+            .get(platform)
+            .is_some_and(|first| *first <= turn)
+    }
+
+    /// Lets no start from turn `first` on ask for `platform`.
+    fn hold(&mut self, platform: &str, first: usize) {
+        let held = self.waited_for.entry(platform.to_owned()).or_insert(first);
+        *held = first.min(*held);
+    }
+
+    /// Notes that `run` waits for `platform`, and withdraws the requests
+    /// [`requests_behind`] found there: a machine would take them before a pass
+    /// gets to ask for the run.
+    async fn waits_for(
+        &mut self,
+        app: &Reconciler,
+        platform: &str,
+        run: &RunTarget,
+        behind: &[String],
+    ) -> Result<()> {
+        if let Some(turn) = self.turn(run) {
+            self.hold(platform, turn + 1);
+        }
+        give_way(app, behind).await
     }
 }
 
@@ -288,14 +338,6 @@ pub(super) async fn clean_up(
     Ok(removed)
 }
 
-/// Where `run` stands among the jobs the pool still starts runners for.
-fn turn(demand: &PoolDemand, run: &RunTarget) -> Option<usize> {
-    demand
-        .wanted
-        .iter()
-        .position(|purpose| matches!(purpose, RunnerPurpose::Run(wanted) if wanted == run))
-}
-
 /// How many of those the pool serves before the job that the start request of
 /// `runner` is for. `None` for a request made since the demand was read.
 fn after(demand: &PoolDemand, runner: &str) -> Option<usize> {
@@ -312,17 +354,25 @@ fn after(demand: &PoolDemand, runner: &str) -> Option<usize> {
 /// platform takes work, or a request with an earlier turn waits for one. So a
 /// pool has one request waiting per platform, for the run served next, and a
 /// later turn never displaces an earlier one.
+///
+/// A run that waits behind an earlier request holds the platform against every
+/// later turn: the requests behind it go at once, and the pass makes no other
+/// ([`Starting::waits_for`]), or two places that come free before the next pass
+/// would go to the earlier request and to one behind the run. That holds for the
+/// rest of the pass, also when a machine takes the earlier request meanwhile.
+/// Where no machine takes work the platform is held already
+/// ([`hold_platforms_without_machines`]).
 pub(super) async fn requests_behind(
     app: &Reconciler,
     pool: &Pool,
     platform: &str,
-    demand: &PoolDemand,
     run: &RunTarget,
+    starting: &mut Starting<'_>,
 ) -> Result<Option<Vec<String>>> {
     if !targets::platform_eligible(&app.database, platform).await? {
         return Ok(None);
     }
-    let turn = turn(demand, run);
+    let (demand, turn) = (starting.demand, starting.turn(run));
     let waiting: Vec<(String, String, bool)> = sqlx::query_as(
         "SELECT request.id,request.workload_id,
                 COALESCE(runner.status='starting' AND runner.deleted_at IS NULL,0)
@@ -334,16 +384,97 @@ pub(super) async fn requests_behind(
     .bind(platform)
     .fetch_all(&app.database)
     .await?;
+    let mut waits = turn.is_some_and(|turn| starting.waited_for_before(platform, turn));
     let mut behind = Vec::with_capacity(waiting.len());
     for (request, runner, wanted) in waiting {
         let comes_later =
             matches!((after(demand, &runner), turn), (Some(after), Some(turn)) if after > turn);
         if wanted && !comes_later {
-            return Ok(None);
+            waits = true;
+        } else {
+            behind.push(request);
         }
-        behind.push(request);
+    }
+    if waits {
+        starting.waits_for(app, platform, run, &behind).await?;
+        return Ok(None);
     }
     Ok(Some(behind))
+}
+
+/// Holds each platform that runs on machines only, and has none that takes work
+/// now, against every turn after the first run that waits for it, before the pass
+/// starts anything. The plain requests behind that run are withdrawn: a machine
+/// that comes back takes the requests that wait before a pass asks for the run,
+/// whose own is withdrawn meanwhile ([`clean_up`]) so that another pool can serve
+/// it. A pool may not even count the run's job then
+/// ([`PoolDemand::out_of_reach`]).
+///
+/// A run waits for such a platform when it runs the run's jobs and no platform of
+/// the pool that can start a runner now does.
+pub(super) async fn hold_platforms_without_machines(
+    app: &Reconciler,
+    pool: &Pool,
+    builtin_enabled: bool,
+    starting: &mut Starting<'_>,
+) -> Result<()> {
+    let demand = starting.demand;
+    let in_demand = demand.wanted.iter().enumerate();
+    // Each run with the first turn behind it, and the requests there.
+    let runs: Vec<(&RunTarget, usize, Vec<&str>)> = in_demand
+        .filter_map(|(at, purpose)| {
+            let RunnerPurpose::Run(run) = purpose else {
+                return None;
+            };
+            let behind = demand.queued_starts.iter().filter(|start| start.after > at);
+            Some((run, at + 1, behind.map(|start| &*start.runner).collect()))
+        })
+        .chain(demand.out_of_reach.iter().map(|waiting| {
+            let behind = demand.queued_starts.iter().skip(waiting.after_starts);
+            let behind = behind.map(|start| &*start.runner).collect();
+            (&waiting.run, waiting.after_wanted, behind)
+        }))
+        .collect();
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let (mut dark, mut open) = (Vec::new(), Vec::new());
+    for profile in fleet::profiles(app, &pool.id).await? {
+        let (placement, host) = platform_placement(pool, builtin_enabled, &profile);
+        let host = host && placement != targets::Placement::Machines;
+        if host || targets::platform_eligible(&app.database, &profile.id).await? {
+            open.push(profile);
+        } else {
+            dark.push(profile);
+        }
+    }
+    if dark.is_empty() {
+        return Ok(());
+    }
+    let labels = serde_json::from_str::<Vec<String>>(&pool.labels).unwrap_or_default();
+    let serves = |profile: &targets::Profile, run: &RunTarget| {
+        let (os, architecture) = (profile.input.execution_os, profile.input.architecture);
+        targets::platform_supports_labels(os, architecture, &run.labels, &labels, false)
+    };
+    let queued = queued_plain_starts(app, pool).await?;
+    for platform in &dark {
+        let mut withdrawn = HashSet::<&str>::new();
+        for (run, first, behind) in &runs {
+            if serves(platform, run) && !open.iter().any(|profile| serves(profile, run)) {
+                starting.hold(&platform.id, *first);
+                withdrawn.extend(behind);
+            }
+        }
+        let withdrawn: Vec<String> = queued
+            .iter()
+            .filter(|(_, asked, runner)| {
+                *asked == platform.id && withdrawn.contains(runner.as_str())
+            })
+            .map(|(request, ..)| request.clone())
+            .collect();
+        give_way(app, &withdrawn).await?;
+    }
+    Ok(())
 }
 
 /// Withdraws the requests [`requests_behind`] found. Their jobs wait again, and
@@ -391,22 +522,26 @@ async fn a_run_waits(app: &Reconciler, pool: &Pool, starting: &Starting<'_>) -> 
             .is_some())
 }
 
-/// The platforms the pool asks for no further plain runner now: while a run
-/// waits it has at most one such request waiting per platform, since the run's
-/// own start withdraws all of them behind it.
+/// The platforms the pool asks for no further plain runner now: those a run with
+/// an earlier turn than this start waits for, and while a run waits at all,
+/// those that have a plain request waiting. More than one per platform would
+/// only be withdrawn for the run's own start.
 pub(super) async fn platforms_asked(
     app: &Reconciler,
     pool: &Pool,
     starting: &Starting<'_>,
 ) -> Result<HashSet<String>> {
-    if !a_run_waits(app, pool, starting).await? {
-        return Ok(HashSet::new());
+    let mut asked: HashSet<String> = starting
+        .waited_for
+        .keys()
+        .filter(|platform| starting.waited_for_before(platform, starting.at))
+        .cloned()
+        .collect();
+    if a_run_waits(app, pool, starting).await? {
+        let queued = queued_plain_starts(app, pool).await?;
+        asked.extend(queued.into_iter().map(|(_, platform, _)| platform));
     }
-    Ok(queued_plain_starts(app, pool)
-        .await?
-        .into_iter()
-        .map(|(_, platform, _)| platform)
-        .collect())
+    Ok(asked)
 }
 
 /// Which idle plain runners can make room for a run's runner.
@@ -421,8 +556,8 @@ pub(super) enum Room<'a> {
 }
 
 /// Whether the first of `starts` has a place in the pool, or is to get one once it
-/// is admitted (`starting.makes_way`). Counted again for each start: one may place
-/// others too, and one that only waits for a machine takes up none.
+/// is known that it can start (`starting.makes_way`). Counted again for each start:
+/// one may place others too, and one that only waits for a machine takes up none.
 ///
 /// In a full pool a warm runner may be given up for a run ([`make_place`]). Its
 /// place is free at once on the built-in host, but on a machine only when the
@@ -521,8 +656,16 @@ async fn wait_for_place(
 ) -> Result<()> {
     let possible = match run_start(app, view, pool, builtin_enabled, run, starting).await? {
         RunStart::Impossible => false,
-        RunStart::Possible | RunStart::PossibleOn(_) => true,
+        RunStart::Possible => true,
         RunStart::PossibleOnHost(provider) => host_may_admit(app, pool, &provider).await,
+        // The first place to come free is the run's, though others are to come: a
+        // request behind it that waits on a machine would take that one.
+        RunStart::PossibleOnMachines {
+            platform, behind, ..
+        } => {
+            starting.waits_for(app, &platform, run, &behind).await?;
+            true
+        }
     };
     if !possible {
         starting.done.push(RunnerPurpose::Run(run.clone()));
@@ -548,10 +691,10 @@ async fn keep_place(
     if too_many == 0 {
         return Ok(());
     }
-    let demand = starting.demand;
+    let (demand, turn) = (starting.demand, starting.turn(run));
     let mut behind = Vec::new();
     for (request, _, runner) in queued_plain_starts(app, pool).await? {
-        if let (Some(after), Some(turn)) = (after(demand, &runner), turn(demand, run))
+        if let (Some(after), Some(turn)) = (after(demand, &runner), turn)
             && after > turn
         {
             behind.push((after, request));
@@ -571,8 +714,9 @@ async fn keep_place(
 enum Made {
     /// A warm runner was given up.
     Place,
-    /// Nothing yet: the next start is one the built-in host is asked for first.
-    /// Only once it has admitted it does a warm runner go ([`make_way`]).
+    /// Nothing yet: the next start, or the run behind it, is one the built-in host
+    /// is asked for first. Only once that start is admitted, or a machine can take
+    /// it, does a warm runner go ([`make_way`], [`make_way_on_machines`]).
     OnceAdmitted,
     Nothing,
 }
@@ -616,7 +760,7 @@ async fn make_place(
             // Jobs need every idle runner, as far as is known.
             _ if demand.spare_plain.is_empty() => Freed::Soon,
             // No runner can go at all, so no other run has a place either.
-            RunStart::Possible => {
+            RunStart::Possible | RunStart::PossibleOnMachines { full: None, .. } => {
                 let room = Room::Anywhere;
                 match make_room(app, view, pool, demand, room, first, lookups).await? {
                     Freed::None => Freed::Soon,
@@ -637,7 +781,10 @@ async fn make_place(
                 }
                 Freed::Soon
             }
-            RunStart::PossibleOn(machines) => {
+            RunStart::PossibleOnMachines {
+                full: Some(machines),
+                ..
+            } => {
                 let room = Room::Machines(machines);
                 make_room(app, view, pool, demand, room, first, lookups).await?
             }
@@ -648,7 +795,16 @@ async fn make_place(
             // The run gets its place soon or as soon as any run, so it waits for
             // it, and no plain runner behind it takes the place meanwhile.
             Freed::Soon => break,
-            Freed::None => starting.done.push(purpose.clone()),
+            // None can go, yet a place may come free at any time, and is the run's.
+            Freed::None => {
+                if let RunStart::PossibleOnMachines {
+                    platform, behind, ..
+                } = &start
+                {
+                    starting.waits_for(app, platform, run, behind).await?;
+                }
+                starting.done.push(purpose.clone());
+            }
         }
     }
     if one_can_start {
@@ -658,15 +814,16 @@ async fn make_place(
     Ok(Made::Nothing)
 }
 
-/// Gives up a warm runner for a start the built-in host has admitted
+/// Gives up one of the pool's warm runners in `room` for a start that can be made
 /// (`starting.makes_way`), and answers whether the start has a place now. The
 /// place of a runner on a machine is free only once that is proved, so then a run
-/// waits for it as in [`has_place`].
+/// waits for it as in [`has_place`], and no other runner is given up meanwhile.
 pub(super) async fn make_way(
     app: &Reconciler,
     view: &ManagerView,
     pool: &Pool,
     run: Option<&RunTarget>,
+    room: Room<'_>,
     starting: &mut Starting<'_>,
 ) -> Result<bool> {
     let free = |places: &PoolPlaces| {
@@ -683,8 +840,9 @@ pub(super) async fn make_way(
     let (demand, lookups) = (starting.demand, &mut starting.lookups);
     let purpose = run.map_or(RunnerPurpose::Plain, |run| RunnerPurpose::Run(run.clone()));
     let for_place = Some(&purpose);
-    let room = Room::Anywhere;
-    if make_room(app, view, pool, demand, room, for_place, lookups).await? == Freed::One {
+    if places.coming_back == 0
+        && make_room(app, view, pool, demand, room, for_place, lookups).await? == Freed::One
+    {
         starting.made_places += 1;
     }
     places = pool_places(&app.database, &pool.id).await?;
@@ -695,6 +853,31 @@ pub(super) async fn make_way(
         keep_place(app, pool, run, places.coming_back, starting).await?;
     }
     Ok(false)
+}
+
+/// [`make_way`] for a start that goes to a machine of `profile`, and whether it may
+/// go there; at once for one that has its place. As for a run ([`make_place`]), a
+/// warm runner goes only if a machine can take the start then: when all of them
+/// are full, only one on such a machine, and none when no machine takes work. The
+/// start would wait there, and the pool be without the warm runner for nothing.
+pub(super) async fn make_way_on_machines(
+    app: &Reconciler,
+    view: &ManagerView,
+    pool: &Pool,
+    profile: &targets::Profile,
+    run: Option<&RunTarget>,
+    starting: &mut Starting<'_>,
+) -> Result<bool> {
+    if !starting.makes_way {
+        return Ok(true);
+    }
+    let (machines, has_room) = targets::platform_machines(&app.database, profile).await?;
+    let room = if has_room {
+        Room::Anywhere
+    } else {
+        Room::Machines(&machines)
+    };
+    make_way(app, view, pool, run, room, starting).await
 }
 
 /// The pool's plain runners no waiting job needs that are idle for certain and
@@ -829,6 +1012,22 @@ async fn claim(
     Ok(claim)
 }
 
+/// Whether another plain runner of the pool than `runner` was claimed since
+/// `grace` and is still in service ([`ANOTHER_RUNNER_IS_CLAIMED`]).
+pub(super) async fn another_runner_is_claimed(
+    connection: &mut SqliteConnection,
+    pool_id: &str,
+    runner: &str,
+    grace: i64,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(ANOTHER_RUNNER_IS_CLAIMED)
+        .bind(pool_id)
+        .bind(runner)
+        .bind(grace)
+        .fetch_one(connection)
+        .await?)
+}
+
 /// The part of [`claim`] under the write lock, for which every webhook waits.
 pub(super) async fn claim_for_a_place(
     connection: &mut SqliteConnection,
@@ -839,13 +1038,7 @@ pub(super) async fn claim_for_a_place(
 ) -> Result<Claim> {
     let now = now_millis();
     let grace = now - GRACE_MILLIS;
-    let another_goes: bool = sqlx::query_scalar(ANOTHER_RUNNER_IS_CLAIMED)
-        .bind(pool_id)
-        .bind(runner)
-        .bind(grace)
-        .fetch_one(&mut *connection)
-        .await?;
-    if another_goes {
+    if another_runner_is_claimed(connection, pool_id, runner, grace).await? {
         return Ok(Claim::Refused);
     }
     if let Some(purpose) = for_place {
