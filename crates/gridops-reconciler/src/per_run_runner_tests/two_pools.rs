@@ -312,7 +312,7 @@ async fn plain_placed(database: &SqlitePool) -> Result<i64> {
 }
 
 /// How many runners for run 100 a machine has taken.
-async fn placed_for_the_run(database: &SqlitePool) -> Result<i64> {
+pub(super) async fn placed_for_the_run(database: &SqlitePool) -> Result<i64> {
     number(
         database,
         "SELECT COUNT(*) FROM workload_placements p JOIN runners r ON r.id=p.workload_id WHERE r.target_run_id=100",
@@ -716,7 +716,7 @@ async fn placed_and_idle(database: &SqlitePool, run: i64) -> Result<i64> {
 
 /// GitHub reports `job` as `status` on the runner `name`. The job's row is written
 /// first, and the runner's only if `runner_too`.
-async fn job_reported(
+pub(super) async fn job_reported(
     database: &SqlitePool,
     job: i64,
     status: &str,

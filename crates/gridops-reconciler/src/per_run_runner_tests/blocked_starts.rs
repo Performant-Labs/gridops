@@ -6,6 +6,7 @@
 //! Whole reconciler passes through the stand-ins of the parent module, on the
 //! real database file.
 
+use super::two_pools::{job_reported, placed_for_the_run};
 use super::*;
 
 pub(super) const SECOND_HOST: &str = "b1000000-0000-4000-8000-000000000002";
@@ -274,6 +275,39 @@ async fn a_finished_per_run_machine_runner_is_not_replaced_by_a_plain_one() -> R
         )
         .await?,
         0
+    );
+    fleet.finish().await
+}
+
+/// A runner that has done its job and is not cleaned up yet takes no other, so it
+/// doesn't tie the run's next job to its platform, whose machine it still fills: the
+/// other platform's machine has room, and takes a runner for the job at once (#439).
+#[tokio::test]
+async fn a_finished_runner_ties_the_runs_next_job_to_no_platform() -> Result<()> {
+    let fleet = fleet(1).await?;
+    let database = &fleet.setup.app.database;
+    sql(database, "UPDATE host_resource_domains SET cpu_millis=1500").await?;
+    let (runner, _) = fleet.running().await?;
+    let name: String = sqlx::query_scalar("SELECT name FROM runners WHERE id=?")
+        .bind(&runner)
+        .fetch_one(database)
+        .await?;
+    job_reported(database, 1000, "in_progress", &name, true).await?;
+    job_reported(database, 1000, "completed", &name, true).await?;
+    add_platform(database, false, 1500).await?;
+    sql(database, &job(1001, 100, 1, &per_run(100))).await?;
+    fleet.pass().await?;
+    assert_eq!(
+        (
+            placed_for_the_run(database).await?,
+            number(
+                database,
+                "SELECT COUNT(*) FROM workload_intents WHERE status='queued'"
+            )
+            .await?
+        ),
+        (2, 0),
+        "(runners a machine has taken for the run, requests that wait)"
     );
     fleet.finish().await
 }
