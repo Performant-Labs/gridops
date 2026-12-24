@@ -1502,7 +1502,7 @@ fn offers<'a>(candidates: impl Iterator<Item = &'a QueuedJobCandidate> + Clone) 
 ///
 /// It keeps no more jobs than it has room for, and of those that ask for a
 /// runner of their own run no more than it has room for runs ([`PoolRoom`]). Of the jobs
-/// that only the same platforms of a pinned pool run, it keeps no more than fit on
+/// that only some platforms of a pinned pool run, it keeps no more than fit on
 /// those platforms' machines (#400).
 fn assign_queued_jobs<O: Into<Offer>>(
     candidates: impl IntoIterator<Item = O>,
@@ -1513,6 +1513,13 @@ fn assign_queued_jobs<O: Into<Offer>>(
         on_platforms: Option<(Vec<bool>, PoolRoom)>,
         eligible: bool,
         turn: Turn,
+    }
+    /// How many of a pool's jobs it keeps: of those only `platforms` run, or of all,
+    /// and of those that ask for a runner of their own run, or of all.
+    struct Limit<'a> {
+        platforms: Option<&'a Vec<bool>>,
+        runs_only: bool,
+        room: i64,
     }
     let mut room = std::collections::HashMap::<String, PoolRoom>::new();
     let mut jobs = Vec::<(QueuedJobKey, bool, Vec<Choice>)>::new();
@@ -1555,46 +1562,74 @@ fn assign_queued_jobs<O: Into<Offer>>(
                 next_pool[job] += 1;
                 let whole = room.get(&choice.pool).copied().unwrap_or_default();
                 let per_run = jobs[job].1;
-                // The limits the job counts for: for which of the pool's jobs, whether
-                // for those of runs only, and how many.
-                let mut limits = Vec::with_capacity(4);
-                for (platforms, room) in choice
+                let counts = |kept: usize, owner: &[Option<usize>], limit: &Limit| {
+                    let (_, per_run, pools) = &jobs[kept];
+                    let on = owner[kept].and_then(|index| pools[index].on_platforms.as_ref());
+                    (*per_run || !limit.runs_only)
+                        && limit.platforms.is_none_or(|limited| {
+                            // Every platform that runs the job is one of the limit's.
+                            on.is_some_and(|(runs, _)| {
+                                runs.iter()
+                                    .zip(limited)
+                                    .all(|(runs, limited)| *limited || !runs)
+                            })
+                        })
+                };
+                let limits = |platforms, room: PoolRoom| {
+                    [(false, room.all), (true, room.for_runs)].map(|(runs_only, room)| Limit {
+                        platforms,
+                        runs_only,
+                        room,
+                    })
+                };
+                let own = choice
                     .on_platforms
-                    .iter()
-                    .map(|(platforms, room)| (Some(platforms), *room))
-                    .chain([(None, whole)])
+                    .as_ref()
+                    .map_or(whole, |(_, room)| *room);
+                if !choice.eligible
+                    || [whole, own]
+                        .iter()
+                        .any(|room| (if per_run { room.for_runs } else { room.all }) <= 0)
                 {
-                    if per_run {
-                        limits.push((platforms, true, room.for_runs));
-                    }
-                    limits.push((platforms, false, room.all));
-                }
-                if !choice.eligible || limits.iter().any(|(.., room)| *room <= 0) {
                     continue;
                 }
                 let keeps = kept.entry(&choice.pool).or_default();
                 keeps.insert((choice.turn, job));
                 owner[job] = Some(index);
-                for (platforms, runs_only, room) in limits {
-                    let counted = || {
-                        keeps.iter().filter(|(_, kept)| {
-                            let (_, per_run, pools) = &jobs[*kept];
-                            (*per_run || !runs_only)
-                                && platforms.is_none_or(|platforms| {
-                                    owner[*kept]
-                                        .and_then(|index: usize| pools[index].on_platforms.as_ref())
-                                        .is_some_and(|(same, _)| same == platforms)
-                                })
+                // One job that counts for every limit that is passed gives up its
+                // place. The new one always does, so there is such a job.
+                while owner[job].is_some() {
+                    let sets = keeps
+                        .iter()
+                        .filter_map(|(_, kept)| jobs[*kept].2[owner[*kept]?].on_platforms.as_ref())
+                        .map(|(platforms, room)| (platforms, *room))
+                        .collect::<std::collections::HashMap<_, _>>();
+                    let passed = sets
+                        .into_iter()
+                        .map(|(platforms, room)| (Some(platforms), room))
+                        .chain([(None, whole)])
+                        .flat_map(|(platforms, room)| limits(platforms, room))
+                        .filter(|limit| counts(job, &owner, limit))
+                        .filter(|limit| {
+                            let kept = keeps
+                                .iter()
+                                .filter(|(_, kept)| counts(*kept, &owner, limit))
+                                .count();
+                            i64::try_from(kept).unwrap_or(i64::MAX) > limit.room
                         })
-                    };
-                    if i64::try_from(counted().count()).unwrap_or(i64::MAX) <= room {
-                        continue;
+                        .collect::<Vec<_>>();
+                    if passed.is_empty() {
+                        break;
                     }
-                    if let Some(last) = counted().next_back().copied() {
-                        keeps.remove(&last);
-                        owner[last.1] = None;
-                        placing.push(last.1);
-                    }
+                    let last = keeps
+                        .iter()
+                        .rev()
+                        .find(|(_, kept)| passed.iter().all(|limit| counts(*kept, &owner, limit)))
+                        .copied();
+                    let Some(last) = last else { break };
+                    keeps.remove(&last);
+                    owner[last.1] = None;
+                    placing.push(last.1);
                 }
                 break;
             }
@@ -2604,6 +2639,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An offer of pool `pinned`, whose whole room is `whole`, to a job that only
+    /// `platforms` run, with room for `room` jobs there (#400).
+    fn on_platforms(
+        id: i64,
+        platforms: &[bool],
+        room: PoolRoom,
+        whole: PoolRoom,
+        since: i64,
+        per_run: bool,
+    ) -> [Offer; 2] {
+        let offer = |pool: &str, room, on_platforms| Offer {
+            job: github(id),
+            pool: pool.to_owned(),
+            room,
+            on_platforms,
+            eligible: true,
+            turn: Turn {
+                since,
+                ..Turn::default()
+            },
+            per_run,
+        };
+        let plenty = PoolRoom {
+            all: 100,
+            for_runs: 100,
+        };
+        [
+            offer("pinned", whole, Some((platforms.to_vec(), room))),
+            offer("last", plenty, None),
+        ]
+    }
+
+    fn passed_on(offers: Vec<[Offer; 2]>) -> Vec<QueuedJobKey> {
+        assign_queued_jobs(offers.into_iter().flatten())
+            .into_iter()
+            .filter(|owner| owner.pool_id == "last")
+            .map(|owner| owner.job)
+            .collect()
+    }
+
+    /// A job that takes a place costs one job its place, not one for each limit.
+    #[test]
+    fn one_job_gives_up_its_place_for_a_job_with_an_earlier_turn() {
+        let whole = PoolRoom {
+            all: 5,
+            for_runs: 2,
+        };
+        let linux = PoolRoom {
+            all: 2,
+            for_runs: 2,
+        };
+        let mac = PoolRoom {
+            all: 3,
+            for_runs: 2,
+        };
+        assert_eq!(
+            passed_on(vec![
+                on_platforms(1, &[false, true], mac, whole, 1, true),
+                on_platforms(2, &[true, false], linux, whole, 2, true),
+                on_platforms(3, &[true, false], linux, whole, 3, false),
+                on_platforms(4, &[true, false], linux, whole, 0, true),
+            ]),
+            [github(2)]
+        );
+    }
+
+    /// Jobs for one architecture and jobs for either share the machines they have in
+    /// common, whichever kind is queued first.
+    #[test]
+    fn jobs_with_overlapping_platforms_share_their_room() {
+        let room = |all| PoolRoom { all, for_runs: all };
+        let either = |id| on_platforms(id, &[true, true, false], room(2), room(6), id, false);
+        let arm = |id| on_platforms(id, &[false, true, false], room(2), room(6), id, false);
+        assert_eq!(
+            passed_on(vec![either(1), either(2), arm(3), arm(4)]),
+            [github(3), github(4)]
+        );
+        assert_eq!(
+            passed_on(vec![arm(1), arm(2), either(3), either(4)]),
+            [github(3), github(4)]
+        );
     }
 
     /// #400: queue ownership reads the few allocations still held, never the history.

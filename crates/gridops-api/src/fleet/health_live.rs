@@ -2197,7 +2197,8 @@ mod tests {
         let host = seeded.id("host-i")?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "UPDATE runner_pools SET max_count=20;
-             UPDATE host_resource_domains SET cpu_millis=16000,memory_mib=65536 WHERE host_id='{host}';"
+             UPDATE host_resource_domains SET cpu_millis=16000,memory_mib=65536 WHERE host_id='{host}';
+             INSERT INTO host_target_grants (host_id,target_id,allow_schedule) SELECT '{host}',id,1 FROM fleet_ci_targets;"
         )))
         .execute(&seeded.db)
         .await?;

@@ -11,6 +11,8 @@
 //! host always is. Every view of the queue (the scaler's demand, the
 //! ownership the Overview shows, GitHub's and GitLab's) changes together.
 
+use std::fmt::Write as _;
+
 use anyhow::{Context as _, Result};
 use gridops_core::{
     assigned_queued_jobs, autoscaling::waiting_gitlab_jobs, connect_database_path,
@@ -363,13 +365,13 @@ async fn a_pool_keeps_the_jobs_of_its_eligible_platform_and_passes_on_the_others
 /// budget is 16 CPUs; `linux-host-i` reserves 4 each, so a machine holds four of its
 /// runners, below its maximum of 20.
 fn overflow_pools() -> String {
-    let mut sql = github_pools();
-    sql.push_str(&format!(
-        "UPDATE runner_pools SET choose_first=1,max_count=20 WHERE id='linux-host-i';
+    format!(
+        "{}
+         UPDATE runner_pools SET choose_first=1,max_count=20 WHERE id='linux-host-i';
          UPDATE runner_pools SET choose_last=1,max_count=20 WHERE id='linux';
-         UPDATE pool_execution_profiles SET cpu_millis=4000 WHERE id='{PINNED_PROFILE}';"
-    ));
-    sql
+         UPDATE pool_execution_profiles SET cpu_millis=4000 WHERE id='{PINNED_PROFILE}';",
+        github_pools()
+    )
 }
 
 impl Queue {
@@ -527,11 +529,7 @@ async fn the_scarcest_budget_and_other_pools_runners_limit_the_room() -> Result<
         .await?;
     assert_eq!(queue.demand().await?, (2, 4));
     queue.placed(0, HOST_I, true, None).await?;
-    queue
-        .sql(
-            "UPDATE runners SET pool_id='linux'; UPDATE capacity_allocations SET memory_mib=16384;",
-        )
-        .await?;
+    queue.sql("UPDATE runners SET pool_id='linux';").await?;
     assert_eq!(queue.demand().await?, (1, 5));
     queue.close().await
 }
@@ -548,13 +546,14 @@ async fn platforms_that_share_a_machine_share_its_room() -> Result<()> {
         "x64",
         "target-gh",
     ));
-    sql.push_str(&format!(
+    write!(
+        sql,
         "UPDATE pool_execution_profiles SET cpu_millis=4000 WHERE pool_id='linux-host-i';
          INSERT INTO profile_host_selectors (profile_id,kind,host_id) VALUES ('31600000-0000-4000-8000-0000000000a2','host','{HOST_I}');
          INSERT INTO host_backends (id,host_id,domain_id,runtime_kind,execution_os,architecture,readiness,enabled,created_at,updated_at)
            VALUES ('{HOST_I}-native','{HOST_I}','{HOST_I}-root','native_process','linux','x64','ready',1,1,1);
          UPDATE host_target_grants SET allow_native=1;"
-    ));
+    )?;
     let queue = Queue::new(&sql).await?;
     queue.linux_jobs(6).await?;
     assert_eq!(queue.demand().await?, (4, 2));
@@ -702,10 +701,11 @@ async fn a_free_mac_is_no_room_for_a_linux_job() -> Result<()> {
         "arm64",
         "target-gh",
     ));
-    sql.push_str(&format!(
+    write!(
+        sql,
         "UPDATE pool_execution_profiles SET cpu_millis=4000 WHERE id='{on_mac}';
          INSERT INTO profile_host_selectors (profile_id,kind,host_id) VALUES ('{on_mac}','host','{MAC}');"
-    ));
+    )?;
     let queue = Queue::new(&sql).await?;
     for number in 0..3 {
         queue.placed(number, HOST_I, true, None).await?;
