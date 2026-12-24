@@ -275,8 +275,11 @@ longer than a moment, so the check doesn't look for them:
 - **A run with several jobs can cost a warm runner although the machine has
   room,** because a machine prepares only a few runners at a time (#437).
 - **A free place can stay empty until the next pass,** 30 seconds unless set
-  otherwise: in a full pool where a run waits, and after an outage. No later job
-  may have a request there meanwhile.
+  otherwise: after an outage, and in a pool that may use the built-in host. No
+  later job may have a request there meanwhile. The place of a finished runner on
+  a machine is given on within seconds, in the same order as in a pass
+  ([Fleet agent](fleet-agent.md), #426); only a warm runner that has to make way
+  for a run goes in a pass.
 - **A younger job can go first in a short moment inside a pass,** when a machine
   comes back or a failed start is recorded just between two of its steps.
 

@@ -17,7 +17,7 @@ mod plain_behind_runs;
 mod queued_jobs;
 mod retried_starts;
 mod silent_machines;
-mod two_pools;
+pub(super) mod two_pools;
 mod unanswered;
 // A warm runner is not swapped for a cold one (#405).
 mod warm_runner;
@@ -31,7 +31,7 @@ use gitlab_lifecycle_tests::{Fleet, HOST};
 use gridops_core::fleet::protocol::outcomes::FailureCode;
 use start_tests::{PASS_LIMIT, Registration, Setup};
 
-const LABEL: &str = "self-hosted-linux-fast";
+pub(super) const LABEL: &str = "self-hosted-linux-fast";
 const MINUTE: i64 = 60_000;
 /// Longer than any grace period of the clean-up, and shorter than the idle
 /// timeout of the pools here (a day), so what goes after it was cleaned up.
@@ -48,14 +48,14 @@ impl Registration {
 
 /// An autoscaling Docker pool for [`LABEL`] on the built-in host, from none to
 /// `max` runners, whose idle timeout is a day.
-fn pool(id: &str, max: i64, created_at: i64) -> String {
+pub(super) fn pool(id: &str, max: i64, created_at: i64) -> String {
     format!(
         r#"INSERT INTO runner_pools (id,installation_id,name,scope,image,provider,providers,labels,docker_image,tart_image,desired_count,min_count,max_count,idle_timeout_minutes,autoscaling_enabled,created_at,updated_at)
              VALUES ('{id}',1,'{id}','organization','runner:latest','docker','["docker"]','["{LABEL}","shared"]','runner:latest','',0,0,{max},1440,1,{created_at},{created_at});"#
     )
 }
 
-const REPOSITORIES: &str = "INSERT INTO repositories (id,installation_id,owner,name,full_name,private,default_branch,html_url,last_synced_at,created_at,updated_at)
+pub(super) const REPOSITORIES: &str = "INSERT INTO repositories (id,installation_id,owner,name,full_name,private,default_branch,html_url,last_synced_at,created_at,updated_at)
       VALUES (10,1,'octo-org','app','octo-org/app',0,'main','https://github.com/octo-org/app',1,1,1),
              (11,1,'octo-org','web','octo-org/web',0,'main','https://github.com/octo-org/web',1,1,1);";
 
@@ -70,7 +70,7 @@ async fn setup(extra: &str) -> Result<Setup> {
     .await
 }
 
-async fn sql(database: &SqlitePool, sql: &str) -> Result<()> {
+pub(super) async fn sql(database: &SqlitePool, sql: &str) -> Result<()> {
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
         .execute(database)
         .await?;
@@ -78,7 +78,7 @@ async fn sql(database: &SqlitePool, sql: &str) -> Result<()> {
 }
 
 /// Switches the per-run setting of every pool.
-async fn switch(database: &SqlitePool, on: bool) -> Result<()> {
+pub(super) async fn switch(database: &SqlitePool, on: bool) -> Result<()> {
     sql(
         database,
         &format!("UPDATE runner_pools SET per_run_runners={}", i64::from(on)),
@@ -87,7 +87,7 @@ async fn switch(database: &SqlitePool, on: bool) -> Result<()> {
 }
 
 /// Run `id` in repository 10.
-fn run(id: i64, event: &str, branch: &str) -> String {
+pub(super) fn run(id: i64, event: &str, branch: &str) -> String {
     let created = now_millis() - 60 * MINUTE;
     format!(
         "INSERT INTO workflow_runs (id,repository_id,workflow_name,run_number,event,status,head_branch,head_sha,html_url,github_created_at,github_updated_at,created_at,updated_at)
@@ -96,7 +96,7 @@ fn run(id: i64, event: &str, branch: &str) -> String {
 }
 
 /// A job of `run` that has waited `minutes` for `label`.
-fn job(id: i64, run: i64, minutes: i64, label: &str) -> String {
+pub(super) fn job(id: i64, run: i64, minutes: i64, label: &str) -> String {
     let queued = now_millis() - minutes * MINUTE;
     format!(
         r#"INSERT INTO workflow_jobs (id,run_id,name,status,labels,html_url,created_at,updated_at)
@@ -104,7 +104,7 @@ fn job(id: i64, run: i64, minutes: i64, label: &str) -> String {
     )
 }
 
-fn per_run(run: i64) -> String {
+pub(super) fn per_run(run: i64) -> String {
     format!("{LABEL}--run-{run}")
 }
 
@@ -130,7 +130,7 @@ async fn cancel(database: &SqlitePool, job: i64) -> Result<()> {
 
 /// Lets `minutes` pass for everything recorded about pools, runs, jobs and
 /// runners: every time in those tables moves that far into the past.
-async fn later(database: &SqlitePool, minutes: i64) -> Result<()> {
+pub(super) async fn later(database: &SqlitePool, minutes: i64) -> Result<()> {
     let columns: Vec<(String, String)> = sqlx::query_as(
         r"SELECT t.name,c.name FROM sqlite_master t JOIN pragma_table_info(t.name) c
            WHERE t.type='table' AND (t.name LIKE 'runner%' OR t.name LIKE 'workflow%')
@@ -194,7 +194,7 @@ async fn github_shows(setup: &Setup, status: &str, busy: bool) -> Result<Vec<Str
 /// Passes have seen for three minutes that the machines' runners in service
 /// listen for jobs and have none. Without that no waiting work gets the place of
 /// one (#405).
-async fn seen_listening(setup: &Setup) -> Result<()> {
+pub(super) async fn seen_listening(setup: &Setup) -> Result<()> {
     for runner in github_shows(setup, "online", false).await? {
         setup
             .app
@@ -745,6 +745,7 @@ async fn a_pool_being_deleted_starts_no_per_run_runner() -> Result<()> {
         &ManagerView::from_list(listed),
         false,
         true,
+        PassKind::Normal,
     )
     .await?;
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runners WHERE pool_id='ci'")

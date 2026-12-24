@@ -88,6 +88,7 @@ impl Harness {
                 tart_lane::SLOT_WATCH_INTERVAL,
             )),
             sightings: Arc::default(),
+            early: Arc::default(),
             demands: Arc::default(),
             kept_places: Arc::default(),
         };

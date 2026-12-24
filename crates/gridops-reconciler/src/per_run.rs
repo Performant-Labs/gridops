@@ -45,9 +45,9 @@ use sqlx::SqliteConnection;
 use super::{
     GivesUp, Lookups, ManagerView, Pool, ProvisionAttempt, Reconciler, RunStart, Runner,
     active_status, builtin_host, cleanup_unrecorded_manager_runner, compatible_runner_provider,
-    delete_runner, fleet, host_may_admit, platform_placement, reachable_providers,
-    release_runner_capacity, reserve_runner_capacity, run_start, runners, system_event, tart_lane,
-    vm_slots_report,
+    delete_runner, early_pass::PassKind, fleet, host_may_admit, platform_placement,
+    reachable_providers, release_runner_capacity, reserve_runner_capacity, run_start, runners,
+    system_event, tart_lane, vm_slots_report,
 };
 
 /// How long a runner must have been connected, and its run without a waiting
@@ -465,6 +465,8 @@ async fn requests_before(
 /// What a pass knows while it starts a pool's runners.
 pub(super) struct Starting<'a> {
     pub(super) demand: &'a PoolDemand,
+    /// In an early round (#426) no runner is given up and GitHub isn't asked.
+    pub(super) kind: PassKind,
     /// The pool also starts runners on the built-in host. In one that runs on machines
     /// only nothing changes for the turn of a plain job (#432).
     pub(super) mixed: bool,
@@ -521,12 +523,14 @@ pub(super) struct Starting<'a> {
 impl<'a> Starting<'a> {
     pub(super) fn new(
         demand: &'a PoolDemand,
+        kind: PassKind,
         mixed: bool,
         plain_missing: usize,
         below_minimum: usize,
     ) -> Self {
         Self {
             demand,
+            kind,
             mixed,
             at: 0,
             waited_for: HashMap::new(),
@@ -1473,6 +1477,7 @@ async fn make_place(
     if starting.demand.spare_plain.is_empty() && starting.demand.kept_for_older_jobs.is_empty() {
         return Ok(Made::Nothing);
     }
+    let early = starting.kind == PassKind::Early;
     if starts[0] == RunnerPurpose::Plain
         && starting.withheld > 0
         && starting.job().is_some()
@@ -1496,8 +1501,9 @@ async fn make_place(
                 starting.end(purpose);
                 continue;
             }
-            // Jobs need every idle runner, as far as is known.
-            _ if demand.spare_plain.is_empty() => Freed::Soon,
+            // Jobs need every idle runner, as far as is known. Or this is an early
+            // round, which gives up none: the run holds the place it waits for.
+            _ if demand.spare_plain.is_empty() || early => Freed::Soon,
             // No runner can go at all, so no other run has a place either.
             RunStart::Possible | RunStart::PossibleOnMachines { full: None, .. } => {
                 let room = Room::Anywhere;
@@ -1567,7 +1573,7 @@ async fn make_place(
             }
         }
     }
-    if one_can_start {
+    if one_can_start && !early {
         let kept = &starting.demand.kept_for_older_jobs;
         starting.lookups.look_at(app, pool, kept).await?;
     }
@@ -1600,7 +1606,8 @@ pub(super) async fn make_way(
     let purpose = run.map_or(RunnerPurpose::Plain, |run| RunnerPurpose::Run(run.clone()));
     let for_place = Some((&purpose, starting.withheld));
     let (demand, lookups) = (starting.demand, &mut starting.lookups);
-    let gave_one_up = places.coming_back == 0
+    let gave_one_up = starting.kind == PassKind::Normal
+        && places.coming_back == 0
         && make_room(app, view, pool, demand, room, for_place, lookups).await? == Freed::One;
     if gave_one_up {
         starting.made_places += 1;

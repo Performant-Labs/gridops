@@ -256,8 +256,15 @@ Known problems in the current release are in the README's
   runner the moment the agent says it is gone, and places the waiting request
   when the agent's `Cleaned` result arrives, instead of after one to three
   30-second passes. Capacity is still released only by `Cleaned`; the pass
-  remains the fallback. A pool with no request waiting still asks for its
-  replacement on the next pass. No migration, no agent change. (#410)
+  remains the fallback. No migration, no agent change. (#410)
+- **A finished runner's replacement is also asked for within seconds when no
+  request is waiting.** It used to wait for the next 30-second pass, 16 s at the
+  median on a busy host. The reconciler now runs an early round over its pools
+  as soon as a place is freed, at most one every 3 seconds: the same rules, order
+  and limits as a pass, but it removes no running runner and asks GitHub nothing. Only
+  pools that run on fleet machines alone take part; one that may use the built-in
+  host waits for the pass as before. No setting, no migration, no agent change.
+  (#426)
 
 ### Fixed
 
