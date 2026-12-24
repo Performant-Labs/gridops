@@ -148,7 +148,7 @@ jobs:
           GUARD_SCRIPT: ${{ steps.base-guard.outputs.script }}
         run: node "$GUARD_SCRIPT"
 
-  # The Rust job runs as four jobs at the same time: these checks, and the tests in three parts
+  # The Rust job runs as six jobs at the same time: these checks, and the tests in five parts
   # (scripts/rust-test-parts.mjs). As one job it took 55 minutes. The job `rust` below sums them up.
   rust-checks:
     name: Rust format and lint
@@ -215,12 +215,12 @@ jobs:
         run: sh scripts/test-check-temp-leaks.sh
 
   rust-tests:
-    name: Rust tests (part ${{ matrix.part }} of 3)
+    name: Rust tests (part ${{ matrix.part }} of 5)
     # One failing part must not hide what the others would find.
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3]
+        part: [1, 2, 3, 4, 5]
     runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.TRUSTED_CI_AUTHORS || '[]'), github.event.pull_request.user.login))) && 'self-hosted-linux-fast' || 'ubuntu-latest' }}
     # A part takes about 25 minutes, 11 of them to compile. A busy runner host pushed the
     # single job past 45 minutes, 1.5 times its usual time (PR #403, 2026-12-22).
