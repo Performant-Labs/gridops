@@ -69,8 +69,9 @@ up the warm runner only once the host has admitted the new one. If the host is
 full, only a warm runner of the same kind, Docker or macOS, can make way. Two
 exceptions. For the Mac's line for VM slots, an idle runner on a machine leaves
 first (see [below](#known-limits)), because its place takes a while to come free
-and the turn would be lost. And for a platform that runs both on machines and on the built-in host, a
-machine that is up counts as able to start the runner, even when it is full.
+and the turn would be lost. And for a platform that runs both on machines and on
+the built-in host, a machine that is up counts as able to start the runner, even
+when it is full.
 
 A pool is in the line for the Mac's slots only while it asks for a slot. It also
 asks while a place of its own is on its way back for a waiting run, so it keeps
@@ -111,9 +112,10 @@ machines all take no work (below), and costs it no warm runner.
 It starts in another pool with room, or here once a machine is back.
 
 **A run that can't be served now keeps its turn but holds no place,** so the
-jobs behind it go on. The exception is a place that a warm runner on a machine left
-for it: that one is kept for half an hour or longer (see [Known limits](#known-limits)). A start that is refused or put off, because the Mac's
-slots are taken for example, stops only the jobs that need the same provider.
+jobs behind it go on. The exception is a place that a warm runner on a machine
+left for it: that one is kept for half an hour or longer (see
+[Known limits](#known-limits)). A start that is refused or put off, because the
+Mac's slots are taken for example, stops only the jobs that need the same provider.
 On machines a pool has at most one start request waiting per platform for its
 runs, for the run it serves next. When a run with an earlier turn arrives, a
 request of a later run that still waits is withdrawn, and asked for again
@@ -206,7 +208,8 @@ platforms.
   wait for the host.** In a full pool the idle runner's place comes free only when
   its machine has proved it gone, and the host may be full by then. The run keeps
   the place for half an hour the first time, or until the host refuses it for another
-  reason than a lack of room. No other job of the pool gets the place meanwhile.
+  reason than a lack of room. No job behind the run gets the place meanwhile, and a
+  start request behind it that would take the place on a machine is withdrawn.
   After that a further idle runner goes only once the host has admitted a run, and
   the run keeps that place twice as long as the last one, up to 32 hours. On
   the built-in Docker host, which has no line, that is so from the start. A
@@ -334,8 +337,8 @@ own, and the run waits in both:
 Four limits are accepted. The last one also holds in a single pool:
 
 - **The pool that no longer counts the job doesn't ask again.** Its request goes
-  when a run with an earlier turn there needs the machine, and after 10 minutes
-  without a machine, as any request. From then on the run waits only in the pool
+  when a run with an earlier turn there needs the machine or keeps the place it
+  would take, and after 10 minutes without a machine, as any request. From then on the run waits only in the pool
   that counts its job, as a run that never moved does.
 - **A broken machine can hold the run, 15 minutes at a time, for as long as its
   starts fail.** Its pool's request is placed there, so the one in the other pool

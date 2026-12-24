@@ -1192,6 +1192,7 @@ async fn reconcile_pool(
     });
     if !provisioning_blocked && !pool.paused {
         per_run::hold_platforms_without_machines(app, pool, builtin_enabled, &mut starting).await?;
+        per_run::free_the_kept_place(app, pool, &starting).await?;
     }
     // The deferral this pass records, once, however many starts were refused.
     let mut refusal: Option<Refusal> = None;
