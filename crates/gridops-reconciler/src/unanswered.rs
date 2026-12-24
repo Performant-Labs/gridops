@@ -1,6 +1,6 @@
 //! Since when GitHub has failed to say whether a fleet runner is idle (#434).
 //!
-//! A runner GitHub gives no answer about is never removed: it may have a job. But
+//! A runner GitHub gives no answer about is not removed for that: it may have a job. But
 //! it must not hold up a waiting run for ever either, so its failures are timed.
 //! After [`WARN_AFTER`] the operator gets an event; after [`LIMIT`] a second one,
 //! and from then on its place is no room for a run
@@ -417,7 +417,7 @@ pub(super) async fn failed(
             (
                 GITHUB_GIVES_NO_ANSWER_EVENT,
                 format!(
-                    "{why} Its place no longer counts as room for a workflow run, so another pool can take the run's jobs. The runner stays, because it may have a job. Last error: {error}"
+                    "{why} Its place no longer counts as room for a workflow run, so another pool can take the run's jobs. The runner may have a job, so it stays unless GitHub removes its registration, which it refuses while a job runs. Last error: {error}"
                 ),
             )
         } else if ran >= WARN_AFTER && standing.is_empty() {

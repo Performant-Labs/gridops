@@ -4333,13 +4333,8 @@ async fn delete_runner(
     retire_runner(app, view, pool, runner, None).await
 }
 
-/// How long GitHub may take to say that a registration is removed.
-const DEREGISTRATION_LIMIT: Duration = Duration::from_secs(10);
-
 /// [`delete_runner`], of a runner whose registration `deregistered` GitHub has
-/// removed already, if it is given: then GitHub is not asked again (#434). One that
-/// GitHub gives no answer about in time stays, unless it has failed: it may have a
-/// job, and whatever wanted it removed asks again.
+/// removed already, if it is given: then GitHub is not asked again (#434).
 async fn retire_runner(
     app: &Reconciler,
     view: &ManagerView,
@@ -4380,11 +4375,7 @@ async fn retire_runner(
     } else if removed.is_none() {
         let removed = &mut removed;
         let target = registration_target(pool, runner);
-        let token = installation_token(app, runner.installation_id);
-        let token = tokio::time::timeout(DEREGISTRATION_LIMIT, token)
-            .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("GitHub gave no token in time")));
-        match token {
+        match installation_token(app, runner.installation_id).await {
             Ok(Some(token)) => {
                 let github_cleanup = async {
                     let github_runner_id = match runner.github_runner_id {
@@ -4410,20 +4401,8 @@ async fn retire_runner(
                     let gone = app.github.remove_runner(&path, &token).await?;
                     *removed = gone.then_some(github_runner_id);
                     Ok(gone)
-                };
-                let github_cleanup = match tokio::time::timeout(
-                    DEREGISTRATION_LIMIT,
-                    github_cleanup,
-                )
-                .await
-                {
-                    Ok(answer) => answer,
-                    Err(_) if runner.status != "failed" => {
-                        tracing::warn!(runner_id = %runner.id, "GitHub did not say in time whether it removed a runner's registration; keeping the runner");
-                        return Ok(false);
-                    }
-                    Err(_) => Err(anyhow::anyhow!("GitHub gave no answer in time")),
-                };
+                }
+                .await;
                 match github_cleanup {
                     Ok(false) if runner.status != "failed" => {
                         tracing::info!(runner_id = %runner.id, "GitHub says the runner is running a job; keeping it");

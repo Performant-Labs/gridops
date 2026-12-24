@@ -188,7 +188,7 @@ next time. If the failures last:
   runner's registration. GitHub refuses that while the runner has a job, so a
   removal proves that it has none, and GridOps then removes the runner: at most
   one per pool and pass, and not while a job that was just queued could still go
-  to it. Any other answer keeps the runner, its container and its machine's
+  to it. A pass waits at most 5 seconds for that answer. Any other answer keeps the runner, its container and its machine's
   capacity (#448). An administrator can remove it by hand.
 
 One risk is left: if GitHub hands out a job that has been queued for longer than
