@@ -11,7 +11,7 @@ const OTHER_HOST: &str = "b1000000-0000-4000-8000-000000000101";
 
 /// `pool-gh`, chosen first, with one place; `pool-two` with room for more, whose machine is full; and
 /// run 100, which waits for `jobs` runners.
-async fn two_pools(jobs: i64) -> Result<Fleet> {
+pub(super) async fn two_pools(jobs: i64) -> Result<Fleet> {
     let mut fleet = fleet(jobs).await?;
     fleet.add_machine(1, 500).await?;
     let database = &fleet.setup.app.database;
@@ -50,7 +50,7 @@ async fn two_pools(jobs: i64) -> Result<Fleet> {
 }
 
 /// A pass while `pool-gh`'s machine was last heard `minutes` ago.
-async fn pass_with(fleet: &Fleet, minutes: i64) -> Result<()> {
+pub(super) async fn pass_with(fleet: &Fleet, minutes: i64) -> Result<()> {
     fleet.fresh().await?;
     last_heard(&fleet.setup.app.database, HOST, minutes).await?;
     pass(&fleet.setup).await
@@ -369,7 +369,11 @@ async fn a_run_with_two_jobs_keeps_its_request_until_both_have_a_runner() -> Res
 }
 
 /// Copies the start request `request` and its runner to `pool`.
-async fn same_request_in(database: &SqlitePool, request: &str, pool: &str) -> Result<()> {
+pub(super) async fn same_request_in(
+    database: &SqlitePool,
+    request: &str,
+    pool: &str,
+) -> Result<()> {
     let (operation, runner) = (
         "d1000000-0000-4000-8000-000000000001",
         "d1000000-0000-4000-8000-000000000002",
@@ -683,7 +687,7 @@ async fn a_runner_in_a_third_pool_covers_the_job_and_the_request_stays() -> Resu
 }
 
 /// The machines take the requests they have room for, as between two passes.
-async fn machines_take_requests(fleet: &Fleet) -> Result<()> {
+pub(super) async fn machines_take_requests(fleet: &Fleet) -> Result<()> {
     fleet.fresh().await?;
     gridops_core::fleet::service::FleetService::new(fleet.setup.app.database.clone())
         .admit_queued(&gridops_core::fleet::Principal::Reconciler, 100)

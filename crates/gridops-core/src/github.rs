@@ -88,12 +88,11 @@ impl GitHubClient {
         }
         let response = request.send().await?;
         if !response.status().is_success() {
-            let status = response.status();
-            let details = response.text().await.unwrap_or_default();
-            bail!(
-                "GitHub API request failed ({status}): {}",
-                details.chars().take(500).collect::<String>()
-            );
+            let answer = GitHubAnswer::read(response).await?;
+            let body = String::from_utf8_lossy(&answer.body);
+            let details = body.chars().take(500).collect::<String>();
+            let message = format!("GitHub API request failed ({}): {details}", answer.status);
+            return Err(answer.refused(message).into());
         }
         Ok(response)
     }
@@ -162,6 +161,40 @@ impl GitHubClient {
             }
             Some((status, details)) => delete_failed(status, &details),
         }
+    }
+
+    /// Removes a self-hosted runner's registration, and says whether that proves
+    /// that the runner has no job and gets none (#434): GitHub refuses it while one
+    /// runs. Its documentation does not say so, but production logs show it. Unlike for [`Self::remove_runner`], a 404 is an error: GitHub also
+    /// answers so for what the caller may not see.
+    pub async fn remove_runner_for_certain(
+        &self,
+        target: RunnerTarget<'_>,
+        token: &str,
+        runner_id: i64,
+    ) -> Result<RunnerRemoval> {
+        let path = match target {
+            RunnerTarget::Repository { owner, repository } => {
+                format!("/repos/{owner}/{repository}/actions/runners/{runner_id}")
+            }
+            RunnerTarget::Organization { organization } => {
+                format!("/orgs/{organization}/actions/runners/{runner_id}")
+            }
+        };
+        let response = self
+            .api_request(Method::DELETE, &path, token)
+            .send()
+            .await?;
+        let answer = GitHubAnswer::read(response).await?;
+        if answer.status == StatusCode::NO_CONTENT {
+            return Ok(RunnerRemoval::Removed);
+        }
+        if answer.status == StatusCode::UNPROCESSABLE_ENTITY
+            && String::from_utf8_lossy(&answer.body).contains("running a job")
+        {
+            return Ok(RunnerRemoval::HasAJob);
+        }
+        Err(answer.refused(answer.reason()).into())
     }
 
     /// Sends a POST with no response body; the status and body when GitHub
@@ -249,6 +282,19 @@ impl GitHubClient {
             },
         );
         Ok(response.token)
+    }
+
+    /// The App's installation as GitHub has it now, asked as the App itself, which
+    /// works while the installation is suspended.
+    pub async fn installation_with_credentials(
+        &self,
+        installation_id: i64,
+        app_id: &str,
+        private_key: &str,
+    ) -> Result<GitHubInstallation> {
+        let jwt = app_jwt(app_id, private_key)?;
+        self.get(&format!("/app/installations/{installation_id}"), &jwt)
+            .await
     }
 
     /// The App as GitHub has it now, which follows renames and transfers.
@@ -413,7 +459,7 @@ impl GitHubClient {
             return Ok(None);
         }
         if !answer.status.is_success() {
-            bail!("{}", answer.reason());
+            return Err(answer.refused(answer.reason()).into());
         }
         Ok(Some(answer.json()?))
     }
@@ -511,8 +557,8 @@ struct InstallationToken {
 pub struct GitHubAnswer {
     pub status: StatusCode,
     /// A rate limit: a 429, or a 403 with `x-ratelimit-remaining: 0` (the
-    /// primary limit) or a `retry-after` (a secondary one). A 403 with
-    /// requests to spare is a refusal, not a limit.
+    /// primary limit) or a `retry-after` (a secondary one), or whose text says
+    /// so. Any other 403 is a refusal, not a limit.
     pub rate_limited: bool,
     pub body: Vec<u8>,
 }
@@ -527,16 +573,28 @@ impl GitHubAnswer {
                 .and_then(|value| value.to_str().ok())
                 .map(str::trim)
         };
+        let limit_headers =
+            header("x-ratelimit-remaining") == Some("0") || header("retry-after").is_some();
+        let body = response.bytes().await?.to_vec();
         let rate_limited = status == StatusCode::TOO_MANY_REQUESTS
             || (status == StatusCode::FORBIDDEN
-                && (header("x-ratelimit-remaining") == Some("0")
-                    || header("retry-after").is_some()));
-        let body = response.bytes().await?.to_vec();
+                && (limit_headers
+                    || String::from_utf8_lossy(&body)
+                        .to_lowercase()
+                        .contains("rate limit")));
         Ok(Self {
             status,
             rate_limited,
             body,
         })
+    }
+
+    fn refused(&self, message: String) -> GitHubRefused {
+        GitHubRefused {
+            status: self.status,
+            rate_limited: self.rate_limited,
+            message,
+        }
     }
 
     /// The body as JSON.
@@ -560,6 +618,33 @@ impl GitHubAnswer {
         }
     }
 }
+
+/// What [`GitHubClient::remove_runner_for_certain`] found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RunnerRemoval {
+    /// It is registered no more: it had no job, and can get none.
+    Removed,
+    HasAJob,
+}
+
+/// GitHub answered, but not with what was asked for: the source of the error a
+/// call returns then, for a caller that must tell a refusal from an outage or a
+/// rate limit (#434).
+#[derive(Debug)]
+pub struct GitHubRefused {
+    pub status: StatusCode,
+    /// See [`GitHubAnswer::rate_limited`].
+    pub rate_limited: bool,
+    message: String,
+}
+
+impl std::fmt::Display for GitHubRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GitHubRefused {}
 
 impl std::fmt::Debug for GitHubAnswer {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -15,6 +15,7 @@ mod gitlab_poll;
 mod per_run;
 mod sightings;
 mod tart_lane;
+mod unanswered;
 
 // #344 (a): the daily cache-gate scan.
 #[cfg(test)]
@@ -130,6 +131,8 @@ struct Reconciler {
     sightings: Arc<sightings::Sightings>,
     /// What each pool's demand was when this pass first asked (#405).
     demands: Arc<demands::PassDemands>,
+    /// The places pools keep for a run while the built-in host is busy (#432).
+    kept_places: Arc<per_run::KeptPlaces>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -548,6 +551,7 @@ async fn main() -> Result<()> {
         )),
         sightings: Arc::default(),
         demands: Arc::default(),
+        kept_places: Arc::default(),
     };
 
     tracing::info!("GridOps Rust reconciler started");
@@ -1172,10 +1176,17 @@ async fn reconcile_pool(
             .filter(|runner| !per_run::is_for_a_run(runner) && active_status(&runner.status))
             .count()
     };
+    let mixed = starts_on_the_host(app, pool, builtin_enabled).await?;
+    let mut turns = Vec::new();
     let mut starts = Vec::new();
+    let lacks = |count: i64| {
+        usize::try_from(count)
+            .unwrap_or_default()
+            .saturating_sub(plain_active(&refreshed))
+    };
+    let (missing, below_minimum) = (lacks(desired), lacks(pool.min_count));
     if !provisioning_blocked && !pool.paused {
-        let missing = usize::try_from(desired)?.saturating_sub(plain_active(&refreshed));
-        starts = per_run::starts(&demand, missing);
+        (turns, starts) = per_run::starts(&demand, missing, mixed).into_iter().unzip();
     }
     let runs_wait = starts
         .iter()
@@ -1184,9 +1195,16 @@ async fn reconcile_pool(
     let mut removed = cleaned_up;
     let mut capacity_deferred = false;
     let mut held_back = false;
-    let mut starting = per_run::Starting::new(&demand);
+    let mut starting = per_run::Starting::new(&demand, mixed, missing, below_minimum);
+    starting.kept_place = per_run::kept_place(app, view, pool, builtin_enabled, &demand).await?;
+    starting.in_use = app.kept_places.in_use(pool);
+    let kept = starts.iter().position(|purpose| {
+        matches!(purpose, RunnerPurpose::Run(run) if starting.kept_place.as_ref() == Some(run))
+    });
+    starting.kept_turn = kept.map(|at| turns[at]);
     if !provisioning_blocked && !pool.paused {
         per_run::hold_platforms_without_machines(app, pool, builtin_enabled, &mut starting).await?;
+        per_run::free_the_kept_place(app, pool, &starting).await?;
     }
     // The deferral this pass records, once, however many starts were refused.
     let mut refusal: Option<Refusal> = None;
@@ -1225,13 +1243,13 @@ async fn reconcile_pool(
         && gridops_core::fleet::targets::is_gitlab_pool(&app.database, &pool.id).await?;
     let mut any_started = false;
     let mut failure = None;
-    // A start that can't be made now, or is refused, stops only what needs the
-    // same provider, machine or kind of place: the jobs behind it go on.
+    // A start that can't be made now ends only those with the same need
+    // (`per_run`, "What a start stands for"): the jobs behind it go on.
     for (at, purpose) in starts.iter().enumerate() {
-        if starting.done.contains(purpose) {
+        starting.at = turns[at];
+        if starting.ended(purpose) {
             continue;
         }
-        starting.at = at;
         let attempt = start_next(
             app,
             view,
@@ -1251,6 +1269,12 @@ async fn reconcile_pool(
                 break;
             }
         };
+        if matches!(
+            attempt,
+            ProvisionAttempt::Provisioned | ProvisionAttempt::Started
+        ) {
+            per_run::made(app, pool, purpose, &mut starting);
+        }
         match attempt {
             ProvisionAttempt::Provisioned => {
                 provisioned += 1;
@@ -1261,10 +1285,10 @@ async fn reconcile_pool(
             ProvisionAttempt::HeldBack => {
                 held_back = true;
                 starting.refused.insert("tart".to_owned());
-                starting.done.push(purpose.clone());
+                starting.end(purpose);
             }
             ProvisionAttempt::NoDemand | ProvisionAttempt::Refused => {
-                starting.done.push(purpose.clone());
+                starting.end(purpose);
             }
             // What is left of the pool belongs to its deletion.
             ProvisionAttempt::PoolDeleting => {
@@ -1277,8 +1301,11 @@ async fn reconcile_pool(
                 provider,
             } => {
                 note_line_wait(app, reason.as_deref(), full_provider.as_deref());
+                let waits_for_room = full_provider.is_some()
+                    || in_tart_line(reason.as_deref(), full_provider.as_deref());
+                per_run::host_refused(app, pool, purpose, waits_for_room, &mut starting);
                 starting.refused.extend(provider);
-                starting.done.push(purpose.clone());
+                starting.end(purpose);
                 Refusal {
                     reason,
                     full_provider,
@@ -1294,6 +1321,17 @@ async fn reconcile_pool(
         // A start asked for just now may wait for a machine, with a job behind
         // it: an eviction later in this pass has to see it (#405).
         app.demands.forget(&pool.id).await;
+    }
+    // The pool also waits in the Mac's line while one of its places comes back.
+    let reason = starting.host_waits.take();
+    if reason.is_some() {
+        let full_provider = host_capacity_exhausted(reason.as_deref()).then(|| "tart".to_owned());
+        note_line_wait(app, reason.as_deref(), full_provider.as_deref());
+        Refusal {
+            reason,
+            full_provider,
+        }
+        .note(&mut refusal);
     }
     if starting.made_places > 0 {
         rebalanced += starting.made_places;
@@ -1366,10 +1404,17 @@ async fn reconcile_pool(
         .any(|purpose| matches!(purpose, RunnerPurpose::Run(_)));
     // One place costs one warm runner: a pass that gave one up for a run gives
     // up no other (#409).
-    if !provisioning_blocked
-        && starting.made_places == 0
-        && evict_idle_fleet_runner(app, view, pool, &mut starting.lookups, a_run_waits).await?
-    {
+    let may_give_one_up = !provisioning_blocked && starting.made_places == 0;
+    let gave_one_up = may_give_one_up
+        && evict_idle_fleet_runner(app, view, pool, &mut starting.lookups, a_run_waits).await?;
+    if gave_one_up {
+        removed += 1;
+    }
+    let marked = unanswered::marked(&app.database, &pool.id).await?;
+    // Also when nothing waits here any more: a marked runner counts again as soon
+    // as GitHub answers about it (#434).
+    starting.lookups.look_at(app, pool, &marked).await?;
+    if may_give_one_up && !gave_one_up && unanswered::let_one_go(app, view, pool).await? {
         removed += 1;
     }
     let final_runners = runners(app, &pool.id).await?;
@@ -1649,6 +1694,8 @@ enum GivesUp {
 struct Lookups {
     left: usize,
     time_left: Duration,
+    /// What it may ask besides, about GitHub itself, once a question fails.
+    doubt: unanswered::Doubt,
 }
 
 impl Lookups {
@@ -1656,11 +1703,13 @@ impl Lookups {
         Self {
             left: FLEET_EVICTION_LOOKUPS,
             time_left: FLEET_EVICTION_LOOKUP_LIMIT,
+            doubt: unanswered::Doubt::new(),
         }
     }
 
     /// Whether `runner`, running since `running_since`, may lose its place by
-    /// GitHub's word ([`gives_up_its_place`]). Without an answer it keeps it. A
+    /// GitHub's word ([`gives_up_its_place`]). Without an answer it keeps it, and
+    /// how long that lasts is noted ([`unanswered`]). A
     /// runner asked about a moment ago is not asked about again, and does not
     /// use up the pass's share of questions.
     async fn give_up(
@@ -1680,16 +1729,25 @@ impl Lookups {
         self.left -= 1;
         app.sightings.asking(&runner.id);
         let asked = tokio::time::Instant::now();
+        let worked = app.sightings.unanswered.works(runner.installation_id);
+        let time = self.time_left;
         let answer = gives_up_its_place(app, pool, runner, running_since);
-        let answer = tokio::time::timeout(self.time_left, answer).await;
+        let answer = tokio::time::timeout(time, answer).await;
         self.time_left = self.time_left.saturating_sub(asked.elapsed());
         match answer {
-            Ok(Ok(gives_up)) => gives_up,
+            Ok(Ok(gives_up)) => {
+                unanswered::answered(app, pool, runner).await;
+                gives_up
+            }
             Ok(Err(error)) => {
+                let failure = unanswered::Failure::Error(&error);
+                unanswered::failed(app, pool, runner, failure, worked, &mut self.doubt).await;
                 tracing::warn!(runner_id = %runner.id, error = ?error, "could not ask GitHub whether a fleet runner is idle; keeping it");
                 GivesUp::Nothing
             }
             Err(_) => {
+                let failure = unanswered::Failure::NoAnswerIn(time);
+                unanswered::failed(app, pool, runner, failure, worked, &mut self.doubt).await;
                 tracing::warn!(pool = %pool.id, runner_id = %runner.id, "GitHub did not say in time which fleet runners are idle; keeping them");
                 self.left = 0;
                 GivesUp::Nothing
@@ -1977,8 +2035,9 @@ async fn gives_up_its_place(
     use sightings::Shown;
 
     let token = installation_token(app, runner.installation_id)
-        .await?
-        .context("GitHub App credentials are unavailable")?;
+        .await
+        .context(unanswered::NoToken)?
+        .context(unanswered::NoToken)?;
     let target = registration_target(pool, runner);
     let answer = match runner.github_runner_id {
         Some(id) => app.github.runner(target, &token, id).await?,
@@ -3405,7 +3464,7 @@ async fn start_next(
         } else {
             let room = per_run::Room::Provider(provider);
             // Only the host is full, unless the pool has no place either.
-            let for_place = starting.makes_way.then_some(purpose);
+            let for_place = starting.makes_way.then_some((purpose, starting.withheld));
             let lookups = &mut starting.lookups;
             per_run::make_room(app, view, pool, starting.demand, room, for_place, lookups).await?
                 == per_run::Freed::One
@@ -3449,8 +3508,18 @@ async fn provision(
     }
     let all_profiles = fleet::profiles(app, &pool.id).await?;
     let mut profiles = all_profiles.as_slice();
+    // A plain start for one job goes to a platform that runs the job, or to the
+    // built-in host if none does, whatever the pool lacks most (#432).
+    let for_a_job = run.is_none().then(|| starting.asked_for(None)).flatten();
+    let serving;
+    if let Some((_, labels)) = for_a_job {
+        serving = fleet::profiles_for(pool, profiles, labels);
+        profiles = &serving;
+    }
     let mut chosen = match run {
-        None => fleet::choose_profile(app, pool, profiles).await?,
+        None => fleet::choose_profile(app, pool, profiles)
+            .await?
+            .map(|(profile, behind)| (profile, behind || for_a_job.is_some())),
         Some(run) => fleet::run_profile(app, pool, profiles, run)
             .await?
             .map(|profile| (profile, true)),
@@ -3476,6 +3545,7 @@ async fn provision(
             profiles = &others;
             chosen = fleet::choose_profile(app, pool, profiles)
                 .await?
+                .map(|(profile, behind)| (profile, behind || for_a_job.is_some()))
                 .filter(|(_, behind)| *behind);
             if chosen.is_none() {
                 return Ok(ProvisionAttempt::NoDemand);
@@ -3485,7 +3555,7 @@ async fn provision(
     let Some((profile, behind)) = chosen else {
         // A run's jobs that no machine's platform runs are for the built-in
         // host, unless the pool runs on machines only.
-        if machines_only(profiles) {
+        if machines_only(&all_profiles) {
             return Ok(ProvisionAttempt::NoDemand);
         }
         return provision_on_host(app, view, pool, builtin_enabled, run, starting).await;
@@ -3535,7 +3605,8 @@ async fn provision(
             if (matches!(
                 attempt,
                 ProvisionAttempt::Deferred { .. } | ProvisionAttempt::Refused
-            ) || (run.is_some() && matches!(attempt, ProvisionAttempt::NoDemand)))
+            ) || ((run.is_some() || for_a_job.is_some())
+                && matches!(attempt, ProvisionAttempt::NoDemand)))
                 && fleet::machine_ready(app, pool, profile, run).await?
                 && per_run::make_way_on_machines(app, view, pool, profile, run, starting).await?
             {
@@ -3647,10 +3718,16 @@ async fn host_may_admit(app: &Reconciler, pool: &Pool, provider: &str) -> bool {
 
 /// The Mac's VM slots as the manager reports them; `None` without a report.
 async fn vm_slots(app: &Reconciler) -> Result<Option<tart_lane::SlotView>> {
-    let view = manager_request::<Value>(app, Method::GET, "v1/vm-slots", None).await?;
-    Ok(view
-        .get("vmSlots")
-        .and_then(tart_lane::SlotView::from_report))
+    Ok(tart_lane::SlotView::from_report(
+        &vm_slots_report(app).await?,
+    ))
+}
+
+/// The manager's report of the Mac's VM slots and the line for them; `Null`
+/// without one.
+async fn vm_slots_report(app: &Reconciler) -> Result<Value> {
+    let mut view = manager_request::<Value>(app, Method::GET, "v1/vm-slots", None).await?;
+    Ok(view.get_mut("vmSlots").map(Value::take).unwrap_or_default())
 }
 
 /// Where a platform's runners start now, and whether the built-in host can start
@@ -3666,6 +3743,20 @@ fn platform_placement(
         builtin_host::effective_placement(builtin_enabled, os, profile.input.placement),
         fleet::host_serves(pool, profile) && builtin_host::host_may_serve(builtin_enabled, os),
     )
+}
+
+/// Whether the built-in host is one of those the pool starts runners on.
+async fn starts_on_the_host(app: &Reconciler, pool: &Pool, builtin_enabled: bool) -> Result<bool> {
+    use gridops_core::fleet::targets::Placement;
+    if builtin_host::host_providers(builtin_enabled, pool_providers(pool)).is_empty() {
+        return Ok(false);
+    }
+    let profiles = fleet::profiles(app, &pool.id).await?;
+    Ok(!machines_only(&profiles)
+        || profiles.iter().any(|profile| {
+            let (placement, host) = platform_placement(pool, builtin_enabled, profile);
+            host && placement != Placement::Machines
+        }))
 }
 
 /// Whether the pool runs on machines only, so that the built-in host takes none
@@ -3720,9 +3811,11 @@ async fn provision_on_host(
     let runner_id = uuid::Uuid::new_v4().to_string();
     let suffix = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
     let runner_name = format!("{}-{suffix}", pool.name);
+    // What the one run or job that the start is for needs (#409, #432).
+    let asked_for = starting.asked_for(run);
     let target_repository = if pool.scope == "repository" {
-        Some(match run {
-            Some(run) => per_run::repository(app, run).await?,
+        Some(match asked_for {
+            Some((repository, _)) => per_run::repository(app, repository).await?,
             None => next_runner_repository(&app.database, &pool.id, pool.queue_scale_factor)
                 .await?
                 .context("runner pool has no available repositories")?,
@@ -3736,7 +3829,7 @@ async fn provision_on_host(
         // pool waits, and a host-first pool falls back to a ready fleet
         // machine. It is not "nothing to do". For a run it is only that run's
         // jobs that wait: the pool may have others for its machines (#409).
-        if run.is_none()
+        if asked_for.is_none()
             && let Some(provider) = unavailable
         {
             return Ok(ProvisionAttempt::Deferred {
@@ -3752,22 +3845,22 @@ async fn provision_on_host(
     }
     let labels = serde_json::from_str::<Vec<String>>(&pool.labels).unwrap_or_default();
     // A pool with a GitLab connection runs GitLab runners (#139). A run is
-    // always GitHub's (#409).
-    let gitlab_connection = if run.is_some() {
+    // always GitHub's (#409), and so is a job that a start is for.
+    let gitlab_connection = if asked_for.is_some() {
         None
     } else {
         gitlab_lifecycle::next_connection(app, &pool.id).await?
     };
-    let pending_bitbucket_connection = if gitlab_connection.is_some() || run.is_some() {
+    let pending_bitbucket_connection = if gitlab_connection.is_some() || asked_for.is_some() {
         None
     } else {
         next_bitbucket_connection(app, &pool.id).await?
     };
-    let provider = if let Some(run) = run {
+    let provider = if let Some((_, asked)) = asked_for {
         // `None` when the one that runs the job is out of reach: the
         // pool's other jobs go on.
         let Some(provider) =
-            compatible_runner_provider(&providers, &run.labels, &labels, pool.exclusive_labels)
+            compatible_runner_provider(&providers, asked, &labels, pool.exclusive_labels)
         else {
             return Ok(ProvisionAttempt::NoDemand);
         };
@@ -3849,6 +3942,9 @@ async fn provision_on_host(
             provider: Some(provider),
         });
     };
+    if run.is_some() {
+        app.kept_places.host_admits(pool);
+    }
     if starting.makes_way {
         let made = per_run::make_way(app, view, pool, run, per_run::Room::Anywhere, starting).await;
         if !matches!(made, Ok(true)) {
@@ -4308,6 +4404,18 @@ async fn delete_runner(
     pool: &Pool,
     runner: &Runner,
 ) -> Result<bool> {
+    retire_runner(app, view, pool, runner, None).await
+}
+
+/// [`delete_runner`], of a runner whose registration `deregistered` GitHub has
+/// removed already, if it is given: then GitHub is not asked again (#434).
+async fn retire_runner(
+    app: &Reconciler,
+    view: &ManagerView,
+    pool: &Pool,
+    runner: &Runner,
+    deregistered: Option<i64>,
+) -> Result<bool> {
     // A Tart start running beside the pass has no VM to remove yet; removing
     // its runner now would leave the VM it is about to start without one.
     // Whatever wanted it removed asks again once the start has ended.
@@ -4326,7 +4434,7 @@ async fn delete_runner(
         tracing::warn!(runner_id = %runner.id, error = ?error, "could not archive runner logs");
     }
     // The GitHub registration that was found and removed.
-    let mut removed: Option<i64> = None;
+    let mut removed = deregistered;
     if runner.ci_platform == "bitbucket" {
         // A runner whose registration failed never reached Bitbucket, so there
         // is nothing to deregister. Requiring a UUID here used to fail every
@@ -4338,7 +4446,7 @@ async fn delete_runner(
         // A failed GitLab delete is logged and left to the orphan sweep: it
         // never keeps the runner in service or fails the pass (#139).
         gitlab_lifecycle::deregister_runner(app, &pool.id, runner).await;
-    } else {
+    } else if removed.is_none() {
         let removed = &mut removed;
         let target = registration_target(pool, runner);
         match installation_token(app, runner.installation_id).await {
@@ -6954,6 +7062,7 @@ mod tests {
             )),
             sightings: Arc::default(),
             demands: Arc::default(),
+            kept_places: Arc::default(),
         })
     }
 

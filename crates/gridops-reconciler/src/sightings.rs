@@ -67,6 +67,8 @@ pub(super) struct Sightings {
     asked: Mutex<HashMap<String, Instant>>,
     /// When the pass before this one began, and this one.
     passes: Mutex<(Option<Instant>, Option<Instant>)>,
+    /// Since when it has failed to answer about a runner (#434).
+    pub(super) unanswered: super::unanswered::Clocks,
 }
 
 impl Sightings {
@@ -126,6 +128,11 @@ impl Sightings {
         self.passes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// When the pass before this one began.
+    pub(super) fn previous_pass(&self) -> Option<Instant> {
+        self.passes().0
+    }
+
     /// A pass over the pools begins.
     pub(super) fn pass_begins(&self) {
         let mut passes = self.passes();
@@ -167,6 +174,7 @@ impl Sightings {
 
     /// The runner is being removed.
     pub(super) fn forget(&self, runner_id: &str) {
+        self.unanswered.forget(runner_id);
         self.seen().remove(runner_id);
         self.attempts().remove(runner_id);
     }
