@@ -655,7 +655,8 @@ async fn jobs_of_a_run_overflow_when_the_pinned_machine_is_full() -> Result<()> 
     queue.close().await
 }
 
-/// With no room in any pool the jobs stay with the first one, as before.
+/// With no room in any pool the jobs wait in the first one below its maximum, as before:
+/// a job of a run needs a start request there to have its turn when a machine has room.
 #[tokio::test]
 async fn with_every_pool_full_the_pinned_pool_keeps_the_jobs() -> Result<()> {
     let queue = Queue::new(&overflow_pools()).await?;
@@ -671,7 +672,8 @@ async fn with_every_pool_full_the_pinned_pool_keeps_the_jobs() -> Result<()> {
         queued_job_ownership(&queue.db)
             .await?
             .iter()
-            .all(|owner| owner.over_capacity)
+            .all(|owner| !owner.over_capacity),
+        "they wait there for a machine"
     );
     queue.close().await
 }
@@ -714,6 +716,14 @@ async fn a_free_mac_is_no_room_for_a_linux_job() -> Result<()> {
         "arm64",
         "target-gh",
     ));
+    sql.push_str(&platform(
+        "31600000-0000-4000-8000-0000000000b2",
+        "linux",
+        "tart_vm",
+        "macos",
+        "arm64",
+        "target-gh",
+    ));
     write!(
         sql,
         "UPDATE pool_execution_profiles SET cpu_millis=4000 WHERE id='{on_mac}';
@@ -726,25 +736,18 @@ async fn a_free_mac_is_no_room_for_a_linux_job() -> Result<()> {
     queue.linux_jobs(3).await?;
     assert_eq!(queue.demand().await?, (1, 2), "one place on host-i");
 
-    // The macOS jobs still have the Mac's four places; the fifth has none.
+    // The macOS jobs still have the Mac's four places; the fifth goes on.
     let now = now_millis();
     for id in 200..205 {
         queue
             .github_job(id, r#"["self-hosted","macos"]"#, now + id)
             .await?;
     }
-    assert_eq!(queue.demand().await?, (6, 2), "only this pool runs macOS");
-    let without_room = queued_job_ownership(&queue.db)
-        .await?
-        .into_iter()
-        .filter(|owner| owner.over_capacity)
-        .map(|owner| owner.job_id)
-        .collect::<Vec<_>>();
-    assert_eq!(without_room, [204]);
+    assert_eq!(queue.demand().await?, (5, 3), "four on the Mac");
 
     // With host-i full every Linux job goes on; the macOS jobs stay.
     queue.placed(3, HOST_I, true, None).await?;
-    assert_eq!(queue.demand().await?, (5, 3));
+    assert_eq!(queue.demand().await?, (4, 4));
     queue.close().await
 }
 

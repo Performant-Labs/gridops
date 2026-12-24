@@ -991,7 +991,8 @@ Autoscaling section, change that:
 A pool has room up to its maximum. A pool pinned to certain machines has no more
 room than those machines have now, at its CPU, memory and disk per runner: when
 they are full, or some are offline, its next job goes to the next pool, even below
-the pool's maximum. A pool with several platforms counts, for each job, the machines
+the pool's maximum. If no pool has room, the job waits in the first pinned pool below
+its maximum for a machine. A pool with several platforms counts, for each job, the machines
 of the platforms that run it. The room of a runner that is leaving stays its pool's until
 the machine gives it back. Pools that share a machine each count its free room
 until one of their runners is placed there. Fleet health names a pinned pool whose maximum is more than its

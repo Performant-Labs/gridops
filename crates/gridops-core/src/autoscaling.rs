@@ -1036,6 +1036,9 @@ struct QueuedJobCandidate {
     /// In a pinned pool of which only some platforms run the job: which, and the
     /// room on their machines (#400). Filled in with `room`.
     on_platforms: Option<(Vec<bool>, PoolRoom)>,
+    /// The pool's room under its maximum, when it is pinned to machines (#400): what
+    /// [`room`](Self::room) would be if they were never full.
+    under_maximum: Option<PoolRoom>,
     /// Some platform of the pool that runs the job can take new work now
     /// (see [`pool_platforms!`]). A pool with none has no room for the job.
     eligible: bool,
@@ -1101,6 +1104,7 @@ impl QueuedJobCandidate {
             pool: row.get::<String, _>("pool_id"),
             room: PoolRoom::default(),
             on_platforms: None,
+            under_maximum: None,
             eligible: row.get::<bool, _>("eligible"),
             standing: PoolStanding::of(
                 row.get::<bool, _>("paused"),
@@ -1161,6 +1165,7 @@ async fn queued_job_candidates(
                     })
             };
             candidate.room = within(None);
+            candidate.under_maximum = Some(room);
             candidate.on_platforms = candidate
                 .github
                 .as_ref()
@@ -1403,6 +1408,8 @@ struct Offer {
     room: PoolRoom,
     /// See [`QueuedJobCandidate::on_platforms`].
     on_platforms: Option<(Vec<bool>, PoolRoom)>,
+    /// See [`QueuedJobCandidate::under_maximum`].
+    under_maximum: Option<PoolRoom>,
     eligible: bool,
     turn: Turn,
     per_run: bool,
@@ -1420,6 +1427,7 @@ impl From<(QueuedJobKey, String, i64, bool)> for Offer {
                 for_runs: room,
             },
             on_platforms: None,
+            under_maximum: None,
             eligible,
             turn: Turn::default(),
             per_run: false,
@@ -1480,6 +1488,7 @@ fn offers<'a>(candidates: impl Iterator<Item = &'a QueuedJobCandidate> + Clone) 
                 pool: candidate.pool.clone(),
                 room: candidate.room,
                 on_platforms: candidate.on_platforms.clone(),
+                under_maximum: candidate.under_maximum,
                 eligible: candidate.eligible
                     && !(per_run
                         && candidate
@@ -1508,6 +1517,9 @@ fn offers<'a>(candidates: impl Iterator<Item = &'a QueuedJobCandidate> + Clone) 
 /// runner of their own run no more than it has room for runs ([`PoolRoom`]). Of the jobs
 /// that only some platforms of a pinned pool run, it keeps no more than fit on
 /// those platforms' machines (#400).
+///
+/// A job for which no pool has room waits in the first pinned pool that could take it
+/// but for its full machines, so that a start request there keeps its turn for them.
 fn assign_queued_jobs<O: Into<Offer>>(
     candidates: impl IntoIterator<Item = O>,
 ) -> Vec<KeyedJobOwner> {
@@ -1515,6 +1527,7 @@ fn assign_queued_jobs<O: Into<Offer>>(
     struct Choice {
         pool: String,
         on_platforms: Option<(Vec<bool>, PoolRoom)>,
+        under_maximum: Option<PoolRoom>,
         eligible: bool,
         turn: Turn,
     }
@@ -1533,6 +1546,7 @@ fn assign_queued_jobs<O: Into<Offer>>(
             pool,
             room: pool_room,
             on_platforms,
+            under_maximum,
             eligible,
             turn,
             per_run,
@@ -1541,6 +1555,7 @@ fn assign_queued_jobs<O: Into<Offer>>(
         let choice = Choice {
             pool,
             on_platforms,
+            under_maximum,
             eligible,
             turn,
         };
@@ -1638,6 +1653,27 @@ fn assign_queued_jobs<O: Into<Offer>>(
                 break;
             }
         }
+    }
+    // No machine has room for these: they wait for one, by turn.
+    let mut left = (0..jobs.len())
+        .filter(|job| owner[*job].is_none())
+        .collect::<Vec<_>>();
+    left.sort_by_key(|job| (jobs[*job].2.iter().map(|choice| choice.turn).min(), *job));
+    for job in left {
+        let (_, per_run, pools) = &jobs[job];
+        owner[job] = pools.iter().position(|choice| {
+            let Some(room) = choice.under_maximum.filter(|_| choice.eligible) else {
+                return false;
+            };
+            let keeps = kept.entry(&choice.pool).or_default();
+            let runs = keeps.iter().filter(|(_, kept)| jobs[*kept].1).count();
+            let below = |kept: usize, room| i64::try_from(kept).unwrap_or(i64::MAX) < room;
+            let waits = below(keeps.len(), room.all) && (!per_run || below(runs, room.for_runs));
+            if waits {
+                keeps.insert((choice.turn, job));
+            }
+            waits
+        });
     }
     drop(kept);
     jobs.into_iter()
@@ -2660,6 +2696,7 @@ mod tests {
             pool: pool.to_owned(),
             room,
             on_platforms,
+            under_maximum: None,
             eligible: true,
             turn: Turn {
                 since,
@@ -2725,6 +2762,44 @@ mod tests {
         assert_eq!(
             passed_on(vec![arm(1), arm(2), either(3), either(4)]),
             [github(3), github(4)]
+        );
+    }
+
+    /// Jobs no machine has room for wait in the pinned pool, the earliest turn first, up
+    /// to its maximum. They cost no job with room its place.
+    #[test]
+    fn a_job_no_machine_has_room_for_waits_in_the_pinned_pool() {
+        let room = |all, for_runs| PoolRoom { all, for_runs };
+        let offer = |id, since| Offer {
+            job: github(id),
+            pool: "pinned".to_owned(),
+            room: room(1, 1),
+            on_platforms: None,
+            under_maximum: Some(room(5, 2)),
+            eligible: true,
+            turn: Turn {
+                since,
+                ..Turn::default()
+            },
+            per_run: id != 5,
+        };
+        let waiting = assign_queued_jobs([
+            offer(1, 1),
+            offer(2, 4),
+            offer(3, 2),
+            offer(4, 3),
+            offer(5, 9),
+            Offer {
+                eligible: false,
+                ..offer(6, 0)
+            },
+        ]);
+        assert_eq!(
+            waiting
+                .into_iter()
+                .map(|owner| owner.over_capacity)
+                .collect::<Vec<_>>(),
+            [false, true, false, true, false, true]
         );
     }
 
