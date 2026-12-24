@@ -1793,6 +1793,7 @@ pub async fn pool_demand(
                     demand.queued_starts.push(QueuedStart {
                         runner,
                         after: demand.wanted.len(),
+                        for_a_job: true,
                     });
                 }
                 let in_reach = offered
