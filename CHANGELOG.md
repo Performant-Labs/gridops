@@ -69,6 +69,13 @@ Known problems in the current release are in the README's
   first; it also says how to roll back. (#402)
 - A pool that an older version left in `deleting` stays as it is after the
   upgrade: delete it again to finish it. (#402)
+- **Retry the revoked GitHub authorizations an older version gave up on.** It
+  could not process one from a user with fleet history. After 10 attempts such a
+  delivery stays `failed`, also after the upgrade, and that user's sessions and
+  API tokens keep working until they expire. On the Webhooks page, retry every
+  failed `github_app_authorization` delivery. A dismissed one has no button
+  there: `POST /api/v1/webhooks/{delivery_id}/retry` still retries it. One with
+  fewer attempts is retried by itself. (#408)
 - Migration `0068` adds the per-run setting to runner pools and, to runners, the
   run and label each was registered for, with an index. No table is rewritten;
   the index reads `runners` once (0.03 s for 200,000 rows). **Never roll back
@@ -257,6 +264,16 @@ Known problems in the current release are in the README's
   **I/O pressure** concern no longer counts 15 minutes across a gap of more than
   two minutes in a machine's samples. See
   [Fleet machines](docs/fleet-agent.md#io-pressure). (#374)
+- **Revoking the GitHub authorization ends the user's access, API tokens
+  included, and keeps the user.** When a user revokes GridOps' authorization on
+  GitHub, GridOps now ends their sessions, deletes their stored GitHub tokens
+  and revokes their GridOps API tokens. A bot that uses such a token gets `401`
+  at its next request, and signing in again does not bring the token back:
+  create a new one. The user's row stays, with their role and history. Before,
+  GridOps deleted the user, which failed for anyone the fleet history names and
+  read that whole history under the database's write lock, up to ten times. An
+  event processed late spares what the user made after signing in again. No
+  migration. (#408)
 - **The Git cache rewrites a mirror far less often, and not while jobs start.**
   `git gc` ran every hour on each mirror that had changed, which rewrites the
   whole mirror, and could stall the disk as jobs started. It now runs only on a

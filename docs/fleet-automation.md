@@ -28,6 +28,9 @@ whether it is active, expired or revoked. **Revoke** asks for confirmation
 and takes effect immediately. Members who are not administrators see an
 explanation instead of the form.
 
+Revoking GridOps' authorization in your GitHub settings ends all your tokens
+too. A bot that must keep working needs a new token after you sign in again.
+
 Scripts that already hold a cookie session can still call the API directly:
 `POST /api/v1/fleet/api-tokens` with an `Idempotency-Key` header, `GET` the
 same path to list, and `POST /api/v1/fleet/api-tokens/{token_id}/revoke`
