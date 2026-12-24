@@ -1650,6 +1650,36 @@ async fn no_more_requests_wait_beside_a_kept_place_than_the_pool_has_other_place
 // The jobs behind a kept place
 // ---------------------------------------------------------------------------
 
+/// The same with plain jobs only: the first one's request waits for the one other place,
+/// and the second makes none, though its machine is another one.
+#[tokio::test]
+async fn no_more_plain_requests_wait_beside_a_kept_place_than_there_are_other_places() -> Result<()>
+{
+    let (fleet, warm) = with_a_full_second_machine(1).await?;
+    let database = &fleet.setup.app.database;
+    the_mac_run_keeps_the_place(&fleet, &warm).await?;
+    sql(
+        database,
+        &format!(
+            "UPDATE runner_pools SET min_count=0,desired_count=0,max_count=2 WHERE id='pool-gh';
+             UPDATE host_resource_domains SET cpu_millis=0 WHERE host_id='{HOST}'; {}{}{}",
+            run(200, "pull_request", "topic"),
+            job(2000, 200, 9, &format!("{LABEL}\",\"arm64")),
+            job(2001, 200, 5, &format!("{LABEL}\",\"x64"))
+        ),
+    )
+    .await?;
+    for pass in 1..=3 {
+        fleet.pass().await?;
+        assert_eq!(
+            plain_ever(database).await?,
+            2,
+            "pass {pass}: plain runners so far with the warm one"
+        );
+    }
+    fleet.finish().await
+}
+
 /// Two warm runners, and the Mac is full. One makes way for the run on the Mac, which
 /// keeps the place, and the other for the younger run, which starts on the machine.
 /// The first run keeps its place meanwhile and gets the Mac's next slot.
@@ -1945,15 +1975,16 @@ async fn on_the_mac_and_the_machine(database: &SqlitePool) -> Result<(i64, i64)>
 /// Plain jobs for the Mac and a run for it, and the Mac is full or out of reach. A plain
 /// Linux job behind them starts on the machine, which has room. So it is with the run
 /// ahead of the first job, and with as many jobs for the Mac as the pool may have
-/// runners.
+/// runners. One Linux runner starts, also where the pool has a minimum of one.
 #[tokio::test]
 async fn a_job_for_the_mac_that_cant_start_stops_no_linux_job() -> Result<()> {
     let mut wrong = Vec::new();
-    for (away, run_waits_for, for_the_mac, max) in [
-        (false, 20, 1, 4),
-        (true, 20, 1, 4),
-        (false, 40, 1, 4),
-        (false, 20, 2, 2),
+    for (away, run_waits_for, for_the_mac, max, minimum) in [
+        (false, 20, 1, 4, 0),
+        (true, 20, 1, 4, 0),
+        (false, 40, 1, 4, 0),
+        (false, 20, 2, 2, 0),
+        (false, 20, 1, 4, 1),
     ] {
         let (fleet, _) = mixed_with(0, max).await?;
         let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
@@ -1964,7 +1995,7 @@ async fn a_job_for_the_mac_that_cant_start_stops_no_linux_job() -> Result<()> {
         sql(
             database,
             &format!(
-                "{}{jobs}{}{}{}",
+                "UPDATE runner_pools SET min_count={minimum},desired_count={minimum} WHERE id='pool-gh'; {}{jobs}{}{}{}",
                 run(200, "pull_request", "topic"),
                 job(2900, 200, 10, &format!("{LABEL}\",\"x64")),
                 run(100, "pull_request", "topic"),
@@ -1980,7 +2011,7 @@ async fn a_job_for_the_mac_that_cant_start_stops_no_linux_job() -> Result<()> {
         let started = on_the_mac_and_the_machine(database).await?;
         if started != (0, 1) {
             wrong.push(format!(
-                "the Mac is away: {away}, the run waits for {run_waits_for} minutes, {for_the_mac} jobs for the Mac: \
+                "the Mac is away: {away}, the run waits for {run_waits_for} minutes, {for_the_mac} jobs for the Mac, minimum {minimum}: \
                  (plain runners on the Mac, on the machine) is {started:?}"
             ));
         }
