@@ -198,53 +198,14 @@ fn sends_request(event: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io,
-        sync::{Arc, Mutex, PoisonError},
-        time::Duration,
-    };
+    use std::time::Duration;
 
     use anyhow::{Result, ensure};
 
     use super::SetUp;
+    use crate::logged::Logged;
 
     const BOUND: Duration = Duration::from_secs(10);
-
-    /// The log lines of a test, at every level.
-    #[derive(Clone, Default)]
-    struct Logged(Arc<Mutex<Vec<u8>>>);
-
-    impl Logged {
-        fn start(&self) -> tracing::subscriber::DefaultGuard {
-            let writer = self.clone();
-            tracing::subscriber::set_default(
-                tracing_subscriber::fmt()
-                    .with_max_level(tracing::Level::TRACE)
-                    .with_ansi(false)
-                    .with_writer(move || writer.clone())
-                    .finish(),
-            )
-        }
-
-        fn text(&self) -> String {
-            let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            String::from_utf8_lossy(&bytes).into_owned()
-        }
-    }
-
-    impl io::Write for Logged {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
 
     /// What `git` said on `stderr`, its trace left out.
     async fn said(stderr: &str) -> Result<String> {

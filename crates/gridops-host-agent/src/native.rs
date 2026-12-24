@@ -672,6 +672,33 @@ mod tests {
         Ok(())
     }
 
+    /// A signal that did not reach the runner's group is in the agent's log,
+    /// with the group and what `kill` said: a stop is reported as done all
+    /// the same, so nothing else would tell (#404 review).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_signal_that_fails_is_a_warning_with_what_kill_said() -> Result<()> {
+        // No system gives a process an id this high, and `kill` still reads
+        // it as the number it is.
+        const NOWHERE: u64 = 2_000_000_000;
+        let logged = crate::logged::Logged::default();
+        let _logging = logged.start();
+        let identity = LocalResourceIdentity::NativeProcess {
+            boot_id: UpstreamText::new("boot")?,
+            process_id: gridops_core::fleet::protocol::primitives::BoundedInteger::new(NOWHERE)?,
+            start_marker: UpstreamText::new("start")?,
+        };
+        signal(&identity, false).await;
+        let log = logged.text();
+        anyhow::ensure!(
+            log.lines().any(|line| line.contains(" WARN ")
+                && line.contains(&NOWHERE.to_string())
+                && line.contains("No such process")),
+            "no warning names the group and what `kill` said; the log:\n{log}"
+        );
+        Ok(())
+    }
+
     /// A cleanup by placement that finds no runner settles the placement,
     /// so nothing reaches the environment again: discarding it removes its
     /// runner copy and configuration (#331, #333 review). Another

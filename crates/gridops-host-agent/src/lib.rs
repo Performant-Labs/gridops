@@ -17,6 +17,8 @@ pub mod docker;
 pub mod git_cache;
 pub mod helper;
 pub mod journal;
+#[cfg(test)]
+mod logged;
 pub mod logs;
 pub mod native;
 mod output;
