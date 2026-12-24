@@ -4530,6 +4530,83 @@ async fn requests_of_runners_that_are_gone_take_no_turn_and_the_others_keep_thei
     database.close().await
 }
 
+/// The requests of a pool that is first on shared machines come before the others'
+/// (#461). Each other pool's next request comes level with them once it has waited an
+/// hour, so that none starves. Which requests a slice looks at does not change, so a
+/// first pool that no machine can serve hides nobody. With no first pool in line
+/// nothing changes, also not for a request that has waited long.
+#[tokio::test]
+async fn requests_of_a_pool_that_is_first_come_before_the_others() -> Result<()> {
+    const MINUTE: i64 = 60_000;
+    let database = Database::ready().await?;
+    configure_default(&database).await?;
+    let mut conn = database.pool.acquire().await?;
+    sqlx::query("PRAGMA foreign_keys=OFF")
+        .execute(&mut *conn)
+        .await?;
+    let template: String = sqlx::query_scalar("SELECT id FROM pool_execution_profiles LIMIT 1")
+        .fetch_one(&mut *conn)
+        .await?;
+    let now = now_millis();
+    // (request, pool, minutes it has waited)
+    for (id, pool, waited) in [
+        ("a-1", "a", 61),
+        ("a-2", "a", 60),
+        ("a-3", "a", 5),
+        ("b-1", "b", 30),
+        ("b-2", "b", 20),
+        ("m-1", "m", 3),
+        ("m-2", "m", 2),
+        ("m-3", "m", 1),
+    ] {
+        sqlx::query(
+            "INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,
+               target_id,expected_profile_revision,created_at,updated_at)
+             VALUES (?1,?1,1,'ci_runner',?2,CASE ?2 WHEN 'm' THEN ?3 ELSE 'other' END,'other',1,?4,?4)",
+        )
+        .bind(id)
+        .bind(pool)
+        .bind(&template)
+        .bind(now - waited * MINUTE)
+        .execute(&mut *conn)
+        .await?;
+    }
+    for (config, limit, expected) in [
+        (
+            "{}",
+            100_i64,
+            &["a-1", "b-1", "m-1", "a-2", "b-2", "m-2", "a-3", "m-3"][..],
+        ),
+        (
+            r#"{"first_on_shared_machines":true}"#,
+            100,
+            &["a-1", "m-1", "m-2", "m-3", "b-1", "a-2", "b-2", "a-3"],
+        ),
+        (
+            r#"{"first_on_shared_machines":true}"#,
+            4,
+            &["a-1", "m-1", "b-1", "a-2"],
+        ),
+    ] {
+        sqlx::query("UPDATE pool_execution_profiles SET config_json=? WHERE id=?")
+            .bind(config)
+            .bind(&template)
+            .execute(&mut *conn)
+            .await?;
+        let order: Vec<String> = sqlx::query(super::QUEUED_SCAN)
+            .bind(now)
+            .bind(limit)
+            .fetch_all(&mut *conn)
+            .await?
+            .iter()
+            .map(|row| row.get("id"))
+            .collect();
+        assert_eq!(order, expected, "{config}, at most {limit}");
+    }
+    drop(conn);
+    database.close().await
+}
+
 /// What tells a request's runner is gone is one look-up by the runner's key,
 /// and neither statement of admission, nor the sweep of such requests, walks a
 /// table that keeps history (#295): the scan and the sweep read the requests that
