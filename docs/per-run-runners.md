@@ -122,6 +122,12 @@ while no machine of the platform takes work: the run's own request is withdrawn
 so that another pool can serve it, and when a machine is back the run goes first.
 Other platforms and the built-in host go on.
 
+**A runner whose start fails on a machine keeps its turn.** Its replacement
+stands where the failed request stood, before every request made after that one.
+The same goes for a plain runner while a run's request waits in the pool. A
+start that fails every time has its turn three times. Then the next request that
+waits is placed, and the run asks again.
+
 **The pool's desired count means its plain runners.** Those for one run come on
 top, and all of them together stay within the pool's maximum. The same goes for
 the number you give when you scale a pool: a pool scaled to five keeps five plain
@@ -177,7 +183,8 @@ number of runners. Those have the plain label, so they can't take a per-run job.
 
 ## Known limits
 
-[The check before you switch it on](#switch-it-on) excludes all of these (#432).
+[The check before you switch it on](#switch-it-on) excludes all of these but the
+last group (#432).
 They don't depend on a pool's own `perRunRunners` setting: it is enough that a
 job asks for its run's label and the pool carries that label.
 
@@ -214,6 +221,27 @@ two platforms.
 order. Each serves its own waiting jobs in order, but when both want the
 machine's next place, the younger job of one pool can get it before the older job
 of the other.
+
+**A pool with a minimum above 0, or a pool of repositories** (#437):
+
+- **Warm runners can be swapped for the same kind of runner** when the pool has a
+  minimum above 0: while a run's runner holds the machine's room, each start for
+  the minimum can cost another warm runner.
+- **A younger plain job can start before a run** in a pool of repositories, when
+  its repository is prioritised or has an older job waiting. Such a pool can also
+  hold back its plain jobs behind a run whose repository no machine is allowed to
+  serve.
+
+**These can happen in every pool.** They change no order between waiting jobs for
+longer than a moment, so the check doesn't look for them:
+
+- **A run with several jobs can cost a warm runner although the machine has
+  room,** because a machine prepares only a few runners at a time (#437).
+- **A free place can stay empty until the next pass,** 30 seconds unless set
+  otherwise: in a full pool where a run waits, and after an outage. No later job
+  may have a request there meanwhile.
+- **A younger job can go first in a short moment inside a pass,** when a machine
+  comes back or a failed start is recorded just between two of its steps.
 
 ## Changes for every pool
 
@@ -366,8 +394,9 @@ server comes first.
    without a platform fails the check. If one pool fails, don't set the variable
    (#432).
 
-   No two enabled pools that carry the same label in `CI_RUNNER_PER_RUN` share a
-   machine. Each pool serves its own waiting jobs in order; two pools with one
+   Each of these pools is also organization-wide and has a minimum of 0 (#437).
+
+   No two pools that carry the same label in `CI_RUNNER_PER_RUN` share a machine. Each pool serves its own waiting jobs in order; two pools with one
    label that compete for the same machine have no common order. If two of them
    share a machine, the variable is not set.
    For this second check count every pool with the label, paused ones too, and every
@@ -383,7 +412,10 @@ server comes first.
    `self-hosted-linux-queue`, and add `self-hosted-linux-fast` once that works.
 
 While `CI_RUNNER_PER_RUN` is unset, a new GridOps with old workflows and an old
-GridOps with new workflows both change nothing.
+GridOps with new workflows both change nothing. The pool setting alone doesn't
+switch these runners off: a job that asks for its run's label gets one whatever
+`perRunRunners` says. So there are none only while no job asks for its run's
+label, which also means that no workflow writes such a label itself.
 
 **To see that it works,** open a new run's job on GitHub: its runner's labels
 are the system labels and `<pool label>--run-<run id>`. In GridOps the waiting

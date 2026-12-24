@@ -5920,7 +5920,10 @@ fn capacity_window(window: &str) -> Option<(i64, i64)> {
 /// runner took its first job. Each phase counts the runners that got through it.
 async fn runner_start_phases(state: &AppState, user_id: &str, since: i64) -> ApiResult<Value> {
     let rows = sqlx::query(
-        r#"SELECT i.created_at AS requested_at,pl.created_at AS placed_at,
+        // A retry may have the turn, and so the time, of the request before it (#409).
+        r#"SELECT CASE WHEN i.retry_of_placement_id IS NULL THEN i.created_at ELSE
+               (SELECT made.created_at FROM fleet_operations made WHERE made.id=i.id) END AS requested_at,
+             pl.created_at AS placed_at,
              (SELECT MIN(c.issued_at) FROM host_commands c
                WHERE c.placement_id=pl.id AND c.kind='prepare_environment') AS prepare_sent_at,
              (SELECT MIN(result.received_at) FROM host_commands c

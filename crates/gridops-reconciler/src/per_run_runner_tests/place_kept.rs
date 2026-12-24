@@ -18,7 +18,7 @@ use super::*;
 /// The row of plain runner `runner` went eleven minutes ago and its machine has
 /// not proved it gone, though it was asked to clean it up then: it holds its
 /// place, and never comes back by itself.
-async fn stuck(database: &SqlitePool, runner: &str) -> Result<()> {
+pub(super) async fn stuck(database: &SqlitePool, runner: &str) -> Result<()> {
     left_long_ago(database, runner).await?;
     asked_when_it_left(database).await
 }
@@ -619,7 +619,7 @@ async fn two_warm_runners_and_a_run() -> Result<(Fleet, Vec<String>)> {
 
 /// GitHub answers a question about a runner once `count` of them are asked, or
 /// after two seconds.
-fn answers_wait_for(setup: &Setup, count: Option<usize>) {
+pub(super) fn answers_wait_for(setup: &Setup, count: Option<usize>) {
     *setup
         .github_registrations
         .lookups_meet
@@ -628,7 +628,7 @@ fn answers_wait_for(setup: &Setup, count: Option<usize>) {
         count.map(|count| Arc::new(tokio::sync::Barrier::new(count)));
 }
 
-fn asked(setup: &Setup) -> usize {
+pub(super) fn asked(setup: &Setup) -> usize {
     setup
         .github_registrations
         .runners_asked

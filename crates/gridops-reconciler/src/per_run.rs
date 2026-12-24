@@ -795,7 +795,16 @@ async fn make_place(
             // The run gets its place soon or as soon as any run, so it waits for
             // it, and no plain runner behind it takes the place meanwhile.
             Freed::Soon => break,
-            Freed::None => starting.done.push(purpose.clone()),
+            // None can go, yet a place may come free at any time, and is the run's.
+            Freed::None => {
+                if let RunStart::PossibleOnMachines {
+                    platform, behind, ..
+                } = &start
+                {
+                    starting.waits_for(app, platform, run, behind).await?;
+                }
+                starting.done.push(purpose.clone());
+            }
         }
     }
     if one_can_start {
