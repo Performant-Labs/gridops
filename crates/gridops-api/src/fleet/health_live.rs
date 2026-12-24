@@ -2102,4 +2102,50 @@ mod tests {
         assert!(concerns.is_empty(), "one sample: {concerns:?}");
         seeded.close().await
     }
+
+    /// Deletes `name`'s samples strictly between `from` and `until`.
+    async fn drop_samples(seeded: &Seeded, name: &str, from: i64, until: i64) -> Result<()> {
+        sqlx::query("DELETE FROM host_samples WHERE host_id=? AND observed_at>? AND observed_at<?")
+            .bind(seeded.id(name)?)
+            .bind(from)
+            .bind(until)
+            .execute(&seeded.db)
+            .await?;
+        Ok(())
+    }
+
+    /// #374: high samples at both ends of the window with a silent agent
+    /// between them are not 15 minutes of pressure. A gap of two minutes is
+    /// still covered, one sample more is not, wherever in the window it is.
+    #[tokio::test]
+    async fn io_pressure_raises_no_concern_across_a_gap_in_the_samples() -> Result<()> {
+        let seeded = Seeded::new().await?;
+        // High at -14 min and at -1 min, and nothing else.
+        seed_io_window(&seeded, "host-i", 16 * MINUTE).await?;
+        drop_samples(&seeded, "host-i", 0, NOW - 14 * MINUTE).await?;
+        drop_samples(&seeded, "host-i", NOW - 14 * MINUTE, NOW - MINUTE).await?;
+        drop_samples(&seeded, "host-i", NOW - MINUTE, NOW).await?;
+        let concerns = io_concerns(&seeded).await?;
+        assert!(concerns.is_empty(), "two samples: {concerns:?}");
+
+        for middle in [NOW - 12 * MINUTE, NOW - 8 * MINUTE, NOW - 3 * MINUTE] {
+            // A few heartbeats lost: the samples still cover the window.
+            seed_io_window(&seeded, "host-i", 16 * MINUTE).await?;
+            drop_samples(&seeded, "host-i", middle - MINUTE, middle + MINUTE).await?;
+            let concerns = io_concerns(&seeded).await?;
+            assert_eq!(concerns.len(), 1, "a gap of 2 min: {concerns:?}");
+
+            // One more: the agent was away.
+            drop_samples(
+                &seeded,
+                "host-i",
+                middle - MINUTE,
+                middle + MINUTE + 30 * SECOND,
+            )
+            .await?;
+            let concerns = io_concerns(&seeded).await?;
+            assert!(concerns.is_empty(), "a gap of 2.5 min: {concerns:?}");
+        }
+        seeded.close().await
+    }
 }
