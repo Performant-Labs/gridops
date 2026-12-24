@@ -12,6 +12,7 @@ use sqlx::{FromRow as _, Row as _, SqlitePool};
 use crate::{
     auth::{AuthUser, assert_installation_admin, assert_same_origin, audit, require_system_admin},
     error::{ApiError, ApiResult},
+    oauth::sign_out_revoked_user,
     state::AppState,
 };
 use gridops_core::{
@@ -182,7 +183,7 @@ async fn process_stored(state: &AppState, delivery: &StoredDelivery) -> ApiResul
 
     let processed = match gitlab::recorded_connection(&delivery.id) {
         Some(connection_id) => gitlab::reprocess(state, &delivery.id, connection_id, object).await,
-        None => process(state, &delivery.event, delivery.action.as_deref(), object).await,
+        None => process(state, delivery, object).await,
     };
     match processed {
         Ok(()) => {
@@ -365,11 +366,11 @@ pub async fn dismiss_failed(
 
 async fn process(
     state: &AppState,
-    event: &str,
-    action: Option<&str>,
+    delivery: &StoredDelivery,
     payload: &Map<String, Value>,
 ) -> ApiResult<()> {
-    match event {
+    let action = delivery.action.as_deref();
+    match delivery.event.as_str() {
         "ping" => Ok(()),
         "installation" => process_installation(state, action, payload).await,
         "installation_repositories" => process_installation_repositories(state, payload).await,
@@ -377,10 +378,13 @@ async fn process(
         "workflow_job" => process_workflow_job(&state.database, action, payload).await,
         "github_app_authorization" if action == Some("revoked") => {
             if let Some(sender_id) = nested_i64(payload, "sender", "id") {
-                sqlx::query("DELETE FROM users WHERE github_id=?")
-                    .bind(sender_id)
-                    .execute(&state.database)
-                    .await?;
+                let received_at = sqlx::query_scalar::<_, i64>(
+                    "SELECT received_at FROM webhook_deliveries WHERE id=?",
+                )
+                .bind(&delivery.id)
+                .fetch_one(&state.database)
+                .await?;
+                sign_out_revoked_user(&state.database, sender_id, received_at).await?;
             }
             Ok(())
         }

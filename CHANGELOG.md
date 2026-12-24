@@ -246,6 +246,16 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **Revoking the GitHub authorization ends the user's access, API tokens
+  included, and keeps the user.** When a user revokes GridOps' authorization on
+  GitHub, GridOps now ends their sessions, deletes their stored GitHub tokens
+  and revokes their GridOps API tokens. A bot that uses such a token gets `401`
+  at its next request, and signing in again does not bring the token back:
+  create a new one. The user's row stays, with their role and history. Before,
+  GridOps deleted the user, which failed for anyone the fleet history names and
+  read that whole history under the database's write lock, up to ten times. An
+  event processed late spares what the user made after signing in again. No
+  migration. (#408)
 - **The Git cache rewrites a mirror far less often, and not while jobs start.**
   `git gc` ran every hour on each mirror that had changed, which rewrites the
   whole mirror, and could stall the disk as jobs started. It now runs only on a

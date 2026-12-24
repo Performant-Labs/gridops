@@ -830,13 +830,6 @@ const FORGET_GITHUB_TOKENS: &str = "UPDATE users SET access_token = '', \
 ///
 /// Nothing else changes: the user keeps their role and their access to
 /// installations.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the github_app_authorization webhook will call it (#408)"
-    )
-)]
 pub(crate) async fn sign_out_revoked_user(
     database: &sqlx::SqlitePool,
     github_id: i64,
