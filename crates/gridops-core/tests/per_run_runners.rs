@@ -377,13 +377,17 @@ async fn the_count_and_the_clean_up_scan_neither_runners_nor_workflow_jobs() -> 
         (
             "RUN_NEEDS_RUNNER",
             RUN_NEEDS_RUNNER,
-            &["waiting_job", "coming"][..],
+            &["waiting_job", "coming", "its_job"][..],
         ),
-        ("RUNNERS_ON_THE_WAY", RUNNERS_ON_THE_WAY, &["runners"]),
+        (
+            "RUNNERS_ON_THE_WAY",
+            RUNNERS_ON_THE_WAY,
+            &["runners", "its_job"],
+        ),
         (
             "REQUESTS_BESIDE",
             REQUESTS_BESIDE,
-            &["placed", "other", "coming", "waiting_job"],
+            &["placed", "other", "coming", "waiting_job", "its_job"],
         ),
         (
             "SETTLED_RUN_RUNNERS",
