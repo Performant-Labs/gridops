@@ -18,8 +18,9 @@
 //! get the same answer, and a provider or a platform that refused is asked by no other.
 //! Everything else goes on. It uses nothing up: the desired count bounds the runners
 //! made, not the starts tried, and a start not made holds no place, except the one a
-//! run keeps ([`KeptPlaces`]). Only an error ends the pass. ([`Starting::end`],
-//! [`starts`], #432)
+//! run keeps ([`KeptPlaces`]). Nor does it leave anything to others: what the desired
+//! count has for one job is not for a runner of another kind, except to refill the
+//! pool's minimum. Only an error ends the pass. ([`Starting::end`], [`starts`], #432)
 
 use std::{
     collections::{HashMap, HashSet},
@@ -294,7 +295,10 @@ pub(super) fn made(
     starting: &mut Starting<'_>,
 ) {
     match purpose {
-        RunnerPurpose::Plain => starting.plain_made += 1,
+        RunnerPurpose::Plain => {
+            starting.plain_made += 1;
+            starting.jobs_made += usize::from(starting.job().is_some());
+        }
         RunnerPurpose::Run(run) if starting.keeps_place_for(run) => {
             app.kept_places.started(pool, true);
             starting.kept_place = None;
@@ -436,9 +440,13 @@ pub(super) struct Starting<'a> {
     done: Vec<RunnerPurpose>,
     done_jobs: Vec<&'a JobWithoutRunner>,
     /// How many plain runners the pool's desired count lacked when the pass began, and
-    /// how many the pass has started.
+    /// how many its minimum did.
     plain_missing: usize,
+    below_minimum: usize,
+    /// How many plain runners the pass has started, and how many of them for a job of
+    /// their own.
     plain_made: usize,
+    jobs_made: usize,
     /// How many warm runners it has given up for a run.
     pub(super) made_places: i64,
     /// The start being made has no place yet: a warm runner gives way for it once
@@ -467,7 +475,12 @@ pub(super) struct Starting<'a> {
 }
 
 impl<'a> Starting<'a> {
-    pub(super) fn new(demand: &'a PoolDemand, mixed: bool, plain_missing: usize) -> Self {
+    pub(super) fn new(
+        demand: &'a PoolDemand,
+        mixed: bool,
+        plain_missing: usize,
+        below_minimum: usize,
+    ) -> Self {
         Self {
             demand,
             mixed,
@@ -477,7 +490,9 @@ impl<'a> Starting<'a> {
             done: Vec::new(),
             done_jobs: Vec::new(),
             plain_missing,
+            below_minimum,
             plain_made: 0,
+            jobs_made: 0,
             made_places: 0,
             makes_way: false,
             coming_back: None,
@@ -544,6 +559,21 @@ impl<'a> Starting<'a> {
         }
     }
 
+    /// Whether the pass has started as many plain runners as the pool's desired count
+    /// allows for the start being made. A job may use all it lacks. A job's share is that
+    /// job's: if it got no runner, one of another kind would not serve it, so a runner
+    /// for the count itself takes the share only to refill the pool's minimum.
+    fn has_all_its_plain_runners(&self) -> bool {
+        let bound = if self.job().is_some() {
+            self.plain_missing
+        } else {
+            let without = jobs(self.demand, self.mixed).len() - self.jobs_made;
+            let left = self.plain_missing.saturating_sub(without);
+            left.max(self.below_minimum)
+        };
+        self.plain_made >= bound
+    }
+
     /// Whether `places` has one for a plain start. While some are withheld from it only
     /// one that is free now counts: a machine takes a request as soon as the pool has
     /// any place, so one on its way back would be paid with the kept one.
@@ -600,18 +630,15 @@ impl<'a> Starting<'a> {
 ///
 /// While a run waits in a `mixed` pool ([`Starting::mixed`]) every plain job without a
 /// runner has a start of its own, and its turn is its place in [`PoolDemand::wanted`].
-/// [`has_place`] bounds those that are made. The starts for the desired count come after
-/// all of these, among them the further runners of a job: as many as the jobs leave of
-/// it, and at least the `below_minimum` that the pool's minimum lacks. Those are for a
-/// job that can't start: a runner of another kind would not serve it, but the minimum
-/// is the pool's.
+/// The starts for the desired count come after all of these, among them the further
+/// runners of a job. The list bounds nothing: how many are made is decided as they are
+/// ([`Starting::has_all_its_plain_runners`]).
 ///
 /// In every other pool the plain starts are all for the desired count, in the order of
 /// the jobs, and the turn is the place among the starts.
 pub(super) fn starts(
     demand: &PoolDemand,
     plain_missing: usize,
-    below_minimum: usize,
     mixed: bool,
 ) -> Vec<(usize, RunnerPurpose)> {
     let jobs = jobs(demand, mixed);
@@ -634,9 +661,8 @@ pub(super) fn starts(
         **purpose != RunnerPurpose::Plain || jobs.iter().any(|job| job.at == *at)
     });
     let mut starts: Vec<_> = own.map(|(at, purpose)| (at, purpose.clone())).collect();
-    let for_the_count = plain_missing.saturating_sub(jobs.len()).max(below_minimum);
     let last = (demand.wanted.len(), RunnerPurpose::Plain);
-    starts.extend(std::iter::repeat_n(last, for_the_count));
+    starts.extend(std::iter::repeat_n(last, plain_missing));
     starts
 }
 
@@ -1198,12 +1224,9 @@ pub(super) async fn has_place(
     let mut places = pool_places(&app.database, &pool.id)
         .await?
         .without(starting.withheld);
-    // Beyond the desired count only a job of its own gets a runner, and only in exchange
-    // for a warm one: in a pool with room the desired count alone decides.
-    if run.is_none()
-        && starting.plain_made >= starting.plain_missing
-        && (starting.job().is_none() || places.plain > 0)
-    {
+    // Beyond the desired count a runner starts only in exchange for a warm one, which
+    // goes for a job ([`make_place`]). In a pool with room the desired count decides.
+    if run.is_none() && starting.has_all_its_plain_runners() && places.plain > 0 {
         starting.end(purpose);
         return Ok(false);
     }

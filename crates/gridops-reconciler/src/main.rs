@@ -1178,14 +1178,14 @@ async fn reconcile_pool(
     let mixed = starts_on_the_host(app, pool, builtin_enabled).await?;
     let mut turns = Vec::new();
     let mut starts = Vec::new();
-    let missing = usize::try_from(desired)?.saturating_sub(plain_active(&refreshed));
-    if !provisioning_blocked && !pool.paused {
-        let below_minimum = usize::try_from(pool.min_count)
+    let lacks = |count: i64| {
+        usize::try_from(count)
             .unwrap_or_default()
-            .saturating_sub(plain_active(&refreshed));
-        (turns, starts) = per_run::starts(&demand, missing, below_minimum, mixed)
-            .into_iter()
-            .unzip();
+            .saturating_sub(plain_active(&refreshed))
+    };
+    let (missing, below_minimum) = (lacks(desired), lacks(pool.min_count));
+    if !provisioning_blocked && !pool.paused {
+        (turns, starts) = per_run::starts(&demand, missing, mixed).into_iter().unzip();
     }
     let runs_wait = starts
         .iter()
@@ -1194,7 +1194,7 @@ async fn reconcile_pool(
     let mut removed = cleaned_up;
     let mut capacity_deferred = false;
     let mut held_back = false;
-    let mut starting = per_run::Starting::new(&demand, mixed, missing);
+    let mut starting = per_run::Starting::new(&demand, mixed, missing, below_minimum);
     starting.kept_place = per_run::kept_place(app, view, pool, builtin_enabled, &demand).await?;
     let kept = starts.iter().position(|purpose| {
         matches!(purpose, RunnerPurpose::Run(run) if starting.kept_place.as_ref() == Some(run))
