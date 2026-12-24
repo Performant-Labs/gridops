@@ -789,6 +789,7 @@ impl Setup {
             pass: Arc::default(),
             tart: Arc::new(tart_lane::TartLane::new(Arc::default(), watch_interval)),
             sightings: Arc::default(),
+            early: Arc::default(),
             demands: Arc::default(),
         };
         Ok(Self {
@@ -846,6 +847,7 @@ impl Setup {
                 tart_lane::SLOT_WATCH_INTERVAL,
             )),
             sightings: Arc::default(),
+            early: Arc::default(),
             demands: Arc::default(),
             ..self.app.clone()
         })
@@ -1163,7 +1165,7 @@ async fn a_pass_that_loaded_a_pool_before_its_deletion_starts_no_runner_for_it()
         provider_errors: HashMap::new(),
     };
     for pool in &loaded {
-        reconcile_pool(&setup.app, pool, &view, false, true).await?;
+        reconcile_pool(&setup.app, pool, &view, false, true, PassKind::Normal).await?;
     }
 
     let recorded: (i64, i64) = sqlx::query_as(

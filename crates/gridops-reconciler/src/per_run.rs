@@ -27,8 +27,9 @@ use sqlx::SqliteConnection;
 
 use super::{
     GivesUp, Lookups, ManagerView, Pool, ProvisionAttempt, Reconciler, RunStart, Runner,
-    active_status, builtin_host, cleanup_unrecorded_manager_runner, delete_runner, fleet,
-    host_may_admit, platform_placement, run_start, runners, system_event,
+    active_status, builtin_host, cleanup_unrecorded_manager_runner, delete_runner,
+    early_pass::PassKind, fleet, host_may_admit, platform_placement, run_start, runners,
+    system_event,
 };
 
 /// How long a runner must have been connected, and its run without a waiting
@@ -67,6 +68,8 @@ pub(super) fn active_for_runs(runners: &[Runner]) -> i64 {
 /// What a pass knows while it starts a pool's runners.
 pub(super) struct Starting<'a> {
     pub(super) demand: &'a PoolDemand,
+    /// In an early round (#426) no runner is given up and GitHub isn't asked.
+    pub(super) kind: PassKind,
     /// The turn of the start being made: its place among [`starts`], which is
     /// that in [`PoolDemand::wanted`] for every plain start of a waiting job.
     pub(super) at: usize,
@@ -94,9 +97,10 @@ pub(super) struct Starting<'a> {
 }
 
 impl<'a> Starting<'a> {
-    pub(super) fn new(demand: &'a PoolDemand) -> Self {
+    pub(super) fn new(demand: &'a PoolDemand, kind: PassKind) -> Self {
         Self {
             demand,
+            kind,
             at: 0,
             waited_for: HashMap::new(),
             refused: HashSet::new(),

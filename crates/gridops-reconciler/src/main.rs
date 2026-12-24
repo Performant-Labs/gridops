@@ -3,6 +3,7 @@ mod builtin_host;
 // #344 (a): the daily cache-gate scan.
 mod cache_gate_scan;
 mod demands;
+mod early_pass;
 mod fleet;
 // #197: the fleet health passes (#190, #191, #200, #204).
 mod fleet_health_backfill;
@@ -19,6 +20,9 @@ mod tart_lane;
 // #344 (a): the daily cache-gate scan.
 #[cfg(test)]
 mod cache_gate_scan_tests;
+// #426: a replacement runner is requested without waiting for the next pass.
+#[cfg(test)]
+mod early_pass_tests;
 // #410: a finished runner's slot is refilled within seconds.
 #[cfg(test)]
 mod fast_refill_tests;
@@ -71,6 +75,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
+use early_pass::PassKind;
 use futures_util::StreamExt as _;
 use gridops_core::fleet::warm_runner;
 use gridops_core::fleet_health::classifier_cache::{JobOrigin, NewJob, category_for_insert};
@@ -124,6 +129,8 @@ struct Reconciler {
     sightings: Arc<sightings::Sightings>,
     /// What each pool's demand was when this pass first asked (#405).
     demands: Arc<demands::PassDemands>,
+    /// Starts replacement runners between two passes (#426).
+    early: Arc<early_pass::EarlyPass>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -351,7 +358,7 @@ fn provider_label(provider: &str) -> String {
 /// container or VM it listed, and the providers it could not ask. A runner of
 /// such a provider is out of sight, not missing, so the pass neither takes it
 /// for failed nor removes it, and starts nothing with that provider (#122).
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ManagerView {
     container_states: HashMap<String, String>,
     exit_reasons: HashMap<String, String>,
@@ -541,6 +548,7 @@ async fn main() -> Result<()> {
             tart_lane::SLOT_WATCH_INTERVAL,
         )),
         sightings: Arc::default(),
+        early: Arc::default(),
         demands: Arc::default(),
     };
 
@@ -783,6 +791,7 @@ async fn reconcile(app: &Reconciler) -> Result<()> {
             &view,
             provisioning_paused,
             builtin_enabled,
+            PassKind::Normal,
         ));
         if let Err(error) = pass.await {
             tracing::error!(pool_id = %pool.id, pool = %pool.name, error = ?error, "pool reconciliation failed");
@@ -1003,6 +1012,7 @@ async fn reconcile_pool(
     view: &ManagerView,
     provisioning_paused: bool,
     builtin_enabled: bool,
+    kind: PassKind,
 ) -> Result<()> {
     let known_runners = runners(app, &pool.id).await?;
     // A GitLab runner leaving service counts towards, or resets, the pool's
@@ -1178,7 +1188,7 @@ async fn reconcile_pool(
     let mut removed = cleaned_up;
     let mut capacity_deferred = false;
     let mut held_back = false;
-    let mut starting = per_run::Starting::new(&demand);
+    let mut starting = per_run::Starting::new(&demand, kind);
     if !provisioning_blocked && !pool.paused {
         per_run::hold_platforms_without_machines(app, pool, builtin_enabled, &mut starting).await?;
     }
@@ -3430,6 +3440,18 @@ async fn start_next(
     Ok(Some(attempt))
 }
 
+/// The pool's plain runners in service. Binds the pool.
+const ACTIVE_PLAIN_RUNNERS: &str =
+    "SELECT COUNT(*) FROM runners WHERE pool_id=? AND deleted_at IS NULL AND target_run_id IS NULL
+       AND status IN ('starting','online','idle','busy','paused','stopped')";
+
+async fn active_plain_runners(database: &SqlitePool, pool_id: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar(ACTIVE_PLAIN_RUNNERS)
+        .bind(pool_id)
+        .fetch_one(database)
+        .await?)
+}
+
 /// Starts one runner for the pool, for any job or for one run (#409), on the
 /// built-in host or a fleet machine as the pool's fleet platforms and placement
 /// say.
@@ -3502,13 +3524,7 @@ async fn provision(
     // platform can run stays queued. Above the pool's minimum, start fleet
     // runners only for platforms that are behind.
     if !behind && placement == Placement::Machines {
-        let active: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM runners WHERE pool_id=? AND deleted_at IS NULL AND target_run_id IS NULL
-               AND status IN ('starting','online','idle','busy','paused','stopped')",
-        )
-        .bind(&pool.id)
-        .fetch_one(&app.database)
-        .await?;
+        let active = active_plain_runners(&app.database, &pool.id).await?;
         if active >= pool.min_count {
             return Ok(ProvisionAttempt::NoDemand);
         }
@@ -6752,6 +6768,7 @@ mod tests {
                 tart_lane::SLOT_WATCH_INTERVAL,
             )),
             sightings: Arc::default(),
+            early: Arc::default(),
             demands: Arc::default(),
         })
     }

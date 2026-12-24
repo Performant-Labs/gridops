@@ -28,7 +28,7 @@ fn database(fleet: &Fleet) -> &SqlitePool {
 }
 
 /// `pool-gh` with a repository to hang jobs on.
-async fn github_fleet() -> Result<Fleet> {
+pub(super) async fn github_fleet() -> Result<Fleet> {
     let fleet = Fleet::github().await?;
     sqlx::raw_sql(REPOSITORY).execute(database(&fleet)).await?;
     Ok(fleet)
@@ -72,7 +72,7 @@ async fn job_event(fleet: &Fleet, runner: &str, job: i64, status: &str) -> Resul
 }
 
 /// The runner's job ran and ended.
-async fn job_ended(fleet: &Fleet, runner: &str, job: i64) -> Result<()> {
+pub(super) async fn job_ended(fleet: &Fleet, runner: &str, job: i64) -> Result<()> {
     job_event(fleet, runner, job, "in_progress").await?;
     job_event(fleet, runner, job, "completed").await
 }
@@ -93,17 +93,17 @@ async fn still_there(fleet: &Fleet, placement: PlacementId) -> Result<()> {
 }
 
 /// The agent's answer to the placement's newest inspect: the runner is gone.
-async fn gone(fleet: &Fleet, placement: PlacementId) -> Result<()> {
+pub(super) async fn gone(fleet: &Fleet, placement: PlacementId) -> Result<()> {
     fleet
         .failed(placement, "inspect", FailureCode::ResourceUnavailable, None)
         .await
 }
 
-async fn tick(fleet: &Fleet, now: i64) -> Result<()> {
+pub(super) async fn tick(fleet: &Fleet, now: i64) -> Result<()> {
     fleet::end_tick(&fleet.setup.app, now).await
 }
 
-async fn passes(fleet: &Fleet) -> Result<i64> {
+pub(super) async fn passes(fleet: &Fleet) -> Result<i64> {
     Ok(sqlx::query_scalar("SELECT COUNT(*) FROM reconciler_passes")
         .fetch_one(database(fleet))
         .await?)
@@ -140,7 +140,7 @@ async fn placements(fleet: &Fleet) -> Result<i64> {
 /// A pool of two with room for one runner and a running one: the second
 /// runner's request is queued. The pass's inspect of the first is still
 /// open.
-async fn full_machine_unanswered() -> Result<(Fleet, String, PlacementId)> {
+pub(super) async fn full_machine_unanswered() -> Result<(Fleet, String, PlacementId)> {
     let fleet = github_fleet().await?;
     sqlx::query("UPDATE host_resource_domains SET cpu_millis=1500")
         .execute(database(&fleet))
@@ -569,6 +569,9 @@ const PREPARE_LIMIT: i64 = 3;
 /// after the first job ends.
 const PASS_EVERY: i64 = 30_000;
 const PASS_PHASE: i64 = 15_000;
+/// The same where no request waits (#426): a freed place then waits some 16 s for
+/// the pass at the median, as measured on a real host.
+const LATE_PASS_PHASE: i64 = 22_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -576,6 +579,8 @@ enum Mode {
     Before,
     /// Passes and the end worker.
     After,
+    /// Those and the early rounds (#426).
+    Early,
 }
 
 struct Burst {
@@ -647,9 +652,13 @@ async fn pending(fleet: &Fleet, kind: &str) -> Result<Vec<(String, PlacementId)>
 }
 
 /// Twelve runners running on `machines` machines (twelve slots, four each
-/// on three machines), with twelve more requests queued for room, as a pool
-/// whose maximum is above what its machines hold always has.
-async fn twelve_running(machines: u32) -> Result<(Fleet, Vec<(String, PlacementId)>)> {
+/// on three machines) of a pool that keeps `wanted`. With more than twelve the
+/// others' requests wait for room, as in a pool whose maximum is above what its
+/// machines hold; with twelve none waits.
+async fn twelve_running(
+    machines: u32,
+    wanted: usize,
+) -> Result<(Fleet, Vec<(String, PlacementId)>)> {
     let mut fleet = github_fleet().await?;
     let cpu = if machines == 1 { 12_500 } else { 4_500 };
     sqlx::query("UPDATE host_resource_domains SET cpu_millis=?")
@@ -664,8 +673,9 @@ async fn twelve_running(machines: u32) -> Result<(Fleet, Vec<(String, PlacementI
         .execute(database(&fleet))
         .await?;
     sqlx::query(
-        "UPDATE runner_pools SET min_count=24,desired_count=24,max_count=24 WHERE id='pool-gh'",
+        "UPDATE runner_pools SET min_count=?1,desired_count=?1,max_count=?1 WHERE id='pool-gh'",
     )
+    .bind(i64::try_from(wanted)?)
     .execute(database(&fleet))
     .await?;
     for _ in 0..40 {
@@ -718,14 +728,22 @@ struct Working {
 }
 
 /// Runs the burst: the jobs end at `SPACING` apart, and the machines, the
-/// start worker, the passes and (in `After`) the end worker run on their
-/// schedules in modelled time, until twelve replacements are online.
+/// start worker, the passes, the end worker (but in `Before`) and the early rounds
+/// (in `Early`) run on their schedules in modelled time, until twelve
+/// replacements are online. `wanted` is [`twelve_running`]'s.
 ///
 /// The pass is the real pass. Its inspect key is the time bucket of the real
 /// clock, which does not move here, so before each pass the finished inspects
 /// are counted and removed: as if the half minute had gone by.
-async fn burst(machines: u32, mode: Mode) -> Result<Burst> {
-    let (fleet, running) = twelve_running(machines).await?;
+async fn burst(machines: u32, wanted: usize, mode: Mode) -> Result<Burst> {
+    let (fleet, running) = twelve_running(machines, wanted).await?;
+    let pass_phase = if wanted > JOBS {
+        PASS_PHASE
+    } else {
+        LATE_PASS_PHASE
+    };
+    // Whether the early round was woken, and when it may run again.
+    let (mut woken, mut round_from) = (false, 0);
     let database = database(&fleet);
     let app = &fleet.setup.app;
     let hosts: Vec<String> = sqlx::query_scalar("SELECT id FROM fleet_hosts ORDER BY id")
@@ -809,16 +827,23 @@ async fn burst(machines: u32, mode: Mode) -> Result<Burst> {
         }
         if t % 1_000 == 0 {
             // The machines' agents renew their authority as they do.
+            fleet.fresh().await?;
             sqlx::query("UPDATE fleet_hosts SET authority_expires_at=?")
                 .bind(real_start + t + 90_000)
                 .execute(database)
                 .await?;
             fleet::start_prepared(app).await?;
-            if mode == Mode::After {
+            if mode != Mode::Before {
                 fleet::end_tick(app, real_start + t).await?;
             }
+            woken |= early_pass_tests::woken(app);
+            if mode == Mode::Early && woken && t >= round_from {
+                early_pass::round(app).await?;
+                woken = false;
+                round_from = t + i64::try_from(early_pass::ROUND_GAP.as_millis())?;
+            }
         }
-        if t % PASS_EVERY == PASS_PHASE {
+        if t % PASS_EVERY == pass_phase {
             // Counted, then removed: a command's key cannot be changed. An
             // inspect that found its runner gone stays until the placement has
             // its cleanup: the pass has still to read it.
@@ -948,8 +973,8 @@ async fn burst(machines: u32, mode: Mode) -> Result<Burst> {
 async fn a_burst_of_twelve_endings_is_refilled_sooner_for_a_bounded_number_of_commands()
 -> Result<()> {
     for machines in [1, 3] {
-        let before = burst(machines, Mode::Before).await?;
-        let after = burst(machines, Mode::After).await?;
+        let before = burst(machines, 2 * JOBS, Mode::Before).await?;
+        let after = burst(machines, 2 * JOBS, Mode::After).await?;
         eprintln!("{}", before.report(machines));
         eprintln!("{}", after.report(machines));
         eprintln!(
@@ -984,6 +1009,41 @@ async fn a_burst_of_twelve_endings_is_refilled_sooner_for_a_bounded_number_of_co
             after.starts,
             "{}",
             after.report(machines)
+        );
+    }
+    Ok(())
+}
+
+/// The same burst in a pool whose requests are all served, so that none waits when
+/// a place is freed: the early rounds ask for the replacements within seconds,
+/// for the same commands and registrations (#426).
+#[tokio::test]
+async fn a_burst_without_a_waiting_request_is_refilled_before_the_next_pass() -> Result<()> {
+    for machines in [1, 3] {
+        let before = burst(machines, JOBS, Mode::After).await?;
+        let after = burst(machines, JOBS, Mode::Early).await?;
+        for burst in [&before, &after] {
+            eprintln!("no request waits, {}", burst.report(machines));
+        }
+        assert!(
+            after.median() + 10_000 <= before.median(),
+            "the median slot is empty at least 10 s less: before {}, after {}",
+            before.median(),
+            after.median()
+        );
+        assert!(after.longest() < before.longest());
+        for kind in ["cleanup", "prepare_environment", "start_runner"] {
+            let jobs = i64::try_from(JOBS)?;
+            assert_eq!(
+                (before.count(kind), after.count(kind)),
+                (jobs, jobs),
+                "{kind}"
+            );
+        }
+        assert!(after.count("inspect") <= before.count("inspect"));
+        assert_eq!(
+            (before.registrations, after.registrations),
+            (JOBS as u64, JOBS as u64)
         );
     }
     Ok(())
