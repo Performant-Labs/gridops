@@ -921,6 +921,26 @@ its retention cleanup on each pass.
   name, with `detail` set to the gate's `message`, `until` as above and
   `href` `/fleet/machines/<id>`; the alert goes once the gate lifts.
 
+### When an idle runner is removed
+
+GridOps can learn of a job after GitHub gave it to a runner. So an idle GitHub
+runner that a pool can do without goes only once GitHub proves that it has no job:
+GitHub removes its registration, which it refuses while a job runs, or no longer
+lists the runner. If GitHub says that it is running a job, it stays and is shown
+busy. After any other answer, or none within 10 seconds, it stays, and the next
+pass asks again, about other runners first (#452).
+
+| Why it is to go | How long GitHub's errors keep it |
+| --- | --- |
+| The pool shrinks or has changed, its runners move to another repository, or the runner's own run is over | Until GitHub answers; for a registration it never removes, see #448 |
+| The pool is paused, or the built-in runner host is off | 10 minutes at most, then it goes with the event `runner.removed_unconfirmed`, unless an open job names it. A restart or a resumed pool begins the time again |
+| Somebody deletes or rebuilds the runner, or deletes the pool | Not at all |
+| It failed, or has neither a container nor a place on a machine | Not at all |
+
+A pass waits at most 20 seconds in all for such removals, and at most about 20 more
+to try again those of runners that are gone already. The API's pool actions wait 5
+seconds for each and leave the rest to the reconciler.
+
 ## Exclusive pools
 
 Every Linux runner carries the catch-all label `self-hosted-linux` (macOS

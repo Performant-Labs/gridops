@@ -14,6 +14,7 @@ mod fleet_host_rollup;
 mod gitlab_lifecycle;
 mod gitlab_poll;
 mod per_run;
+mod removals;
 mod sightings;
 mod tart_lane;
 mod unanswered;
@@ -88,8 +89,8 @@ use gridops_core::idle_runner::{
 };
 use gridops_core::per_run::SETTLED_RUNNERS;
 use gridops_core::provisioning::{
-    UnwantedRegistration, deleted_meanwhile, remove_registration, remove_registration_now,
-    still_wanted,
+    Deregistered, UnwantedRegistration, deleted_meanwhile, deregister_idle, remove_registration,
+    remove_registration_now, still_wanted,
 };
 use gridops_core::retention::{self, RetentionTable};
 use gridops_core::{
@@ -1151,15 +1152,19 @@ async fn reconcile_pool(
     // from acting on the runners it can see (#122).
     if is_pass
         && !provisioning_blocked
-        && let Some(stale) = current.iter().find(|runner| {
-            runner.ci_platform != "bitbucket"
+        && let Some(stale) = current
+            .iter()
+            .filter(|runner| {
+                runner.ci_platform != "bitbucket"
                 && !runner.busy
                 // It serves one run and goes when that is done; it may have
                 // accepted a job already (#409).
                 && !per_run::is_for_a_run(runner)
                 && runner_needs_update(pool, runner)
                 && !view.out_of_sight(runner)
-        })
+            })
+            // One GitHub fails about does not keep the others (#452).
+            .min_by_key(|runner| app.sightings.removals.failed_at(&runner.id))
     {
         if delete_runner(app, view, pool, stale).await? {
             rotated = 1;
@@ -1407,10 +1412,11 @@ async fn reconcile_pool(
     if let Some(error) = failure {
         return Err(error);
     }
-    let active = refreshed
+    let mut active = refreshed
         .iter()
         .filter(|runner| !per_run::is_for_a_run(runner) && active_status(&runner.status))
         .collect::<Vec<_>>();
+    active.sort_by_key(|runner| app.sightings.removals.failed_at(&runner.id));
     if is_pass && active.len() > desired as usize {
         let excess = active.len() - desired as usize;
         // A smaller pool loses its idle runners at once, however new they are,
@@ -2463,10 +2469,11 @@ async fn evict_surplus_runner(
         .bind(now_millis() - FLEET_IDLE_EVICTION_GRACE_MS)
         .fetch_all(&app.database)
         .await?;
-    let current = current
+    let mut current = current
         .into_iter()
         .filter(|runner| settled.contains(&runner.id))
         .collect::<Vec<_>>();
+    current.sort_by_key(|runner| app.sightings.removals.failed_at(&runner.id));
     let Some(runner) = surplus_runner(
         &current,
         &capacities,
@@ -2621,7 +2628,12 @@ async fn retry_github_runner_cleanup(app: &Reconciler) -> Result<()> {
     .bind(now)
     .fetch_all(&app.database)
     .await?;
+    let began = tokio::time::Instant::now();
     for cleanup in pending {
+        // The rest has its turn in the next pass: GitHub may hang on each (#452).
+        if began.elapsed() >= removals::ONE_REMOVAL {
+            break;
+        }
         let result = async {
             let registration = UnwantedRegistration {
                 runner_id: &cleanup.id,
@@ -4464,6 +4476,21 @@ async fn delete_runner(
     retire_runner(app, view, pool, runner, None).await
 }
 
+/// Where GitHub has `runner`.
+fn registration_of<'a>(pool: &'a Pool, runner: &'a Runner) -> UnwantedRegistration<'a> {
+    UnwantedRegistration {
+        runner_id: &runner.id,
+        runner_name: &runner.name,
+        installation_id: runner.installation_id,
+        owner: runner
+            .repository_owner
+            .as_deref()
+            .unwrap_or(&pool.account_login),
+        repository: runner.repository_name.as_deref(),
+        github_runner_id: runner.github_runner_id,
+    }
+}
+
 /// [`delete_runner`], of a runner whose registration `deregistered` GitHub has
 /// removed already, if it is given: then GitHub is not asked again (#434).
 async fn retire_runner(
@@ -4485,11 +4512,6 @@ async fn retire_runner(
     if view.out_of_sight(runner) {
         return Ok(false);
     }
-    if runner.container_id.is_some()
-        && let Err(error) = archive_runner_logs(app, pool, runner).await
-    {
-        tracing::warn!(runner_id = %runner.id, error = ?error, "could not archive runner logs");
-    }
     // The GitHub registration that was found and removed.
     let mut removed = deregistered;
     if runner.ci_platform == "bitbucket" {
@@ -4504,62 +4526,41 @@ async fn retire_runner(
         // never keeps the runner in service or fails the pass (#139).
         gitlab_lifecycle::deregister_runner(app, &pool.id, runner).await;
     } else if removed.is_none() {
-        let removed = &mut removed;
-        let target = registration_target(pool, runner);
-        match installation_token(app, runner.installation_id).await {
-            Ok(Some(token)) => {
-                let github_cleanup = async {
-                    let github_runner_id = match runner.github_runner_id {
-                        Some(id) => Some(id),
-                        None => app
-                            .github
-                            .runner_by_name(target, &token, &runner.name)
-                            .await?
-                            .map(|runner| runner.id),
-                    };
-                    let Some(github_runner_id) = github_runner_id else {
-                        return Result::<bool>::Ok(true);
-                    };
-                    let path = match (&runner.repository_owner, &runner.repository_name) {
-                        (Some(owner), Some(repository)) => format!(
-                            "/repos/{owner}/{repository}/actions/runners/{github_runner_id}"
-                        ),
-                        _ => format!(
-                            "/orgs/{}/actions/runners/{github_runner_id}",
-                            pool.account_login
-                        ),
-                    };
-                    let gone = app.github.remove_runner(&path, &token).await?;
-                    *removed = gone.then_some(github_runner_id);
-                    Ok(gone)
-                }
-                .await;
-                match github_cleanup {
-                    Ok(false) if runner.status != "failed" => {
-                        tracing::info!(runner_id = %runner.id, "GitHub says the runner is running a job; keeping it");
-                        let now = now_millis();
-                        sqlx::query(
-                            "UPDATE runners SET busy=1,status='busy',updated_at=? WHERE id=? AND deleted_at IS NULL",
-                        )
-                        .bind(now)
-                        .bind(&runner.id)
-                        .execute(&app.database)
-                        .await?;
-                        return Ok(false);
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!(runner_id = %runner.id, error = ?error, "could not remove GitHub runner registration");
-                    }
-                }
+        let registration = registration_of(pool, runner);
+        let deregistered = async {
+            let token = installation_token(app, runner.installation_id)
+                .await?
+                .context("GitHub App credentials are unavailable")?;
+            deregister_idle(&app.github, &token, &registration).await
+        };
+        match app.sightings.removals.ask(deregistered).await {
+            Ok(Deregistered::Gone(id)) => removed = id,
+            Ok(Deregistered::HasAJob) if runner.status != "failed" => {
+                tracing::info!(runner_id = %runner.id, "GitHub says the runner is running a job; keeping it");
+                let now = now_millis();
+                sqlx::query(
+                    "UPDATE runners SET busy=1,status='busy',updated_at=? WHERE id=? AND deleted_at IS NULL",
+                )
+                .bind(now)
+                .bind(&runner.id)
+                .execute(&app.database)
+                .await?;
+                return Ok(false);
             }
-            Ok(None) => {
-                tracing::warn!(runner_id = %runner.id, "GitHub App credentials unavailable during runner cleanup");
-            }
+            Ok(Deregistered::HasAJob) => {}
             Err(error) => {
-                tracing::warn!(runner_id = %runner.id, error = ?error, "GitHub installation unavailable during runner cleanup");
+                if removals::stays(app, pool, runner, &error).await? {
+                    return Ok(false);
+                }
+                tracing::warn!(runner_id = %runner.id, error = ?error, "could not remove GitHub runner registration");
             }
         }
+    }
+    // Only now: one that stays writes more.
+    if runner.container_id.is_some()
+        && let Err(error) = archive_runner_logs(app, pool, runner).await
+    {
+        tracing::warn!(runner_id = %runner.id, error = ?error, "could not archive runner logs");
     }
     if let Some(container_id) = &runner.container_id {
         remove_manager_container(app, container_id).await?;
@@ -4573,18 +4574,7 @@ async fn retire_runner(
         && removed.is_none()
         && (runner.github_runner_id.is_some() || runner.container_id.is_some())
     {
-        let registration = UnwantedRegistration {
-            runner_id: &runner.id,
-            runner_name: &runner.name,
-            installation_id: runner.installation_id,
-            owner: runner
-                .repository_owner
-                .as_deref()
-                .unwrap_or(&pool.account_login),
-            repository: runner.repository_name.as_deref(),
-            github_runner_id: runner.github_runner_id,
-        };
-        remove_registration(&app.database, &registration).await?;
+        remove_registration(&app.database, &registration_of(pool, runner)).await?;
     }
     let now = now_millis();
     let mut tx = app.database.begin_with("BEGIN IMMEDIATE").await?;
@@ -4837,10 +4827,15 @@ async fn remove_from_github(
     app: &Reconciler,
     registration: &UnwantedRegistration<'_>,
 ) -> Result<Option<i64>> {
-    let token = installation_token(app, registration.installation_id)
-        .await?
-        .context("GitHub App credentials are unavailable")?;
-    remove_registration_now(&app.github, &token, registration).await
+    let removal = async {
+        let token = installation_token(app, registration.installation_id)
+            .await?
+            .context("GitHub App credentials are unavailable")?;
+        remove_registration_now(&app.github, &token, registration).await
+    };
+    tokio::time::timeout(removals::ONE_REMOVAL, removal)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("GitHub gave no answer in time")))
 }
 
 /// Removes what the manager still has for a runner whose registration is looked

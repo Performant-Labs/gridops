@@ -238,7 +238,7 @@ async fn an_outage_holds_up_an_operator_for_ten_minutes_at_most() -> Result<()> 
             );
             assert_eq!(
                 told(&setup, &started[0]).await?,
-                ["warn"],
+                ["warning"],
                 "{why}, {status}"
             );
             setup.finish().await?;
@@ -289,6 +289,30 @@ async fn a_pool_that_runs_again_starts_the_limit_again() -> Result<()> {
     assert!(in_service(&setup, &started[0]).await?);
     minutes(&setup, 5).await?;
     assert!(!in_service(&setup, &started[0]).await?);
+    setup.finish().await
+}
+
+/// GitHub never answers a removal. However many runners have ended, a pass waits
+/// for a few seconds only, and so does the next one, which tries again; the runners
+/// go, and their registrations are noted.
+#[tokio::test]
+async fn removals_github_never_answers_do_not_hold_up_a_pass() -> Result<()> {
+    let (setup, started) = idle(6).await?;
+    for runner in &started {
+        removal_answers(&setup, runner, 0, "");
+    }
+    locked(&setup.manager.running).clear();
+    for _ in 0..2 {
+        // Within `PASS_LIMIT`.
+        pass(&setup).await?;
+        for runner in &started {
+            assert!(!in_service(&setup, runner).await?, "{runner:?}");
+        }
+        let noted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM github_runner_cleanup")
+            .fetch_one(&setup.app.database)
+            .await?;
+        assert_eq!(noted, 6);
+    }
     setup.finish().await
 }
 

@@ -93,6 +93,7 @@ mod tart_outage;
 mod token_access;
 #[path = "fleet_http/uncertain.rs"]
 mod uncertain;
+#[path = "fleet_http/unconfirmed_removals.rs"]
 mod unconfirmed_removals;
 #[path = "fleet_http/webhooks.rs"]
 mod webhooks;
