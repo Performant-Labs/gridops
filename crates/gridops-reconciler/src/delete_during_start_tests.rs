@@ -432,9 +432,9 @@ async fn pass_on(
 // ---------------------------------------------------------------------------
 
 enum Host {
-    BuiltIn(Setup),
+    BuiltIn(Box<Setup>),
     Machine {
-        fleet: Fleet,
+        fleet: Box<Fleet>,
         /// The runners the machine has a container of, running or not.
         containers: Mutex<BTreeSet<String>>,
     },
@@ -455,7 +455,7 @@ impl Scene {
         .await?;
         let world = arm(&mut setup, "pool-linux", what, during).await?;
         Ok(Self {
-            host: Host::BuiltIn(setup),
+            host: Host::BuiltIn(Box::new(setup)),
             world,
         })
     }
@@ -466,7 +466,7 @@ impl Scene {
         let world = arm(&mut fleet.setup, "pool-gh", what, during).await?;
         Ok(Self {
             host: Host::Machine {
-                fleet,
+                fleet: Box::new(fleet),
                 containers: Mutex::default(),
             },
             world,
