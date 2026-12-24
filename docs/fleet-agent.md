@@ -559,10 +559,26 @@ under the cap:
 
 Search the agent's log for `work folder`:
 
-- **At Cleanup**, once per job: how much its folder held and the cap. Over 80% of
-  the cap it is a warning: raise the cap or take the pool out before a job fails.
-  It is what the folder held when the job **ended**, not the most it ever held: a
-  job that deletes files before it ends used more.
+- **At Cleanup**, once per job, two figures and the cap:
+  - `ended with <n> MiB in its work folder in memory`: what the folder held when
+    the job **ended**. A job that deletes files before it ends used more.
+  - `its runner's memory peaked at <n> MiB` (#418): the most memory the runner's
+    container ever used. It stands in for the folder's own peak, which Linux does
+    not record. It **also counts** the processes of the runner and its steps, the
+    page cache of the files they read and wrote, and an in-memory `/tmp`, so it
+    can be well above what the folder held. It **misses** what other containers
+    wrote to the folder: a `container:` or `services:` container, or one the job
+    started through the socket.
+
+  When either is over 80% of the cap the line is a warning: raise the cap or take
+  the pool out before a job fails. When only the peak is, the folder *may* have
+  come near its cap, or the processes used the memory: compare it with what the
+  job writes.
+
+  The runner writes its peak to its own folder as it exits. When it could not (it
+  was killed, or the kernel has no `memory.peak`: it needs cgroup v2 and
+  Linux 5.19), the line says that the `memory peak could not be read` and warns on
+  the first figure alone.
 - **At Start**, when a runner's folder is on disk although the setting is there:
   one line with the reason. The runner starts and the job runs in every case.
 
@@ -926,8 +942,13 @@ limit, warm-ups, checks and rebuilds are logged too:
 - `Git cache: a fetch of acme/widgets waited the 60s request limit for its
   mirror's refresh; passing it to GitHub while the refresh carries on in the
   background (<n> time(s) since the agent started)` (warning), or `… for its
-  mirror's upkeep; passing it to GitHub …` when an hourly `git gc` held the
-  mirror;
+  mirror's upkeep; passing it to GitHub …` when a `git gc` held the mirror;
+- `Git cache: collected the garbage of <path> in <s>s (<why>), after waiting
+  <n> s for a quiet moment` (info), once per
+  [`git gc`](#disk-use-and-upkeep), where `<why>` is `it had <n> loose objects
+  and <n> packs` or `its last was <n> h ago`. It ends `without a quiet moment,
+  since the pass's 30 min for waiting had passed` when that is so. A mirror left
+  for the next pass is logged too (info);
 - `Git cache: warmed acme/widgets, <n> commit(s) fetched, in 1.3s (warm-up
   <n> since the agent started)` (info; a warm-up that found the mirror
   current is logged at debug), `Git cache: warming acme/widgets failed after
@@ -1106,14 +1127,41 @@ changed.
 
 Every hour the agent drops the commits and tags no job has fetched (and no
 warm-up has fetched) for 7 days
-(history they share with newer ones stays), runs `git gc --prune=now` on each
-mirror that changed (writing no reachability bitmap), and, while the mirrors
+(history they share with newer ones stays) and, while the mirrors
 are over `GRIDOPS_AGENT_GIT_CACHE_MAX_GB` (default 20), removes the least
-recently used mirror whole. A removed mirror fills again on demand. `git gc`
-runs while nothing else uses that mirror, so that repository's jobs wait for
-it, at most `GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS`, then go to GitHub;
-on a whole mirror it repacks the whole history, which takes longer than on
-a shallow one.
+recently used mirror whole. A removed mirror fills again on demand.
+
+**`git gc` runs only when a mirror is due (#413).** It rewrites the whole
+mirror, which on a busy CI host is a large write. The hourly pass runs
+`git gc --prune=now` (writing no reachability bitmap) on a mirror only when:
+
+- it has at least 6,700 loose objects or 50 packs, the limits git itself uses
+  for `git gc --auto`, so a fetch never searches more than that for long; or
+- its last `git gc` was 24 hours ago or more and there is something to collect:
+  more than one pack, a loose object, or commits dropped since.
+
+Until then, what a dropped commit held stays on disk and counts toward
+`GRIDOPS_AGENT_GIT_CACHE_MAX_GB`.
+
+The time of a mirror's last `git gc` is that of an empty file in it,
+`gridops-gc`, so restarting the agent does not start the 24 hours again. A
+mirror without the file (from an older agent, or new) gets it at the next pass,
+and its 24 hours start then. An empty `gridops-dropped` says that commits were
+dropped since.
+
+**It waits for a quiet moment.** A `git gc` that is due waits until no runner is
+being prepared or started, and none was, no GitHub runner picked up a job and no job
+fetched through the cache in the last 5 minutes. That keeps it away from the
+checkouts and installs of jobs that are starting. A pass stops waiting
+30 minutes after its first wait and collects its due mirrors anyway, so a machine
+that is never quiet still gets its upkeep. The wait delays no fetch: it holds no
+lock on a mirror, and the pass takes a mirror only when nothing uses it. One
+still in use after the 30 minutes gets 30 seconds more, then is left for the next
+pass, which the agent logs.
+
+A `git gc` that has started is not interrupted. That repository's jobs wait for
+it, at most `GRIDOPS_AGENT_GIT_CACHE_REFRESH_LIMIT_SECS`, then go to GitHub; on
+a whole mirror it takes longer than on a shallow one.
 
 A check of a whole mirror writes a copy of its pack beside it, in
 `<owner>/.verifying-<id>`, and deletes it when it ends (or, with

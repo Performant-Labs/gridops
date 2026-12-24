@@ -119,6 +119,13 @@ Known problems in the current release are in the README's
   is on disk as before and the agent logs why. Turn it off before rolling the
   agent back. See
   [Work folder in memory](docs/fleet-agent.md#work-folder-in-memory). (#414)
+- **The log line on a work folder in memory also gives a peak.** Once per job it
+  now has the most memory the job's runner used beside what the folder held at the
+  end, and it warns when either is over 80% of the cap, so a job that fills its
+  folder and empties it again no longer goes unnoticed. The peak counts the
+  runner's processes, page cache and in-memory `/tmp` too, so it can warn when the
+  folder was not near its cap. See
+  [What the agent logs](docs/fleet-agent.md#what-the-agent-logs). (#418)
 - **Host caches for container jobs (#391).** A `container:` job can opt in to the machine's package
   cache and Git cache. The agent publishes `<state dir>/container-job/env.sh` and the variables it
   prints; a workflow mounts the package cache and that folder, and runs the script before
@@ -239,6 +246,14 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **The Git cache rewrites a mirror far less often, and not while jobs start.**
+  `git gc` ran every hour on each mirror that had changed, which rewrites the
+  whole mirror, and could stall the disk as jobs started. It now runs only on a
+  mirror with 6,700 loose objects or 50 packs, git's own limits, or once a day
+  when there is anything to collect, and waits up to 30 minutes for 5 minutes in
+  which no runner or job started. A restart of the agent does not start the day
+  again. The size limit is still applied every hour. See
+  [Disk use and upkeep](docs/fleet-agent.md#disk-use-and-upkeep). (#413)
 - **A fleet runner that is still connecting, or has accepted a job, is no longer
   removed to make room for waiting work (#405).** The wait before a runner may
   give up its place now starts when GitHub first shows it online, not when its

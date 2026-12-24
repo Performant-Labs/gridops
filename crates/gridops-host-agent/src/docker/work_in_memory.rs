@@ -28,6 +28,7 @@
 use std::{
     collections::HashSet,
     fs,
+    io::Read as _,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -44,7 +45,7 @@ use crate::{
     activity,
     helper::Bootstrap,
     runner_cache::{RunnerCache, go},
-    tree::{children, file_name, platform, remove_tree},
+    tree::{children, file_name, open_regular, platform, remove_tree},
 };
 
 /// The setting: `<pool>=<cap MiB>[,<pool>=<cap MiB>…]`.
@@ -57,6 +58,8 @@ const PROCESSES_MIB: u64 = 1536;
 const RESERVE_MIB: u64 = 1280 + 1024;
 /// A job that used more of its folder than this is warned of, before one fails.
 const WARN_OVER_PERCENT: u64 = 80;
+/// Where a runner's container leaves the most memory it ever used, in its runner root (#418).
+const MEMORY_PEAK_FILE: &str = ".gridops-memory-peak";
 /// The volume's labels: the work root of the agent that made it (two agents may share a daemon),
 /// and its runner's environment. Not the runner label, which the caches' passes look for.
 const ROOT_LABEL: &str = "io.gridops.fleet.work-root";
@@ -94,6 +97,50 @@ const COLLECT_GO_FILES: &str = r#"mkdir -p "$2" && cd "$1" || exit 1
 } | head -n "$3" | while IFS= read -r file; do
   mkdir -p "$2/${file%/*}" && head -c "$4" "$file" > "$2/$file"
 done"#;
+
+/// The part of a runner's script that records the memory peak of its container, in bytes, in
+/// [`MEMORY_PEAK_FILE`] as the script exits (#418): the container's cgroup, and the peak with it,
+/// is gone before Cleanup. Whatever fails is ignored, so it never changes how the script exits. The
+/// folder is the job's too: what it left at that path is removed, not written through, and a pipe it
+/// puts there meanwhile holds the exit up for 5 seconds at most.
+pub(super) fn record_memory_peak() -> String {
+    format!(
+        r#"gridops_record_memory_peak() {{
+  {{
+    umask 022
+    gridops_cgroup=$(grep '^0::' /proc/self/cgroup) &&
+      IFS= read -r gridops_memory_peak < "/sys/fs/cgroup${{gridops_cgroup#0::}}/memory.peak" &&
+      rm -f "$GRIDOPS_RUNNER_ROOT/{MEMORY_PEAK_FILE}" &&
+      timeout -s KILL 5 bash -c 'printf "%s\n" "$1" > "$2"' _ \
+        "$gridops_memory_peak" "$GRIDOPS_RUNNER_ROOT/{MEMORY_PEAK_FILE}"
+  }} 2>/dev/null || true
+}}
+trap gridops_record_memory_peak EXIT
+"#
+    )
+}
+
+/// The bytes a runner's script recorded ([`record_memory_peak`]) in `runner_root`; `None` when
+/// there is no such figure. The folder was the job's to write to, so a link is not followed, and
+/// what is not a regular file is not read and never waited on.
+fn memory_peak(runner_root: &Path) -> Option<u64> {
+    let path = runner_root.join(MEMORY_PEAK_FILE);
+    let checked = fs::symlink_metadata(&path).ok()?;
+    if !checked.is_file() {
+        return None;
+    }
+    let mut recorded = String::new();
+    open_regular(&path, Some(&checked))?
+        .take(64)
+        .read_to_string(&mut recorded)
+        .ok()?;
+    let digits = recorded.trim_end_matches('\n');
+    digits
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| digits.parse().ok())
+        .flatten()
+}
 
 /// The name of the volume, and of the holder, of `environment`.
 fn name_of(environment: PreparedEnvironmentId) -> String {
@@ -641,10 +688,16 @@ impl Folder {
         self.discard().await;
     }
 
-    /// Logs once how much of the folder the job used, with its cap, and warns over
-    /// [`WARN_OVER_PERCENT`]. It is what the folder holds now that the job has ended, not the most
-    /// it ever held: that would take polling.
-    pub(super) async fn log_use(&self) {
+    /// Logs once how much of the folder the job used, with its cap, and the memory peak of the
+    /// runner, whose root is `runner_root`. Warns when either is over [`WARN_OVER_PERCENT`] of the
+    /// cap.
+    ///
+    /// The first is what the folder holds now that the job has ended. The most it ever held would
+    /// take polling: the kernel keeps no peak of a tmpfs. The runner's memory peak (#418) stands in
+    /// for it. It counts what the runner and its steps wrote to the folder, but also their
+    /// processes, page cache and in-memory `/tmp`, and not what other containers wrote there. So the
+    /// line never calls it the folder's use.
+    pub(super) async fn log_use(&self, runner_root: &Path) {
         let used = docker_within(
             EXEC_LIMIT,
             &["exec", &self.name, "df", "-Pk", VOLUME_IN_HOLDER],
@@ -653,20 +706,38 @@ impl Folder {
         .ok()
         .and_then(|output| used_and_size(&output));
         let runner = &self.runner;
+        // In KiB, as `df` gives the folder's.
+        let peak = memory_peak(runner_root).map(|bytes| bytes / 1024);
+        let peaked = peak.map(|peak| {
+            format!(
+                "its runner's memory peaked at {} MiB (its processes, page cache, /tmp and the folder together)",
+                mib(peak)
+            )
+        });
         let Some((used, size)) = used else {
             tracing::info!(
-                "Could not read how much of its work folder in memory the job in {runner} used"
+                "Could not read how much of its work folder in memory the job in {runner} used{}",
+                peaked
+                    .map(|peaked| format!("; {peaked}"))
+                    .unwrap_or_default()
             );
             return;
         };
-        let (used_mib, cap_mib) = ((used + 512) / 1024, (size + 512) / 1024);
-        if used * 100 > size * WARN_OVER_PERCENT {
+        let near_cap = |kib: u64| kib * 100 > size * WARN_OVER_PERCENT;
+        let peaked =
+            peaked.unwrap_or_else(|| "its runner's memory peak could not be read".to_owned());
+        let (used_mib, cap_mib) = (mib(used), mib(size));
+        if near_cap(used) {
             tracing::warn!(
-                "The job in {runner} ended with {used_mib} MiB in its work folder in memory, over {WARN_OVER_PERCENT}% of its cap of {cap_mib} MiB: a job that outgrows the cap fails, so raise it or take the pool out of {SETTING}"
+                "The job in {runner} ended with {used_mib} MiB in its work folder in memory, over {WARN_OVER_PERCENT}% of its cap of {cap_mib} MiB; {peaked}. A job that outgrows the cap fails, so raise it or take the pool out of {SETTING}"
+            );
+        } else if peak.is_some_and(near_cap) {
+            tracing::warn!(
+                "The job in {runner} ended with {used_mib} MiB in its work folder in memory, of a cap of {cap_mib} MiB; {peaked}. That is over {WARN_OVER_PERCENT}% of the cap, so the folder may have come near it, and a job that outgrows the cap fails: raise it or take the pool out of {SETTING}"
             );
         } else {
             tracing::info!(
-                "The job in {runner} ended with {used_mib} MiB in its work folder in memory, of a cap of {cap_mib} MiB"
+                "The job in {runner} ended with {used_mib} MiB in its work folder in memory, of a cap of {cap_mib} MiB; {peaked}"
             );
         }
     }
@@ -821,6 +892,11 @@ pub(super) struct CopiedWork {
     pub(super) folder: PathBuf,
     pub(super) tool_cache: Option<PathBuf>,
     pub(super) work: Option<PathBuf>,
+}
+
+/// `kib` in MiB, rounded.
+const fn mib(kib: u64) -> u64 {
+    (kib + 512) / 1024
 }
 
 /// The used and the total KiB in `df -Pk`'s answer for one file system.

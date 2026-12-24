@@ -306,6 +306,8 @@ impl Proxy {
             )),
             None => None,
         };
+        // The job is at its checkout, normally its first step (#413).
+        crate::activity::starts().happened();
         let held = self
             .store
             .ready(mirror, &fetch.wants, fetch.history, credential.as_ref())
@@ -1048,6 +1050,9 @@ impl hyper::body::Body for Channel {
             .map(|item| item.map(|chunk| chunk.map(Frame::data).map_err(BoxError::from)))
     }
 }
+
+#[cfg(test)]
+mod starts_tests;
 
 #[cfg(test)]
 mod listable_tests {

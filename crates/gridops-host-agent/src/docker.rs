@@ -59,7 +59,7 @@ use crate::verified_tree::{self, PassSummary};
 
 mod work_in_memory;
 pub use work_in_memory::SETTING as WORK_IN_MEMORY_SETTING;
-use work_in_memory::{Admission, CopiedWork, Folder, WorkInMemory};
+use work_in_memory::{Admission, CopiedWork, Folder, WorkInMemory, record_memory_peak};
 
 const LABEL: &str = "io.gridops.fleet.environment";
 /// Where the container that deletes the integrity pass's evictions sees the cache's `cargo/`.
@@ -369,7 +369,11 @@ impl DockerRuntime {
         for variable in runner.env {
             args.extend(["-e".into(), variable.clone()]);
         }
-        let script = github_runner_script(prepared.mode, shared);
+        let script = if in_memory.is_some() {
+            in_memory_runner_script(prepared.mode)
+        } else {
+            github_runner_script(prepared.mode, shared)
+        };
         args.extend([image.clone(), "/bin/bash".into(), "-lc".into(), script]);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let id = match docker(&args).await {
@@ -1815,10 +1819,13 @@ impl RuntimeHelper for DockerRuntime {
                     }
                     // The work folder in memory (#414), read as soon as nothing of the job runs, and
                     // given back before the harvest works on the copy.
-                    if let Some(folder) =
-                        self.work_folder_in_memory(request.environment_id, mounts.as_deref())
+                    if let Some(environment) = request.environment_id
+                        && let Some(folder) =
+                            self.work_folder_in_memory(Some(environment), mounts.as_deref())
                     {
-                        folder.log_use().await;
+                        folder
+                            .log_use(&self.roots.of(environment).runner_root)
+                            .await;
                         if let Some(cleanup) = &mut runner_cache
                             && let Some(copied) = folder.copy_out(&cleanup.cache).await
                         {
@@ -2491,7 +2498,17 @@ cd "$GRIDOPS_RUNNER_ROOT"
 /// stdin, then register (persistent) and run. A runner sharing the socket (`shared`) first moves
 /// into its runner root ([`SHARED_RUNNER_ROOT_SETUP`]); any other runs in the image's directory.
 fn github_runner_script(mode: RunnerMode, shared: bool) -> String {
-    let root = if shared { SHARED_RUNNER_ROOT_SETUP } else { "" };
+    runner_script(mode, if shared { SHARED_RUNNER_ROOT_SETUP } else { "" })
+}
+
+/// [`github_runner_script`] of a runner sharing the socket whose work folder is in memory: it also
+/// records its memory peak as it exits (#418).
+fn in_memory_runner_script(mode: RunnerMode) -> String {
+    runner_script(mode, &(record_memory_peak() + SHARED_RUNNER_ROOT_SETUP))
+}
+
+/// The script with `root` between reading the secret and registering.
+fn runner_script(mode: RunnerMode, root: &str) -> String {
     match mode {
         RunnerMode::Ephemeral => instrumented_runner_script(
             &[

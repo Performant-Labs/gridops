@@ -239,7 +239,7 @@ fn read_regular(path: &Path, checked: &fs::Metadata) -> io::Result<Vec<u8>> {
 /// The file, opened only while it is still the plain file `checked` describes (a link or FIFO
 /// swapped in since is refused), as the Cargo half opens its files.
 fn open_regular(path: &Path, checked: &fs::Metadata) -> io::Result<File> {
-    super::cargo::open_regular(path, Some(checked))
+    crate::tree::open_regular(path, Some(checked))
         .ok_or_else(|| io::Error::other("not the plain file that was checked"))
 }
 
