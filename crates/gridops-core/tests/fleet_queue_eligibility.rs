@@ -13,8 +13,9 @@
 
 use anyhow::{Context as _, Result};
 use gridops_core::{
-    assigned_queued_jobs, autoscaling::waiting_gitlab_jobs, connect_database_path, now_millis,
-    queued_job_ownership, waiting_job_ownership,
+    assigned_queued_jobs, autoscaling::waiting_gitlab_jobs, connect_database_path,
+    fleet::targets::pools_over_their_machines, now_millis, queued_job_ownership,
+    waiting_job_ownership,
 };
 use sqlx::SqlitePool;
 
@@ -477,7 +478,11 @@ async fn a_machine_that_drops_out_takes_its_room_with_it() -> Result<()> {
         ))
         .await?;
     queue.linux_jobs(10).await?;
-    assert_eq!(queue.demand().await?, (8, 2), "two machines of four");
+    assert_eq!(
+        queue.demand().await?,
+        (8, 2),
+        "four runners on each of two machines"
+    );
 
     queue.placed(0, HOST_I, false, None).await?;
     queue
@@ -656,5 +661,95 @@ async fn with_every_pool_full_the_pinned_pool_keeps_the_jobs() -> Result<()> {
             .iter()
             .all(|owner| owner.over_capacity)
     );
+    queue.close().await
+}
+
+/// The mismatch between a pinned pool's maximum and its machines' budgets is a matter
+/// of settings (#400): runners, and a machine that is offline, change nothing.
+#[tokio::test]
+async fn a_maximum_above_what_the_pinned_machines_hold_is_named() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    queue.placed(0, HOST_I, true, None).await?;
+    queue
+        .sql("UPDATE fleet_hosts SET last_heartbeat_at=1;")
+        .await?;
+    let over = pools_over_their_machines(&queue.db).await?;
+    let [pool] = over.as_slice() else {
+        anyhow::bail!("only the pinned pool: {over:?}");
+    };
+    assert_eq!(
+        (pool.pool_id.as_str(), pool.max_count, pool.fits),
+        ("linux-host-i", 20, 4)
+    );
+    queue
+        .sql("UPDATE runner_pools SET max_count=4 WHERE id='linux-host-i';")
+        .await?;
+    assert_eq!(pools_over_their_machines(&queue.db).await?, []);
+    queue.close().await
+}
+
+/// A pool with two platforms on two machines has, for a job, the room of the platforms
+/// that run it: a free Mac is none for a Linux job, and the other way round.
+#[tokio::test]
+async fn a_free_mac_is_no_room_for_a_linux_job() -> Result<()> {
+    let mut sql = overflow_pools();
+    let on_mac = "31600000-0000-4000-8000-0000000000a2";
+    sql.push_str(&platform(
+        on_mac,
+        "linux-host-i",
+        "tart_vm",
+        "macos",
+        "arm64",
+        "target-gh",
+    ));
+    sql.push_str(&format!(
+        "UPDATE pool_execution_profiles SET cpu_millis=4000 WHERE id='{on_mac}';
+         INSERT INTO profile_host_selectors (profile_id,kind,host_id) VALUES ('{on_mac}','host','{MAC}');"
+    ));
+    let queue = Queue::new(&sql).await?;
+    for number in 0..3 {
+        queue.placed(number, HOST_I, true, None).await?;
+    }
+    queue.linux_jobs(3).await?;
+    assert_eq!(queue.demand().await?, (1, 2), "one place on host-i");
+
+    // The macOS jobs still have the Mac's four places; the fifth has none.
+    let now = now_millis();
+    for id in 200..205 {
+        queue
+            .github_job(id, r#"["self-hosted","macos"]"#, now + id)
+            .await?;
+    }
+    assert_eq!(queue.demand().await?, (6, 2), "only this pool runs macOS");
+    let without_room = queued_job_ownership(&queue.db)
+        .await?
+        .into_iter()
+        .filter(|owner| owner.over_capacity)
+        .map(|owner| owner.job_id)
+        .collect::<Vec<_>>();
+    assert_eq!(without_room, [204]);
+
+    // With host-i full every Linux job goes on; the macOS jobs stay.
+    queue.placed(3, HOST_I, true, None).await?;
+    assert_eq!(queue.demand().await?, (5, 3));
+    queue.close().await
+}
+
+/// A pinned machine without a grant for the pool's repository can't hold its runners.
+#[tokio::test]
+async fn a_pinned_machine_without_a_grant_holds_none() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    queue
+        .sql(&format!(
+            "INSERT INTO profile_host_selectors (profile_id,kind,host_id) VALUES ('{PINNED_PROFILE}','host','{HOST_E}');"
+        ))
+        .await?;
+    assert_eq!(pools_over_their_machines(&queue.db).await?[0].fits, 8);
+    queue
+        .sql(&format!(
+            "UPDATE host_target_grants SET revoked_at=1 WHERE host_id='{HOST_E}';"
+        ))
+        .await?;
+    assert_eq!(pools_over_their_machines(&queue.db).await?[0].fits, 4);
     queue.close().await
 }
