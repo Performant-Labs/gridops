@@ -118,6 +118,39 @@ pub fn validate_pool_choice(choose_first: bool, choose_last: bool) -> Result<(),
     Ok(())
 }
 
+/// Why a save is refused that would give a pool the per-run setting (#409)
+/// together with a persistent mode (#420). At most 128 characters: the web app
+/// shows no longer message of a fleet route.
+pub const PER_RUN_NEEDS_EPHEMERAL: &str = "Per-run runners must be ephemeral: set the pool's mode and its platforms' to ephemeral, or turn `perRunRunners` off.";
+
+/// What decides whether a pool's per-run runners could be persistent: the
+/// setting, and the two places that hold a mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PerRunModes {
+    /// The pool's `perRunRunners`.
+    pub per_run: bool,
+    /// The pool's own mode is persistent.
+    pub pool_persistent: bool,
+    /// A machine platform that is on is persistent.
+    pub platforms_persistent: bool,
+}
+
+impl PerRunModes {
+    const fn conflict(self) -> bool {
+        self.per_run && (self.pool_persistent || self.platforms_persistent)
+    }
+}
+
+/// Refuses a save that takes a pool from `before` to a conflict it did not
+/// have (#420). A pool that already has it keeps working, so every other edit
+/// of it still goes through. Written once for each way to save a pool.
+pub fn validate_per_run_mode(before: PerRunModes, after: PerRunModes) -> Result<(), &'static str> {
+    if after.conflict() && !before.conflict() {
+        return Err(PER_RUN_NEEDS_EPHEMERAL);
+    }
+    Ok(())
+}
+
 /// Native execution is a property of the macOS agent, so a pool asking for it
 /// without the Tart provider selected would silently never get a native runner.
 fn validate_macos_runtime(macos_runtime: &str, providers: &[String]) -> Result<(), String> {
@@ -178,6 +211,15 @@ impl CreateRunnerPool {
 
     pub fn validate(&self) -> Result<(), String> {
         validate_pool_choice(self.choose_first, self.choose_last)?;
+        // A new pool has no machine platforms yet.
+        validate_per_run_mode(
+            PerRunModes::default(),
+            PerRunModes {
+                per_run: self.per_run_runners,
+                pool_persistent: self.mode == "persistent",
+                platforms_persistent: false,
+            },
+        )?;
         let repositories = self.selected_repository_ids();
         if self.scope == "repository" && repositories.is_empty() {
             return Err("Repository scope requires at least one repository.".into());
@@ -761,6 +803,39 @@ mod tests {
         assert!(multi_repository.validate().is_err());
         multi_repository.max_count = 2;
         assert!(multi_repository.validate().is_ok());
+    }
+
+    /// Only a save that makes the conflict is refused (#420): every state a
+    /// pool can be in, to every state a save can leave.
+    #[test]
+    fn only_a_save_that_makes_a_per_run_pool_persistent_is_refused() {
+        let states = || {
+            (0..8_u8).map(|bits| PerRunModes {
+                per_run: bits & 1 != 0,
+                pool_persistent: bits & 2 != 0,
+                platforms_persistent: bits & 4 != 0,
+            })
+        };
+        let bad = |state: PerRunModes| {
+            matches!(
+                (
+                    state.per_run,
+                    state.pool_persistent,
+                    state.platforms_persistent
+                ),
+                (true, true, _) | (true, _, true)
+            )
+        };
+        for before in states() {
+            for after in states() {
+                assert_eq!(
+                    validate_per_run_mode(before, after).is_err(),
+                    bad(after) && !bad(before),
+                    "{before:?} to {after:?}"
+                );
+            }
+        }
+        assert!(PER_RUN_NEEDS_EPHEMERAL.chars().count() <= 128);
     }
 
     /// A create request names the primary provider's image twice: `image`

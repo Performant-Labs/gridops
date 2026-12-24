@@ -55,6 +55,8 @@ mod inventory;
 mod io_pressure;
 #[path = "fleet_http/macos_vm_slots.rs"]
 mod macos_vm_slots;
+#[path = "fleet_http/per_run_persistent.rs"]
+mod per_run_persistent;
 #[path = "fleet_http/per_run_runners.rs"]
 mod per_run_runners;
 #[path = "fleet_http/placement.rs"]
