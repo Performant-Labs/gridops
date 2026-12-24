@@ -15,6 +15,7 @@ mod gitlab_poll;
 mod per_run;
 mod sightings;
 mod tart_lane;
+mod unanswered;
 
 // #344 (a): the daily cache-gate scan.
 #[cfg(test)]
@@ -1372,6 +1373,10 @@ async fn reconcile_pool(
     {
         removed += 1;
     }
+    let marked = unanswered::marked(&app.database, &pool.id).await?;
+    // Also when nothing waits here any more: a marked runner counts again as soon
+    // as GitHub answers about it (#434).
+    starting.lookups.look_at(app, pool, &marked).await?;
     let final_runners = runners(app, &pool.id).await?;
     let desired = desired.saturating_add(per_run::active_for_runs(&final_runners));
     let active_count = final_runners
@@ -1660,7 +1665,8 @@ impl Lookups {
     }
 
     /// Whether `runner`, running since `running_since`, may lose its place by
-    /// GitHub's word ([`gives_up_its_place`]). Without an answer it keeps it. A
+    /// GitHub's word ([`gives_up_its_place`]). Without an answer it keeps it, and
+    /// how long that lasts is noted ([`unanswered`]). A
     /// runner asked about a moment ago is not asked about again, and does not
     /// use up the pass's share of questions.
     async fn give_up(
@@ -1680,16 +1686,24 @@ impl Lookups {
         self.left -= 1;
         app.sightings.asking(&runner.id);
         let asked = tokio::time::Instant::now();
+        let other = unanswered::ask_something_else(app, pool, runner);
+        let _ = tokio::time::timeout(self.time_left, other).await;
+        let time = self.time_left.saturating_sub(asked.elapsed());
         let answer = gives_up_its_place(app, pool, runner, running_since);
-        let answer = tokio::time::timeout(self.time_left, answer).await;
+        let answer = tokio::time::timeout(time, answer).await;
         self.time_left = self.time_left.saturating_sub(asked.elapsed());
         match answer {
-            Ok(Ok(gives_up)) => gives_up,
+            Ok(Ok(gives_up)) => {
+                unanswered::answered(app, pool, runner).await;
+                gives_up
+            }
             Ok(Err(error)) => {
+                unanswered::failed(app, pool, runner, unanswered::Failure::Error(&error)).await;
                 tracing::warn!(runner_id = %runner.id, error = ?error, "could not ask GitHub whether a fleet runner is idle; keeping it");
                 GivesUp::Nothing
             }
             Err(_) => {
+                unanswered::failed(app, pool, runner, unanswered::Failure::NoAnswerIn(time)).await;
                 tracing::warn!(pool = %pool.id, runner_id = %runner.id, "GitHub did not say in time which fleet runners are idle; keeping them");
                 self.left = 0;
                 GivesUp::Nothing

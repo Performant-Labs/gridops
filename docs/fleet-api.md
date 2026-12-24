@@ -835,7 +835,9 @@ its retention cleanup on each pass.
     looked up by name. A restart of the reconciler restarts the wait. GridOps
     asks GitHub about at most 8 runners per pool and pass, about one runner
     at most once a minute, and waits at most 10 seconds for the answers;
-    any error keeps the runner;
+    any error keeps the runner, and one that lasts 10 minutes while GitHub
+    answers other questions ends its place counting as room for a run
+    ([details](per-run-runners.md#what-the-pool-setting-does), #434);
   - no open job names it (by runner name, GitHub runner id or current job)
     and no queued job that it can take waits in a repository it serves (for
     an organization's runner: any repository of the organization). A job held

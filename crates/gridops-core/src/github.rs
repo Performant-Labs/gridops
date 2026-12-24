@@ -88,12 +88,11 @@ impl GitHubClient {
         }
         let response = request.send().await?;
         if !response.status().is_success() {
-            let status = response.status();
-            let details = response.text().await.unwrap_or_default();
-            bail!(
-                "GitHub API request failed ({status}): {}",
-                details.chars().take(500).collect::<String>()
-            );
+            let answer = GitHubAnswer::read(response).await?;
+            let body = String::from_utf8_lossy(&answer.body);
+            let details = body.chars().take(500).collect::<String>();
+            let message = format!("GitHub API request failed ({}): {details}", answer.status);
+            return Err(answer.refused(message).into());
         }
         Ok(response)
     }
@@ -249,6 +248,19 @@ impl GitHubClient {
             },
         );
         Ok(response.token)
+    }
+
+    /// The App's installation as GitHub has it now, asked as the App itself, which
+    /// works while the installation is suspended.
+    pub async fn installation_with_credentials(
+        &self,
+        installation_id: i64,
+        app_id: &str,
+        private_key: &str,
+    ) -> Result<GitHubInstallation> {
+        let jwt = app_jwt(app_id, private_key)?;
+        self.get(&format!("/app/installations/{installation_id}"), &jwt)
+            .await
     }
 
     /// The App as GitHub has it now, which follows renames and transfers.
@@ -413,7 +425,7 @@ impl GitHubClient {
             return Ok(None);
         }
         if !answer.status.is_success() {
-            bail!("{}", answer.reason());
+            return Err(answer.refused(answer.reason()).into());
         }
         Ok(Some(answer.json()?))
     }
@@ -539,6 +551,25 @@ impl GitHubAnswer {
         })
     }
 
+    /// Whether this is a rate limit: as [`Self::rate_limited`] says, or a 403
+    /// that says so only in its text, as a secondary limit's may.
+    #[must_use]
+    pub fn is_rate_limit(&self) -> bool {
+        self.rate_limited
+            || (self.status == StatusCode::FORBIDDEN
+                && String::from_utf8_lossy(&self.body)
+                    .to_lowercase()
+                    .contains("rate limit"))
+    }
+
+    fn refused(&self, message: String) -> GitHubRefused {
+        GitHubRefused {
+            status: self.status,
+            rate_limited: self.is_rate_limit(),
+            message,
+        }
+    }
+
     /// The body as JSON.
     pub fn json<T: DeserializeOwned>(&self) -> Result<T> {
         Ok(serde_json::from_slice(&self.body)?)
@@ -560,6 +591,25 @@ impl GitHubAnswer {
         }
     }
 }
+
+/// GitHub answered, but not with what was asked for: the source of the error a
+/// call returns then, for a caller that must tell a refusal from an outage or a
+/// rate limit (#434).
+#[derive(Debug)]
+pub struct GitHubRefused {
+    pub status: StatusCode,
+    /// See [`GitHubAnswer::is_rate_limit`].
+    pub rate_limited: bool,
+    message: String,
+}
+
+impl std::fmt::Display for GitHubRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GitHubRefused {}
 
 impl std::fmt::Debug for GitHubAnswer {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

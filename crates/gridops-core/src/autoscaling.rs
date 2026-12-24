@@ -169,7 +169,9 @@ macro_rules! pool_runs_job_on_runners_system {
 /// without such runners has the room it always had. A run also loses those of
 /// plain runners on a machine that can't clean up
 /// ([`on_a_machine_that_only_answers!`](crate::on_a_machine_that_only_answers)):
-/// only another runner can take its jobs, and theirs can't make way for it. The
+/// only another runner can take its jobs, and theirs can't make way for it. The same
+/// goes for those GitHub has long given no answer about
+/// ([`github_gives_no_answer!`](crate::github_gives_no_answer), #434). The
 /// placements are read only for a run, or once there has been a runner for one.
 /// Binds nothing.
 macro_rules! pool_room {
@@ -192,9 +194,11 @@ macro_rules! pool_room {
             crate::runner_out_of_sight!("runner"),
             ") OR (",
             $for_a_run,
-            " AND runner.target_run_id IS NULL AND runner.busy=0 AND ",
+            " AND runner.target_run_id IS NULL AND runner.busy=0 AND (",
             crate::on_a_machine_that_only_answers!("runner"),
-            ")))-CASE WHEN ",
+            " OR ",
+            crate::github_gives_no_answer!("runner"),
+            "))))-CASE WHEN ",
             $for_a_run,
             " OR EXISTS (SELECT 1 FROM runners once WHERE once.target_run_id IS NOT NULL) THEN ",
             crate::unsettled_without_row!(

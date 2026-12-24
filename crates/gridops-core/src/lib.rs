@@ -45,9 +45,10 @@ pub use db::{
     now_millis, record_job_report,
 };
 pub use github::{
-    GitHubApp, GitHubClient, GitHubInstallation, GitHubOrganizationMembership, GitHubRepository,
-    GitHubUser, GitHubWorkflowJob, GitHubWorkflowRun, GitHubWorkflowStep, InstallationPage,
-    JitRequest, JitResponse, RepositoryPage, RunnerTarget, WorkflowJobPage, WorkflowRunPage,
+    GitHubApp, GitHubClient, GitHubInstallation, GitHubOrganizationMembership, GitHubRefused,
+    GitHubRepository, GitHubUser, GitHubWorkflowJob, GitHubWorkflowRun, GitHubWorkflowStep,
+    InstallationPage, JitRequest, JitResponse, RepositoryPage, RunnerTarget, WorkflowJobPage,
+    WorkflowRunPage,
 };
 pub use models::{
     Alerts, ConfigurationState, CreateRunnerPool, PER_RUN_NEEDS_EPHEMERAL, PerRunModes,

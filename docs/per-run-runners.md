@@ -167,12 +167,25 @@ may wait a few passes longer. A job that nobody takes keeps its runner for as
 long as it is queued.
 
 **If GitHub gives no answer about a runner, or answers with an error, the runner
-stays,** since it may have a job. There is no time limit: if the errors last, for
-example because the installation of its repository is suspended, it keeps its
-place for as long. That costs this one place only. GridOps still asks about the
-others and gives up one of them. The reconciler's log says "could not ask GitHub
-whether a fleet runner is idle; keeping it", with the runner's id and the error.
-An administrator can remove the runner by hand.
+stays,** since it may have a job. GridOps asks about it again every minute while
+work waits, and asks about the others too: a question that hangs comes last the
+next time. If the failures last:
+
+| After | What happens |
+| --- | --- |
+| 5 minutes | The pool's Events show a warning that names the runner and the error (`runner.github_unanswered`). |
+| 10 minutes | The runner's place no longer counts as room for a run, so another pool with the label can take the run's jobs. The Events (`runner.github_unanswered_limit`) and the reconciler's log ("limit reached") say so. |
+| GitHub answers again | The place counts as before (`runner.github_answered`). |
+
+- The time runs only while GitHub answers other questions about the same
+  installation, or refuses this one (such as `403`). During an outage or a rate
+  limit it stands still, so neither marks a runner. A restart of the reconciler
+  goes on from the last event.
+- If GitHub says that the runner's installation is suspended, its place stops
+  counting at once.
+- The runner keeps its container and its machine's capacity. GridOps can't tell
+  whether it has a job, so it removes nothing. An administrator can remove the
+  runner by hand.
 
 One risk is left: if GitHub hands out a job that has been queued for longer than
 2 minutes at just the moment its runner makes room, the job can lose that runner.
