@@ -854,6 +854,7 @@ fn error_redirect(state: &AppState, message: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gridops_core::api_tokens::{ApiTokenError, ApiTokenScope, ApiTokenService};
 
     #[test]
     fn installation_permissions_follow_account_ownership() {
@@ -1279,29 +1280,128 @@ mod tests {
         Ok(())
     }
 
-    /// Revoking the GitHub authorization is not revoking the `GridOps` API
-    /// tokens: they and the user's role stay as they are.
+    impl SignedIn {
+        /// A new API token of `user_id`, in plain text.
+        async fn api_token(&self, user_id: &str, name: &str) -> anyhow::Result<String> {
+            let receipt = ApiTokenService::new(self.state.database.clone())
+                .create(
+                    user_id,
+                    name,
+                    &[ApiTokenScope::FleetRead, ApiTokenScope::PoolsRead],
+                    now_millis() + 86_400_000,
+                )
+                .await?;
+            Ok(receipt.expose().to_owned())
+        }
+
+        /// What a request with `token` is answered on a pool route and on a
+        /// fleet route, the two places that accept one.
+        async fn answers(&self, token: &str) -> anyhow::Result<[StatusCode; 2]> {
+            use tower::ServiceExt as _;
+            let router = crate::token_routes()
+                .merge(crate::fleet::router())
+                .with_state(self.state.clone());
+            let mut answers = [StatusCode::IM_A_TEAPOT; 2];
+            for (answer, path) in answers
+                .iter_mut()
+                .zip(["/api/v1/runner-pools", "/api/v1/fleet/hosts"])
+            {
+                let request = axum::http::Request::builder()
+                    .uri(path)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())?;
+                *answer = router.clone().oneshot(request).await?.status();
+            }
+            Ok(answers)
+        }
+
+        /// The token names in the `api_token.revoked` audit events.
+        async fn audited_revocations(&self) -> anyhow::Result<Vec<String>> {
+            Ok(sqlx::query_scalar(
+                "SELECT metadata->>'name' FROM audit_events
+                  WHERE action='api_token.revoked' AND actor_user_id=? ORDER BY 1",
+            )
+            .bind(&self.octocat)
+            .fetch_all(&self.state.database)
+            .await?)
+        }
+    }
+
     #[tokio::test]
-    async fn revoking_leaves_the_users_api_tokens_valid() -> anyhow::Result<()> {
-        use gridops_core::api_tokens::{ApiTokenScope, ApiTokenService};
+    async fn revoking_ends_the_users_api_tokens_for_good() -> anyhow::Result<()> {
+        const ACCEPTED: [StatusCode; 2] = [StatusCode::OK; 2];
+        const REFUSED: [StatusCode; 2] = [StatusCode::UNAUTHORIZED; 2];
+        let users = SignedIn::new(3).await?;
+        let database = &users.state.database;
+        // The fleet routes need it.
+        gridops_core::fleet::ensure_control_plane(database).await?;
+        // Tokens are accepted for administrators only.
+        sqlx::query("UPDATE users SET role='admin'")
+            .execute(database)
+            .await?;
+        let first = users.api_token(&users.octocat, "first").await?;
+        let second = users.api_token(&users.octocat, "second").await?;
+        let others = users.api_token(&users.other, "first").await?;
+        // One that its owner revoked long ago.
+        users.api_token(&users.octocat, "old").await?;
+        sqlx::query("UPDATE api_tokens SET revoked_at=5 WHERE name='old'")
+            .execute(database)
+            .await?;
+        for token in [&first, &second, &others] {
+            assert_eq!(users.answers(token).await?, ACCEPTED);
+        }
+
+        sign_out_revoked_user(database, 9).await?;
+        assert_eq!(users.answers(&first).await?, ACCEPTED, "unknown account");
+
+        // GitHub can deliver the same event again.
+        for _ in 0..2 {
+            sign_out_revoked_user(database, 7).await?;
+            assert_eq!(users.answers(&first).await?, REFUSED);
+            assert_eq!(users.answers(&second).await?, REFUSED);
+            assert_eq!(users.answers(&others).await?, ACCEPTED);
+            assert_eq!(users.audited_revocations().await?, ["first", "second"]);
+        }
+        let old: i64 = sqlx::query_scalar("SELECT revoked_at FROM api_tokens WHERE name='old'")
+            .fetch_one(database)
+            .await?;
+        assert_eq!(old, 5, "an earlier revocation keeps its time");
+        users.assert_only_octocat_is_signed_out().await?;
+        assert_eq!(users.history().await?, (3, 3));
+
+        save_signed_in_user(&users.state, &profile(), "new-token", &tokens(None)).await?;
+        assert_eq!(users.answers(&first).await?, REFUSED, "signed in again");
+        let new = users.api_token(&users.octocat, "first").await?;
+        assert_eq!(users.answers(&new).await?, ACCEPTED);
+        Ok(())
+    }
+
+    /// The request that creates a token checks the session first, so the
+    /// revocation can come between that and the write.
+    #[tokio::test]
+    async fn an_api_token_created_after_the_revocation_is_refused() -> anyhow::Result<()> {
         let users = SignedIn::new(1).await?;
         let service = ApiTokenService::new(users.state.database.clone());
-        let receipt = service
-            .create(
-                &users.octocat,
-                "ci",
-                &[ApiTokenScope::FleetRead],
-                now_millis() + 86_400_000,
-            )
-            .await?;
+        let create = async |key: &str| {
+            service
+                .create_admin(
+                    &users.octocat,
+                    key,
+                    &[ApiTokenScope::FleetRead],
+                    now_millis() + 86_400_000,
+                    key,
+                )
+                .await
+        };
         sign_out_revoked_user(&users.state.database, 7).await?;
-        let token = service.authenticate(receipt.expose()).await?;
-        assert_eq!(token.user_id, users.octocat);
-        let role: String = sqlx::query_scalar("SELECT role FROM users WHERE id=?")
-            .bind(&users.octocat)
-            .fetch_one(&users.state.database)
-            .await?;
-        assert_eq!(role, "admin");
+        let late = create("late").await;
+        assert!(
+            matches!(late, Err(ApiTokenError::AuthenticationFailed)),
+            "{late:?}"
+        );
+
+        save_signed_in_user(&users.state, &profile(), "new-token", &tokens(None)).await?;
+        create("again").await?;
         Ok(())
     }
 
