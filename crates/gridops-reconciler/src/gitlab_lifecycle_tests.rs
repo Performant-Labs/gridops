@@ -261,6 +261,19 @@ fn gitlab_runner_ids(setup: &Setup, connection: &Connection) -> Result<Vec<i64>>
     Ok(ids)
 }
 
+/// `pool-gl` on the built-in host, which keeps one Docker runner registered on
+/// [`ACME`], for the tests of other modules.
+pub(crate) async fn one_docker_runner() -> Result<Setup> {
+    let setup = gitlab_setup(&gitlab_pool("pool-gl", "docker", RUNNER_IMAGE, "", 1)).await?;
+    ACME.add(&setup, &["pool-gl"]).await?;
+    Ok(setup)
+}
+
+/// How many runners are registered on [`ACME`].
+pub(crate) fn registered(setup: &Setup) -> Result<usize> {
+    Ok(gitlab_runner_ids(setup, &ACME)?.len())
+}
+
 /// The runner starts the manager was asked for on behalf of `pool_id`.
 fn manager_bodies(setup: &Setup, pool_id: &str) -> Vec<Value> {
     setup

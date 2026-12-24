@@ -21,15 +21,16 @@
 //! deletion is made of the same steps from what this crate can reach
 //! ([`delete`]). With `GRIDOPS_TEST_API_BIN` set to a built `gridops-api`,
 //! the tests start it on their own database and send it the operator's delete
-//! request instead. A fix has to pass that way too: without it, only the
-//! reconciler's version of a runner's deletion is tested. Two tests can't do
-//! without the API and are ignored for that reason as well.
+//! request instead: without it, only the reconciler's version of a runner's
+//! deletion is tested. Two tests can't do without the API and are ignored for
+//! that reason. CI runs these tests both ways, those two included the second
+//! time (part 1 of the Rust tests).
 
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError, atomic::AtomicBool},
 };
 
 use axum::{
@@ -131,19 +132,65 @@ struct World {
     armed: Mutex<Option<Reconciler>>,
     /// That start, or why its deletion could not be made.
     start: Mutex<Option<Result<Start, String>>>,
+    /// The start does not wait for the deletion: it goes on once the deletion
+    /// has read the runner's row and asks GitHub for its registration, and
+    /// GitHub answers that only once the start has saved the container.
+    overlaps: AtomicBool,
+    /// GitHub was asked for its runners.
+    asked: tokio::sync::Notify,
+    database: SqlitePool,
 }
 
 impl World {
     /// The start has made its call `during`: the deletion runs now, once.
-    async fn reached(&self, during: During) {
+    async fn reached(self: &Arc<Self>, during: During) {
         if during != self.during {
             return;
         }
         let Some(app) = lock(&self.armed).take() else {
             return;
         };
-        let start = self.delete_the_starting_runner(&app).await;
-        *lock(&self.start) = Some(start.map_err(|error| format!("{error:#}")));
+        let world = Arc::clone(self);
+        let deletion = async move {
+            let start = world.delete_the_starting_runner(&app).await;
+            *lock(&world.start) = Some(start.map_err(|error| format!("{error:#}")));
+        };
+        if self.overlaps.load(Ordering::SeqCst) {
+            tokio::spawn(deletion);
+            let _ = tokio::time::timeout(PASS_LIMIT / 2, self.asked.notified()).await;
+        } else {
+            deletion.await;
+        }
+    }
+
+    /// GitHub is asked for its runners: see [`World::overlaps`].
+    async fn github_lists_its_runners(&self) {
+        if !self.overlaps.load(Ordering::SeqCst) {
+            return;
+        }
+        self.asked.notify_one();
+        let saved = async {
+            while !sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM runners WHERE container_id IS NOT NULL)",
+            )
+            .fetch_one(&self.database)
+            .await
+            .unwrap_or(true)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let _ = tokio::time::timeout(PASS_LIMIT / 2, saved).await;
+    }
+
+    /// Waits for a deletion the start did not wait for.
+    async fn deletion_ended(&self) {
+        let ended = async {
+            while lock(&self.start).is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let _ = tokio::time::timeout(PASS_LIMIT, ended).await;
     }
 
     async fn delete_the_starting_runner(&self, app: &Reconciler) -> Result<Start> {
@@ -425,6 +472,7 @@ async fn pass_on(
             world.reached(During::ContainerStart).await;
         }
         if method == Verb::GET && path.ends_with("/actions/runners") {
+            world.github_lists_its_runners().await;
             let runners = world
                 .registered()
                 .into_iter()
@@ -493,7 +541,17 @@ impl Scene {
         Self::with_pool("pool-linux", "", what, during).await
     }
 
-    /// The same pool in `persistent` mode.
+    /// `pool-gl`, which keeps one Docker runner registered with a GitLab.
+    async fn with_a_gitlab_runner(what: What, during: During) -> Result<Self> {
+        let mut setup = gitlab_lifecycle_tests::one_docker_runner().await?;
+        let world = arm(&mut setup, "pool-gl", what, during).await?;
+        Ok(Self {
+            host: Host::BuiltIn(Box::new(setup)),
+            world,
+        })
+    }
+
+    /// `pool-linux` in `persistent` mode.
     async fn with_a_persistent_runner(what: What, during: During) -> Result<Self> {
         Self::with_pool(
             "pool-linux",
@@ -533,7 +591,25 @@ impl Scene {
 
     /// `pool-gh` of [`Fleet::github`], which keeps one Docker runner.
     async fn on_a_machine(what: What, during: During) -> Result<Self> {
+        Self::on_a_machine_with("", what, during).await
+    }
+
+    /// The same pool in `persistent` mode, which its machine can run too.
+    async fn with_a_persistent_runner_on_a_machine(what: What, during: During) -> Result<Self> {
+        Self::on_a_machine_with(
+            "UPDATE runner_pools SET ephemeral=0,mode='persistent' WHERE id='pool-gh';
+             UPDATE pool_execution_profiles SET mode='persistent' WHERE pool_id='pool-gh';
+             UPDATE host_backends SET capabilities_json=replace(capabilities_json,'ephemeral','persistent');",
+            what,
+            during,
+        )
+        .await
+    }
+
+    /// `pool-gh` on its machine, after `extra` (SQL).
+    async fn on_a_machine_with(extra: &str, what: What, during: During) -> Result<Self> {
         let mut fleet = Fleet::github().await?;
+        idle_eviction_tests::sql(&fleet.setup.app.database, extra).await?;
         let world = arm(&mut fleet.setup, "pool-gh", what, during).await?;
         Ok(Self {
             host: Host::Machine {
@@ -617,6 +693,17 @@ impl Scene {
                 }
                 "start_runner" => {
                     self.world.reached(During::ContainerStart).await;
+                    // As on the built-in host, a persistent runner registers
+                    // itself.
+                    let persistent: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM runners WHERE id=? AND ephemeral=0)",
+                    )
+                    .bind(&runner)
+                    .fetch_one(&self.app().database)
+                    .await?;
+                    if let Some(name) = name.filter(|_| persistent) {
+                        lock(&self.world.self_registered).push(name);
+                    }
                     lock(containers).insert(runner);
                     fleet.started(placement).await?;
                 }
@@ -654,6 +741,9 @@ impl Scene {
     async fn start(&self) -> Result<Start> {
         for _ in 0..5 {
             self.pass().await?;
+            if lock(&self.world.armed).is_none() {
+                self.world.deletion_ended().await;
+            }
             if let Some(start) = self.world.started()? {
                 return Ok(start);
             }
@@ -769,6 +859,9 @@ async fn arm(
         api: Api::from_env(&setup.app).await?,
         armed: Mutex::new(Some(setup.app.clone())),
         start: Mutex::default(),
+        overlaps: AtomicBool::default(),
+        asked: tokio::sync::Notify::new(),
+        database: setup.app.database.clone(),
     });
     if shared.set(Arc::clone(&world)).is_err() {
         bail!("the proxies have a world already");
@@ -897,6 +990,7 @@ async fn without_a_deletion_the_started_runner_keeps_one_container_and_one_regis
             Scene::with_a_persistent_runner(What::Nothing, during).await?,
             Scene::with_a_tart_runner(What::Nothing, during).await?,
             Scene::on_a_machine(What::Nothing, during).await?,
+            Scene::with_a_persistent_runner_on_a_machine(What::Nothing, during).await?,
         ] {
             let start = scene.start().await?;
             assert_one_of_each_stays(scene, &start).await?;
@@ -909,10 +1003,10 @@ async fn without_a_deletion_the_started_runner_keeps_one_container_and_one_regis
 // On the built-in host
 // ---------------------------------------------------------------------------
 
-/// The deletion finds neither a container nor a registration to remove; the
-/// start then makes both.
+/// The deletion finds neither a container nor a registration to remove. The
+/// start sees that its row is gone once GitHub has answered: it makes no
+/// container, and has the registration removed.
 #[tokio::test]
-#[ignore = "#412: the start goes on after its pool is gone and leaves its container and registration"]
 async fn a_pool_deleted_while_github_registers_its_runner_leaves_nothing_on_the_built_in_host()
 -> Result<()> {
     assert_nothing_is_left(Scene::on_the_built_in_host(What::Pool, During::Registration).await?)
@@ -920,9 +1014,8 @@ async fn a_pool_deleted_while_github_registers_its_runner_leaves_nothing_on_the_
     Ok(())
 }
 
-/// As for the pool: the row stays, marked deleted, but nothing looks at it.
+/// As for the pool; the row stays, marked deleted.
 #[tokio::test]
-#[ignore = "#412: the start goes on after its runner is deleted and leaves its container and registration"]
 async fn a_runner_deleted_while_github_registers_it_leaves_nothing_on_the_built_in_host()
 -> Result<()> {
     assert_nothing_is_left(Scene::on_the_built_in_host(What::Runner, During::Registration).await?)
@@ -930,38 +1023,88 @@ async fn a_runner_deleted_while_github_registers_it_leaves_nothing_on_the_built_
     Ok(())
 }
 
-/// An ephemeral runner only: a deletion that comes later in the start finds the
-/// registration on the row and removes it. The container is made all the same,
-/// but its runner can't connect and exits, and the clean-up of containers no
-/// runner row accounts for, which takes stopped ones only, removes it on the
-/// next pass.
+/// A deletion that comes later in the start finds the registration on the row
+/// and removes it. The container is made all the same, and the start removes it
+/// when it sees that the row is gone: nothing is left once the start has ended,
+/// and the row is not back in service.
 #[tokio::test]
-async fn an_ephemeral_runner_deleted_while_its_container_is_made_is_cleaned_up_once_it_exits()
--> Result<()> {
+async fn an_ephemeral_runner_deleted_while_its_container_is_made_leaves_nothing() -> Result<()> {
     for what in [What::Pool, What::Runner] {
-        let seen = assert_nothing_is_left(
-            Scene::on_the_built_in_host(what, During::ContainerStart).await?,
-        )
-        .await?;
-        assert_eq!(
-            seen.first().map(|(_, left)| *left),
-            Some(Left {
-                containers: 1,
-                registrations: 0
-            }),
-            "{what:?}: right after the start: {seen:?}"
+        let scene = Scene::on_the_built_in_host(what, During::ContainerStart).await?;
+        let start = scene.start().await?;
+        let after = after_the_deletion(scene, &start).await?;
+        assert!(
+            after.seen.iter().all(|(_, left)| *left == NOTHING),
+            "{after:?}"
         );
-        assert_eq!(gone_after(&seen), Some(0), "{what:?}: {seen:?}");
+        let row = (what == What::Runner).then(|| ("deleted".to_owned(), true, false));
+        assert_eq!(after.row, row, "{what:?}");
+    }
+    Ok(())
+}
+
+/// The deletion reads the runner's row before the start saves its container, and
+/// marks the row deleted after. The start finds its row still there, and what
+/// the deletion read says there is no container: the deletion has to look at the
+/// row again.
+#[tokio::test]
+async fn a_deletion_that_a_start_overtakes_leaves_nothing() -> Result<()> {
+    let mut cases = Vec::new();
+    for what in [What::Pool, What::Runner] {
+        let scene = Scene::with_a_persistent_runner(what, During::ContainerStart).await?;
+        scene.world.overlaps.store(true, Ordering::SeqCst);
+        let start = scene.start().await?;
+        cases.push(after_the_deletion(scene, &start).await?);
+    }
+    assert_clean(&cases);
+    Ok(())
+}
+
+/// The manager can't remove the container when the start undoes itself. The
+/// runner registers and runs on until its registration is removed, which is
+/// tried later; then it exits, and the clean-up of stopped containers no runner
+/// row accounts for takes its container.
+#[tokio::test]
+async fn a_container_that_could_not_be_removed_goes_after_its_registration() -> Result<()> {
+    let scene = Scene::with_a_persistent_runner(What::Runner, During::ContainerStart).await?;
+    let manager = Arc::clone(&scene.world.manager);
+    manager.removal_fails.store(true, Ordering::SeqCst);
+    let start = scene.start().await?;
+    assert_eq!(scene.left(&start), ONE_OF_EACH);
+    manager.removal_fails.store(false, Ordering::SeqCst);
+    let after = after_the_deletion(scene, &start).await?;
+    assert_eq!(gone_after(&after.seen), Some(1), "{after:?}");
+    Ok(())
+}
+
+/// GitLab's registration is made before the container and saved with it, so the
+/// deletion doesn't know of it. The start removes both itself, without waiting
+/// for the sweep of GitLab runners nobody has.
+#[tokio::test]
+async fn a_gitlab_runner_deleted_while_its_container_is_made_leaves_nothing() -> Result<()> {
+    for what in [What::Pool, What::Runner] {
+        let scene = Scene::with_a_gitlab_runner(what, During::ContainerStart).await?;
+        let start = scene.start().await?;
+        assert_eq!(start.deletion, Deletion::Done);
+        let Host::BuiltIn(setup) = &scene.host else {
+            bail!("a GitLab runner on the built-in host");
+        };
+        let registered = gitlab_lifecycle_tests::registered(setup)?;
+        assert_eq!(
+            (scene.left(&start).containers, registered),
+            (0, 0),
+            "{what:?}: containers and GitLab registrations"
+        );
+        scene.finish().await?;
     }
     Ok(())
 }
 
 /// A persistent runner registers itself, after its container was made. So the
-/// deletion finds no registration at either moment, the runner connects, and
-/// its container never stops: a check of the row around the registration alone
-/// would not be enough.
+/// deletion finds no registration at either moment, and a check of the row around
+/// the registration alone would not be enough. The start removes the container
+/// first: once that is gone, the runner can't register any more.
 #[tokio::test]
-#[ignore = "#412: the start of a persistent runner leaves its container, which then registers, at either moment"]
 async fn a_persistent_runner_deleted_during_its_start_leaves_nothing_on_the_built_in_host()
 -> Result<()> {
     let mut cases = Vec::new();
@@ -978,7 +1121,7 @@ async fn a_persistent_runner_deleted_during_its_start_leaves_nothing_on_the_buil
 
 /// The API's deletion does not wait for a Tart start, as the reconciler's does.
 #[tokio::test]
-#[ignore = "#412: a Tart start goes on after the API deleted its pool or runner; needs GRIDOPS_TEST_API_BIN"]
+#[ignore = "needs GRIDOPS_TEST_API_BIN, a built gridops-api; CI runs it"]
 async fn a_tart_runner_the_api_deletes_during_its_start_leaves_nothing() -> Result<()> {
     let mut cases = Vec::new();
     for during in [During::Registration, During::ContainerStart] {
@@ -995,7 +1138,7 @@ async fn a_tart_runner_the_api_deletes_during_its_start_leaves_nothing() -> Resu
 
 /// The API starts Docker runners itself too, with the same steps.
 #[tokio::test]
-#[ignore = "#412: the API's own start goes on after its pool or runner is deleted; needs GRIDOPS_TEST_API_BIN"]
+#[ignore = "needs GRIDOPS_TEST_API_BIN, a built gridops-api; CI runs it"]
 async fn a_runner_the_api_starts_leaves_nothing_when_deleted_during_its_start() -> Result<()> {
     let mut cases = Vec::new();
     for during in [During::Registration, During::ContainerStart] {
@@ -1016,12 +1159,32 @@ async fn a_runner_the_api_starts_leaves_nothing_when_deleted_during_its_start() 
 // On a fleet machine
 // ---------------------------------------------------------------------------
 
-/// The machine's container goes, since the pass that follows the placement sees
-/// that its runner is deleted. The registration made after the deletion stays.
+/// The registration is made after the deletion. The start sees that its row is
+/// gone, has the registration removed, and never asks the machine for the runner.
 #[tokio::test]
-#[ignore = "#412: the start registers its runner after the runner is deleted, and GridOps never removes the registration"]
 async fn a_runner_deleted_while_github_registers_it_leaves_nothing_on_a_machine() -> Result<()> {
-    assert_nothing_is_left(Scene::on_a_machine(What::Runner, During::Registration).await?).await?;
+    let seen =
+        assert_nothing_is_left(Scene::on_a_machine(What::Runner, During::Registration).await?)
+            .await?;
+    assert!(
+        seen.iter().all(|(_, left)| left.containers == 0),
+        "the machine was asked for the runner: {seen:?}"
+    );
+    Ok(())
+}
+
+/// A persistent runner on a machine registers itself too, once its container
+/// runs, which may be after the deletion looked for its registration. So it is
+/// looked for again once the machine has removed the container.
+#[tokio::test]
+async fn a_persistent_runner_deleted_during_its_start_leaves_nothing_on_a_machine() -> Result<()> {
+    let mut cases = Vec::new();
+    for during in [During::Registration, During::ContainerStart] {
+        let scene = Scene::with_a_persistent_runner_on_a_machine(What::Runner, during).await?;
+        let start = scene.start().await?;
+        cases.push(after_the_deletion(scene, &start).await?);
+    }
+    assert_clean(&cases);
     Ok(())
 }
 

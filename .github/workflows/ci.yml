@@ -271,6 +271,16 @@ jobs:
           GRIDOPS_TEST_REQUIRE_TMPFS: "1"
         run: sh scripts/check-temp-leaks.sh node scripts/rust-test-parts.mjs run ${{ matrix.part }}
 
+      # #412: above, the tests of a deletion during a start delete with the reconciler's own code. Here
+      # they run once more with the real API deleting, and with them the two that can't do without it.
+      # Part 1 has built and run them already, so only the API is left to compile.
+      - name: Test deletions during a start with the real API
+        if: matrix.part == 1
+        run: |
+          cargo build --workspace --locked --bin gridops-api
+          export GRIDOPS_TEST_API_BIN="$PWD/target/debug/gridops-api"
+          sh scripts/check-temp-leaks.sh cargo test --workspace --locked --bin gridops-reconciler -- delete_during_start_tests:: --include-ignored --test-threads=2
+
       # The Rust tests build without a number. This checks the path a numbered build takes: the environment reaches the binary.
       # Part 3 has built the agent.
       - name: Check the build number reaches the agent

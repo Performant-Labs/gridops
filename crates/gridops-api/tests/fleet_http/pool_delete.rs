@@ -409,6 +409,65 @@ async fn a_pool_being_deleted_starts_none_of_its_runners() -> Result<()> {
     Ok(())
 }
 
+/// A runner the API deletes while it waits for a machine takes its start request
+/// with it, whether an operator deletes it or pauses its pool (#295). The
+/// request of another runner stays.
+#[tokio::test]
+async fn deleting_a_waiting_runner_or_pausing_its_pool_cancels_its_start_request() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_administered_pool(&f, SMALL, false).await?;
+    for runner in ["waits-1", "waits-2"] {
+        for statement in [
+            "INSERT INTO runners (id,pool_id,name,status,created_at,updated_at) VALUES (?1,?2,?1,'starting',1,1)",
+            "INSERT INTO fleet_operations (id,kind,principal_kind,principal_scope,idempotency_key,request_hash,created_at,updated_at)
+               VALUES (?1 || '-op','submit_workload','reconciler',?2,?1,'hash',1,1)",
+            "INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,target_id,expected_profile_revision,created_at,updated_at)
+               SELECT ?1 || '-op',?1,1,'ci_runner',?2,profile_id,target_id,1,1,1 FROM profile_ci_targets WHERE profile_id=?2 || '-profile'",
+        ] {
+            sqlx::query(statement)
+                .bind(runner)
+                .bind(POOL)
+                .execute(&f.database)
+                .await?;
+        }
+    }
+    let gone = ("deleted", "cancelled", "cancelled");
+    for (path, action, expected) in [
+        (
+            "runners/waits-1".to_owned(),
+            "delete",
+            [gone, ("starting", "queued", "queued")],
+        ),
+        (format!("runner-pools/{POOL}"), "pause", [gone, gone]),
+    ] {
+        let answer = f
+            .client
+            .post(format!("{}/api/v1/{path}/action", f.origin))
+            .header(header::COOKIE, &f.cookie)
+            .header(header::ORIGIN, &f.origin)
+            .json(&json!({"action": action}))
+            .send()
+            .await?;
+        assert_eq!(answer.status(), StatusCode::OK, "{action}");
+        let states: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT r.status,i.status,o.status FROM workload_intents i
+               JOIN fleet_operations o ON o.id=i.id JOIN runners r ON r.id=i.workload_id
+              WHERE r.id LIKE 'waits-%' ORDER BY r.id",
+        )
+        .fetch_all(&f.database)
+        .await?;
+        let states = states
+            .iter()
+            .map(|(runner, request, operation)| (&**runner, &**request, &**operation))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            states, expected,
+            "{action}: each runner, its request and its operation"
+        );
+    }
+    Ok(())
+}
+
 /// Neither fleet save changes a pool that is being deleted: its platforms and
 /// its runner counts are what would put it back to work.
 #[tokio::test]
