@@ -1069,3 +1069,100 @@ fn a_plain_job_beyond_the_desired_count_is_listed_only_ahead_of_a_run_in_a_full_
     assert_eq!(starts(&demand(&[&run, &plain]), 0, true), [run]);
     assert!(starts(&demand(&[&plain]), 0, true).is_empty());
 }
+
+/// An older plain macOS job is ahead of a macOS run, and the Mac has a slot whenever
+/// one is asked for. Both are served, the job first. No Linux runner starts for the
+/// job, and each of the two costs one warm runner at most.
+#[tokio::test]
+async fn an_older_job_for_the_mac_and_the_run_behind_it_are_both_served() -> Result<()> {
+    let mut wrong = Vec::new();
+    for placement in ["machines_first", "host_first"] {
+        let (fleet, _) = mixed(1).await?;
+        let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+        an_older_job_and_a_younger_run(database, "x64", "macos").await?;
+        sql(
+            database,
+            &format!(
+                "UPDATE runner_pools SET idle_timeout_minutes=100000000 WHERE id='pool-gh';
+                 UPDATE pool_execution_profiles SET placement='{placement}' WHERE pool_id='pool-gh';
+                 UPDATE workflow_jobs SET labels='[\"{LABEL}\",\"macos\"]' WHERE id=2000;"
+            ),
+        )
+        .await?;
+        seen_listening(setup).await?;
+        mac(setup, 2);
+        let on_the_mac = "SELECT COUNT(*) FROM runners WHERE pool_id='pool-gh' AND provider='tart' AND target_run_id IS ";
+        let mut served = (0, 0);
+        for pass in 1..=30 {
+            round(&fleet).await?;
+            let plain = number(database, &format!("{on_the_mac}NULL")).await?;
+            if plain > 0 && served.0 == 0 {
+                served.0 = pass;
+                // The job is done, and its runner with it.
+                sql(
+                    database,
+                    "UPDATE workflow_jobs SET status='completed',conclusion='success',completed_at=unixepoch()*1000,updated_at=unixepoch()*1000 WHERE id=2000;
+                     UPDATE runners SET status='deleted',deleted_at=unixepoch()*1000,updated_at=unixepoch()*1000 WHERE pool_id='pool-gh' AND provider='tart';",
+                )
+                .await?;
+                a_slot_is_free(setup);
+            }
+            if number(database, &format!("{on_the_mac}NOT NULL")).await? > 0 {
+                served.1 = pass;
+                break;
+            }
+        }
+        let linux = number(
+            database,
+            "SELECT COUNT(*) FROM runners WHERE pool_id='pool-gh' AND provider!='tart'",
+        )
+        .await?;
+        if served.0 == 0 || served.1 <= served.0 || linux > 2 {
+            wrong.push(format!(
+                "{placement}: the job in pass {}, the run in pass {}, {linux} Linux runners",
+                served.0, served.1
+            ));
+        }
+        fleet.finish().await?;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The Mac's one slot goes round every 48 minutes, and another pool wants it all the
+/// time. The run starts nevertheless: its place is kept for longer each time.
+#[tokio::test]
+async fn a_slow_line_for_the_mac_still_serves_the_run() -> Result<()> {
+    let (fleet, _) = mixed(1).await?;
+    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+    sql(
+        database,
+        &format!(
+            "UPDATE runner_pools SET idle_timeout_minutes=100000000 WHERE id='pool-gh'; {}{}{}",
+            mac_only(),
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 20, "macos")
+        ),
+    )
+    .await?;
+    seen_listening(setup).await?;
+    mac(setup, 0);
+    let mut started = None;
+    for pass in 1..=80 {
+        if pass % 8 == 0 {
+            a_slot_comes_free(setup).await?;
+        }
+        round(&fleet).await?;
+        setup.app.kept_places.age(6);
+        if rows_in_service(database, "pool-gh", Some(100)).await? > 0 {
+            started = Some(pass);
+            break;
+        }
+    }
+    let plain = plain_ever(database).await?;
+    assert!(
+        started.is_some() && plain <= 3,
+        "the run started in pass {started:?} of 80, {plain} plain runners so far"
+    );
+    fleet.finish().await
+}

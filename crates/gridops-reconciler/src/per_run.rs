@@ -69,7 +69,7 @@ pub(super) fn active_for_runs(runners: &[Runner]) -> i64 {
     i64::try_from(active).unwrap_or(i64::MAX)
 }
 
-/// How long a run keeps a place that a warm runner left for it. The built-in host
+/// How long a run keeps a place that a warm runner left for it, the first time. The built-in host
 /// may be full for hours, and the place could serve other jobs.
 const KEPT_FOR_MILLIS: i64 = 30 * 60_000;
 
@@ -89,6 +89,8 @@ struct OfPool {
     /// The host took no run in the time a place was kept, or refused one for good:
     /// until it admits one, no runner is given up for it before it has.
     once_admitted: bool,
+    /// The run whose time ran out, and how often.
+    in_vain: Option<(RunTarget, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -105,34 +107,53 @@ impl KeptPlaces {
     }
 
     fn keep(&self, pool: &Pool, run: &RunTarget) {
-        let kept = OfPool {
-            run: Some(Kept {
-                run: run.clone(),
-                since: now_millis(),
-                started: false,
-            }),
-            once_admitted: false,
-        };
-        self.pools().insert(pool.id.clone(), kept);
-    }
-
-    fn started(&self, pool: &Pool, started: bool) {
-        if let Some(kept) = self
-            .pools()
-            .get_mut(&pool.id)
-            .and_then(|kept| kept.run.as_mut())
-        {
-            kept.started = started;
+        let mut pools = self.pools();
+        let kept = pools.entry(pool.id.clone()).or_default();
+        kept.run = Some(Kept {
+            run: run.clone(),
+            since: now_millis(),
+            started: false,
+        });
+        kept.once_admitted = false;
+        if kept.in_vain.as_ref().is_some_and(|(of, _)| of != run) {
+            kept.in_vain = None;
         }
     }
 
-    /// The place is no run's any more. `in_vain`: the host did not take the run.
-    fn let_go(&self, pool: &Pool, in_vain: bool) {
-        let kept = OfPool {
-            run: None,
-            once_admitted: in_vain,
-        };
-        self.pools().insert(pool.id.clone(), kept);
+    /// The place is no run's any more: the run started, or waits here no more.
+    fn let_go(&self, pool: &Pool) {
+        self.pools().remove(&pool.id);
+    }
+
+    /// The host did not take the run. `too_late`: not in the time it had.
+    fn let_go_in_vain(&self, pool: &Pool, too_late: bool) {
+        if let Some(kept) = self.pools().get_mut(&pool.id) {
+            kept.once_admitted = true;
+            if let Some(Kept { run, .. }) = kept.run.take()
+                && too_late
+            {
+                let before = kept.in_vain.take().map_or(0, |(_, times)| times);
+                kept.in_vain = Some((run, before + 1));
+            }
+        }
+    }
+
+    /// How long the pool's run keeps its place: twice as long after each time that
+    /// was not enough, so that the line for the Mac can't outlast every try.
+    fn limit(&self, pool: &Pool) -> i64 {
+        let times = self
+            .pools()
+            .get(&pool.id)
+            .and_then(|kept| kept.in_vain.as_ref().map(|(_, times)| *times))
+            .unwrap_or_default();
+        KEPT_FOR_MILLIS << times.min(6)
+    }
+
+    /// The host admitted a run of the pool.
+    pub(super) fn host_admits(&self, pool: &Pool) {
+        if let Some(kept) = self.pools().get_mut(&pool.id) {
+            kept.once_admitted = false;
+        }
     }
 
     fn once_admitted(&self, pool: &Pool) -> bool {
@@ -197,19 +218,19 @@ pub(super) async fn kept_place(
         .await?;
         match newest {
             Some((_, true)) => {
-                app.kept_places.let_go(pool, false);
+                app.kept_places.let_go(pool);
                 return Ok(None);
             }
             Some((status, _)) if status == "starting" => return Ok(None),
             Some((status, _)) if active_status(&status) => {
-                app.kept_places.let_go(pool, false);
+                app.kept_places.let_go(pool);
                 return Ok(None);
             }
             _ => app.kept_places.started(pool, false),
         }
     }
     if pool.paused || !demand.wanted.contains(&RunnerPurpose::Run(run.clone())) {
-        app.kept_places.let_go(pool, false);
+        app.kept_places.let_go(pool);
         return Ok(None);
     }
     let labels = serde_json::from_str::<Vec<String>>(&pool.labels).unwrap_or_default();
@@ -217,11 +238,31 @@ pub(super) async fn kept_place(
     let in_reach =
         compatible_runner_provider(&providers, &run.labels, &labels, pool.exclusive_labels)
             .is_some();
-    if !in_reach || now_millis().saturating_sub(since) >= KEPT_FOR_MILLIS {
-        app.kept_places.let_go(pool, true);
+    let too_late = now_millis().saturating_sub(since) >= app.kept_places.limit(pool);
+    if !in_reach || too_late {
+        app.kept_places.let_go_in_vain(pool, too_late);
         return Ok(None);
     }
     Ok(Some(run))
+}
+
+/// Whether the plain start being made is for a job of the built-in host, while a run
+/// waits behind it: no machine platform lacks a runner (`behind`), and the start is
+/// for a waiting job, not for the pool's desired count. A runner on a machine could
+/// not take the job, and each try would cost a warm runner (#432).
+pub(super) fn is_for_the_host(
+    starting: &Starting<'_>,
+    run: Option<&RunTarget>,
+    behind: bool,
+) -> bool {
+    run.is_none()
+        && !behind
+        && starting
+            .demand
+            .wanted
+            .iter()
+            .skip(starting.at)
+            .any(|purpose| matches!(purpose, RunnerPurpose::Run(_)))
 }
 
 /// Notes that a start for `purpose` was made: the place kept for that run is in use.
@@ -253,7 +294,7 @@ pub(super) fn host_refused(
         && starting.keeps_place_for(run)
     {
         starting.kept_place = None;
-        app.kept_places.let_go(pool, true);
+        app.kept_places.let_go_in_vain(pool, false);
     }
 }
 
