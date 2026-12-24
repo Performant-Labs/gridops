@@ -553,20 +553,128 @@ fn disk_rates(
 }
 
 /// Docker's default data root, which holds its images, containers and
-/// volumes. A daemon configured with another `data-root` is not followed.
+/// volumes.
 #[cfg(target_os = "linux")]
 const DOCKER_DATA_ROOT: &str = "/var/lib/docker";
 
+/// How many overlays, each on another's upper folder, are followed to a disk.
+/// The kernel stacks two; the bound ends a lookup that leads back to itself.
+#[cfg(target_os = "linux")]
+const MAX_OVERLAYS: usize = 4;
+
+/// What a mount's files are stored on.
+#[cfg(target_os = "linux")]
+enum MountSource {
+    /// A device node, such as `/dev/nvme0n1p2` or `/dev/mapper/vg-data`.
+    Device(PathBuf),
+    /// The folder an overlay writes to.
+    OverlayUpper(PathBuf),
+}
+
+/// A path as `/proc/self/mountinfo` writes it, where a space, tab, newline or
+/// backslash is `\` and three octal digits.
+#[cfg(target_os = "linux")]
+fn unescaped(field: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut bytes = Vec::with_capacity(field.len());
+    let mut rest = field.as_bytes();
+    while let Some((&first, after)) = rest.split_first() {
+        let escaped = after
+            .split_at_checked(3)
+            .filter(|_| first == b'\\')
+            .and_then(|(digits, after)| {
+                let digits = std::str::from_utf8(digits).ok()?;
+                Some((u8::from_str_radix(digits, 8).ok()?, after))
+            });
+        let (byte, after) = escaped.unwrap_or((first, after));
+        bytes.push(byte);
+        rest = after;
+    }
+    std::ffi::OsString::from_vec(bytes).into()
+}
+
+/// What the mount holding `path` is stored on, from `/proc/self/mountinfo`:
+/// `ID PARENT MAJOR:MINOR ROOT MOUNT-POINT OPTIONS [TAGS] - TYPE SOURCE
+/// SUPER-OPTIONS`. The mount is the deepest one over `path`, and the last of
+/// several on the same folder, which hides the others. `None` when it is on
+/// neither a device nor an overlay (a tmpfs, a network share).
+#[cfg(target_os = "linux")]
+fn mount_source(root: &Path, path: &Path) -> Option<MountSource> {
+    // Mount points have no links in them, so neither may `path`.
+    let real = std::fs::canonicalize(under(root, path)).ok()?;
+    let path = Path::new("/").join(real.strip_prefix(std::fs::canonicalize(root).ok()?).ok()?);
+    let mountinfo = std::fs::read_to_string(root.join("proc/self/mountinfo")).ok()?;
+    let (_, filesystem) = mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (mount, filesystem) = line.split_once(" - ")?;
+            let point = unescaped(mount.split(' ').nth(4)?);
+            path.starts_with(&point)
+                .then(|| (point.components().count(), filesystem))
+        })
+        .max_by_key(|(depth, _)| *depth)?;
+    let mut fields = filesystem.split(' ');
+    let (kind, source, options) = (fields.next()?, fields.next()?, fields.next()?);
+    if kind == "overlay" {
+        return options
+            .split(',')
+            .find_map(|option| option.strip_prefix("upperdir="))
+            .map(unescaped)
+            .filter(|upper| upper.is_absolute())
+            .map(MountSource::OverlayUpper);
+    }
+    let source = unescaped(source);
+    source
+        .starts_with("/dev")
+        .then_some(MountSource::Device(source))
+}
+
+/// The name of `/sys`'s block device `block`, or of the disk a partition is on
+/// (util is a whole-disk measure).
+#[cfg(target_os = "linux")]
+fn whole_disk(block: &Path) -> Option<String> {
+    let block = std::fs::canonicalize(block).ok()?;
+    let disk = if block.join("partition").exists() {
+        block.parent()?
+    } else {
+        &block
+    };
+    Some(disk.file_name()?.to_str()?.to_owned())
+}
+
+/// Docker's data root: `data-root` in `/etc/docker/daemon.json`, else the
+/// default. Read from the file rather than asked of Docker, which can hang on
+/// a saturated disk. The file can hold secrets (a proxy's password), so
+/// nothing else in it is kept and no error about it is logged.
+#[cfg(target_os = "linux")]
+fn docker_data_root(root: &Path) -> PathBuf {
+    #[derive(serde::Deserialize)]
+    struct DaemonConfig {
+        #[serde(rename = "data-root")]
+        data_root: Option<PathBuf>,
+    }
+    std::fs::read(root.join("etc/docker/daemon.json"))
+        .ok()
+        .and_then(|text| serde_json::from_slice::<DaemonConfig>(&text).ok())
+        .and_then(|config| config.data_root)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(DOCKER_DATA_ROOT))
+}
+
 /// The whole disks behind Docker's data root and the runner workspaces
-/// (`SHARED_WORK_ROOT`), each once, as `/proc/diskstats` names them. A path
-/// that is missing or not on a block device (an overlay, a tmpfs, a btrfs
-/// subvolume) adds none. Every host file is read under `root`: `/`, or a
-/// test's folder.
+/// (`SHARED_WORK_ROOT`), each once, as `/proc/diskstats` names them. A folder
+/// that doesn't exist yet counts as its nearest existing parent, whose disk it
+/// will be created on; one with no disk (a tmpfs, a network share) adds none.
+/// Every host file is read under `root`: `/`, or a test's folder.
 #[cfg(target_os = "linux")]
 pub fn workspace_disks(root: &Path) -> Vec<String> {
     let mut disks = Vec::new();
-    for path in [DOCKER_DATA_ROOT, gridops_core::fleet::SHARED_WORK_ROOT] {
-        if let Some(disk) = backing_disk(root, Path::new(path)) {
+    for path in [
+        docker_data_root(root),
+        PathBuf::from(gridops_core::fleet::SHARED_WORK_ROOT),
+    ] {
+        let existing = path.ancestors().find(|path| under(root, path).exists());
+        if let Some(disk) = existing.and_then(|path| backing_disk(root, path)) {
             if !disks.contains(&disk) {
                 disks.push(disk);
             }
@@ -587,23 +695,32 @@ fn under(root: &Path, path: &Path) -> PathBuf {
     root.join(path.strip_prefix("/").unwrap_or(path))
 }
 
-/// The whole disk behind `path`: its filesystem's device, found through
-/// `/sys/dev/block/MAJOR:MINOR`, or the disk a partition is on (util is a
-/// whole-disk measure).
+/// The whole disk behind `path`, which exists: its filesystem's device, found
+/// through `/sys/dev/block/MAJOR:MINOR`. A filesystem whose device number
+/// `/sys` doesn't have (btrfs, an overlay) names the device its mount comes
+/// from.
 #[cfg(target_os = "linux")]
 fn backing_disk(root: &Path, path: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt as _;
-    let device = std::fs::metadata(under(root, path)).ok()?.dev();
-    // glibc's `major` and `minor` of a `dev_t`.
-    let major = ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0x0000_0fff);
-    let minor = ((device >> 12) & 0xffff_ff00) | (device & 0x0000_00ff);
-    let block = std::fs::canonicalize(root.join(format!("sys/dev/block/{major}:{minor}"))).ok()?;
-    let disk = if block.join("partition").exists() {
-        block.parent()?.to_path_buf()
-    } else {
-        block
-    };
-    Some(disk.file_name()?.to_str()?.to_owned())
+    let mut path = path.to_path_buf();
+    for _ in 0..=MAX_OVERLAYS {
+        let device = std::fs::metadata(under(root, &path)).ok()?.dev();
+        // glibc's `major` and `minor` of a `dev_t`.
+        let major = ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0x0000_0fff);
+        let minor = ((device >> 12) & 0xffff_ff00) | (device & 0x0000_00ff);
+        if let Some(disk) = whole_disk(&root.join(format!("sys/dev/block/{major}:{minor}"))) {
+            return Some(disk);
+        }
+        match mount_source(root, &path)? {
+            // `/dev/mapper/NAME` is a link to `/dev/dm-N`, the name `/sys` has.
+            MountSource::Device(node) => {
+                let node = std::fs::canonicalize(under(root, &node)).ok()?;
+                return whole_disk(&root.join("sys/class/block").join(node.file_name()?));
+            }
+            MountSource::OverlayUpper(upper) => path = upper,
+        }
+    }
+    None
 }
 
 #[cfg(test)]
