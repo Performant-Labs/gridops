@@ -63,8 +63,9 @@ const START_FAILURE_CRITICAL_PERCENT: u32 = 50;
 const IO_FULL_AVG300_HIGH: i64 = 500;
 const IO_WINDOW_MILLIS: i64 = 15 * 60_000;
 /// The samples cover the window when the oldest is at most this after its
-/// start and the newest at most this before now: an agent heartbeats every
-/// 15 s, so a gap this long is a missing agent, not a slow one.
+/// start, the newest at most this before now, and no two in a row are further
+/// apart (#374): an agent heartbeats every 15 s, so a longer gap is a missing
+/// agent, not a slow one.
 const IO_COVER_SLACK_MILLIS: i64 = 2 * 60_000;
 
 /// The fleet's and every machine's live stats at `now`, and the live
@@ -805,19 +806,20 @@ fn span_text(millis: i64) -> String {
 
 /// Whether every root sample of `host` in the last `IO_WINDOW_MILLIS` has
 /// `full avg300` at or over `IO_FULL_AVG300_HIGH`, and they cover the
-/// window: at least two, the oldest near its start and the newest near
-/// `now`. A sample with no reading (an older agent's, a kernel without PSI)
-/// is never high. One bounded range on `host_samples`' `(host_id,
-/// observed_at, id)` index.
+/// window: at least two, the oldest near its start, the newest near `now`
+/// and no long gap between two in a row (#374). A sample with no reading (an
+/// older agent's, a kernel without PSI) is never high. One bounded range on
+/// `host_samples`' `(host_id, observed_at, id)` index.
 async fn io_pressure_held(db: &SqlitePool, host: &str, now: i64) -> anyhow::Result<bool> {
     let row = sqlx::query(
-        "SELECT COUNT(*) AS samples,COUNT(io_full_avg300_basis_points) AS known,
-                MIN(io_full_avg300_basis_points) AS lowest,
-                MIN(observed_at) AS oldest,MAX(observed_at) AS newest
-           FROM host_samples
-          WHERE host_id=? AND observed_at>=? AND observed_at<=?
-            AND domain_id IN (SELECT id FROM host_resource_domains
-                               WHERE host_id=? AND parent_domain_id IS NULL)",
+        "SELECT COUNT(*) AS samples,COUNT(full_avg300) AS known,MIN(full_avg300) AS lowest,
+                MIN(observed_at) AS oldest,MAX(observed_at) AS newest,MAX(gap) AS longest_gap
+           FROM (SELECT io_full_avg300_basis_points AS full_avg300,observed_at,
+                        observed_at-LAG(observed_at) OVER (ORDER BY observed_at) AS gap
+                   FROM host_samples
+                  WHERE host_id=? AND observed_at>=? AND observed_at<=?
+                    AND domain_id IN (SELECT id FROM host_resource_domains
+                                       WHERE host_id=? AND parent_domain_id IS NULL))",
     )
     .bind(host)
     .bind(now - IO_WINDOW_MILLIS)
@@ -830,11 +832,13 @@ async fn io_pressure_held(db: &SqlitePool, host: &str, now: i64) -> anyhow::Resu
     let lowest: Option<i64> = row.get("lowest");
     let oldest: Option<i64> = row.get("oldest");
     let newest: Option<i64> = row.get("newest");
+    let longest_gap: Option<i64> = row.get("longest_gap");
     Ok(samples >= 2
         && known == samples
         && lowest.is_some_and(|lowest| lowest >= IO_FULL_AVG300_HIGH)
         && oldest.is_some_and(|oldest| oldest <= now - IO_WINDOW_MILLIS + IO_COVER_SLACK_MILLIS)
-        && newest.is_some_and(|newest| newest >= now - IO_COVER_SLACK_MILLIS))
+        && newest.is_some_and(|newest| newest >= now - IO_COVER_SLACK_MILLIS)
+        && longest_gap.is_some_and(|gap| gap <= IO_COVER_SLACK_MILLIS))
 }
 
 /// Hundredths of a percent as a percentage: `650` is `6.50%`.
