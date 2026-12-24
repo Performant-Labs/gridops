@@ -10,6 +10,8 @@
 //! Two clocks run here, and [`wait`] moves both: the times in the database, and
 //! `tokio`'s, which is what the reconciler measures "listening since" on.
 
+mod unanswered_runners;
+
 use super::*;
 use gitlab_lifecycle_tests::Fleet;
 use gridops_core::fleet::PlacementId;
