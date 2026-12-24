@@ -14,7 +14,7 @@
 
 use anyhow::{Context as _, Result};
 use gridops_core::{
-    JitRequest, PoolDemand, RunTarget, RunnerTarget,
+    JitRequest, RunTarget, RunnerTarget,
     fleet::{
         CiTarget, ExternalId, FleetService, Principal, SubmitIntent, WorkloadKind,
         failure::PlacementFailure,
@@ -310,10 +310,10 @@ pub(super) async fn provision(
     profiles: &[Profile],
     profile: &Profile,
     run: Option<&RunTarget>,
-    demand: &PoolDemand,
+    starting: &mut per_run::Starting<'_>,
 ) -> Result<ProvisionAttempt> {
     if let Some(run) = run {
-        let Some(behind) = per_run::requests_behind(app, pool, &profile.id, demand, run).await?
+        let Some(behind) = per_run::requests_behind(app, pool, &profile.id, run, starting).await?
         else {
             return Ok(ProvisionAttempt::NoDemand);
         };

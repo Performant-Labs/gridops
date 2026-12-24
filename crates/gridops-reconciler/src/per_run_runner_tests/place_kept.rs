@@ -48,7 +48,7 @@ pub(super) async fn asked_when_it_left(database: &SqlitePool) -> Result<()> {
     .await
 }
 
-async fn placement_of(database: &SqlitePool, runner: &str) -> Result<PlacementId> {
+pub(super) async fn placement_of(database: &SqlitePool, runner: &str) -> Result<PlacementId> {
     let id: String = sqlx::query_scalar("SELECT id FROM workload_placements WHERE workload_id=?")
         .bind(runner)
         .fetch_one(database)
@@ -57,7 +57,7 @@ async fn placement_of(database: &SqlitePool, runner: &str) -> Result<PlacementId
 }
 
 /// The runners of `run` that a machine has taken.
-async fn placed(database: &SqlitePool, run: i64) -> Result<i64> {
+pub(super) async fn placed(database: &SqlitePool, run: i64) -> Result<i64> {
     number(
         database,
         &format!(
@@ -69,7 +69,7 @@ async fn placed(database: &SqlitePool, run: i64) -> Result<i64> {
 }
 
 /// `pool-gh`'s start requests for plain runners that wait for a machine.
-async fn plain_requests(database: &SqlitePool) -> Result<i64> {
+pub(super) async fn plain_requests(database: &SqlitePool) -> Result<i64> {
     number(
         database,
         "SELECT COUNT(*) FROM workload_intents i JOIN runners r ON r.id=i.workload_id
