@@ -1206,7 +1206,8 @@ fn a_start_that_cant_be_made_ends_only_those_with_the_same_need() {
         ],
         ..PoolDemand::default()
     };
-    let mut starting = crate::per_run::Starting::new(&demand, true, 1, 1);
+    let mut starting =
+        crate::per_run::Starting::new(&demand, crate::early_pass::PassKind::Normal, true, 1, 1);
     let ended = |starting: &mut crate::per_run::Starting<'_>| {
         [&plain, &plain, &plain, &plain, &run, &plain]
             .into_iter()
@@ -2603,7 +2604,8 @@ async fn a_start_that_fails_within_a_pass_leaves_the_run_its_place() -> Result<(
     let pool = load_pool(database, "pool-gh").await?.context("the pool")?;
     let kept = crate::per_run::kept_place(app, &view, &pool, true, &demand).await?;
     assert_eq!(kept.as_ref().map(|run| run.run_id), Some(100));
-    let mut starting = crate::per_run::Starting::new(&demand, true, 1, 1);
+    let mut starting =
+        crate::per_run::Starting::new(&demand, crate::early_pass::PassKind::Normal, true, 1, 1);
     starting.kept_place = kept;
     let plain = [gridops_core::RunnerPurpose::Plain];
     assert!(
@@ -2647,7 +2649,8 @@ async fn a_start_that_fails_while_the_pass_goes_on_leaves_the_run_its_place() ->
         let view = ManagerView::from_list(listed);
         let pool = load_pool(database, "pool-gh").await?.context("the pool")?;
 
-        let mut starting = crate::per_run::Starting::new(&before, true, 1, 1);
+        let mut starting =
+            crate::per_run::Starting::new(&before, crate::early_pass::PassKind::Normal, true, 1, 1);
         if made_in_this_pass {
             let [run @ gridops_core::RunnerPurpose::Run(target)] = before.wanted.as_slice() else {
                 bail!("the pool wants {:?}", before.wanted);

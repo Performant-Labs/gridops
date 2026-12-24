@@ -383,7 +383,7 @@ async fn a_round_gives_up_no_warm_runner_for_a_run() -> Result<()> {
     };
     for kind in [PassKind::Early, PassKind::Normal] {
         fleet.fresh().await?;
-        let mut starting = per_run::Starting::new(&demand, kind);
+        let mut starting = per_run::Starting::new(&demand, kind, false, 1, 0);
         let room = per_run::Room::Anywhere;
         let view = ManagerView::default();
         let made = per_run::make_way(app, &view, &pool, Some(run), room, &mut starting).await?;
