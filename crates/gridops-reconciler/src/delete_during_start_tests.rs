@@ -11,14 +11,19 @@
 //!
 //! The proxy also makes the stand-ins remember what a removal did, which the
 //! other tests don't need: a removed container is no longer listed, GitHub
-//! lists the registrations it holds, and a runner whose registration was
-//! removed exits, since it can't connect.
+//! lists the registrations it holds, a persistent runner registers itself once
+//! its container runs, and a runner whose registration was removed exits, since
+//! it can't connect. No runner is ever given a job, and GitHub never forgets a
+//! registration by itself: how long something is left is how long `GridOps`
+//! leaves it.
 //!
 //! The API deletes pools and runners and has no library to call, so the
 //! deletion is made of the same steps from what this crate can reach
 //! ([`delete`]). With `GRIDOPS_TEST_API_BIN` set to a built `gridops-api`,
 //! the tests start it on their own database and send it the operator's delete
-//! request instead.
+//! request instead. A fix has to pass that way too: without it, only the
+//! reconciler's version of a runner's deletion is tested. Two tests can't do
+//! without the API and are ignored for that reason as well.
 
 use std::{
     collections::BTreeSet,
@@ -57,10 +62,13 @@ const LOOKS: [i64; 8] = [0, 1, 10, 60, 180, DAY, 32 * DAY, 91 * DAY];
 /// The call of the start during which the deletion runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum During {
-    /// GitHub is asked for the runner's registration, and has not made it yet.
+    /// The machine's agent is asked to prepare the runner's environment.
+    Preparation,
+    /// GitHub is asked for the runner's registration, or for the token with
+    /// which a persistent runner registers itself, and has not answered yet.
     Registration,
-    /// The manager, or the machine's agent, is asked to start the registered
-    /// runner's container, and has not made it yet.
+    /// The manager, or the machine's agent, is asked to start the runner's
+    /// container (or VM), and has not made it yet.
     ContainerStart,
 }
 
@@ -116,6 +124,8 @@ struct World {
     manager: Arc<ManagerLog>,
     registrations: Arc<GitHubRegistrations>,
     removals: GitHubRemovals,
+    /// The persistent runners that registered themselves, by name.
+    self_registered: Mutex<Vec<String>>,
     api: Option<Api>,
     /// Taken by the first start that reaches [`World::during`].
     armed: Mutex<Option<Reconciler>>,
@@ -161,15 +171,29 @@ impl World {
         })
     }
 
+    /// The start that reached [`World::during`], once one has.
+    fn started(&self) -> Result<Option<Start>> {
+        lock(&self.start)
+            .clone()
+            .transpose()
+            .map_err(|error| anyhow::anyhow!("the deletion failed: {error}"))
+    }
+
+    /// Every registration GitHub ever made: id and name.
+    fn ever_registered(&self) -> Vec<(usize, String)> {
+        let accepted = self.registrations.accepted().into_iter();
+        // The stand-in numbers its own from 1, in order.
+        (1..)
+            .zip(accepted.map(|registration| registration.name))
+            .chain((1_001..).zip(lock(&self.self_registered).clone()))
+            .collect()
+    }
+
     /// The registrations GitHub holds: id and name.
     fn registered(&self) -> Vec<(usize, String)> {
         let removed = lock(&self.removals).clone();
-        self.registrations
-            .accepted()
+        self.ever_registered()
             .into_iter()
-            .enumerate()
-            // The stand-in numbers them from 1, in order.
-            .map(|(index, registration)| (index + 1, registration.name))
             .filter(|(id, _)| {
                 !removed
                     .iter()
@@ -181,10 +205,9 @@ impl World {
     /// Whether the runner `name` was registered and its registration removed:
     /// it can't connect any more, so its process ends.
     fn deregistered(&self, name: &str) -> bool {
-        self.registrations
-            .accepted()
+        self.ever_registered()
             .iter()
-            .any(|registration| registration.name == name)
+            .any(|(_, registered)| registered == name)
             && !self.registered().iter().any(|(_, held)| held == name)
     }
 }
@@ -195,7 +218,10 @@ impl World {
 /// this crate's [`delete_runner`], the reconciler's version of the API's
 /// `delete_runner_resources`: both remove the registration by the id on the row
 /// or else by name, then the container if the row has one, then mark the row
-/// deleted.
+/// deleted. They differ where the reconciler waits and the API does not: this
+/// one refuses a runner whose Tart start is under way, or that GitHub says runs
+/// a job. So a deletion during a Tart start can only be tested with the API, and
+/// a fix in one of the two does not fix the other.
 async fn delete(app: &Reconciler, what: What, pool_id: &str, runner_id: &str) -> Result<Deletion> {
     let pool = load_pool(&app.database, pool_id)
         .await?
@@ -310,6 +336,20 @@ impl Api {
             .spawn()?)
     }
 
+    /// The operator's "reconcile" of the pool, with which the API starts its
+    /// missing Docker runners itself. Its answer is not looked at: with the pool
+    /// gone meanwhile it is an error.
+    async fn reconcile(&self, pool: &str) -> Result<()> {
+        self.http
+            .post(format!("{}/api/v1/runner-pools/{pool}/action", self.origin))
+            .json(&json!({ "action": "reconcile" }))
+            .header(header::COOKIE, &self.cookie)
+            .header(header::ORIGIN, &self.origin)
+            .send()
+            .await?;
+        Ok(())
+    }
+
     async fn delete(&self, what: What, pool: &str, runner: &str) -> Result<Deletion> {
         let request = if what == What::Pool {
             self.http
@@ -376,7 +416,9 @@ async fn pass_on(
 ) -> Result<Response> {
     let path = uri.path();
     if let Some(world) = world {
-        if method == Verb::POST && path.ends_with("/generate-jitconfig") {
+        if method == Verb::POST
+            && (path.ends_with("/generate-jitconfig") || path.ends_with("/registration-token"))
+        {
             world.reached(During::Registration).await;
         }
         if method == Verb::POST && path == "/v1/runners" {
@@ -448,12 +490,41 @@ struct Scene {
 impl Scene {
     /// `pool-linux` of [`Setup`], which keeps one Docker runner.
     async fn on_the_built_in_host(what: What, during: During) -> Result<Self> {
+        Self::with_pool("pool-linux", "", what, during).await
+    }
+
+    /// The same pool in `persistent` mode.
+    async fn with_a_persistent_runner(what: What, during: During) -> Result<Self> {
+        Self::with_pool(
+            "pool-linux",
+            "UPDATE runner_pools SET ephemeral=0,mode='persistent' WHERE id='pool-linux';",
+            what,
+            during,
+        )
+        .await
+    }
+
+    /// `pool-mac` of [`Setup`], which keeps one Tart runner.
+    async fn with_a_tart_runner(what: What, during: During) -> Result<Self> {
+        let scene = Self::with_pool("pool-mac", "", what, during).await?;
+        scene.world.manager.tart_gate.add_permits(100);
+        Ok(scene)
+    }
+
+    /// `pool` of [`Setup`] on the built-in host, the only one that wants a
+    /// runner, after `extra` (SQL).
+    async fn with_pool(
+        pool: &'static str,
+        extra: &str,
+        what: What,
+        during: During,
+    ) -> Result<Self> {
         let mut setup = Setup::new(
-            "UPDATE runner_pools SET desired_count=0 WHERE id='pool-mac';",
+            &format!("UPDATE runner_pools SET desired_count=0 WHERE id<>'{pool}'; {extra}"),
             tart_lane::SLOT_WATCH_INTERVAL,
         )
         .await?;
-        let world = arm(&mut setup, "pool-linux", what, during).await?;
+        let world = arm(&mut setup, pool, what, during).await?;
         Ok(Self {
             host: Host::BuiltIn(Box::new(setup)),
             world,
@@ -485,23 +556,41 @@ impl Scene {
         match &self.host {
             Host::BuiltIn(setup) => {
                 tokio::time::timeout(PASS_LIMIT, run_pass(&setup.app)).await?;
-                for body in setup.manager.bodies() {
-                    let (Some(runner), Some(name)) =
-                        (body["runnerId"].as_str(), body["name"].as_str())
-                    else {
-                        bail!("a runner start without its runner: {body}");
-                    };
-                    if self.world.deregistered(name) {
-                        setup.manager.exit(runner, None);
-                    }
-                }
-                Ok(())
+                setup.tart_start_ended().await?;
+                self.runners_connect(setup)
             }
             Host::Machine { fleet, containers } => {
                 fleet.pass().await?;
                 self.agent_answers(fleet, containers).await
             }
         }
+    }
+
+    /// What the runners in the built-in host's containers do once they run: a
+    /// persistent one registers itself with the token it was given, and one
+    /// whose registration was removed exits.
+    fn runners_connect(&self, setup: &Setup) -> Result<()> {
+        for body in setup.manager.bodies() {
+            let (Some(runner), Some(name)) = (body["runnerId"].as_str(), body["name"].as_str())
+            else {
+                bail!("a runner start without its runner");
+            };
+            let runs = lock(&setup.manager.running).iter().any(|listed| {
+                listed["labels"]["io.gridops.runner-id"] == runner && listed["state"] == "running"
+            });
+            let known = self
+                .world
+                .ever_registered()
+                .iter()
+                .any(|(_, registered)| registered == name);
+            if runs && !known && body["registrationToken"].is_string() {
+                lock(&self.world.self_registered).push(name.to_owned());
+            }
+            if self.world.deregistered(name) {
+                setup.manager.exit(runner, None);
+            }
+        }
+        Ok(())
     }
 
     /// The machine's agent carries out every command it has not answered yet.
@@ -522,7 +611,10 @@ impl Scene {
             let placement = placement.parse()?;
             fleet.pin(Some(command));
             match kind.as_str() {
-                "prepare_environment" => fleet.prepared(placement).await?,
+                "prepare_environment" => {
+                    self.world.reached(During::Preparation).await;
+                    fleet.prepared(placement).await?;
+                }
                 "start_runner" => {
                     self.world.reached(During::ContainerStart).await;
                     lock(containers).insert(runner);
@@ -562,12 +654,26 @@ impl Scene {
     async fn start(&self) -> Result<Start> {
         for _ in 0..5 {
             self.pass().await?;
-            let start = lock(&self.world.start).clone();
-            if let Some(start) = start {
-                return start.map_err(|error| anyhow::anyhow!("the deletion failed: {error}"));
+            if let Some(start) = self.world.started()? {
+                return Ok(start);
             }
         }
         bail!("no start reached {:?}", self.world.during)
+    }
+
+    fn api(&self) -> Result<&Api> {
+        self.world
+            .api
+            .as_ref()
+            .context("this test needs GRIDOPS_TEST_API_BIN, the path of a built gridops-api")
+    }
+
+    /// As [`Scene::start`], but the API starts the runner, not a pass.
+    async fn start_by_the_api(&self) -> Result<Start> {
+        self.api()?.reconcile(self.world.pool).await?;
+        self.world
+            .started()?
+            .with_context(|| format!("the API's start did not reach {:?}", self.world.during))
     }
 
     fn left(&self, start: &Start) -> Left {
@@ -659,6 +765,7 @@ async fn arm(
         manager: Arc::clone(&setup.manager),
         registrations: Arc::clone(&setup.github_registrations),
         removals: Arc::clone(&setup.github_removals),
+        self_registered: Mutex::default(),
         api: Api::from_env(&setup.app).await?,
         armed: Mutex::new(Some(setup.app.clone())),
         start: Mutex::default(),
@@ -698,60 +805,101 @@ fn gone_after(seen: &[(i64, Left)]) -> Option<i64> {
         .map(|(minutes, _)| *minutes)
 }
 
-/// The deletion was done during the start, and `LOOKS` later nothing is left.
-async fn assert_nothing_is_left(scene: Scene) -> Result<Vec<(i64, Left)>> {
-    let start = scene.start().await?;
+/// What came of a deletion during a start.
+#[derive(Debug)]
+#[allow(dead_code, reason = "all of it is shown when an assertion fails")]
+struct After {
+    what: What,
+    during: During,
+    /// The runner's row (status, deleted, has a container) when the start had
+    /// ended.
+    row: Option<(String, bool, bool)>,
+    /// What was left, by simulated minutes.
+    seen: Vec<(i64, Left)>,
+}
+
+/// The deletion was done during `start`; what is left of the runner from then on.
+async fn after_the_deletion(scene: Scene, start: &Start) -> Result<After> {
     assert_eq!(start.deletion, Deletion::Done);
-    let after_start = scene.row(&start).await?;
-    let seen = scene.watch(&start).await?;
+    let row = scene.row(start).await?;
+    let seen = scene.watch(start).await?;
     let deleted = match scene.world.what {
         What::Pool => !scene.pool_exists().await?,
         _ => scene
-            .row(&start)
+            .row(start)
             .await?
             .is_none_or(|(_, deleted, _)| deleted),
     };
     assert!(deleted, "it was not deleted in the first place");
-    assert_eq!(
-        seen.last().map(|(_, left)| *left),
-        Some(NOTHING),
-        "left of the runner whose {:?} was deleted during {:?}, by simulated minutes: {seen:?}; its row (status, deleted, has a container) when the start had ended: {after_start:?}",
-        scene.world.what,
-        scene.world.during,
-    );
+    let after = After {
+        what: scene.world.what,
+        during: scene.world.during,
+        row,
+        seen,
+    };
     scene.finish().await?;
-    Ok(seen)
+    Ok(after)
+}
+
+/// Nothing is left at the last look, in any of the cases.
+fn assert_clean(cases: &[After]) {
+    let left = cases
+        .iter()
+        .filter(|after| after.seen.last().map(|(_, left)| *left) != Some(NOTHING))
+        .collect::<Vec<_>>();
+    assert!(
+        left.is_empty(),
+        "{} of {} cases left something: {left:?}",
+        left.len(),
+        cases.len()
+    );
+}
+
+/// The deletion was done during the start, and `LOOKS` later nothing is left.
+async fn assert_nothing_is_left(scene: Scene) -> Result<Vec<(i64, Left)>> {
+    let start = scene.start().await?;
+    let after = after_the_deletion(scene, &start).await?;
+    assert_clean(std::slice::from_ref(&after));
+    Ok(after.seen)
+}
+
+/// Without a deletion the started runner keeps one container and one
+/// registration, and no other is started.
+async fn assert_one_of_each_stays(scene: Scene, start: &Start) -> Result<()> {
+    let seen = scene.watch(start).await?;
+    let what = format!(
+        "{} during {:?}: {seen:?}",
+        scene.world.pool, scene.world.during
+    );
+    // The runner on a machine may not have a container yet in the first look.
+    assert!(
+        seen.iter().skip(1).all(|(_, left)| *left == ONE_OF_EACH),
+        "{what}"
+    );
+    assert_eq!(start.deletion, Deletion::NotAsked, "{what}");
+    assert_eq!(scene.world.ever_registered().len(), 1, "{what}");
+    scene.finish().await
 }
 
 // ---------------------------------------------------------------------------
 // Without a deletion
 // ---------------------------------------------------------------------------
 
-/// The control for every test below: the same set-ups, with nothing deleted,
+/// The control for the tests below: the same set-ups, with nothing deleted,
 /// leave the runner with one container and one registration, for as long as the
-/// tests look.
+/// tests look. The API's own start has its control in its test.
 #[tokio::test]
 async fn without_a_deletion_the_started_runner_keeps_one_container_and_one_registration()
 -> Result<()> {
     for during in [During::Registration, During::ContainerStart] {
         for scene in [
             Scene::on_the_built_in_host(What::Nothing, during).await?,
+            Scene::with_a_persistent_runner(What::Nothing, during).await?,
+            Scene::with_a_tart_runner(What::Nothing, during).await?,
             Scene::on_a_machine(What::Nothing, during).await?,
         ] {
             let start = scene.start().await?;
-            let seen = scene.watch(&start).await?;
-            // The machine's runner may not have a container yet in the first.
-            assert!(
-                seen.iter().skip(1).all(|(_, left)| *left == ONE_OF_EACH),
-                "{during:?}: {seen:?}"
-            );
-            assert_eq!(start.deletion, Deletion::NotAsked);
-            assert_eq!(
-                scene.world.registrations.accepted().len(),
-                1,
-                "no other runner was started"
-            );
-            scene.finish().await?;
+            assert_one_of_each_stays(scene, &start).await?;
         }
     }
     Ok(())
@@ -782,12 +930,13 @@ async fn a_runner_deleted_while_github_registers_it_leaves_nothing_on_the_built_
     Ok(())
 }
 
-/// A deletion that comes later in the start finds the registration on the row
-/// and removes it. The container is made all the same, but its runner can't
-/// connect and exits, and the clean-up of containers no runner row accounts
-/// for, which takes stopped ones only, removes it on the next pass.
+/// An ephemeral runner only: a deletion that comes later in the start finds the
+/// registration on the row and removes it. The container is made all the same,
+/// but its runner can't connect and exits, and the clean-up of containers no
+/// runner row accounts for, which takes stopped ones only, removes it on the
+/// next pass.
 #[tokio::test]
-async fn a_deletion_while_the_manager_makes_the_container_is_cleaned_up_once_the_runner_exits()
+async fn an_ephemeral_runner_deleted_while_its_container_is_made_is_cleaned_up_once_it_exits()
 -> Result<()> {
     for what in [What::Pool, What::Runner] {
         let seen = assert_nothing_is_left(
@@ -807,6 +956,62 @@ async fn a_deletion_while_the_manager_makes_the_container_is_cleaned_up_once_the
     Ok(())
 }
 
+/// A persistent runner registers itself, after its container was made. So the
+/// deletion finds no registration at either moment, the runner connects, and
+/// its container never stops: a check of the row around the registration alone
+/// would not be enough.
+#[tokio::test]
+#[ignore = "#412: the start of a persistent runner leaves its container, which then registers, at either moment"]
+async fn a_persistent_runner_deleted_during_its_start_leaves_nothing_on_the_built_in_host()
+-> Result<()> {
+    let mut cases = Vec::new();
+    for during in [During::Registration, During::ContainerStart] {
+        for what in [What::Pool, What::Runner] {
+            let scene = Scene::with_a_persistent_runner(what, during).await?;
+            let start = scene.start().await?;
+            cases.push(after_the_deletion(scene, &start).await?);
+        }
+    }
+    assert_clean(&cases);
+    Ok(())
+}
+
+/// The API's deletion does not wait for a Tart start, as the reconciler's does.
+#[tokio::test]
+#[ignore = "#412: a Tart start goes on after the API deleted its pool or runner; needs GRIDOPS_TEST_API_BIN"]
+async fn a_tart_runner_the_api_deletes_during_its_start_leaves_nothing() -> Result<()> {
+    let mut cases = Vec::new();
+    for during in [During::Registration, During::ContainerStart] {
+        for what in [What::Pool, What::Runner] {
+            let scene = Scene::with_a_tart_runner(what, during).await?;
+            scene.api()?;
+            let start = scene.start().await?;
+            cases.push(after_the_deletion(scene, &start).await?);
+        }
+    }
+    assert_clean(&cases);
+    Ok(())
+}
+
+/// The API starts Docker runners itself too, with the same steps.
+#[tokio::test]
+#[ignore = "#412: the API's own start goes on after its pool or runner is deleted; needs GRIDOPS_TEST_API_BIN"]
+async fn a_runner_the_api_starts_leaves_nothing_when_deleted_during_its_start() -> Result<()> {
+    let mut cases = Vec::new();
+    for during in [During::Registration, During::ContainerStart] {
+        let control = Scene::on_the_built_in_host(What::Nothing, during).await?;
+        let start = control.start_by_the_api().await?;
+        assert_one_of_each_stays(control, &start).await?;
+        for what in [What::Pool, What::Runner] {
+            let scene = Scene::on_the_built_in_host(what, during).await?;
+            let start = scene.start_by_the_api().await?;
+            cases.push(after_the_deletion(scene, &start).await?);
+        }
+    }
+    assert_clean(&cases);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // On a fleet machine
 // ---------------------------------------------------------------------------
@@ -814,9 +1019,32 @@ async fn a_deletion_while_the_manager_makes_the_container_is_cleaned_up_once_the
 /// The machine's container goes, since the pass that follows the placement sees
 /// that its runner is deleted. The registration made after the deletion stays.
 #[tokio::test]
-#[ignore = "#412: the start registers its runner after the runner is deleted, and nothing removes the registration"]
+#[ignore = "#412: the start registers its runner after the runner is deleted, and GridOps never removes the registration"]
 async fn a_runner_deleted_while_github_registers_it_leaves_nothing_on_a_machine() -> Result<()> {
     assert_nothing_is_left(Scene::on_a_machine(What::Runner, During::Registration).await?).await?;
+    Ok(())
+}
+
+/// Earlier in the start, while the machine prepares the environment, the
+/// deletion is seen before the runner is registered: it never is, and the
+/// machine is not asked to start it.
+#[tokio::test]
+async fn a_runner_deleted_while_its_machine_prepares_it_leaves_nothing() -> Result<()> {
+    let scene = Scene::on_a_machine(What::Runner, During::Preparation).await?;
+    let start = scene.start().await?;
+    let world = Arc::clone(&scene.world);
+    let after = after_the_deletion(scene, &start).await?;
+    assert!(
+        after.seen.iter().all(|(_, left)| *left == NOTHING),
+        "{after:?}"
+    );
+    assert!(
+        !world
+            .ever_registered()
+            .iter()
+            .any(|(_, name)| *name == start.name),
+        "it was registered after its deletion"
+    );
     Ok(())
 }
 
@@ -838,7 +1066,11 @@ async fn a_runner_deleted_while_its_machine_starts_it_leaves_nothing() -> Result
 #[tokio::test]
 async fn a_pool_is_not_deleted_while_a_machine_starts_its_runner_and_leaves_nothing_later()
 -> Result<()> {
-    for during in [During::Registration, During::ContainerStart] {
+    for during in [
+        During::Preparation,
+        During::Registration,
+        During::ContainerStart,
+    ] {
         let scene = Scene::on_a_machine(What::Pool, during).await?;
         let database = &scene.app().database;
         let start = scene.start().await?;
@@ -878,9 +1110,11 @@ async fn a_pool_is_not_deleted_while_a_machine_starts_its_runner_and_leaves_noth
     Ok(())
 }
 
-/// The one moment a pool on machines can be deleted during a start: its
-/// runner's row is recorded and no machine has room for it yet. Its request
-/// goes with it, so the machine that gets room is asked for nothing.
+/// A pool on machines can be deleted during a start as long as its runner is
+/// on none of them. Here the runner's request waits for a machine with room,
+/// and goes with the pool, so the machine that gets room is asked for nothing.
+/// (Between the runner's row and its request the pool can be deleted too; no
+/// call is made there that a test could hold.)
 #[tokio::test]
 async fn a_pool_deleted_while_its_runner_waits_for_a_machine_leaves_nothing() -> Result<()> {
     let scene = Scene::on_a_machine(What::Pool, During::Registration).await?;
