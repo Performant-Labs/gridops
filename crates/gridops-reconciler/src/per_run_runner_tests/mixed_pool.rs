@@ -2349,7 +2349,7 @@ async fn a_jobs_further_runner_starts_once_the_job_has_one() -> Result<()> {
     .await?;
     mac(setup, 0);
     fleet.pass().await?;
-    assert_eq!(on_the_mac_and_the_machine(database).await?, (0, 2));
+    assert_eq!(plain_ever(database).await?, 2, "plain runners started");
     fleet.finish().await
 }
 
@@ -2667,6 +2667,79 @@ async fn a_start_that_fails_while_the_pass_goes_on_leaves_the_run_its_place() ->
             crate::per_run::has_place(app, &view, &pool, true, &plain, &mut starting).await?,
             max == 2,
             "a plain runner has a place, {what}"
+        );
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
+/// The same in whole passes. The run's start on the Mac, made in this pass or in the one
+/// before, fails while the manager is asked for a younger run's runner on the built-in
+/// Docker host. The pool's minimum comes last, and does not get the kept place.
+#[tokio::test]
+async fn a_whole_pass_leaves_the_run_its_place_when_the_start_fails_meanwhile() -> Result<()> {
+    for made_in_this_pass in [true, false] {
+        let fleet = with_a_kept_place().await?;
+        let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+        the_machine_has_the_other_architecture(database).await?;
+        let permits = setup.manager.tart_gate.forget_permits(50);
+        a_slot_is_free(setup);
+        if !made_in_this_pass {
+            fleet.pass().await?;
+            assert!(setup.app.tart.claimed(), "the setup: the start runs");
+        }
+        sql(
+            database,
+            &format!(
+                "UPDATE runner_pools SET max_count=2 WHERE id='pool-gh'; {}{}",
+                run(200, "pull_request", "topic"),
+                job_on(2000, 200, 5, architectures().0)
+            ),
+        )
+        .await?;
+        let asked = |provider: &str| setup.manager.admissions(provider).len();
+        let before = (asked("tart"), asked("docker"));
+        let meet = Arc::new(tokio::sync::Barrier::new(2));
+        let hold = |meet| {
+            *setup
+                .manager
+                .admissions_meet
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = meet;
+        };
+        hold(Some(Arc::clone(&meet)));
+        let the_start_fails = async {
+            if made_in_this_pass {
+                while asked("tart") == before.0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                meet.wait().await;
+            }
+            while asked("docker") == before.1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            setup.manager.tart_start_drops.store(true, Ordering::SeqCst);
+            setup.manager.tart_gate.add_permits(permits);
+            let ended = setup.tart_start_ended().await;
+            meet.wait().await;
+            hold(None);
+            ended
+        };
+        let (passed, ended) = tokio::time::timeout(PASS_LIMIT, async {
+            tokio::join!(fleet.pass(), the_start_fails)
+        })
+        .await?;
+        passed?;
+        ended?;
+        assert_eq!(
+            (
+                rows_in_service(database, "pool-gh", Some(200)).await?,
+                rows_in_service(database, "pool-gh", Some(100)).await?,
+                plain_ever(database).await?,
+                setup.app.kept_places.run("pool-gh")
+            ),
+            (1, 0, 1, Some(100)),
+            "made in this pass: {made_in_this_pass}: (runners for the younger run, for the one whose start failed, plain runners so far, the run that keeps a place)"
         );
         fleet.finish().await?;
     }
