@@ -230,6 +230,10 @@ impl SlotView {
             free: report.get("free")?.as_u64()?,
         })
     }
+
+    pub(crate) fn any_free(self) -> bool {
+        self.free > 0
+    }
 }
 
 /// Whether a slot freed between two looks: fewer in use (a VM stopped,

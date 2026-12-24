@@ -1599,8 +1599,9 @@ macro_rules! queue_timeout_millis {
 }
 
 /// How long a start that no machine takes is waited for. A start request older
-/// than this is given up, and a runner on a machine that has said nothing for
-/// this long no longer counts as on the way for its run (#409).
+/// than this is given up, and a machine that has said nothing for this long can
+/// no longer be asked about its runners (#422), so one there for a run no longer
+/// counts as on the way for it (#409).
 pub const QUEUE_TIMEOUT_MILLIS: i64 = crate::queue_timeout_millis!();
 
 /// SQL: each backend, with its host and resource domain, that an active,
@@ -1886,111 +1887,6 @@ pub async fn platform_machines(
     Ok((machines, has_room))
 }
 
-/// Whether removing the idle plain fleet runner `runner_id` would let a waiting
-/// job start that this runner can't take itself (#409): a start request that
-/// waits for a machine, of any pool, has such a job behind it and could be
-/// placed on this runner's machine. A request with no job behind it is only a
-/// pool's own replacement, and one that waits for the machine to finish
-/// preparing another runner has its room already.
-pub async fn place_serves_another_job(
-    pool: &SqlitePool,
-    runner_id: &str,
-) -> Result<bool, FleetError> {
-    let Some(runner) = sqlx::query(
-        "SELECT r.ci_platform,r.target_repository_id,own.execution_os,own.architecture,
-                rp.labels,rp.installation_id,placed.host_id,
-                EXISTS (SELECT 1 FROM runner_pool_exclusive_labels x WHERE x.pool_id=rp.id) AS exclusive
-           FROM runners r JOIN runner_pools rp ON rp.id=r.pool_id
-           JOIN workload_placements placed ON placed.workload_id=r.id
-           JOIN workload_intents i ON i.id=placed.intent_id
-           JOIN pool_execution_profiles own ON own.id=i.profile_id
-          WHERE r.id=? ORDER BY placed.generation DESC LIMIT 1",
-    )
-    .bind(runner_id)
-    .fetch_optional(pool)
-    .await?
-    else {
-        return Ok(false);
-    };
-    let now = crate::now_millis();
-    let requests: Vec<(String, String, i64)> = sqlx::query_as(concat!(
-        "SELECT i.workload_id,i.pool_id,rp.queue_scale_factor
-           FROM workload_intents i JOIN runner_pools rp ON rp.id=i.pool_id
-          WHERE i.status='queued' AND i.kind='ci_runner'
-            AND COALESCE(i.reason_code,'')!='machines_busy_preparing' AND EXISTS (",
-        crate::fleet_authorized_backends!("i.profile_id"),
-        " AND ",
-        crate::fleet_profile_selects_host!("p", "b"),
-        " AND b.host_id=?) ORDER BY i.pool_id"
-    ))
-    .bind(now - 45_000)
-    .bind(now)
-    .bind(runner.get::<String, _>("host_id"))
-    .fetch_all(pool)
-    .await?;
-    let mut configured: Vec<String> =
-        serde_json::from_str(&runner.get::<String, _>("labels")).unwrap_or_default();
-    let (execution_os, architecture) = (
-        super::admission::parse_execution_os(&runner.get::<String, _>("execution_os"))?,
-        super::admission::parse_architecture(&runner.get::<String, _>("architecture"))?,
-    );
-    if execution_os == super::ExecutionOs::Macos {
-        // As every macOS runner of a pool that isn't exclusive has it.
-        configured.push(crate::MACOS_RUNNER_LABEL.to_owned());
-    }
-    let github = runner.get::<String, _>("ci_platform") == "github";
-    for of_pool in requests.chunk_by(|left, right| left.1 == right.1) {
-        let demand = crate::pool_demand(pool, &of_pool[0].1, of_pool[0].2).await?;
-        for start in demand.queued_starts {
-            if !of_pool.iter().any(|(runner, ..)| *runner == start.runner) {
-                continue;
-            }
-            let takes_it = match start.job {
-                None => continue,
-                Some(crate::RequestedJob::Gitlab) => !github,
-                Some(crate::RequestedJob::Github {
-                    repository_id,
-                    labels,
-                }) => {
-                    github
-                        && labels.run_label.is_none()
-                        && platform_supports_labels(
-                            execution_os,
-                            architecture,
-                            &labels.pool_labels,
-                            &configured,
-                            runner.get("exclusive"),
-                        )
-                        && registered_for(pool, &runner, repository_id).await?
-                }
-            };
-            if !takes_it {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// Whether a runner registered for `runner`'s repository, or for its pool's
-/// whole organization, is given jobs of repository `repository_id`.
-async fn registered_for(
-    pool: &SqlitePool,
-    runner: &sqlx::sqlite::SqliteRow,
-    repository_id: i64,
-) -> Result<bool, FleetError> {
-    if let Some(repository) = runner.get::<Option<i64>, _>("target_repository_id") {
-        return Ok(repository == repository_id);
-    }
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM repositories WHERE id=? AND installation_id=?)",
-    )
-    .bind(repository_id)
-    .bind(runner.get::<i64, _>("installation_id"))
-    .fetch_one(pool)
-    .await?)
-}
-
 /// The pool's queued GitHub jobs that count for `profile_id`, one of
 /// `profiles`. A runner for that platform should go to one of their
 /// repositories: a job another platform counts would wait for this platform's
@@ -2057,8 +1953,8 @@ pub async fn run_platform<'a>(
 
 /// The pool's fleet runners that are up or on their way: each one's platform,
 /// the repository it is registered to, its label if it is registered for one
-/// run (#409), and whether it is on a job. One for a run on a machine that went
-/// silent is left out: it takes no job, and must not tie the job to its platform.
+/// run (#409), and whether it is on a job. One for a run that is out of sight is
+/// left out: it covers no job, and must not tie the job to its platform.
 async fn pool_runners(
     pool: &SqlitePool,
     pool_id: &str,
@@ -2069,7 +1965,7 @@ async fn pool_runners(
           WHERE r.pool_id=? AND r.deleted_at IS NULL
             AND r.status IN ('starting','online','idle','busy','paused','stopped')
             AND (r.target_run_id IS NULL OR NOT ",
-        crate::on_a_silent_machine!("r"),
+        crate::runner_out_of_sight!("r"),
         ")"
     ))
     .bind(pool_id)

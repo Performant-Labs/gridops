@@ -2,8 +2,15 @@
 //! starts and how it ended, the runner a start registers, and the jobs its
 //! runners pick up. Routine checks stay at debug, so at info the log reads as
 //! a timeline of this machine's work.
+//!
+//! It also records, in memory, when runners and jobs last started
+//! ([`Starts`]), so heavy upkeep can wait for a quiet moment (#413).
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gridops_core::fleet::protocol::{
@@ -11,6 +18,7 @@ use gridops_core::fleet::protocol::{
     outcomes::{CommandOutcome, FailureCode, SuccessEvidence},
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use crate::helper::Bootstrap;
 
@@ -23,6 +31,102 @@ macro_rules! note {
             tracing::info!($($arg)+)
         }
     };
+}
+
+/// When runners and jobs start on this machine (#413): the minutes in which
+/// checkouts and installs load its disk. The Git cache's upkeep runs `git gc`
+/// outside them.
+#[derive(Default)]
+pub(crate) struct Starts(watch::Sender<Record>);
+
+#[derive(Default)]
+struct Record {
+    /// Runners being prepared or started now.
+    under_way: usize,
+    /// When something last started, or its preparation or start ended.
+    last: Option<Instant>,
+}
+
+impl Record {
+    /// How long until nothing has started for `window`, if nothing more
+    /// starts: zero when that is so now, `None` while a start is under way.
+    fn until_quiet(&self, window: Duration) -> Option<Duration> {
+        (self.under_way == 0).then(|| {
+            self.last
+                .map_or(Duration::ZERO, |last| window.saturating_sub(last.elapsed()))
+        })
+    }
+}
+
+impl Starts {
+    /// A runner is being prepared or started until the guard drops.
+    #[must_use]
+    pub(crate) fn begin(&self) -> Starting<'_> {
+        self.0.send_modify(|record| record.under_way += 1);
+        Starting(self)
+    }
+
+    /// A job has just started: a runner picked it up, or it fetches its
+    /// repository.
+    pub(crate) fn happened(&self) {
+        self.0
+            .send_modify(|record| record.last = Some(Instant::now()));
+    }
+
+    /// Whether nothing is starting now, and nothing did within `window`.
+    pub(crate) fn quiet(&self, window: Duration) -> bool {
+        self.0.borrow().until_quiet(window) == Some(Duration::ZERO)
+    }
+
+    /// Waits until it is [`Self::quiet`] for `window`, but no longer than
+    /// `until`.
+    pub(crate) async fn wait_for_quiet(&self, window: Duration, until: Instant) {
+        let mut record = self.0.subscribe();
+        let quiet = async {
+            loop {
+                let left = record.borrow_and_update().until_quiet(window);
+                match left {
+                    Some(Duration::ZERO) => return,
+                    // What starts meanwhile is seen after it.
+                    Some(left) => tokio::time::sleep(left).await,
+                    // It cannot fail: the sender is `self`'s.
+                    None => {
+                        let _ = record.changed().await;
+                    }
+                }
+            }
+        };
+        let _ = tokio::time::timeout_at(until.into(), quiet).await;
+    }
+}
+
+/// A runner being prepared or started ([`Starts::begin`]). Its end, however
+/// it ends, counts as a start too.
+pub(crate) struct Starting<'a>(&'a Starts);
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        self.0.0.send_modify(|record| {
+            record.under_way -= 1;
+            record.last = Some(Instant::now());
+        });
+    }
+}
+
+/// The starts of this process's machine.
+pub(crate) fn starts() -> &'static Starts {
+    static STARTS: LazyLock<Starts> = LazyLock::new(Starts::default);
+    &STARTS
+}
+
+/// Counts `operation` among the [`starts`] until the guard drops, when it
+/// prepares or starts a runner.
+pub(crate) fn under_way(operation: &AgentOperation) -> Option<Starting<'static>> {
+    matches!(
+        operation,
+        AgentOperation::PrepareEnvironment(_) | AgentOperation::StartRunner(_)
+    )
+    .then(|| starts().begin())
 }
 
 /// A command this agent is about to run.
@@ -258,7 +362,7 @@ pub(crate) fn runner(bootstrap: &Bootstrap) -> Option<Runner> {
 
 /// Picks the job a runner took out of its console output. The runner names
 /// the job in its set-up step, which is mirrored into more than one page, so
-/// each name is logged once.
+/// each name is logged once. Every such line is a start.
 #[derive(Default)]
 pub(crate) struct JobLines {
     partial: Vec<u8>,
@@ -278,11 +382,13 @@ impl JobLines {
                 continue;
             }
             let line = std::mem::take(&mut self.partial);
-            if let Some(job) = job_name(&String::from_utf8_lossy(&line))
-                && self.job.as_deref() != Some(job)
-            {
-                tracing::info!(placement = %placement, "runner picked up job \"{job}\"");
-                self.job = Some(job.to_owned());
+            if let Some(job) = job_name(&String::from_utf8_lossy(&line)) {
+                // A runner's next job may have the name of its last one.
+                starts().happened();
+                if self.job.as_deref() != Some(job) {
+                    tracing::info!(placement = %placement, "runner picked up job \"{job}\"");
+                    self.job = Some(job.to_owned());
+                }
             }
         }
     }
@@ -294,3 +400,6 @@ fn job_name(line: &str) -> Option<&str> {
     let (_, job) = line.trim_end().split_once("Z Complete job name: ")?;
     (!job.is_empty()).then_some(job)
 }
+
+#[cfg(test)]
+pub(crate) mod starts_tests;

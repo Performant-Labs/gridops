@@ -8,6 +8,17 @@
 
 // Starts that cannot be made, and the limits a pool and a machine keep.
 mod blocked_starts;
+mod idle_cost;
+mod machines_route;
+mod one_for_one;
+mod place_kept;
+mod plain_behind_runs;
+mod queued_jobs;
+mod retried_starts;
+mod silent_machines;
+// A warm runner is not swapped for a cold one (#405).
+mod warm_runner;
+mod who_stays;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -133,6 +144,60 @@ async fn later(database: &SqlitePool, minutes: i64) -> Result<()> {
         )
         .await?;
     }
+    Ok(())
+}
+
+/// Lets `minutes` pass on `tokio`'s clock, on which the reconciler counts how
+/// long GitHub has shown a runner the way it does (#405).
+async fn the_clock_moves(minutes: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(minutes * 60)).await;
+    tokio::time::resume();
+}
+
+/// GitHub shows the machines' runners in service as `status` and `busy` from now
+/// on; answers their ids.
+async fn github_shows(setup: &Setup, status: &str, busy: bool) -> Result<Vec<String>> {
+    let runners: Vec<(String, String, i64, String)> = sqlx::query_as(
+        "SELECT r.id,r.name,r.github_runner_id,
+                CASE WHEN repo.id IS NULL THEN '/orgs/octo-org' ELSE '/repos/'||repo.full_name END
+           FROM runners r LEFT JOIN repositories repo ON repo.id=r.target_repository_id
+          WHERE r.deleted_at IS NULL AND r.github_runner_id IS NOT NULL
+            AND EXISTS (SELECT 1 FROM workload_intents own WHERE own.workload_id=r.id)",
+    )
+    .fetch_all(&setup.app.database)
+    .await?;
+    let mut answers = setup
+        .github_registrations
+        .runner_answers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(runners
+        .into_iter()
+        .map(|(id, name, github, owner)| {
+            answers.insert(
+                format!("{owner}/actions/runners/{github}"),
+                (
+                    200,
+                    json!({ "id": github, "name": name, "os": "Linux", "status": status, "busy": busy, "labels": [] }),
+                ),
+            );
+            id
+        })
+        .collect())
+}
+
+/// Passes have seen for three minutes that the machines' runners in service
+/// listen for jobs and have none. Without that no waiting work gets the place of
+/// one (#405).
+async fn seen_listening(setup: &Setup) -> Result<()> {
+    for runner in github_shows(setup, "online", false).await? {
+        setup
+            .app
+            .sightings
+            .note(&runner, sightings::Shown::Listening);
+    }
+    the_clock_moves(3).await;
     Ok(())
 }
 
@@ -1410,14 +1475,15 @@ async fn an_idle_per_run_runner_is_not_evicted_for_other_work() -> Result<()> {
 // Query plans
 // ---------------------------------------------------------------------------
 
-/// The built-in host's insert and the eviction's read search `runners` and
-/// `workflow_jobs` through an index.
+/// The built-in host's insert and the eviction's read for the other CI platforms
+/// search `runners` and `workflow_jobs` through an index. The one for GitHub's
+/// runners is `idle_eviction_tests`'.
 #[tokio::test]
 async fn the_host_insert_and_the_eviction_scan_neither_runners_nor_workflow_jobs() -> Result<()> {
     let setup = setup("").await?;
     for (statement, tables) in [
         (INSERT_HOST_RUNNER, ["waiting_job", "coming"]),
-        (IDLE_FLEET_RUNNER_TO_EVICT, ["r", "job"]),
+        (IDLE_OTHER_FLEET_RUNNER, ["r", "job"]),
     ] {
         let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {statement}"

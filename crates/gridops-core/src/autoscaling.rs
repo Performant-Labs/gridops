@@ -65,6 +65,7 @@ macro_rules! prioritised_job {
 /// ([`runner_arch_label`]), then [`platform_eligibility`]'s heartbeat cutoff
 /// and now. Queue ownership and [`pool_platform_labels`] both read this, so a
 /// label counts as offered exactly when some pool could run it.
+#[macro_export]
 macro_rules! pool_platforms {
     () => {
         concat!(
@@ -81,7 +82,7 @@ macro_rules! pool_platforms {
                 UNION ALL
                 -- Each fleet platform the pool runs on.
                 SELECT profile.execution_os,profile.architecture,",
-            crate::fleet_platform_eligible!("profile.id"),
+            $crate::fleet_platform_eligible!("profile.id"),
             " FROM pool_execution_profiles profile
                 WHERE profile.pool_id=candidate.id AND profile.enabled=1 AND profile.archived_at IS NULL
               "
@@ -92,7 +93,7 @@ macro_rules! pool_platforms {
 /// The binds of [`pool_platforms!`] after the architecture label: the
 /// heartbeat cutoff and now, as `fleet::targets` binds them for its machine
 /// checks.
-fn platform_eligibility() -> (i64, i64) {
+pub fn platform_eligibility() -> (i64, i64) {
     let now = crate::now_millis();
     (now - 45_000, now)
 }
@@ -100,13 +101,14 @@ fn platform_eligibility() -> (i64, i64) {
 /// Whether the `platform` row of [`pool_platforms!`] runs GitHub job `wj`'s
 /// labels in pool `candidate`. The label of the job's own run (#409) is matched
 /// by the pool label in it. Binds nothing.
+#[macro_export]
 macro_rules! github_platform_runs_job {
     () => {
         concat!(
             r#"NOT EXISTS (
                 SELECT 1 FROM (
                   SELECT CASE WHEN "#,
-            crate::own_run_label!("wj", "CAST(asked.value AS TEXT)"),
+            $crate::own_run_label!("wj", "CAST(asked.value AS TEXT)"),
             r#"
                     THEN lower(substr(CAST(asked.value AS TEXT),1,length(CAST(asked.value AS TEXT))-length('--run-'||wj.run_id)))
                     ELSE lower(CAST(asked.value AS TEXT)) END AS label
@@ -130,27 +132,105 @@ macro_rules! github_platform_runs_job {
     };
 }
 
-/// A pool's room for queued jobs: `max_count` less its busy runners, counted
-/// as the reconciler counts them (not deleted and in an active status), and
-/// less its runners for one run on a machine that went silent: they hold their
-/// places and take no job (#409). Correlated on the pool as `candidate`; binds
-/// nothing.
-macro_rules! pool_room {
-    () => {
+/// SQL: the pool of `runners` row `$runner` runs the labels of the job `wj` on
+/// the runner's own system, as it would for that job's queue ownership
+/// ([`github_platform_runs_job!`], the one label matcher): a job that asks only
+/// for a label no platform of the pool has, such as a GitHub-hosted one, is not
+/// one the runner could take. A job that asks for its own run's label (#409) is
+/// matched here like any other of the pool's jobs, so whoever asks about a plain
+/// runner has to leave those out ([`own_run_label!`](crate::own_run_label)).
+/// Whether a machine could start a runner now does
+/// not matter here, since the runner exists. Binds, in this order, the
+/// architecture label ([`runner_arch_label`]), then [`platform_eligibility`]'s
+/// heartbeat cutoff and now: [`pool_platforms!`] needs them.
+#[macro_export]
+macro_rules! pool_runs_job_on_runners_system {
+    ($runner:literal) => {
         concat!(
-            "candidate.max_count-(SELECT COUNT(*) FROM runners runner
-            WHERE runner.pool_id=candidate.id AND runner.deleted_at IS NULL
-              AND (runner.busy=1 OR (runner.target_run_id IS NOT NULL AND ",
-            crate::on_a_silent_machine!("runner"),
-            ")) AND runner.status IN ('starting','online','idle','busy','paused','stopped'))"
+            "EXISTS (SELECT 1 FROM runner_pools candidate WHERE candidate.id=",
+            $runner,
+            ".pool_id AND EXISTS (SELECT 1 FROM (",
+            $crate::pool_platforms!(),
+            ") platform WHERE platform.os=lower(",
+            $runner,
+            ".os) AND ",
+            $crate::github_platform_runs_job!(),
+            "))"
         )
     };
 }
 
+/// SQL: how many queued jobs `runner_pools` row `$pool` has room for: its maximum
+/// less its busy runners, counted as the reconciler counts them, and less the
+/// places that take no job, those of runners out of sight
+/// ([`runner_out_of_sight!`](crate::runner_out_of_sight)) and of placements that
+/// are [`not_coming_back!`](crate::not_coming_back) (#409). A plain job (`$for_a_run`, an SQL
+/// condition, is false) loses only those of runners for one run, so that a pool
+/// without such runners has the room it always had. A run also loses those of
+/// plain runners on a machine that can't clean up
+/// ([`on_a_machine_that_only_answers!`](crate::on_a_machine_that_only_answers)):
+/// only another runner can take its jobs, and theirs can't make way for it. The
+/// placements are read only for a run, or once there has been a runner for one.
+/// Binds nothing.
+macro_rules! pool_room {
+    ($pool:literal, $for_a_run:literal) => {
+        pool_room!(@without "runner.busy=1", crate::not_coming_back!(), $pool, $for_a_run)
+    };
+    (@without $busy:literal, $gone:expr, $pool:literal, $for_a_run:literal) => {
+        concat!(
+            "(",
+            $pool,
+            ".max_count-(SELECT COUNT(*) FROM runners runner WHERE runner.pool_id=",
+            $pool,
+            ".id AND ",
+            crate::runner_in_service!("runner"),
+            " AND (",
+            $busy,
+            " OR ((",
+            $for_a_run,
+            " OR runner.target_run_id IS NOT NULL) AND ",
+            crate::runner_out_of_sight!("runner"),
+            ") OR (",
+            $for_a_run,
+            " AND runner.target_run_id IS NULL AND runner.busy=0 AND ",
+            crate::on_a_machine_that_only_answers!("runner"),
+            ")))-CASE WHEN ",
+            $for_a_run,
+            " OR EXISTS (SELECT 1 FROM runners once WHERE once.target_run_id IS NOT NULL) THEN ",
+            crate::unsettled_without_row!(
+                concat!($pool, ".id"),
+                concat!(
+                    "(",
+                    $for_a_run,
+                    " OR gone.target_run_id IS NOT NULL) AND ",
+                    $gone
+                )
+            ),
+            " ELSE 0 END)"
+        )
+    };
+}
+
+/// SQL: how many places of `runner_pools` row `$pool` are free for a run or can
+/// still come free: [`pool_room!`] for a run, but with the places of busy runners,
+/// which end, also when the runner's row has left service, however long ago, and
+/// only its job keeps it ([`nothing_gives_back!`](crate::nothing_gives_back)). At
+/// zero a run that waits here waits for nothing. Binds nothing.
+macro_rules! pool_places_to_come {
+    ($pool:literal) => {
+        pool_room!(@without "0", crate::nothing_gives_back!(), $pool, "1")
+    };
+}
+
 /// SQL: how many places of `runner_pools` row `$pool` are free: its maximum
-/// less all its runners in service, plain and for one run, on every host. A
+/// less all its runners in service, plain and for one run, on every host, and
+/// less the runners out of service that nothing has proved gone
+/// ([`unsettled_without_row!`](crate::unsettled_without_row)), as admission
+/// counts them. Against a plain start (`$for_a_run`, an SQL condition, is
+/// false) only those of the latter that were for one run count: a pool without
+/// them has the places it always had. A
 /// start request that still waits for a machine holds no place against a
-/// runner for a run (`$for_a_run`, an SQL condition), nor does one that is
+/// runner for a run, nor does one that is
 /// itself for a run: admission refuses it while the pool is full. Between
 /// plain runners such a request counts, as it always has. Binds nothing.
 #[macro_export]
@@ -161,12 +241,17 @@ macro_rules! pool_places {
             $pool,
             ".max_count-(SELECT COUNT(*) FROM runners held WHERE held.pool_id=",
             $pool,
-            ".id AND held.deleted_at IS NULL
-                AND held.status IN ('starting','online','idle','busy','paused','stopped')
-                AND NOT ((",
+            ".id AND ",
+            $crate::runner_in_service!("held"),
+            " AND NOT ((",
             $for_a_run,
             " OR held.target_run_id IS NOT NULL) AND EXISTS (SELECT 1 FROM workload_intents request
-                  WHERE request.workload_id=held.id AND request.status='queued'))))"
+                  WHERE request.workload_id=held.id AND request.status='queued')))-",
+            $crate::unsettled_without_row!(
+                concat!($pool, ".id"),
+                concat!($for_a_run, " OR gone.target_run_id IS NOT NULL")
+            ),
+            ")"
         )
     };
 }
@@ -189,22 +274,140 @@ macro_rules! pool_takes_a_runner {
     };
 }
 
-/// How many places pool `pool_id` has free for another runner: see
-/// [`pool_places!`](crate::pool_places). `for_runs`: runners for one run are
-/// among those to start. Below zero in a pool above its maximum, zero for one
-/// that is gone.
-pub async fn pool_places(
-    database: &SqlitePool,
-    pool_id: &str,
-    for_runs: bool,
-) -> Result<i64, sqlx::Error> {
-    Ok(sqlx::query_scalar(concat!(
+/// A pool's places, for a pass that starts runners; see
+/// [`pool_places!`](crate::pool_places). Below zero in a pool that holds more
+/// than its maximum: because that was lowered, or because a plain runner nobody
+/// could prove gone was replaced.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PoolPlaces {
+    /// Free for a plain runner.
+    pub plain: i64,
+    /// Free for a runner for one run.
+    pub for_a_run: i64,
+    /// Not free yet, but on their way back: their runners have left, and the
+    /// machine has still to prove it.
+    pub coming_back: i64,
+    /// Held by runners that have left and are
+    /// [`not_coming_back!`](crate::not_coming_back): stuck, or kept by a job.
+    pub stuck: i64,
+    /// Free for a run now or once their runners leave: the maximum less what
+    /// holds a place that nothing gives back, stuck, out of sight or idle on a
+    /// machine that can't clean up.
+    pub to_come: i64,
+    /// Start requests for plain runners that wait for a machine.
+    pub plain_requests: i64,
+}
+
+impl PoolPlaces {
+    /// Whether the pool has no free place for a run and is not above its maximum
+    /// but for its stuck runners: then a warm runner that leaves brings a place
+    /// closer. In a pool above its maximum the runners in excess leave first, and
+    /// where no place can come free none leaves for a run.
+    #[must_use]
+    pub fn full_for_a_run(&self) -> bool {
+        self.for_a_run <= 0 && self.for_a_run + self.stuck >= 0 && self.to_come > 0
+    }
+
+    /// Whether a start, for a run or a plain one, may cost a warm runner: the pool
+    /// has no place for it and none is on its way back. One place costs one.
+    #[must_use]
+    pub fn cost_a_warm_runner(&self, for_a_run: bool) -> bool {
+        self.full_for_a_run() && self.coming_back == 0 && (for_a_run || self.plain <= 0)
+    }
+
+    /// The places, free or on their way back, that are left for plain runners
+    /// behind waiting runs that `kept` of them are kept for. Below zero that many
+    /// of the plain requests would take a place from a run.
+    #[must_use]
+    pub fn left_behind_runs(&self, kept: i64) -> i64 {
+        self.for_a_run + self.coming_back - kept - self.plain_requests
+    }
+}
+
+/// The [`PoolPlaces`] of pool `pool_id`: none for one that is gone.
+///
+/// # Errors
+/// The read failed.
+pub async fn pool_places<'e, E>(database: E, pool_id: &str) -> Result<PoolPlaces, sqlx::Error>
+where
+    E: sqlx::SqliteExecutor<'e>,
+{
+    let places: Option<(i64, i64, i64, i64, i64, i64)> = sqlx::query_as(concat!(
         "SELECT ",
-        crate::pool_places!("pool", "?2"),
-        " FROM runner_pools pool WHERE pool.id=?1"
+        crate::pool_places!("pool", "0"),
+        ",",
+        crate::pool_places!("pool", "1"),
+        ",",
+        crate::unsettled_without_row!("pool.id", concat!("NOT ", crate::not_coming_back!())),
+        ",",
+        crate::unsettled_without_row!("pool.id", crate::not_coming_back!()),
+        ",",
+        pool_places_to_come!("pool"),
+        ",(SELECT COUNT(*) FROM workload_intents request
+             JOIN runners asking ON asking.id=request.workload_id
+            WHERE request.status='queued' AND request.pool_id=pool.id
+              AND asking.target_run_id IS NULL AND ",
+        crate::runner_in_service!("asking"),
+        ") FROM runner_pools pool WHERE pool.id=?"
     ))
     .bind(pool_id)
-    .bind(for_runs)
+    .fetch_optional(database)
+    .await?;
+    Ok(places
+        .map(
+            |(plain, for_a_run, coming_back, stuck, to_come, plain_requests)| PoolPlaces {
+                plain,
+                for_a_run,
+                coming_back,
+                stuck,
+                to_come,
+                plain_requests,
+            },
+        )
+        .unwrap_or_default())
+}
+
+/// A pool's room for queued jobs; see [`pool_room!`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PoolRoom {
+    /// For all its jobs together.
+    all: i64,
+    /// For jobs that ask for a runner of their own run: never more than `all`.
+    for_runs: i64,
+}
+
+/// Every pool's room, by pool id; for runs only when `runs_wait`.
+async fn pool_rooms(
+    database: &SqlitePool,
+    runs_wait: bool,
+) -> Result<std::collections::HashMap<String, PoolRoom>, sqlx::Error> {
+    Ok(sqlx::query_as::<_, (String, i64, i64)>(concat!(
+        "SELECT pool.id,",
+        pool_room!("pool", "0"),
+        ",CASE WHEN ? THEN ",
+        pool_room!("pool", "1"),
+        " ELSE 0 END FROM runner_pools pool"
+    ))
+    .bind(runs_wait)
+    .fetch_all(database)
+    .await?
+    .into_iter()
+    .map(|(pool, all, for_runs)| (pool, PoolRoom { all, for_runs }))
+    .collect())
+}
+
+/// How many jobs that ask for a runner of their own run pool `pool_id` has room
+/// for (#409): with none left, its start requests for runs are served by nothing.
+///
+/// # Errors
+/// The read failed.
+pub async fn pool_room_for_runs(database: &SqlitePool, pool_id: &str) -> Result<i64, sqlx::Error> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT ",
+        pool_room!("pool", "1"),
+        " FROM runner_pools pool WHERE pool.id=?"
+    ))
+    .bind(pool_id)
     .fetch_optional(database)
     .await?
     .unwrap_or_default())
@@ -805,7 +1008,8 @@ struct QueuedJobCandidate {
     /// When the job was queued: the list is ordered by it first.
     queued_at: i64,
     pool: String,
-    room: i64,
+    /// Filled in by [`queued_job_candidates`] once it has every candidate.
+    room: PoolRoom,
     /// Some platform of the pool that runs the job can take new work now
     /// (see [`pool_platforms!`]). A pool with none has no room for the job.
     eligible: bool,
@@ -869,7 +1073,7 @@ impl QueuedJobCandidate {
             job,
             queued_at: row.get::<i64, _>("queued_at"),
             pool: row.get::<String, _>("pool_id"),
-            room: row.get::<i64, _>("room"),
+            room: PoolRoom::default(),
             eligible: row.get::<bool, _>("eligible"),
             standing: PoolStanding::of(
                 row.get::<bool, _>("paused"),
@@ -905,6 +1109,13 @@ async fn queued_job_candidates(
                 .then_with(|| left.job.cmp(&right.job))
         });
     }
+    if !candidates.is_empty() {
+        let runs_wait = candidates.iter().any(QueuedJobCandidate::per_run);
+        let rooms = pool_rooms(database, runs_wait).await?;
+        for candidate in &mut candidates {
+            candidate.room = rooms.get(&candidate.pool).copied().unwrap_or_default();
+        }
+    }
     Ok(candidates)
 }
 
@@ -920,14 +1131,9 @@ async fn github_job_candidates(
         r#"SELECT wj.id AS job_id,wj.created_at AS queued_at,candidate.id AS pool_id,candidate.provision_circuit_open AS circuit_open,
           candidate.paused,candidate.autoscaling_enabled,
           wj.run_id,wj.labels,wr.repository_id,wr.event='merge_group' AS merge_queue,candidate.per_run_runners,
-          -- An attempt that waits for a place on the host has no time set: the
-          -- pool asks on every pass.
-          candidate.provision_circuit_open=1 AND CASE WHEN candidate.provision_retry_at IS NULL
-            THEN candidate.state!='waiting' ELSE candidate.provision_retry_at>unixepoch()*1000 END AS circuit_waits,
+          -- With no time set the next attempt is due, as for the reconciler.
+          candidate.provision_circuit_open=1 AND COALESCE(candidate.provision_retry_at,0)>unixepoch()*1000 AS circuit_waits,
           COALESCE((SELECT wait_minutes FROM runner_pool_priorities WHERE pool_id=candidate.id),10) AS wait_minutes,
-          "#,
-        pool_room!(),
-        r#" AS room,
           EXISTS (SELECT 1 FROM ("#,
         pool_platforms!(),
         r#") platform WHERE platform.eligible AND "#,
@@ -1017,9 +1223,6 @@ async fn gitlab_job_candidates(
           )
           SELECT job.base_url,job.job_id,job.queued_at,candidate.id AS pool_id,candidate.provision_circuit_open AS circuit_open,
           candidate.paused,candidate.autoscaling_enabled,
-          "#,
-        pool_room!(),
-        r#" AS room,
           EXISTS (SELECT 1 FROM ("#,
         pool_platforms!(),
         r#") platform WHERE platform.eligible) AS eligible
@@ -1145,7 +1348,7 @@ struct Turn {
 struct Offer {
     job: QueuedJobKey,
     pool: String,
-    room: i64,
+    room: PoolRoom,
     eligible: bool,
     turn: Turn,
     per_run: bool,
@@ -1158,7 +1361,10 @@ impl From<(QueuedJobKey, String, i64, bool)> for Offer {
         Self {
             job,
             pool,
-            room,
+            room: PoolRoom {
+                all: room,
+                for_runs: room,
+            },
             eligible,
             turn: Turn::default(),
             per_run: false,
@@ -1241,10 +1447,13 @@ fn offers<'a>(candidates: impl Iterator<Item = &'a QueuedJobCandidate> + Clone) 
 /// one on to its next pool when a job with an earlier turn needs the place. In
 /// pools that serve the oldest job first no job ever gives up a place, since
 /// jobs are placed in that order.
+///
+/// It keeps no more jobs than it has room for, and of those that ask for a
+/// runner of their own run no more than it has room for runs ([`PoolRoom`]).
 fn assign_queued_jobs<O: Into<Offer>>(
     candidates: impl IntoIterator<Item = O>,
 ) -> Vec<KeyedJobOwner> {
-    let mut room = std::collections::HashMap::<String, i64>::new();
+    let mut room = std::collections::HashMap::<String, PoolRoom>::new();
     let mut jobs = Vec::<(QueuedJobKey, bool, Vec<(String, bool, Turn)>)>::new();
     for offer in candidates {
         let Offer {
@@ -1276,16 +1485,26 @@ fn assign_queued_jobs<O: Into<Offer>>(
             while let Some((pool, eligible, turn)) = jobs[job].2.get(next_pool[job]) {
                 let index = next_pool[job];
                 next_pool[job] += 1;
-                let places = room.get(pool).copied().unwrap_or_default();
-                if !eligible || places <= 0 {
+                let room = room.get(pool).copied().unwrap_or_default();
+                let per_run = jobs[job].1;
+                if !eligible || (if per_run { room.for_runs } else { room.all }) <= 0 {
                     continue;
                 }
                 let keeps = kept.entry(pool).or_default();
                 keeps.insert((*turn, job));
                 owner[job] = Some(index);
-                if i64::try_from(keeps.len()).unwrap_or(i64::MAX) > places
-                    && let Some((_, last)) = keeps.pop_last()
-                {
+                let over = |jobs: usize, room| i64::try_from(jobs).unwrap_or(i64::MAX) > room;
+                let for_runs = || keeps.iter().filter(|(_, kept)| jobs[*kept].1);
+                let gives_up = if per_run && over(for_runs().count(), room.for_runs) {
+                    for_runs().next_back().copied()
+                } else if over(keeps.len(), room.all) {
+                    keeps.last().copied()
+                } else {
+                    None
+                };
+                if let Some(last) = gives_up {
+                    keeps.remove(&last);
+                    let (_, last) = last;
                     owner[last] = None;
                     placing = Some(last);
                 }
@@ -1335,10 +1554,30 @@ pub enum RunnerPurpose {
 pub struct PoolDemand {
     /// The runners still to start, in the order the pool serves its jobs.
     pub wanted: Vec<RunnerPurpose>,
-    /// The pool's idle plain runners no waiting job needs.
+    /// The pool's idle plain runners that may make room for a run: no waiting job
+    /// needs them ([`runners_jobs_need`](crate::idle_runner::runners_jobs_need)).
+    /// Read only when a run is wanted.
     pub spare_plain: Vec<String>,
+    /// Those that stay for a job that is no longer new, as far as is known: `GitHub`
+    /// may show one of them offline, or another one listening, and then one may
+    /// go. Read only when a run is wanted.
+    pub kept_for_older_jobs: Vec<String>,
     /// The pool's start requests that still wait for a machine.
     pub queued_starts: Vec<QueuedStart>,
+    /// The runs that wait for the pool's label too, but whose jobs another pool
+    /// counts while no platform of this one can take them.
+    pub out_of_reach: Vec<RunOutOfReach>,
+}
+
+/// A run in [`PoolDemand::out_of_reach`], and where it stands in the order the
+/// pool serves its jobs in.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunOutOfReach {
+    pub run: RunTarget,
+    /// How many of [`PoolDemand::wanted`] come before it.
+    pub after_wanted: usize,
+    /// How many of [`PoolDemand::queued_starts`] come before it.
+    pub after_starts: usize,
 }
 
 /// A start request that still waits for a machine, set against the pool's
@@ -1350,50 +1589,52 @@ pub struct QueuedStart {
     /// How many of [`PoolDemand::wanted`] the pool serves before the job this
     /// request is for: all of them when it is for none.
     pub after: usize,
-    /// The job it is for. `None` when no job waits for this runner.
-    pub job: Option<RequestedJob>,
-}
-
-/// What a queued job asks of a runner.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RequestedJob {
-    Github {
-        repository_id: i64,
-        labels: crate::per_run::RequestedLabels,
-    },
-    Gitlab,
-}
-
-impl RequestedJob {
-    fn of(job: Option<&GithubCandidate>) -> Self {
-        job.map_or(Self::Gitlab, |job| Self::Github {
-            repository_id: job.repository_id,
-            labels: job.labels.clone(),
-        })
-    }
+    /// A job waits for this runner. `false` for a pool's own replacement of a
+    /// runner that finished, one that no job wants, and the further runners a
+    /// `queue_scale_factor` above one asks for besides the job's own (#405).
+    pub for_a_job: bool,
 }
 
 /// What the jobs pool `pool_id` owns still need, in the order the pool serves
 /// them ([`Turn`], the order ownership hands out room in). A plain job needs
 /// `factor` runners, as for the scaler. A per-run job needs one, and a run's
 /// runners on the way count in whichever pool they are: the pool starts no
-/// more than the run is short of over all of them.
+/// more than the run is short of over all of them. `settled_before` is the end
+/// of the grace period of idle runners and newly queued jobs, and `shown` what
+/// `GitHub` last showed of the machines' runners.
 pub async fn pool_demand(
     database: &SqlitePool,
     pool_id: &str,
     factor: i64,
+    settled_before: i64,
+    shown: &crate::idle_runner::LastShown,
 ) -> Result<PoolDemand, sqlx::Error> {
     let candidates = queued_job_candidates(database, false).await?;
-    let mut owned = assign_queued_jobs(offers(
+    let offers = offers(
         candidates
             .iter()
             .filter(|candidate| candidate.standing.scaler_counts()),
-    ))
-    .into_iter()
-    .filter(|owner| owner.pool_id == pool_id)
-    .collect::<Vec<_>>();
+    );
+    // The per-run jobs no platform of the pool can take now, by their turn here.
+    let out_of_reach = offers
+        .iter()
+        .filter(|offer| offer.pool == pool_id && offer.per_run && !offer.eligible)
+        .map(|offer| (offer.job.clone(), offer.turn))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut owned = assign_queued_jobs(offers)
+        .into_iter()
+        .filter_map(|mut owner| {
+            if owner.pool_id != pool_id {
+                owner.turn = *out_of_reach.get(&owner.job)?;
+            }
+            Some(owner)
+        })
+        .collect::<Vec<_>>();
     if owned.is_empty() {
-        return Ok(PoolDemand::default());
+        return Ok(PoolDemand {
+            queued_starts: manual_starts(database, &candidates, pool_id).await?,
+            ..PoolDemand::default()
+        });
     }
     // Stable, so jobs with one turn stay oldest first.
     owned.sort_by_key(|owner| owner.turn);
@@ -1439,7 +1680,8 @@ pub async fn pool_demand(
         ))
     };
     let mut owned_by_run = std::collections::HashMap::<(i64, String), i64>::new();
-    for key in owned.iter().filter_map(run_key) {
+    let own = |owner: &&KeyedJobOwner| owner.pool_id == pool_id;
+    for key in owned.iter().filter(own).filter_map(run_key) {
         *owned_by_run.entry(key).or_default() += 1;
     }
     let mut demand = PoolDemand::default();
@@ -1453,11 +1695,33 @@ pub async fn pool_demand(
     }
 
     let mut spare = idle_plain_runners(database, pool_id).await?;
+    let idle = spare
+        .iter()
+        .filter(|runner| !runner.queued)
+        .map(|runner| runner.id.clone())
+        .collect::<Vec<_>>();
     let mut queued_for_runs = queued_run_starts(database, pool_id).await?;
     for owner in &owned {
         let github = jobs.get(&owner.job).copied();
         if let (Some(github), Some(key)) = (github, run_key(owner)) {
-            if let Some(covered) = covered.get_mut(&key)
+            let target = |label: &String| RunTarget {
+                run_id: github.run_id,
+                label: label.clone(),
+                repository_id: github.repository_id,
+                labels: github.labels.pool_labels.clone(),
+            };
+            if owner.pool_id != pool_id {
+                let (_, everywhere) = coming.get(&key).copied().unwrap_or_default();
+                if waiting.get(&key).is_some_and(|jobs| *jobs > everywhere)
+                    && let Some(label) = &github.labels.run_label
+                {
+                    demand.out_of_reach.push(RunOutOfReach {
+                        run: target(label),
+                        after_wanted: demand.wanted.len(),
+                        after_starts: demand.queued_starts.len(),
+                    });
+                }
+            } else if let Some(covered) = covered.get_mut(&key)
                 && *covered > 0
             {
                 // The runners that are up or placed are for the run's first
@@ -1469,28 +1733,23 @@ pub async fn pool_demand(
                     demand.queued_starts.push(QueuedStart {
                         runner,
                         after: demand.wanted.len(),
-                        job: Some(RequestedJob::of(Some(github))),
+                        for_a_job: true,
                     });
                 }
                 *covered -= 1;
             } else if let Some(label) = &github.labels.run_label {
-                demand.wanted.push(RunnerPurpose::Run(RunTarget {
-                    run_id: github.run_id,
-                    label: label.clone(),
-                    repository_id: github.repository_id,
-                    labels: github.labels.pool_labels.clone(),
-                }));
+                demand.wanted.push(RunnerPurpose::Run(target(label)));
             }
             continue;
         }
-        for _ in 0..factor {
+        for nth in 0..factor {
             if let Some(at) = spare.iter().position(|runner| runner.takes(github)) {
                 let runner = spare.remove(at);
                 if runner.queued {
                     demand.queued_starts.push(QueuedStart {
                         runner: runner.id,
                         after: demand.wanted.len(),
-                        job: Some(RequestedJob::of(github)),
+                        for_a_job: nth == 0,
                     });
                 }
             } else {
@@ -1509,10 +1768,75 @@ pub async fn pool_demand(
         .extend(for_nothing.map(|runner| QueuedStart {
             runner,
             after,
-            job: None,
+            for_a_job: false,
         }));
-    demand.spare_plain = spare.into_iter().map(|runner| runner.id).collect();
+    if !idle.is_empty()
+        && demand
+            .wanted
+            .iter()
+            .any(|purpose| matches!(purpose, RunnerPurpose::Run(_)))
+    {
+        let mut connection = database.acquire().await?;
+        let needed =
+            crate::idle_runner::runners_jobs_need(&mut connection, pool_id, settled_before, shown)
+                .await?;
+        demand.spare_plain = idle;
+        demand.spare_plain.retain(|runner| !needed.contains(runner));
+        demand.kept_for_older_jobs = needed.by_older_jobs.into_iter().collect();
+    }
     Ok(demand)
+}
+
+/// The start requests of a manual pool `pool_id` that a job waits behind (#405).
+/// Nothing scales such a pool, so its jobs are not in its demand, but `GitHub`
+/// gives them to its runners all the same. A job that a scaling pool counts too
+/// is that pool's. One that several manual pools could run is the first's that
+/// has a runner for it, there or on its way. Empty for any other pool.
+async fn manual_starts(
+    database: &SqlitePool,
+    candidates: &[QueuedJobCandidate],
+    pool_id: &str,
+) -> Result<Vec<QueuedStart>, sqlx::Error> {
+    let is_manual = |candidate: &&QueuedJobCandidate| {
+        candidate.standing == PoolStanding::Manual && !candidate.per_run()
+    };
+    let mut starts = Vec::new();
+    if !candidates
+        .iter()
+        .filter(is_manual)
+        .any(|candidate| candidate.pool == pool_id)
+    {
+        return Ok(starts);
+    }
+    let mut taken = candidates
+        .iter()
+        .filter(|candidate| candidate.standing.scaler_counts())
+        .map(|candidate| &candidate.job)
+        .collect::<std::collections::HashSet<_>>();
+    let mut spare = std::collections::HashMap::<&str, Vec<IdlePlainRunner>>::new();
+    for candidate in candidates.iter().filter(is_manual) {
+        if taken.contains(&candidate.job) {
+            continue;
+        }
+        let pool = candidate.pool.as_str();
+        if !spare.contains_key(pool) {
+            spare.insert(pool, idle_plain_runners(database, pool).await?);
+        }
+        let runners = spare.entry(pool).or_default();
+        let github = candidate.github.as_ref();
+        if let Some(at) = runners.iter().position(|runner| runner.takes(github)) {
+            taken.insert(&candidate.job);
+            let runner = runners.remove(at);
+            if runner.queued && pool == pool_id {
+                starts.push(QueuedStart {
+                    runner: runner.id,
+                    after: 0,
+                    for_a_job: true,
+                });
+            }
+        }
+    }
+    Ok(starts)
 }
 
 /// A plain runner of a pool with no job yet, on its way or up.
@@ -1529,13 +1853,24 @@ struct IdlePlainRunner {
 
 impl IdlePlainRunner {
     /// Whether it can take a plain job its pool owns: it is registered where
-    /// the job is, and runs on a platform the job asks for. `None` is a GitLab
-    /// job, which a runner registered to no repository takes.
+    /// the job is, and runs on a platform the job asks for. A job that names
+    /// another architecture than the runner's own is for another platform, as in
+    /// [`runner_takes_the_labels!`](crate::runner_takes_the_labels). `None` is a
+    /// GitLab job, which a runner registered to no repository takes.
     fn takes(&self, job: Option<&GithubCandidate>) -> bool {
         let Some(job) = job else {
             return self.target_repository_id.is_none();
         };
         let labels = &job.labels.pool_labels;
+        let another_architecture = labels.iter().any(|label| {
+            ["x64", "arm64", "arm", "x86"]
+                .iter()
+                .any(|known| label.eq_ignore_ascii_case(known))
+                && !label.eq_ignore_ascii_case(&self.architecture)
+        });
+        if another_architecture {
+            return false;
+        }
         self.target_repository_id
             .is_none_or(|repository| repository == job.repository_id)
             && labels.iter().all(|label| {
@@ -1554,8 +1889,14 @@ impl IdlePlainRunner {
 
 /// The pool's plain runners with no job yet: those that still wait for a machine
 /// last, since the first jobs go to runners that exist, then the newest first,
-/// so that those a waiting job doesn't need have been idle longest.
-const IDLE_PLAIN_RUNNERS: &str = "SELECT id,provider,os,architecture,target_repository_id,
+/// so that those a waiting job doesn't need have been idle longest. A runner on
+/// the built-in host has that host's architecture, whatever its row says, as in
+/// [`idle_runner`](crate::idle_runner). Binds the server's architecture and the pool.
+const IDLE_PLAIN_RUNNERS: &str = "SELECT id,provider,os,target_repository_id,
+            COALESCE((SELECT profile.architecture FROM workload_intents mine
+                        JOIN pool_execution_profiles profile ON profile.id=mine.profile_id
+                       WHERE mine.workload_id=runners.id),
+                     CASE provider WHEN 'tart' THEN 'arm64' ELSE ? END) AS architecture,
             EXISTS (SELECT 1 FROM workload_intents request
               WHERE request.workload_id=runners.id AND request.status='queued') AS queued
        FROM runners
@@ -1568,6 +1909,7 @@ async fn idle_plain_runners(
     pool_id: &str,
 ) -> Result<Vec<IdlePlainRunner>, sqlx::Error> {
     sqlx::query_as(IDLE_PLAIN_RUNNERS)
+        .bind(runner_arch_label())
         .bind(pool_id)
         .fetch_all(database)
         .await
@@ -1949,6 +2291,72 @@ mod tests {
 
     fn github(id: i64) -> QueuedJobKey {
         QueuedJobKey::Github(id)
+    }
+
+    /// A runner on the built-in host has that host's architecture, though its row,
+    /// when it was started from the web app, only has the column's default (#405).
+    #[tokio::test]
+    async fn a_built_in_runner_has_its_hosts_architecture() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = connect_database_path(&directory.path().join("db.sqlite")).await?;
+        sqlx::raw_sql(
+            "INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
+               VALUES (1,1,'acme','Organization','Organization','all',1,1);
+             INSERT INTO runner_pools (id,installation_id,name,scope,image,created_at,updated_at)
+               VALUES ('pool',1,'pool','organization','runner:latest',1,1);
+             INSERT INTO runners (id,pool_id,name,provider,os,status,created_at,updated_at)
+               VALUES ('mac','pool','mac','tart','macos','online',1,1),
+                      ('linux','pool','linux','docker','linux','online',2,2);",
+        )
+        .execute(&database)
+        .await?;
+        let runners = idle_plain_runners(&database, "pool").await?;
+        let architectures: Vec<_> = runners
+            .iter()
+            .map(|runner| (runner.id.as_str(), runner.architecture.as_str()))
+            .collect();
+        assert_eq!(
+            architectures,
+            [("linux", runner_arch_label()), ("mac", "arm64")]
+        );
+        database.close().await;
+        directory.close()?;
+        Ok(())
+    }
+
+    /// A runner takes no job that asks for another architecture than its own,
+    /// whichever one this server has (#405).
+    #[test]
+    fn a_runner_takes_no_job_for_another_architecture() {
+        let job = |architecture: &str| GithubCandidate {
+            run_id: 1,
+            repository_id: 10,
+            labels: crate::per_run::RequestedLabels {
+                pool_labels: vec!["self-hosted".into(), "linux".into(), architecture.into()],
+                run_label: None,
+            },
+            merge_queue: false,
+            per_run_order: false,
+            window_millis: 0,
+            circuit_waits: false,
+        };
+        for own in ["x64", "arm64"] {
+            let runner = IdlePlainRunner {
+                id: "runner".into(),
+                provider: "docker".into(),
+                os: "linux".into(),
+                architecture: own.into(),
+                target_repository_id: None,
+                queued: false,
+            };
+            for asked in ["x64", "arm64", "X64", "ARM64"] {
+                assert_eq!(
+                    runner.takes(Some(&job(asked))),
+                    asked.eq_ignore_ascii_case(own),
+                    "a runner for {own}, a job for {asked}"
+                );
+            }
+        }
     }
 
     /// #409: a pass reads a pool's idle plain runners, never every runner.
@@ -3021,3 +3429,7 @@ mod tests {
 #[cfg(test)]
 #[path = "autoscaling_gitlab_tests.rs"]
 mod gitlab_tests;
+
+#[cfg(test)]
+#[path = "autoscaling_per_run_plan_tests.rs"]
+mod per_run_plan_tests;

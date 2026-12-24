@@ -14,8 +14,8 @@ use gridops_core::{
     fleet::targets::{self, FleetSettingsInput},
     now_millis,
     per_run::{
-        RUN_NEEDS_RUNNER, RUNNERS_ON_THE_WAY, SETTLED_RUN_RUNNERS, SETTLED_RUNNERS,
-        UNWANTED_RUN_STARTS, parse_run_label, requested_labels,
+        CLAIM_SETTLED_RUNNER, RUN_NEEDS_RUNNER, RUNNERS_ON_THE_WAY, SETTLED_RUN_RUNNERS,
+        SETTLED_RUNNERS, UNWANTED_RUN_STARTS, parse_run_label, requested_labels,
     },
     queued_job_ownership,
 };
@@ -346,7 +346,7 @@ async fn the_sql_and_the_rust_parser_name_the_same_labels_as_a_runs_own() -> Res
 async fn a_per_run_job_passes_over_a_pool_whose_circuit_is_open() -> Result<()> {
     const LABEL: &str = "self-hosted-linux-fast";
     let db = Db::new(&format!(
-        "{}{}{}{} UPDATE runner_pools SET provision_circuit_open=1 WHERE id='old';",
+        "{}{}{}{} UPDATE runner_pools SET provision_circuit_open=1,provision_retry_at=unixepoch()*1000+600000 WHERE id='old';",
         pool("old", LABEL, 1, 9),
         pool("new", LABEL, 2, 9),
         run_with_job(100, 10, "push", 100, &format!("{LABEL}--run-100")),
@@ -390,6 +390,11 @@ async fn the_count_and_the_clean_up_scan_neither_runners_nor_workflow_jobs() -> 
             &["runner", "asking"],
         ),
         ("SETTLED_RUNNERS", SETTLED_RUNNERS, &["runner", "taken"]),
+        (
+            "CLAIM_SETTLED_RUNNER",
+            CLAIM_SETTLED_RUNNER,
+            &["runner", "taken"],
+        ),
     ] {
         let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {statement}"

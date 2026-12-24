@@ -1,0 +1,68 @@
+//! Which start requests an idle fleet runner could give its place to (#405).
+//!
+//! An idle runner is only worth giving up for a waiting job that it cannot take
+//! itself, and that a queued start request would serve on the room freed. This
+//! reads the first half: the machine the runner is on, and the requests that
+//! could be placed there. Whether a job waits behind a request is the pool's
+//! demand ([`crate::pool_demand`]), which the reconciler reads once per pool and
+//! pass.
+
+use sqlx::SqlitePool;
+
+use super::FleetError;
+
+/// A start request that waits for a machine.
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
+pub struct QueuedRequest {
+    pub id: String,
+    /// The runner it is for.
+    pub runner: String,
+    pub pool_id: String,
+    /// The pool's `queue_scale_factor`, as [`crate::pool_demand`] takes it.
+    pub queue_scale_factor: i64,
+    /// Why it waits, as admission last recorded it.
+    pub reason: Option<String>,
+}
+
+/// The machine the runner `runner_id` is placed on now.
+///
+/// # Errors
+/// The read failed.
+pub async fn machine_of(pool: &SqlitePool, runner_id: &str) -> Result<Option<String>, FleetError> {
+    Ok(sqlx::query_scalar(
+        "SELECT host_id FROM workload_placements WHERE workload_id=? ORDER BY generation DESC LIMIT 1",
+    )
+    .bind(runner_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// The start requests, of any pool, that a machine `host_id` could take once it
+/// has room: queued, for a CI runner, whose platform selects it and which it
+/// authorizes. Left out are those that another runner's place would not help: one
+/// that waits only because a machine with room already prepares as many runners
+/// as it may, or because every machine that could take it keeps failing starts.
+///
+/// # Errors
+/// The read failed.
+pub async fn queued_requests_on(
+    pool: &SqlitePool,
+    host_id: &str,
+) -> Result<Vec<QueuedRequest>, FleetError> {
+    let now = crate::now_millis();
+    Ok(sqlx::query_as(concat!(
+        "SELECT i.id,i.workload_id AS runner,i.pool_id,rp.queue_scale_factor,i.reason_code AS reason
+           FROM workload_intents i JOIN runner_pools rp ON rp.id=i.pool_id
+          WHERE i.status='queued' AND i.kind='ci_runner'
+            AND COALESCE(i.reason_code,'') NOT IN ('machines_busy_preparing','machines_failing_starts') AND EXISTS (",
+        crate::fleet_authorized_backends!("i.profile_id"),
+        " AND ",
+        crate::fleet_profile_selects_host!("p", "b"),
+        " AND b.host_id=?) ORDER BY i.pool_id,i.created_at"
+    ))
+    .bind(now - 45_000)
+    .bind(now)
+    .bind(host_id)
+    .fetch_all(pool)
+    .await?)
+}

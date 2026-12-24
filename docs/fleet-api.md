@@ -250,6 +250,35 @@ cookie-only on purpose. Paths not listed here answer `404`.
 | POST | `/api/v1/fleet/agent/hosts/{host_id}/credentials/rotate` | — | — | — | 401 `unauthenticated` |
 | POST | `/api/v1/fleet/agent/hosts/{host_id}/credentials/ack` | — | — | — | 401 `unauthenticated` |
 
+### Repairing unconfirmed placements
+
+`GET /api/v1/fleet/hosts/{host_id}/unconfirmed` lists what an administrator can
+repair on a machine, oldest first, and
+`POST /api/v1/fleet/hosts/{host_id}/unconfirmed/repair` (cookie-only, an
+administrator, body `{"placementIds": [...]}`, at most 64) repairs the ones
+named. Each item says which repair settles it in `repair`:
+
+| `repair` | For | What it does |
+|---|---|---|
+| `reinspect` | an `uncertain` placement whose start the agent confirmed | marks it `running` again, so GridOps inspects it and cleans it up with the agent's proof |
+| `release` | an `uncertain` placement whose start was never confirmed | cancels what is open for it, frees its capacity and fails it |
+| `release_lost` | a `running` placement whose machine is lost (#422): it has sent no heartbeat for 10 minutes, or the placement belongs to an earlier epoch of the machine (it was recovered or re-enrolled) | the same as `release`, with a failure message that says the machine was lost |
+
+A `running` placement on a machine that is heard from, in its current epoch, is
+never listed and never repaired: the request names it and nothing changes.
+Placements in any other state are not offered either. The repair is only ever
+an administrator's word that the machine is gone. Nothing releases such a
+placement by itself, and nothing sends the agent a cleanup for it: an agent
+that lost its journal would answer that nothing exists while the container may
+still run. The runner may still exist on the machine and has to be stopped
+there. `fleet.placement.repaired` is audited for each repair (`repair` is
+`release` for both releases; the placement's `placement_failed` event says
+the machine was lost), and the placement's failure reason is
+`operator_released`. No retry, start gate or pool failure count treats a
+release of a lost machine's runner as a start failure. Commands the agent had
+accepted or begun on such a placement are cancelled with the rest, so a late
+answer cannot move it on.
+
 ## API tokens
 
 Administrators manage tokens in the web app under **Settings → API tokens**,
@@ -790,6 +819,44 @@ its retention cleanup on each pass.
   with it. The first attempt is made within about a second of the prepare's
   result; after a failed attempt the reconciler waits 15 seconds before the
   next, and also retries on every pass (about every 30 seconds).
+- An idle fleet runner gives up its place for waiting work only when it is
+  idle for certain (#405). While a machine has no room, a runner of a GitHub
+  pool may be removed so that a queued start request can take its place, and
+  only when all of this holds:
+  - GitHub has shown it online and not busy for 2 minutes in a row, as the
+    reconciler's passes saw it; the time it needed to connect does not count.
+    A runner GitHub shows offline (or does not know, a 404) is only removed
+    once it has run for 10 minutes without having connected and the
+    reconciler has seen it so for 2 minutes. A runner without a GitHub id is
+    looked up by name. A restart of the reconciler restarts the wait. GridOps
+    asks GitHub about at most 8 runners per pool and pass, about one runner
+    at most once a minute, and waits at most 10 seconds for the answers;
+    any error keeps the runner;
+  - no open job names it (by runner name, GitHub runner id or current job)
+    and no queued job that it can take waits in a repository it serves (for
+    an organization's runner: any repository of the organization). A job held
+    for an approval, one that asks only for a GitHub-hosted label, one that
+    asks for an architecture other than the runner's own (`x64`, `arm64`), and
+    one that asks for its own run's label ([Per-run
+    runners](#per-run-runners)) do not keep it.
+
+  While a run waits for a runner of its own, a queued job keeps every runner that
+  could take it only for its first 2 minutes in the queue, counted from when
+  GridOps learned that it is queued. After that one idle runner stays for each
+  such job, and the others may make room for the run. The one that stays is one
+  GitHub showed online and not busy in the last 5 minutes. A runner GitHub shows offline
+  doesn't stay for such a job, and goes by the limits above. So GitHub is asked
+  about the runners that stay as well, after those that may go. A job queued for
+  longer that GitHub hands out at just that moment can lose its runner. See
+  [Runners for one workflow run](per-run-runners.md#what-the-pool-setting-does).
+
+  A runner registered for one run is never removed this way. In a pool at its
+  maximum a runner may also have to make room for a run; the same rule holds
+  then, and GitHub is asked the same question, within the same limits.
+
+  The removal is claimed in the database again after GitHub answers, so a job
+  that arrived meanwhile keeps the runner. GitLab and Bitbucket fleet runners
+  are decided from the database alone, as before.
 - Commands go to the agent earliest deadline first, then oldest, one at a
   time; a machine holds at most `maxPendingPrepares` runners prepared but not
   yet started (1 unless set with its budget), and a runner beyond it waits

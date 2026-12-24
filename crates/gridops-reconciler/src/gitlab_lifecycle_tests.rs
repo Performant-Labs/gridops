@@ -1717,12 +1717,17 @@ pub(crate) struct Fleet {
     pub(crate) setup: Setup,
     registry: RegistryService,
     host: AuthenticatedHost,
+    /// Machines added by [`Fleet::add_machine`] (#410), beside the first.
+    others: Vec<AuthenticatedHost>,
+    /// While set, [`Fleet::command`] answers this command, not the newest of
+    /// its kind (#410): a modelled agent answers each command it was given.
+    pinned: std::sync::Mutex<Option<String>>,
     /// The pool the machine serves.
     pool: &'static str,
 }
 
 impl Fleet {
-    async fn new(requires_docker_socket: bool) -> Result<Self> {
+    pub(crate) async fn new(requires_docker_socket: bool) -> Result<Self> {
         Self::with_pool(
             requires_docker_socket,
             &format!(
@@ -1919,24 +1924,107 @@ impl Fleet {
             setup,
             registry,
             host,
+            others: Vec::new(),
+            pinned: std::sync::Mutex::new(None),
             pool,
         })
     }
 
+    /// #410: another approved Docker machine with work authority, serving the
+    /// same pool, with `cpu_millis` of budget; `index` names it (unique per fleet).
+    /// Answers its id. [`Fleet::answer`] answers for it by the command's host.
+    pub(crate) async fn add_machine(&mut self, index: u32, cpu_millis: i64) -> Result<HostId> {
+        let database = &self.setup.app.database;
+        let now = now_millis();
+        let id = |kind: u32| format!("b{kind}000000-0000-4000-8000-{:012}", 100 + index);
+        let (host, domain, backend, session) = (id(1), id(2), id(3), id(4));
+        let boot = format!("{BOOT}-{index}");
+        let target: String =
+            sqlx::query_scalar("SELECT target_id FROM host_target_grants WHERE host_id=?")
+                .bind(HOST)
+                .fetch_one(database)
+                .await?;
+        let capabilities: String =
+            sqlx::query_scalar("SELECT capabilities_json FROM host_backends WHERE id=?")
+                .bind(BACKEND)
+                .fetch_one(database)
+                .await?;
+        sqlx::query(
+            "INSERT INTO fleet_hosts (id,name,host_os,architecture,enrollment_state,lifecycle_state,integrity_state,epoch,
+               boot_id,agent_session_id,authority_incarnation,last_heartbeat_at,last_inventory_at,authority_expires_at,
+               inventory_complete,inventory_epoch,inventory_session_id,inventory_boot_id,pressure_state,created_at,updated_at)
+             VALUES (?1,?2,'linux','x64','approved','active','verified',1,?3,?4,?5,?6,?6,?7,1,1,?4,?3,'normal',1,1)",
+        )
+        .bind(&host)
+        .bind(format!("machine-{index}"))
+        .bind(&boot)
+        .bind(&session)
+        .bind(INCARNATION)
+        .bind(now)
+        .bind(now + 90_000)
+        .execute(database)
+        .await?;
+        sqlx::query(
+            "INSERT INTO host_resource_domains (id,host_id,parent_domain_id,name,cpu_millis,memory_mib,disk_bytes)
+             VALUES (?,?,NULL,'Physical',?,16384,107374182400)",
+        )
+        .bind(&domain)
+        .bind(&host)
+        .bind(cpu_millis)
+        .execute(database)
+        .await?;
+        sqlx::query(
+            "INSERT INTO host_backends (id,host_id,domain_id,runtime_kind,execution_os,architecture,readiness,enabled,
+               capabilities_json,last_probed_at,probe_epoch,probe_session_id,probe_boot_id,probe_incarnation,created_at,updated_at)
+             VALUES (?,?,?,'docker','linux','x64','ready',1,?,?,1,?,?,?,1,1)",
+        )
+        .bind(&backend)
+        .bind(&host)
+        .bind(&domain)
+        .bind(&capabilities)
+        .bind(now)
+        .bind(&session)
+        .bind(&boot)
+        .bind(INCARNATION)
+        .execute(database)
+        .await?;
+        let secret = OneTimeSecret::generate();
+        sqlx::query(
+            "INSERT INTO host_credentials (id,host_id,host_epoch,generation,verifier,created_at)
+             VALUES (?,?,1,1,?,?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&host)
+        .bind(Verifier::from_secret(secret.expose()).as_str())
+        .bind(now)
+        .execute(database)
+        .await?;
+        sqlx::query(
+            "INSERT INTO host_target_grants (host_id,target_id,allow_schedule,allow_docker_socket,revision)
+             VALUES (?,?,1,1,1)",
+        )
+        .bind(&host)
+        .bind(&target)
+        .execute(database)
+        .await?;
+        let host_id = host.parse::<HostId>()?;
+        let authenticated = self.registry.authenticate(host_id, secret.expose()).await?;
+        self.others.push(authenticated);
+        Ok(host_id)
+    }
+
     /// The machine keeps its heartbeat, inventory, authority and probe
     /// current, as its agent does.
-    async fn fresh(&self) -> Result<()> {
+    pub(crate) async fn fresh(&self) -> Result<()> {
         let now = now_millis();
         sqlx::query(
-            "UPDATE fleet_hosts SET last_heartbeat_at=?1,last_inventory_at=?1,authority_expires_at=?1+90000 WHERE id=?2",
+            "UPDATE fleet_hosts SET last_heartbeat_at=?1,last_inventory_at=?1,authority_expires_at=?1+90000",
         )
         .bind(now)
-        .bind(HOST)
         .execute(&self.setup.app.database)
         .await?;
-        sqlx::query("UPDATE host_backends SET last_probed_at=? WHERE id=?")
+        sqlx::query("UPDATE host_backends SET last_probed_at=?")
             .bind(now)
-            .bind(BACKEND)
             .execute(&self.setup.app.database)
             .await?;
         Ok(())
@@ -1971,18 +2059,42 @@ impl Fleet {
         Ok((runner, placement.parse()?))
     }
 
+    /// Makes [`Fleet::command`] (and so every answer) refer to the command
+    /// `id`, until it is called with `None`.
+    pub(crate) fn pin(&self, id: Option<String>) {
+        *self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = id;
+    }
+
     pub(crate) async fn command(
         &self,
         placement: PlacementId,
         kind: &str,
     ) -> Result<AgentCommandEnvelope> {
-        let payload: String = sqlx::query_scalar(
-            "SELECT payload_json FROM host_commands WHERE placement_id=? AND kind=? ORDER BY cursor DESC LIMIT 1",
-        )
-        .bind(placement.to_string())
-        .bind(kind)
-        .fetch_one(&self.setup.app.database)
-        .await
+        let pinned = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let payload: String = match pinned {
+            Some(id) => {
+                sqlx::query_scalar("SELECT payload_json FROM host_commands WHERE id=?")
+                    .bind(id)
+                    .fetch_one(&self.setup.app.database)
+                    .await
+            }
+            None => {
+                sqlx::query_scalar(
+                    "SELECT payload_json FROM host_commands WHERE placement_id=? AND kind=? ORDER BY cursor DESC LIMIT 1",
+                )
+                .bind(placement.to_string())
+                .bind(kind)
+                .fetch_one(&self.setup.app.database)
+                .await
+            }
+        }
         .with_context(|| format!("a {kind} command"))?;
         Ok(serde_json::from_str(&payload)?)
     }
@@ -2024,13 +2136,15 @@ impl Fleet {
             observed_at: WireTimestamp::from_millis(now_millis())?,
             outcome,
         };
-        self.registry
-            .record_command_result(&self.host, &result)
-            .await?;
+        let host = std::iter::once(&self.host)
+            .chain(&self.others)
+            .find(|host| host.host_id() == envelope.host_id)
+            .context("the command's machine")?;
+        self.registry.record_command_result(host, &result).await?;
         Ok(())
     }
 
-    fn container() -> Result<LocalResourceIdentity> {
+    pub(crate) fn container() -> Result<LocalResourceIdentity> {
         Ok(LocalResourceIdentity::Docker {
             object_id: UpstreamText::new("gitlab-runner-container")?,
         })
@@ -2894,6 +3008,59 @@ async fn an_old_completed_fleet_placement_does_not_reset_a_count_raised_after_it
     fleet.finish().await
 }
 
+/// #422: an administrator's repair of a runner lost with its machine fails its
+/// placement and takes its row out of service. The runner did not fail to
+/// start, so the pool's failure count and circuit stay as they were, and the
+/// pool can place its replacements.
+#[tokio::test]
+async fn a_runner_released_with_its_lost_machine_counts_no_provisioning_failure() -> Result<()> {
+    let fleet = Fleet::new(true).await?;
+    let setup = &fleet.setup;
+    let (runner, placement) = fleet.running().await?;
+    sqlx::query(
+        "INSERT INTO users (id,github_id,login,role,access_token,last_login_at,created_at,updated_at)
+         VALUES ('lost-admin',4221,'lost-admin','admin','',1,1,1)",
+    )
+    .execute(&setup.app.database)
+    .await?;
+    // The machine has been silent for an hour.
+    sqlx::query("UPDATE fleet_hosts SET last_heartbeat_at=? WHERE id=?")
+        .bind(now_millis() - 3_600_000)
+        .bind(HOST)
+        .execute(&setup.app.database)
+        .await?;
+    let repaired = fleet
+        .registry
+        .repair_unconfirmed(
+            &gridops_core::fleet::Principal::AuthenticatedUser {
+                user_id: "lost-admin".to_owned(),
+            },
+            HOST.parse()?,
+            &[placement],
+        )
+        .await?;
+    assert_eq!(repaired, [placement]);
+
+    for _ in 0..3 {
+        fleet.pass().await?;
+    }
+
+    assert!(
+        rows(setup, "pool-gl")
+            .await?
+            .iter()
+            .any(|row| row.id == runner && matches!(row.status.as_str(), "failed" | "deleted")),
+        "the released runner left service"
+    );
+    let (failures, open, _, state) = circuit(setup, "pool-gl").await?;
+    assert_eq!(
+        (failures, open),
+        (0, false),
+        "nothing counted against the pool; its state is {state}"
+    );
+    fleet.finish().await
+}
+
 /// Round-4 W2 (fleet path): the half-open probe of an open circuit is one
 /// start, whatever the pool wants, and it is a GitLab start: the next pass
 /// registers its GitLab runner.
@@ -2915,5 +3082,96 @@ async fn the_fleet_probe_of_an_open_circuit_is_one_start() -> Result<()> {
     fleet.pass().await?;
     assert_eq!(fleet.row(&probe).await?.gitlab_runner_id, Some(1));
     assert_eq!(gitlab_runner_ids(setup, &ACME)?, [1]);
+    fleet.finish().await
+}
+
+/// #405: a GitLab runner serves only its own connection, and nothing here can
+/// ask GitLab whether it is busy, so the database decides, as it always did:
+/// an idle runner of one connection gives its place to a job of another
+/// connection of the same pool when the machine is full. It is not held for
+/// ever because it is "a GitLab runner", nor kept for a job of another
+/// connection that it could not take. (Which connection the freed place then
+/// serves is the pool's own choice, the one with the fewest runners.)
+#[tokio::test]
+async fn an_idle_gitlab_runner_gives_way_to_a_job_of_another_connection_of_its_pool() -> Result<()>
+{
+    const SECOND: Connection = Connection {
+        id: "gl-second",
+        name: "Second API",
+        base_url: "https://gitlab.example.test",
+        kind: "project",
+        scope_id: 43,
+        path: "second/api",
+        created_at: 5,
+    };
+    let fleet = Fleet::autoscaling(2).await?;
+    let database = &fleet.setup.app.database;
+    // The machine has room for one runner of the profile.
+    sqlx::query(
+        "UPDATE host_resource_domains SET cpu_millis=(SELECT cpu_millis FROM pool_execution_profiles WHERE id=?)",
+    )
+    .bind(PROFILE)
+    .execute(database)
+    .await?;
+    fleet.gitlab_jobs(&["pending"]).await?;
+    let (first, first_placement) = fleet.running().await?;
+    assert_eq!(fleet.row(&first).await?.status, "online");
+    assert_eq!(
+        fleet.row(&first).await?.gitlab_connection_id.as_deref(),
+        Some(ACME.id)
+    );
+    // Its job is done; the pool keeps two runners, the other connection's job
+    // waits, and the machine has no room for the second runner.
+    sqlx::query("UPDATE gitlab_jobs SET status='success'")
+        .execute(database)
+        .await?;
+    sqlx::query("UPDATE runner_pools SET min_count=2,desired_count=2 WHERE id='pool-gl'")
+        .execute(database)
+        .await?;
+    SECOND.add(&fleet.setup, &["pool-gl"]).await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(gitlab_poll_tests::row(
+        SECOND.id,
+        43,
+        2,
+        "pending",
+        now_millis(),
+    )))
+    .execute(database)
+    .await?;
+    fleet.pass().await?;
+    let queued = || async {
+        Result::<i64>::Ok(
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM workload_intents WHERE pool_id='pool-gl' AND status='queued'",
+            )
+            .fetch_one(database)
+            .await?,
+        )
+    };
+    assert_eq!(queued().await?, 1, "the second connection's start waits");
+    assert!(
+        !fleet.row(&first).await?.deleted,
+        "not before it was idle for the grace period"
+    );
+
+    crate::idle_eviction_tests::later(database, 5).await?;
+    fleet.pass().await?;
+    assert!(
+        fleet.row(&first).await?.deleted,
+        "the idle runner held the machine"
+    );
+    // The machine cleans the runner up, and its place goes to a waiting start.
+    fleet.pass().await?;
+    fleet.cleaned(first_placement).await?;
+    fleet.pass().await?;
+    assert_eq!(queued().await?, 1, "one of the two starts has the place");
+    let placed: Vec<String> = sqlx::query_scalar(
+        "SELECT r.id FROM runners r JOIN workload_intents i ON i.workload_id=r.id
+          WHERE r.pool_id='pool-gl' AND r.deleted_at IS NULL AND i.status!='queued'",
+    )
+    .fetch_all(database)
+    .await?;
+    assert_eq!(placed.len(), 1);
+    assert_ne!(placed[0], first, "a new runner has the place");
     fleet.finish().await
 }

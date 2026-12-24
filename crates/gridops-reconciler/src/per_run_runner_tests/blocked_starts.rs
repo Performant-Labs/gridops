@@ -8,20 +8,24 @@
 
 use super::*;
 
-const SECOND_HOST: &str = "b1000000-0000-4000-8000-000000000002";
+pub(super) const SECOND_HOST: &str = "b1000000-0000-4000-8000-000000000002";
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-async fn number(database: &SqlitePool, sql: &str) -> Result<i64> {
+pub(super) async fn number(database: &SqlitePool, sql: &str) -> Result<i64> {
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned()))
         .fetch_one(database)
         .await?)
 }
 
 /// The runner rows of `pool` still in service, for `run` (`None`: plain).
-async fn rows_in_service(database: &SqlitePool, pool: &str, run: Option<i64>) -> Result<i64> {
+pub(super) async fn rows_in_service(
+    database: &SqlitePool,
+    pool: &str,
+    run: Option<i64>,
+) -> Result<i64> {
     let run = run.map_or("IS NULL".to_owned(), |run| format!("={run}"));
     number(
         database,
@@ -40,7 +44,7 @@ async fn warm(setup: &Setup) -> Result<usize> {
 
 /// What has been written about runners and by whom: events, audit entries,
 /// runner rows and start requests.
-async fn written(database: &SqlitePool) -> Result<[i64; 4]> {
+pub(super) async fn written(database: &SqlitePool) -> Result<[i64; 4]> {
     let mut counts = [0; 4];
     for (at, table) in [
         "runner_events",
@@ -57,12 +61,12 @@ async fn written(database: &SqlitePool) -> Result<[i64; 4]> {
 }
 
 /// A job of `run`, waiting `minutes` for its run's label on `os`.
-fn job_on(id: i64, run: i64, minutes: i64, os: &str) -> String {
+pub(super) fn job_on(id: i64, run: i64, minutes: i64, os: &str) -> String {
     job(id, run, minutes, &format!("{}\",\"{os}", per_run(run)))
 }
 
 /// A machine's last word was `minutes` ago.
-async fn last_heard(database: &SqlitePool, host: &str, minutes: i64) -> Result<()> {
+pub(super) async fn last_heard(database: &SqlitePool, host: &str, minutes: i64) -> Result<()> {
     let at = now_millis() - minutes * MINUTE;
     sql(
         database,
@@ -74,7 +78,7 @@ async fn last_heard(database: &SqlitePool, host: &str, minutes: i64) -> Result<(
 }
 
 /// Keeps a machine's heartbeat, authority and probe current, as its agent does.
-async fn heard(database: &SqlitePool, host: &str) -> Result<()> {
+pub(super) async fn heard(database: &SqlitePool, host: &str) -> Result<()> {
     last_heard(database, host, 0).await?;
     sql(
         database,
@@ -88,7 +92,11 @@ async fn heard(database: &SqlitePool, host: &str) -> Result<()> {
 
 /// A second machine for `pool-gh`, with a platform of its own: macOS on Tart,
 /// or Linux on arm64. It has room for `cpu_millis`, and a runner takes 1000.
-async fn add_platform(database: &SqlitePool, macos: bool, cpu_millis: i64) -> Result<()> {
+pub(super) async fn add_platform(
+    database: &SqlitePool,
+    macos: bool,
+    cpu_millis: i64,
+) -> Result<()> {
     let (host_os, runtime, os) = if macos {
         ("macos", "tart_vm", "macos")
     } else {
@@ -146,7 +154,7 @@ async fn add_platform_profile(
 }
 
 /// A pool of Docker and Tart runners on the built-in host.
-fn two_provider_pool(id: &str, max: i64, created_at: i64) -> String {
+pub(super) fn two_provider_pool(id: &str, max: i64, created_at: i64) -> String {
     format!(
         "{} UPDATE runner_pools SET providers='[\"docker\",\"tart\"]',tart_image='base' WHERE id='{id}';",
         pool(id, max, created_at)
@@ -485,6 +493,44 @@ async fn an_open_circuit_is_tried_once_when_its_wait_is_over() -> Result<()> {
             setup.finish().await?;
         }
     }
+    Ok(())
+}
+
+/// An open circuit with no retry time is due, whatever the pool's state says:
+/// while the other pools are full, the next pass tries it once, also when a
+/// full pool is the job's first choice.
+#[tokio::test]
+async fn an_open_circuit_without_a_retry_time_is_tried_for_a_per_run_job() -> Result<()> {
+    let mut wrong = Vec::new();
+    for (state, open, full) in [
+        ("blocked", "first", "second"),
+        ("blocked", "second", "first"),
+        ("scaling", "second", "first"),
+        ("active", "second", "first"),
+        ("waiting", "second", "first"),
+    ] {
+        let setup = setup(&format!(
+            "{}{}{}{}
+             INSERT INTO runners (id,pool_id,name,status,busy,created_at,updated_at) VALUES ('b','{full}','b','busy',1,1,1);
+             UPDATE runner_pools SET max_count=1,desired_count=1 WHERE id='{full}';
+             UPDATE runner_pools SET provision_circuit_open=1,provision_failure_count=3,provision_retry_at=NULL,state='{state}' WHERE id='{open}';",
+            pool("first", 5, 9),
+            pool("second", 5, 10),
+            run(100, "pull_request", "topic"),
+            job(1000, 100, 5, &per_run(100)),
+        ))
+        .await?;
+        switch(&setup.app.database, true).await?;
+        pass(&setup).await?;
+        let started = setup.manager.starts("docker");
+        if started != [open] {
+            wrong.push(format!(
+                "the {open} pool's circuit open, state {state}: started {started:?}"
+            ));
+        }
+        setup.finish().await?;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
 
@@ -850,6 +896,7 @@ async fn a_job_no_mac_can_take_evicts_no_warm_linux_runner() -> Result<()> {
         let (runner, _) = fleet.running().await?;
         fleet.pass().await?;
         later(database, 5).await?;
+        seen_listening(&fleet.setup).await?;
         sql(
             database,
             &format!(
@@ -994,6 +1041,53 @@ async fn a_warm_runner_stays_while_another_tart_start_runs() -> Result<()> {
     setup.finish().await
 }
 
+/// The same while other software holds every VM slot of the Mac: the warm
+/// runner stays for as long as that lasts, past the grace period too, and goes
+/// once a slot is free.
+#[tokio::test]
+async fn a_warm_runner_stays_while_every_slot_of_the_mac_is_taken() -> Result<()> {
+    let setup = setup(&format!(
+        "{} UPDATE runner_pools SET min_count=1,desired_count=1 WHERE id='ci';",
+        two_provider_pool("ci", 1, 9),
+    ))
+    .await?;
+    let database = &setup.app.database;
+    switch(database, true).await?;
+    pass(&setup).await?;
+    assert_eq!(registered(&setup), [None], "the pool's minimum");
+    setup.manager.refuse_tart.store(true, Ordering::SeqCst);
+    sql(
+        database,
+        &format!(
+            "{}{}",
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 5, "macos")
+        ),
+    )
+    .await?;
+    for round in 1..=6 {
+        later(database, 3).await?;
+        pass(&setup).await?;
+        assert_eq!(
+            (warm(&setup).await?, setup.manager.starts("docker").len()),
+            (1, 1),
+            "pass {round}: (warm runners in service, Docker runners started so far)"
+        );
+    }
+    setup.manager.refuse_tart.store(false, Ordering::SeqCst);
+    setup.manager.tart_gate.add_permits(1);
+    for _ in 0..2 {
+        pass(&setup).await?;
+        setup.tart_start_ended().await?;
+    }
+    assert_eq!(
+        in_service(&setup).await?,
+        BTreeMap::from([(Some(100), 1)]),
+        "a slot is free: the run's runner has the pool's place"
+    );
+    setup.finish().await
+}
+
 /// A pool whose only host provider is a Mac out of reach, with a platform for
 /// Linux that takes machines first: the older macOS run does not defer the whole pool.
 #[tokio::test]
@@ -1042,7 +1136,9 @@ fn more_than_fits() -> String {
 #[tokio::test]
 async fn plain_per_run_and_starting_runners_together_never_exceed_the_pool_maximum_or_the_machine_budget()
 -> Result<()> {
-    const MAX: i64 = 4;
+    // Odd: two passes that go in pairs would fill an even maximum exactly, with
+    // or without the guard in the insert.
+    const MAX: i64 = 3;
     for case in [
         "repeated passes",
         "plain runners at the maximum first",
@@ -1151,14 +1247,57 @@ async fn plain_per_run_and_starting_runners_together_never_exceed_the_pool_maxim
     Ok(())
 }
 
+/// Two passes really running at once, in a pool with plain runners only, never
+/// take it past its maximum: both can see the last place, and only the insert
+/// can keep one of them from it.
+#[tokio::test]
+async fn two_passes_at_once_never_exceed_a_plain_pools_maximum() -> Result<()> {
+    const MAX: i64 = 3;
+    let jobs = (0..6)
+        .map(|index| job(2000 + index, 200, 1, LABEL))
+        .collect::<String>();
+    let setup = setup(&format!(
+        "{}{}{jobs}",
+        pool("ci", MAX, 9),
+        run(200, "pull_request", "topic")
+    ))
+    .await?;
+    let database = &setup.app.database;
+    switch(database, true).await?;
+    let other = setup.second_reconciler().await?;
+    for round in 1..=4 {
+        *setup
+            .manager
+            .admissions_meet
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Arc::new(tokio::sync::Barrier::new(2)));
+        tokio::time::timeout(PASS_LIMIT * 3, async {
+            tokio::join!(run_pass(&setup.app), run_pass(&other))
+        })
+        .await?;
+        assert_eq!(
+            rows_in_service(database, "ci", None).await?,
+            MAX,
+            "pass {round}"
+        );
+        later(database, 1).await?;
+    }
+    other.database.close().await;
+    setup.finish().await
+}
+
 // ---------------------------------------------------------------------------
-// A warm runner is not swapped for a cold one. These pools have no per-run
-// label: this is the one intended change for them.
+// Pools without per-run labels keep the eviction and idle rules they had
 // ---------------------------------------------------------------------------
 
 /// `pool-gh` keeping `kept` plain runners, at most `max`, with `running` of
 /// them up and idle on the machine, long enough to be evicted.
-async fn warm_fleet(kept: i64, max: i64, running: usize) -> Result<(Fleet, Vec<String>)> {
+pub(super) async fn warm_fleet(
+    kept: i64,
+    max: i64,
+    running: usize,
+) -> Result<(Fleet, Vec<String>)> {
     let fleet = Fleet::github_autoscaling(&format!(
         "{REPOSITORIES} UPDATE runner_pools SET min_count={kept},desired_count={kept},max_count={max} WHERE id='pool-gh';"
     ))
@@ -1170,7 +1309,7 @@ async fn warm_fleet(kept: i64, max: i64, running: usize) -> Result<(Fleet, Vec<S
     Ok((fleet, runners))
 }
 
-async fn removed(database: &SqlitePool, runner: &str) -> Result<bool> {
+pub(super) async fn removed(database: &SqlitePool, runner: &str) -> Result<bool> {
     Ok(
         sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM runners WHERE id=?")
             .bind(runner)
@@ -1180,129 +1319,13 @@ async fn removed(database: &SqlitePool, runner: &str) -> Result<bool> {
 }
 
 /// Why the pool's start requests that still wait do so.
-async fn waiting_for(database: &SqlitePool, pool: &str) -> Result<Vec<Option<String>>> {
+pub(super) async fn waiting_for(database: &SqlitePool, pool: &str) -> Result<Vec<Option<String>>> {
     Ok(sqlx::query_scalar(
         "SELECT reason_code FROM workload_intents WHERE pool_id=? AND status='queued'",
     )
     .bind(pool)
     .fetch_all(database)
     .await?)
-}
-
-/// A runner of a full pool finished and its place is not free yet, so its
-/// replacement waits. No job waits: the idle runner stays.
-#[tokio::test]
-async fn a_queued_replacement_with_no_waiting_job_removes_no_idle_runner() -> Result<()> {
-    let (fleet, runners) = warm_fleet(2, 2, 2).await?;
-    let database = &fleet.setup.app.database;
-    later(database, 5).await?;
-    sql(
-        database,
-        &format!(
-            "UPDATE runners SET status='failed' WHERE id='{}'",
-            runners[0]
-        ),
-    )
-    .await?;
-    for round in 1..=10 {
-        fleet.pass().await?;
-        assert!(
-            !removed(database, &runners[1]).await?,
-            "pass {round}: the idle runner was removed"
-        );
-        if round == 1 {
-            assert_eq!(
-                waiting_for(database, "pool-gh").await?.len(),
-                1,
-                "the replacement waits for the finished runner's place"
-            );
-        }
-    }
-    fleet.finish().await
-}
-
-/// The same while the replacement waits only because the machine already
-/// prepares as many runners as it may.
-#[tokio::test]
-async fn a_replacement_waiting_only_for_the_machines_prepare_limit_removes_no_idle_runner()
--> Result<()> {
-    let (fleet, runners) = warm_fleet(3, 5, 1).await?;
-    let database = &fleet.setup.app.database;
-    assert_eq!(
-        waiting_for(database, "pool-gh").await?,
-        [Some("machines_busy_preparing".to_owned())],
-        "the setup: one runner up, one preparing, one waiting"
-    );
-    later(database, 5).await?;
-    for round in 1..=10 {
-        fleet.pass().await?;
-        assert!(
-            !removed(database, &runners[0]).await?,
-            "pass {round}: the idle runner was removed"
-        );
-    }
-    fleet.finish().await
-}
-
-/// A second pool on the machine, `pool-two`, for `other-label`.
-async fn add_a_pool(database: &SqlitePool) -> Result<()> {
-    sql(
-        database,
-        r#"INSERT INTO runner_pools (id,installation_id,name,scope,image,provider,providers,labels,docker_image,tart_image,desired_count,min_count,max_count,idle_timeout_minutes,autoscaling_enabled,created_at,updated_at)
-             VALUES ('pool-two',1,'pool-two','organization','runner:latest','docker','["docker"]','["other-label"]','runner:latest','',0,0,5,1440,1,20,20)"#,
-    )
-    .await?;
-    let target = gridops_core::fleet::targets::pool_targets(database, "pool-two")
-        .await?
-        .into_iter()
-        .next()
-        .context("pool-two has an organization fleet target")?;
-    sql(
-        database,
-        &format!(
-            "INSERT INTO pool_execution_profiles (id,pool_id,name,revision,enabled,runtime_kind,execution_os,architecture,mode,
-                 requires_docker_socket,all_authorized_hosts,image,labels_json,cpu_millis,memory_mib,disk_bytes,placement,created_at,updated_at)
-               SELECT 'c1000000-0000-4000-8000-000000000002','pool-two',name,revision,enabled,runtime_kind,execution_os,architecture,mode,
-                 requires_docker_socket,all_authorized_hosts,image,labels_json,cpu_millis,memory_mib,disk_bytes,placement,2,2
-                 FROM pool_execution_profiles WHERE pool_id='pool-gh';
-             INSERT INTO profile_ci_targets (profile_id,target_id,enabled)
-               VALUES ('c1000000-0000-4000-8000-000000000002','{target}',1);"
-        ),
-    )
-    .await
-}
-
-/// Two pools on a full machine wait for it, and only the other one has a job.
-/// The idle runner still leaves, as it does today. Which request then gets the
-/// place is admission's order, not this rule's: today it is this pool's own
-/// earlier one.
-#[tokio::test]
-async fn an_idle_runner_on_a_full_machine_still_leaves_when_another_pool_there_waits_with_a_job()
--> Result<()> {
-    let (fleet, _) = warm_fleet(2, 2, 0).await?;
-    let database = &fleet.setup.app.database;
-    sql(database, "UPDATE host_resource_domains SET cpu_millis=1000").await?;
-    let (idle, _) = fleet.running().await?;
-    add_a_pool(database).await?;
-    sql(
-        database,
-        &format!(
-            "{}{}",
-            run(101, "pull_request", "topic"),
-            job(1010, 101, 1, "other-label")
-        ),
-    )
-    .await?;
-    fleet.pass().await?;
-    assert_eq!(waiting_for(database, "pool-gh").await?.len(), 1);
-    assert_eq!(waiting_for(database, "pool-two").await?.len(), 1);
-    later(database, 5).await?;
-    fleet.pass().await?;
-    assert!(
-        removed(database, &idle).await?,
-        "the idle runner held the machine"
-    );
-    fleet.finish().await
 }
 
 /// Runners idle past the pool's idle timeout still go, down to its minimum.

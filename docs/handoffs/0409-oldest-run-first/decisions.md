@@ -77,3 +77,69 @@
 - **Assumed:** A runner's place in the queue is the last job of its run that it covers. An open circuit with no retry time is one that waits for a Mac slot. A start that waits only for another prepare needs no room freed.
 - **Hedged:** The built-in Mac has no ten-minute limit. One waiting request per platform can start a run's runner a pass later in a pool with several machines. The new behaviour listed under "Tests that look wrong" has no committed test. The `lost` scenario, the web job and the OpenAPI lint were not run.
 - **Evidence:** T's 20 failing tests pass, unedited, with the rest of the core, reconciler and API suites; fmt and workspace clippy clean; `local-run.py` five scenarios, 22 runners, 0 problems. A probe with plain runners only and two passes at once starts 4 runners at a maximum of 3 without the insert guard, and 3 with it. See `handoff-F.md`.
+
+## T (Phase 7, verify, round 5) — 2026-12-23T08:41:06-07:00
+- **Decided:** BLOCK. Round 5 holds, but the brief's "Read this before you finish" asks for the silent-machine rule, B2 and B3, which are not in it. Their tests are written first: rules 1 to 9, 11, 12, a plan test, B2, one test of the old eviction rule for B3, and the plain-only test of two passes at once. Three warm-runner tests are removed. No production code changed.
+- **Assumed:** Setting a placement's state and a machine's epoch directly stands for what the pass and a recovery do.
+- **Hedged:** `local-run.py` was not run (the machine sentinel was YELLOW after the tests). Three results differ from the reviewer's expected ones (test 6, test 8's late case, B2's order of pools); the handoff says why.
+- **Evidence:** Core, reconciler and API: 1361 passed, 13 failed (the intended ones), 8 ignored; fmt, clippy and the OpenAPI parse clean; both two-pass tests fail with the insert guard removed. No test log was kept. See `handoff-T-green.md`.
+
+## F (Phase 6, rework after T, round 6) — 2026-12-23T10:18:32-07:00
+- **Decided:** The silent-machine rule, B2 and B3 are built. A pool's room has one number for plain jobs and one for runs; a runner's place follows its placement until the machine proves it gone; a place that is coming back starts no run and costs no second warm runner. The unproven placements are read only when a per-run job waits or a runner for a run has existed. R1 and R2 of the separate review are left open, because the brief wants their failing tests first.
+- **Assumed:** A recovered machine either has no work authority yet or has delivered its inventory; the state in between, which the earlier-epoch test sets, does not occur.
+- **Hedged:** R1 and R2 are real and make a run wait without limit, so this round is not ready to merge. The change to the room read came after the reviewer's reading. S1, S5, the `lost` scenario, the web job and the OpenAPI lint are not done.
+- **Evidence:** Core, reconciler and API: 1371 passed, 3 failed, 8 ignored; the three pass, or behave as the rule says, with their setup corrected in a scratch copy. fmt and workspace clippy clean; `local-run.py` five scenarios, 22 runners, 0 problems. See `handoff-F.md`.
+
+## T (Phase 7, verify, round 6) — 2026-12-23T11:05:06-07:00
+- **Decided:** BLOCK. Round 6 holds, but the separate review's R1, R2 and small items are open. Their tests are written first. F's three wrong tests were wrong and are repaired. The only edit in a production file is a `#[cfg(test)]` module declaration for the plan test of `pool_room!`.
+- **Assumed:** A plain request queued before a run arrives may take a freed place when nothing is stuck, as the review says.
+- **Hedged:** The throwaway fix that showed the new tests can be met was not run against the whole suite. The `lost` scenario, the web job and the OpenAPI lint were not run. My round 5 claim that the places plan test failed on the plan was wrong.
+- **Evidence:** Core, reconciler and API: 1375 passed, 8 failed (the intended ones), 8 ignored; fmt, clippy and the OpenAPI parse clean; `local-run.py` five scenarios, 22 runners, 0 problems; the plan tests and the one-warm-runner test fail under their mutations. No test log was kept. See `handoff-T-green.md`.
+
+## F (Phase 6, rework after T, round 7) — 2026-12-23T12:19:18-07:00
+- **Decided:** R1, R2, the paused machine, S1 and S5 are fixed. While a run waits, plain runners behind it start only where another place is left, and plain requests that would take its place are withdrawn as soon as it waits. A pool above its maximum only because of stuck runners gives up warm runners one at a time. New: an idle plain runner on a machine that answers but has no work authority leaves no room for a run, or the run would wait in that pool for as long as the machine is paused.
+- **Assumed:** A machine without work authority for a few seconds, as on a reconnect, may send a run to another pool for that pass. A plain request for another platform is worth starting while a run waits only if that platform is behind.
+- **Hedged:** The paused-machine rule, the second platform under S1, the quiet passes while a run waits and S5 with an uncounted failure have no committed test. The `lost` scenario, the web job and the OpenAPI lint were not run.
+- **Evidence:** Core, reconciler and API: 1383 passed, 0 failed, 8 ignored, with T's 8 failing tests unedited; fmt and workspace clippy clean; `local-run.py` five scenarios, 22 runners, 0 problems. Throwaway tests covered the first three hedged cases; without the paused-machine rule the first of them fails. No test log was kept. See `handoff-F.md`.
+
+## T (Phase 4, RED, fresh run) — 2026-12-23T13:01:00-07:00
+- **Decided:** The RED is valid. Three tests for B1 and one for M1, all in the reconciler. One goes beyond the brief's list: a place held by an idle runner on a silent or paused machine, since the rule names it. The stand-in manager's slot report now agrees with its admissions, so that a fix may read either.
+- **Assumed:** A row removed eleven minutes ago on a machine silent for eleven minutes stands for a stuck runner, as in the committed tests.
+- **Hedged:** What the M1 fix does to a pool's place in the Mac's line is not pinned. The core and API tests were not run, since nothing there changed.
+- **Evidence:** Reconciler: 273 passed, 4 failed (the new ones); fmt and clippy on the reconciler clean; a rough fix in a scratch copy, since deleted, passed all four and the other per-run and start tests (81). See `handoff-T-red.md`.
+
+## F (Phase 6, fresh run, round 1) — 2026-12-23T13:52:58-07:00
+- **Decided:** B1 and M1 are fixed together. A run waits for a place, or costs a warm runner, only where one can still come free: the room for runs without counting busy runners. In a full pool the built-in host is asked for admission first, and the warm runner goes only once it has said yes, so the pool also keeps its place in the Mac's line. The rule covers Docker as well as the Mac. A run whose Mac is full holds no place while it waits.
+- **Assumed:** A busy runner on a machine that is heard from ends and gives its place back, also on a paused one. One on a silent machine does not.
+- **Hedged:** Five behaviours of this round have no committed test; each passed a throwaway one. A platform that runs on machines and on the built-in host still takes a full machine for a ready one, which is older and only documented. The `lost` scenario, the web job and the OpenAPI lint were not run.
+- **Evidence:** Core, reconciler and API: 1387 passed, 0 failed, with T's four failing tests unedited; fmt and workspace clippy clean; `local-run.py` five scenarios, 22 runners, 0 problems. No test log was kept. See `handoff-F.md`.
+
+## T (Phase 7, verify, fresh run) — 2026-12-23T14:46:00-07:00
+- **Decided:** PASS. B1, M1 and `235bfe0` hold. Nine tests were added for the behaviours without one, with one switch in the stand-in manager. The churn left where a Mac machine and the built-in Mac are both full is reported and does not block: it is outside the sequence the brief names, it is bounded by the queue timeout, and the run is served.
+- **Assumed:** M1 means the built-in case the review traced and the brief's required test names.
+- **Hedged:** M1's wording also fits the both-full case, where the warm runner is still replaced about every ten minutes. The `lost` scenario, the web job and the OpenAPI lint were not run. The leak check gave no verdict, since `gridops-manager` fails under the run's long temp path.
+- **Evidence:** Workspace: 1825 passed, 14 failed (`SUN_LEN`), 11 ignored; manager alone 117 passed; reconciler on the final tests 286 passed; fmt, clippy and the OpenAPI parse clean; `local-run.py` five scenarios, 22 runners, 0 problems; each new test fails with its behaviour removed. See `handoff-T-green.md`.
+
+## R (Phase 8, combined review, fresh run) — 2026-12-23T14:55:00-07:00
+- **Decided:** REWORK (production). No parallel path. B1 and M1 hold. One blocking fault, new in this round: with a warm runner in a full pool, an older plain job bound for a fleet machine is passed over by a younger run for the built-in host, because only the built-in route honours `makes_way`. Two warnings, both already noted by T.
+- **Assumed:** A pool with Linux on machines and macOS on the built-in host is a configuration to serve, as the committed tests use it.
+- **Hedged:** The `HostFirst` fallback to a machine comes from reading the code. The suite was not rerun, and code unchanged in this run was not re-audited line by line.
+- **Evidence:** A probe with whole passes on a scratch copy, since removed: on the head, no runner for the older plain job and one for the run over 3 passes; with the production files of 434c07a, the reverse. See `handoff-R.md`.
+
+## F (Phase 6, fresh run, round 2) — 2026-12-23T15:38:00-07:00
+- **Decided:** R's finding 1 is fixed on every machine route. The warm runner goes for an older plain job only if one of its machines can take the start, or once the built-in host has admitted it. If neither can, the run behind goes on, as the document already says for runs. Giving the runner up before every machine start was not chosen: it would cost a warm runner for a request that only waits.
+- **Assumed:** An older plain job that can't start now may be passed by a run that can, since it keeps its turn.
+- **Hedged:** The change has no committed test yet. A warm runner on the full machine itself and the guard against giving up a second one were not tried. That R's finding 3 ends at the next pass comes from reading. `local-run.py`, the web job and the OpenAPI lint were not run.
+- **Evidence:** Core, reconciler and API: 1396 passed, 0 failed, 8 ignored, after cleaning a stale test binary; fmt and workspace clippy clean. A throwaway test with whole passes gives the place to the run on the committed code and to the older plain job with this change, in the four cases where that job can start. See `handoff-F.md`.
+
+## T (Phase 7, fresh run, round 2) — 2026-12-23T16:14:28-07:00
+- **Decided:** PASS. One table-driven whole-pass test added for R's finding 1 and the cases F listed. No production code changed.
+- **Assumed:** A plain job whose machines can't take it, with no Docker on the built-in host, may be passed by a run that can start, as the document says.
+- **Hedged:** The guard against a second warm runner and a warm runner on the full machine have no test. What is said on R's finding 3 comes from reading. The web job, `redocly lint` and the `lost` scenario were not run.
+- **Evidence:** Workspace under the leak check: 1849 passed, 0 failed, 11 ignored; fmt and clippy clean; real run 22 runners, 0 problems. The new test fails with the production files of 359523a, and with any warm runner given up for a machine start. See `handoff-T-green.md`.
+
+## R (Phase 8, combined review, fresh run, round 2) — 2026-12-23T16:20:00-07:00
+- **Decided:** PASS. The blocking fault of round 1 is fixed on every machine route, with no parallel path. Two warnings: M1 where a Mac machine and the built-in Mac are both full, and two branches of the fix without a test. Round 1's finding 3 is withdrawn.
+- **Assumed:** T's test results stand for the head reviewed.
+- **Hedged:** Nothing was rerun or probed (machine sentinel YELLOW). That the run still gets the place when an older plain request waits, and that finding 3 ends at the next pass, come from reading. Code unchanged since earlier rounds was not re-audited line by line.
+- **Evidence:** Read of 293d217..87ac965 and the routes of `provision`; migration 0068 sha256 matches; a trial merge with `origin/master` conflicts. See `handoff-R.md`.

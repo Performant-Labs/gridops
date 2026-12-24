@@ -89,8 +89,10 @@ Known problems in the current release are in the README's
   after about 2 minutes. A run never gets more runners than it has waiting jobs,
   over all pools. A run that can't be served now, because its Mac is full or
   away for example, holds up no other job. Off by default, and refused on a pool
-  with a persistent mode, its own or its machine platforms' (#420). See [Runners for one
-  workflow run](docs/per-run-runners.md) for how to switch it on, and
+  with a persistent mode, its own or its machine platforms' (#420). **Use it only for
+  labels whose pools are organization-wide with a minimum of 0, have one platform
+  each, on fleet machines, and share no machine** ([known limits](docs/per-run-runners.md#known-limits), #432). See
+  [Runners for one workflow run](docs/per-run-runners.md) for how to switch it on, and
   [Changes for every pool](docs/per-run-runners.md#changes-for-every-pool) for
   what changes without it. (#409)
 - **The Git cache can check its mirrors in memory.** Each check of a mirror's
@@ -118,6 +120,13 @@ Known problems in the current release are in the README's
   is on disk as before and the agent logs why. Turn it off before rolling the
   agent back. See
   [Work folder in memory](docs/fleet-agent.md#work-folder-in-memory). (#414)
+- **The log line on a work folder in memory also gives a peak.** Once per job it
+  now has the most memory the job's runner used beside what the folder held at the
+  end, and it warns when either is over 80% of the cap, so a job that fills its
+  folder and empties it again no longer goes unnoticed. The peak counts the
+  runner's processes, page cache and in-memory `/tmp` too, so it can warn when the
+  folder was not near its cap. See
+  [What the agent logs](docs/fleet-agent.md#what-the-agent-logs). (#418)
 - **Host caches for container jobs (#391).** A `container:` job can opt in to the machine's package
   cache and Git cache. The agent publishes `<state dir>/container-job/env.sh` and the variables it
   prints; a workflow mounts the package cache and that folder, and runs the script before
@@ -213,20 +222,84 @@ Known problems in the current release are in the README's
 
 ### Changed
 
-- **A warm runner on a machine gives way only to a job it can't take.** GridOps
-  removes a runner idle for two minutes when a start request waits for its
-  machine. That request now has to have a waiting job behind it which this runner
-  can't take itself. A pool's own replacement for a runner that just finished no
-  longer costs it a warm one. This is for every pool, also without per-run
-  labels. (#409)
 - **A pool's maximum also holds when two passes run at once.** The statement that
   records a runner checks it. A pool action that finds the last place just taken
   answers `409`. (#409)
 - **A pool's desired count means its plain runners.** Runners for one run come on
   top, within the pool's maximum, so a pool that serves such runs can show more
   runners than its desired count. Nothing changes for other pools. (#409)
+- **An idle runner makes room for a waiting run although a plain job is queued,
+  once that job has waited 2 minutes.** Until then every idle runner that could
+  take the job stays; after that one stays for each such job, one that GitHub
+  shows online, and a runner that is offline stays for none. The time counts
+  from when GridOps learned that the job is queued. A job queued for longer that
+  GitHub hands out at just that moment can lose its runner. While no run waits, a
+  queued job keeps every machine runner that could take it, as before. No
+  migration. (#405, #409)
+- **A finished runner's slot is refilled within seconds when a request is
+  already waiting for it.** A reconciler worker (every second) inspects the
+  machine as soon as GitHub reports an ephemeral runner's job done, cleans the
+  runner the moment the agent says it is gone, and places the waiting request
+  when the agent's `Cleaned` result arrives, instead of after one to three
+  30-second passes. Capacity is still released only by `Cleaned`; the pass
+  remains the fallback. A pool with no request waiting still asks for its
+  replacement on the next pass. No migration, no agent change. (#410)
 
 ### Fixed
+
+- **The Git cache rewrites a mirror far less often, and not while jobs start.**
+  `git gc` ran every hour on each mirror that had changed, which rewrites the
+  whole mirror, and could stall the disk as jobs started. It now runs only on a
+  mirror with 6,700 loose objects or 50 packs, git's own limits, or once a day
+  when there is anything to collect, and waits up to 30 minutes for 5 minutes in
+  which no runner or job started. A restart of the agent does not start the day
+  again. The size limit is still applied every hour. See
+  [Disk use and upkeep](docs/fleet-agent.md#disk-use-and-upkeep). (#413)
+- **A fleet runner that is still connecting, or has accepted a job, is no longer
+  removed to make room for waiting work (#405).** The wait before a runner may
+  give up its place now starts when GitHub first shows it online, not when its
+  container started, so a runner that needs minutes to connect keeps its place.
+  A runner a job names, or that a queued job it could take (in any repository of
+  its organization, for an organization's runner) is waiting for, is kept. A job
+  held for an approval, or one that asks only for a GitHub-hosted label, does
+  not keep it. A runner that never shows online is still removed after 10
+  minutes. As a result an idle runner now frees its place about 2 minutes later
+  than before. GridOps asks GitHub about at most 8 runners per pool and pass
+  (and waits at most 10 seconds for the answers), and about the same runner at
+  most once a minute. Rebalancing takes only `online` or `idle` runners (no
+  longer a `paused` or `stopped` one) that have listened for 2 minutes and that
+  no open job names. A restart of the reconciler restarts the wait. GitLab and
+  Bitbucket fleet runners are removed as before. No migration and no agent
+  change.
+- **An idle runner is no longer swapped for a replacement that serves no
+  waiting job (#405).** A pool at its target on a full machine, whose runner has
+  just finished, queues a replacement for it. Until now any queued request
+  removed a runner that had been idle for 2 minutes, though no job waited: a
+  warm runner went for a cold one, again and again. Now an idle GitHub runner
+  gives up its place only when a job waits that this runner cannot take itself,
+  and a queued start request on its machine would serve. A request that waits
+  only because a machine already prepares as many runners as it may does not
+  count, and with several machines the request now names that reason. A runner
+  that GitHub shows offline past the limits below still leaves for any request.
+  No migration and no agent change.
+- A runner that took a job is no longer cleaned up while the job runs. When a
+  runner's start was never confirmed (the machine went silent just then), its
+  placement went uncertain and its row failed; if the runner had really started
+  and taken a job, the cleanup killed the job once the machine was back.
+  GridOps now issues no cleanup, with the runtime object or by placement, while
+  an open job names the placement's runner. The placement keeps its place and
+  its machine's budget until the job has ended. A cleanup held back this way
+  is neither logged as a warning nor counted as refused. Its machine takes no
+  new work meanwhile, since the placement is still uncertain. It covers the
+  jobs of GitHub runners, in every pool. A runner that exited, and one that
+  somebody deletes, is cleaned up at once as before. No migration, no agent
+  change. (#421)
+- **An administrator can release a runner that was lost with its machine.** When
+  a machine goes silent for ten minutes, or comes back without its data, a
+  runner that was running there held its pool's place and the machine's budget
+  for ever. The machine page now lists such a placement, and Repair frees its
+  capacity. Nothing is released by itself. The API's `repair` value for it is
+  `release_lost`. No migration, no agent change. (#422)
 
 - **Deleting a runner pool with a long history no longer locks the database.**
   The whole history went in one transaction whose foreign-key checks read every

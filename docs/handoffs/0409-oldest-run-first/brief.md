@@ -17,6 +17,10 @@ The text of B1 below is **replaced** by `~/.gridops-409/class/silent-rule.md` (r
 - **Section 7 is the tests**, numbers 1 to 9, 11 and 12 (plus the plan test with a long history of deleted runners). **Test 10 is out**: the "open job names it" check on `follow`/`finish` is an existing fault on master, gridops#421. So is the placement in `running` that holds a place for ever when its machine never returns, gridops#422 (do not solve it with CleanupPlacement). Name both in the PR body as existing faults; build neither.
 - Limits: no migration beyond 0068 (0068 stays byte-identical), no host agent or protocol change. Pools without per-run runners keep master's results: test 11 proves it.
 
+**Traps and expected results.** Beside `silent-rule.md` and `round5.md`, stages read `~/.gridops-409/class/fix-traps.md`: eleven traps for the fix (item 9 and test 10 stay out, #421), the tests expected to fail on `97fde8e`, and which tests go or stay with the warm-runner item. The test stage compares its red list with that file before the fix starts: where a test it expects red is green (tests 11 and probably 6 should be green), it says why in its handoff; if all are red, a wrong fixture is more likely than a wrong rule. The plain-only test of two passes at once must exist.
+
+**Round 6 (separate reviewer, on the fix with diff sha1 3811c22c).** Read `~/.gridops-409/class/round6.md` (full report with file:line: `~/.gridops-409/class/review-409.out`) beside the three files above. Two blockers, R1 (the place kept for a run goes to a plain runner, again and again) and R2 (below zero, no warm runner is ever given up), both make a run wait without limit, plus small items. The next test stage writes the failing tests for R1, R2 and the small items (each must fail on the code as it is) and ends as BLOCK; the fix stage after it closes them. Nothing is pushed before that. Check each case against the code first; if one is wrong, say why with the line.
+
 **Order of the stages.** The next test stage writes the tests for this rule (section 7) and for B2 **before any more production code for them**, removes the warm-runner tests, and blocks. Each new test must fail on the code as it is; where one holds already, the handoff says which ones. The fix stage after it builds section 6 in one go. If the fix stage that is running now already did its own version of B1, that version is judged by this rule.
 
 ### Second pass of the independent reviewer, on the uncommitted fix (7:38 AM MST, diff sha1 3cc38b12), in full
@@ -207,3 +211,24 @@ Persistent per-run runners are not refused in this change: that is gridops#420, 
 - Required test: two passes really running at the same time (two tasks, two connections on the same database file) in a pool with **plain runners only**, besides the test of the mixed pool. If the present test covers only the mixed case, the stage that writes tests adds the plain one. It must fail without the change to the insert statement.
 - Kept as it is: the added test for a full Mac (fault 4 of the independent review).
 - Left as today: an idle runner and another pool's request. The freed place goes to its own pool's earlier request; the PR body says so in one sentence.
+
+## Fresh run (2026-12-23): what is left
+
+The earlier run stopped at three test-stage BLOCKs in a row, before a test stage could check the last fix (commit `235bfe0`). This run starts from that commit. Everything above still holds. An independent review of `235bfe0` closed R1, R2 and the small items, and found one new blocker and one older fault. They are this run's work. The review is in full in `~/.gridops-409/new-run/review-235bfe0.md` on this machine: read it, and check each claim against the code. If one is wrong, say so in the handoff with the proof.
+
+**B1, blocker. A run that can never get a place in a pool must not hold back plain jobs or cost a warm runner there.** A run waits for a place, or costs a warm runner, only if a place can come free: the maximum, less stuck placements, runners out of sight and idle plain runners on machines that can't clean up, is above 0. `pool_room_for_runs > 0` is not that test: it also subtracts busy runners and would reopen R1. Where no place can come free, the run is done for the pass in that pool.
+
+**M1, older fault of the same kind.** A per-run macOS job that waits for a VM slot on a full built-in Mac must not cost the pool its warm Docker runner. Today the runner goes and comes back every few minutes.
+
+**Test stage, failing tests first.** Write these; each must fail on the present code, on its own assertion:
+
+- B1, plain job: maximum 1, one stuck plain runner on a dead machine, a run waits, a younger plain job: the plain job starts on the built-in host.
+- B1, warm runner: the same pool with minimum 1 and a warm runner on the built-in host, the other pool with the label full: the warm runner stays through several overflows.
+- Both again with maximum 2 and two stuck runners.
+- M1: maximum 1, a warm Docker runner, a per-run macOS job, every VM slot of the built-in Mac taken: the Docker runner stays over repeated passes past the grace period.
+
+Tests for R1, R2 and the small items are committed and pass; they are not this stage's failing tests, and they stay unedited. The last `handoff-F.md` names four cases without a test (the paused-machine room rule, the second platform under S1, quiet passes while a run waits, S5 with a failure that is not counted). The present code should pass them, so the **later** test stage adds them; the paused-machine rule is required.
+
+**Implementation stage.** Fix B1 and M1 together, and correct lines 66 and 82 of `docs/per-run-runners.md` if they are still not true. Migration 0068 stays byte-identical (sha256 `4efc08fcf6548d941b6058ed564be171a6f5f5e0581d95414a811c83f331782f`) and no other migration is added.
+
+**Later test stage and review:** as in the pipeline, in full. That test stage also checks `235bfe0` itself, which no test stage has done.

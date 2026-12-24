@@ -7,10 +7,20 @@
 //!
 //! This module is the one place that says what such a label is
 //! ([`parse_run_label`], [`requested_labels`] and, in SQL,
-//! [`own_run_label!`](crate::own_run_label)), whether a run still needs a
-//! runner ([`run_needs_runner!`](crate::run_needs_runner)) and whether an idle
-//! runner may be removed ([`runner_is_settled_idle!`](crate::runner_is_settled_idle)).
+//! [`own_run_label!`](crate::own_run_label)) and whether a run still needs a
+//! runner ([`run_needs_runner!`](crate::run_needs_runner)). Whether an idle
+//! runner may be removed is said in `idle_runner`
+//! ([`runner_is_settled_idle!`](crate::runner_is_settled_idle)).
 //! `testdata/per-run-labels.json` holds the cases every matcher is tested on.
+//!
+//! It is also the one place that asks for heartbeats, epochs and proof to say
+//! what a runner nobody can hear of counts for. A runner covers its run only
+//! while `GridOps` can still hear of it
+//! ([`runner_out_of_sight!`](crate::runner_out_of_sight)). It holds its pool's
+//! place until its machine proves it gone, whatever became of its row
+//! ([`unsettled_without_row!`](crate::unsettled_without_row)). And a place that
+//! has been unusable for ten minutes ([`stuck!`](crate::stuck)) attracts no more
+//! per-run jobs. `docs/per-run-runners.md` has the rule in full.
 
 use sqlx::SqlitePool;
 
@@ -134,29 +144,270 @@ macro_rules! own_run_label {
     };
 }
 
-/// SQL: `runners` row `$runner` is placed on a machine that has not been heard
-/// from for the queue timeout ([`queue_timeout_millis!`](crate::queue_timeout_millis)),
-/// so nobody can say whether it will ever take a job. Binds nothing.
+/// SQL: `runners` row `$runner` is in service: not deleted, and in a status that
+/// counts as one of its pool's runners. Binds nothing.
+#[macro_export]
+macro_rules! runner_in_service {
+    ($runner:literal) => {
+        concat!(
+            "(",
+            $runner,
+            ".deleted_at IS NULL AND ",
+            $runner,
+            ".status IN ('starting','online','idle','busy','paused','stopped'))"
+        )
+    };
+}
+
+/// SQL: `fleet_hosts` row `$host` has not been heard from for `$millis`. Only a
+/// heartbeat counts, and it is timed by the server's clock. Binds nothing.
+#[macro_export]
+macro_rules! machine_unheard_for {
+    ($host:literal, $millis:expr) => {
+        concat!(
+            "COALESCE(",
+            $host,
+            ".last_heartbeat_at,0)<unixepoch()*1000-",
+            $millis
+        )
+    };
+}
+
+/// SQL: `runners` row `$runner` has a placement `seen` on a machine `seen_on`
+/// for which `$condition` holds. Binds nothing.
+#[macro_export]
+macro_rules! placed_where {
+    ($runner:literal, $condition:expr) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM workload_placements seen
+               JOIN fleet_hosts seen_on ON seen_on.id=seen.host_id
+              WHERE seen.workload_id=",
+            $runner,
+            ".id AND (",
+            $condition,
+            "))"
+        )
+    };
+}
+
+/// SQL: `runners` row `$runner` is placed on a silent machine: one that has not
+/// been heard from for the queue timeout
+/// ([`queue_timeout_millis!`](crate::queue_timeout_millis)). Binds nothing.
 #[macro_export]
 macro_rules! on_a_silent_machine {
     ($runner:literal) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM workload_placements silent_placement
-               JOIN fleet_hosts silent_host ON silent_host.id=silent_placement.host_id
-              WHERE silent_placement.workload_id=",
+        $crate::placed_where!(
             $runner,
-            ".id AND COALESCE(silent_host.last_heartbeat_at,0)<unixepoch()*1000-",
-            $crate::queue_timeout_millis!(),
+            $crate::machine_unheard_for!("seen_on", $crate::queue_timeout_millis!())
+        )
+    };
+}
+
+/// SQL: `fleet_hosts` row `$host` has no live work authority, so it is given no
+/// command, not even a cleanup. A paused machine is one, though it still sends
+/// heartbeats. Binds nothing.
+#[macro_export]
+macro_rules! machine_takes_no_command {
+    ($host:literal) => {
+        concat!(
+            "COALESCE(",
+            $host,
+            ".authority_expires_at,0)<=unixepoch()*1000"
+        )
+    };
+}
+
+/// SQL: `runners` row `$runner` is placed on a machine that can't clean up now:
+/// it has not been heard from for 45 seconds, or it takes no command
+/// ([`machine_takes_no_command!`](crate::machine_takes_no_command)). Removing
+/// the runner frees nothing until it can. Binds nothing.
+#[macro_export]
+macro_rules! on_a_machine_out_of_reach {
+    ($runner:literal) => {
+        $crate::placed_where!(
+            $runner,
+            concat!(
+                $crate::machine_unheard_for!("seen_on", 45_000),
+                " OR ",
+                $crate::machine_takes_no_command!("seen_on")
+            )
+        )
+    };
+}
+
+/// SQL: `runners` row `$runner` is placed on a machine that is heard from but
+/// takes no command, as a paused one. That can last for as long as it is paused,
+/// and no clock ends it. Binds nothing.
+#[macro_export]
+macro_rules! on_a_machine_that_only_answers {
+    ($runner:literal) => {
+        $crate::placed_where!(
+            $runner,
+            concat!(
+                "NOT ",
+                $crate::machine_unheard_for!("seen_on", 45_000),
+                " AND ",
+                $crate::machine_takes_no_command!("seen_on")
+            )
+        )
+    };
+}
+
+/// SQL: `runners` row `$runner` was placed in an earlier epoch of its machine,
+/// which has been recovered or enrolled again since. It can't be inspected any
+/// more, only cleaned up. Binds nothing.
+#[macro_export]
+macro_rules! of_an_earlier_epoch {
+    ($runner:literal) => {
+        $crate::placed_where!($runner, "seen.host_epoch<>seen_on.epoch")
+    };
+}
+
+/// SQL: nobody can say whether `runners` row `$runner` will ever take a job: its
+/// machine is silent ([`on_a_silent_machine!`](crate::on_a_silent_machine)), or
+/// has started a new epoch
+/// ([`of_an_earlier_epoch!`](crate::of_an_earlier_epoch)). Said of the runner's
+/// placement by [`placement_out_of_sight!`](crate::placement_out_of_sight), as
+/// for the repair of a lost one (#422). Binds nothing.
+#[macro_export]
+macro_rules! runner_out_of_sight {
+    ($runner:literal) => {
+        $crate::placed_where!($runner, $crate::placement_out_of_sight!("seen", "seen_on"))
+    };
+}
+
+/// SQL: how many placements of the pool whose id is `$pool_id` may still have a
+/// runner although no runner row in service stands for them: nothing has proved
+/// the runner gone, or its room is still held. Admission counts them too
+/// (`fleet::admission::MANAGED_RUNNER_COUNT`), and this reads them as it does:
+/// from the two partial indexes of migration 0059, which hold only the few
+/// placements concerned, never from the pool's history. `$which` narrows them,
+/// on the placement `left_over`, its machine `gone_host` and its runner row
+/// `gone` (all NULL when there is none). Binds nothing.
+#[macro_export]
+macro_rules! unsettled_without_row {
+    ($pool_id:expr, $which:expr) => {
+        concat!(
+            "((SELECT COUNT(*)
+                 FROM workload_placements left_over INDEXED BY workload_placements_unsettled_idx",
+            $crate::unsettled_without_row!(@of $pool_id, $which),
+            " AND (left_over.local_absence_proven_at IS NULL OR left_over.delayed_starts_excluded_at IS NULL))
+             +(SELECT COUNT(*) FROM workload_placements left_over",
+            $crate::unsettled_without_row!(@of $pool_id, $which),
+            " AND left_over.id IN (SELECT held_room.placement_id
+                    FROM capacity_allocations held_room INDEXED BY capacity_allocations_held_idx
+                   WHERE held_room.state != 'released')
+                AND left_over.local_absence_proven_at IS NOT NULL
+                AND left_over.delayed_starts_excluded_at IS NOT NULL))"
+        )
+    };
+    (@of $pool_id:expr, $which:expr) => {
+        concat!(
+            " CROSS JOIN workload_intents gone_intent ON gone_intent.id=left_over.intent_id
+              CROSS JOIN fleet_hosts gone_host ON gone_host.id=left_over.host_id
+              LEFT JOIN runners gone ON gone.id=left_over.workload_id
+              WHERE gone_intent.pool_id=",
+            $pool_id,
+            " AND gone_intent.kind='ci_runner' AND (gone.id IS NULL OR NOT ",
+            $crate::runner_in_service!("gone"),
+            ") AND (",
+            $which,
             ")"
         )
     };
 }
 
+/// SQL: a placement of [`unsettled_without_row!`](crate::unsettled_without_row)
+/// has been unusable for the queue timeout: its machine is silent, or its
+/// runner left service that long ago and the machine was not first asked to clean
+/// it up since: after a long job it is asked only when the job has ended. The
+/// row's own clock covers a machine that answers but can't or won't clean up. Any
+/// other is on its way back, as after every job. Binds nothing.
+#[macro_export]
+macro_rules! stuck {
+    () => {
+        $crate::stuck!("")
+    };
+    // With ` AND …` the second half holds only where that does too.
+    ($and:expr) => {
+        concat!(
+            "(",
+            $crate::machine_unheard_for!("gone_host", $crate::queue_timeout_millis!()),
+            " OR (COALESCE(gone.deleted_at,gone.updated_at,0)<=unixepoch()*1000-",
+            $crate::queue_timeout_millis!(),
+            " AND COALESCE((SELECT MIN(first.issued_at) FROM host_commands first
+                    WHERE first.placement_id=left_over.id AND first.kind='cleanup'),0)<=unixepoch()*1000-",
+            $crate::queue_timeout_millis!(),
+            $and,
+            "))"
+        )
+    };
+}
+
+/// SQL: a job holds the runner of a placement of
+/// [`unsettled_without_row!`](crate::unsettled_without_row), so that `GridOps`
+/// has not asked the machine to clean it up
+/// ([`open_job_keeps_runner!`](crate::open_job_keeps_runner), #421). A cleanup
+/// that was asked for counts whatever the job's row says: the machine reported
+/// the runner gone, and the end of the job is late. Binds nothing.
+#[macro_export]
+macro_rules! kept_by_its_job {
+    () => {
+        concat!(
+            "(NOT EXISTS (SELECT 1 FROM host_commands asked_for
+                    WHERE asked_for.placement_id=left_over.id AND asked_for.kind='cleanup') AND ",
+            $crate::open_job_keeps_runner!(one_of_many "gone"),
+            ")"
+        )
+    };
+}
+
+/// SQL: a placement of [`unsettled_without_row!`](crate::unsettled_without_row)
+/// is not on its way back soon: it is [`stuck!`](crate::stuck), or
+/// [`kept_by_its_job!`](crate::kept_by_its_job). Binds nothing.
+#[macro_export]
+macro_rules! not_coming_back {
+    () => {
+        concat!(
+            "(",
+            $crate::stuck!(),
+            " OR ",
+            $crate::kept_by_its_job!(),
+            ")"
+        )
+    };
+}
+
+/// SQL: nothing gives back the place of a placement of
+/// [`unsettled_without_row!`](crate::unsettled_without_row), so nobody waits for
+/// it. It is [`stuck!`](crate::stuck), and its job, which ends, doesn't hold it.
+/// On a silent machine not even the end of a job gives the place back. Binds
+/// nothing.
+#[macro_export]
+macro_rules! nothing_gives_back {
+    () => {
+        $crate::stuck!(concat!(" AND NOT ", $crate::kept_by_its_job!()))
+    };
+}
+
+/// SQL: another plain runner of a pool has just been claimed to make room and is
+/// still in service, since its removal asks GitHub first: idle, connected before
+/// the grace period, and its row changed within it although no job of it ended.
+/// Its place is on its way. Binds the pool, the runner that is wanted now, and
+/// the end of the grace period.
+pub const ANOTHER_RUNNER_IS_CLAIMED: &str = "SELECT EXISTS (SELECT 1 FROM runners claimed
+      WHERE claimed.pool_id=?1 AND claimed.id!=?2 AND claimed.status IN ('online','idle')
+        AND claimed.busy=0 AND claimed.deleted_at IS NULL AND claimed.target_run_id IS NULL
+        AND claimed.registered_at<=?3 AND claimed.updated_at>?3
+        AND NOT EXISTS (SELECT 1 FROM workflow_jobs last
+                         WHERE last.id=claimed.last_job_id AND last.updated_at>?3))";
+
 /// SQL: `runners` row `$runner`, registered for one run, is on the way for a job
-/// of it: recorded, not deleted, without a job yet, and not on a machine that
-/// went silent. Everything that asks whether a job still needs a runner uses
-/// this, so a runner that stops counting stops counting everywhere. It keeps
-/// its place in its own pool all the same. Binds nothing.
+/// of it: recorded, not deleted, without a job yet, and not out of sight
+/// ([`runner_out_of_sight!`](crate::runner_out_of_sight)). Everything that asks
+/// whether a job still needs a runner uses this, so a runner that stops counting
+/// stops counting everywhere. It keeps its place in its own pool all the same.
+/// Binds nothing.
 #[macro_export]
 macro_rules! run_runner_on_the_way {
     ($runner:literal) => {
@@ -168,7 +419,7 @@ macro_rules! run_runner_on_the_way {
             ".busy=0 AND ",
             $runner,
             ".deleted_at IS NULL AND NOT ",
-            $crate::on_a_silent_machine!($runner),
+            $crate::runner_out_of_sight!($runner),
             ")"
         )
     };
@@ -197,70 +448,6 @@ macro_rules! run_needs_runner {
             " AND lower(coming.target_run_label)=lower(",
             $label,
             ")))"
-        )
-    };
-}
-
-/// SQL: `runners` row `$runner` is idle for certain, so removing it kills no
-/// job and interrupts no start. Every condition is needed, because GitHub may
-/// show a runner as not busy for a while after it accepted a job (#405):
-///
-/// - it is `online` or `idle` and not busy: a `starting` runner is connecting;
-/// - it connected before `$before`, whenever it was started. `registered_at`
-///   is when its container or process was first seen running, the closest
-///   `GridOps` knows to when it began to listen;
-/// - no open job names it, by name, GitHub id or `current_job_id`. For a runner
-///   of one run (`for_a_run`) only that run's jobs count, since it can take no
-///   other, and they are found by the run's index; for a `plain` runner every
-///   open job does, read through the partial index of open jobs, which the
-///   statement names so that a different plan cannot scan the finished ones.
-///
-/// What none of these can show is a job GitHub gave the runner that `GridOps`
-/// has not heard of. GitHub then refuses to remove the runner, and it is kept.
-/// `$before` is a bind or an expression.
-#[macro_export]
-macro_rules! runner_is_settled_idle {
-    (plain $runner:literal, $before:literal) => {
-        $crate::runner_is_settled_idle!(
-            @jobs " INDEXED BY workflow_jobs_open_created_idx",
-            "",
-            $runner,
-            $before
-        )
-    };
-    (for_a_run $runner:literal, $before:literal) => {
-        $crate::runner_is_settled_idle!(
-            @jobs "",
-            concat!("taken.run_id=", $runner, ".target_run_id AND "),
-            $runner,
-            $before
-        )
-    };
-    (@jobs $index:literal, $of_its_run:expr, $runner:literal, $before:literal) => {
-        concat!(
-            "(",
-            $runner,
-            ".status IN ('online','idle') AND ",
-            $runner,
-            ".busy=0 AND ",
-            $runner,
-            ".deleted_at IS NULL AND COALESCE(",
-            $runner,
-            ".registered_at,",
-            $runner,
-            ".updated_at)<=",
-            $before,
-            " AND NOT EXISTS (SELECT 1 FROM workflow_jobs taken",
-            $index,
-            " WHERE ",
-            $of_its_run,
-            "taken.status<>'completed' AND (taken.runner_name=",
-            $runner,
-            ".name OR taken.runner_id=",
-            $runner,
-            ".github_runner_id OR taken.id=",
-            $runner,
-            ".current_job_id)))"
         )
     };
 }
@@ -311,12 +498,19 @@ pub const RUNNERS_ON_THE_WAY: &str = concat!(
 
 /// The per-run runners of pool `?1` that are idle for certain and connected by
 /// `?2`, each with whether to keep it: it connected after `?3`, or its run had
-/// a job waiting for its label after that.
+/// a job waiting for its label after that. One of an earlier epoch of its
+/// machine is not kept, since it covers no run. One on a silent machine is left
+/// out: removing it frees nothing, and its row is what tells it apart when the
+/// machine comes back.
 pub const SETTLED_RUN_RUNNERS: &str = concat!(
-    "SELECT runner.id,(COALESCE(runner.registered_at,runner.updated_at)>?3 OR ",
+    "SELECT runner.id,(NOT ",
+    crate::of_an_earlier_epoch!("runner"),
+    " AND (COALESCE(runner.registered_at,runner.updated_at)>?3 OR ",
     run_wants_runner!("?3"),
-    ") AS wanted FROM runners runner
-      WHERE runner.pool_id=?1 AND runner.target_run_id IS NOT NULL AND ",
+    ")) AS wanted FROM runners runner
+      WHERE runner.pool_id=?1 AND runner.target_run_id IS NOT NULL AND NOT ",
+    crate::on_a_silent_machine!("runner"),
+    " AND ",
     crate::runner_is_settled_idle!(for_a_run "runner", "?2")
 );
 
@@ -339,11 +533,27 @@ pub const QUEUED_RUN_STARTS: &str =
   WHERE intent.status='queued' AND intent.pool_id=?1 AND runner.target_run_id IS NOT NULL";
 
 /// Those of the plain runners in the JSON array `?1` that are idle for certain
-/// and connected by `?2`.
+/// and connected by `?2`, and whose place comes free once they are removed: not
+/// those on a machine out of reach
+/// ([`on_a_machine_out_of_reach!`](crate::on_a_machine_out_of_reach)). Each with
+/// when it was first seen running.
 pub const SETTLED_RUNNERS: &str = concat!(
-    "SELECT runner.id FROM runners runner
-      WHERE runner.id IN (SELECT value FROM json_each(?1)) AND ",
-    crate::runner_is_settled_idle!(plain "runner", "?2")
+    "SELECT runner.id,COALESCE(runner.registered_at,runner.updated_at) FROM runners runner
+      WHERE runner.id IN (SELECT value FROM json_each(?1)) AND NOT ",
+    crate::on_a_machine_out_of_reach!("runner"),
+    " AND ",
+    crate::runner_is_settled_idle!("runner", "?2")
+);
+
+/// Claims the plain fleet runner `?1` at `?3`, so that a run can have its place,
+/// if it is still one of [`SETTLED_RUNNERS`] and nothing changed its row since
+/// `?2`. GitHub was asked about it meanwhile (#405): a job that names it by now
+/// keeps it, and of two passes that chose it one gets it.
+pub const CLAIM_SETTLED_RUNNER: &str = concat!(
+    "UPDATE runners AS runner SET updated_at=?3 WHERE runner.id=?1 AND runner.updated_at<=?2 AND NOT ",
+    crate::on_a_machine_out_of_reach!("runner"),
+    " AND ",
+    crate::runner_is_settled_idle!("runner", "?2")
 );
 
 /// Whether run `run_id` has more jobs waiting for `label` than runners with it

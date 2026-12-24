@@ -16,6 +16,11 @@
 //! job. One failed placement is retried at most once (a unique index on the
 //! intent enforces it), and a runner chain gets at most
 //! [`MAX_START_ATTEMPTS`] placements.
+//!
+//! Turn (#409): where a run waits in the pool, the replacement has the place of
+//! the failed request in the queue ([`MARK_RETRY`]). A start that always fails
+//! has it for the attempts of its chain only: what is asked for after them
+//! stands at the end, and the next in the queue is placed before.
 
 use serde_json::{Value, json};
 use sqlx::{Row as _, SqlitePool};
@@ -23,7 +28,7 @@ use uuid::Uuid;
 
 use super::{
     FleetError, Principal, SubmitIntent, WorkloadKind,
-    failure::{PLACEMENT_FAILED_EVENT, PlacementFailureReason},
+    failure::{MACHINE_LOST, PLACEMENT_FAILED_EVENT, PlacementFailureReason},
     ids::{Generation, OperationId, PlacementId, WorkloadId},
     service::submit_intent_in,
     start_health::is_retryable_start_failure,
@@ -49,7 +54,34 @@ pub const RETRY_WINDOW_MILLIS: i64 = 5 * 60_000;
 /// placement's events always carry its host (the table's foreign key on
 /// `(placement_id,host_id,target_id)`), so naming it finds the same row.
 /// Binds the placement's host, the placement and the event kind.
-pub(super) const LAST_FAILURE: &str = "SELECT created_at,detail_json FROM fleet_events
+pub(crate) const LAST_FAILURE: &str = "SELECT created_at,detail_json FROM fleet_events
+  WHERE host_id=? AND placement_id=? AND kind=? ORDER BY cursor DESC LIMIT 1";
+
+/// Whether the placement's newest failure is an administrator's release of a
+/// runner lost with its machine (#422). That runner did not fail to start, so
+/// a pass counts nothing against its pool for it. Reads the placement's own
+/// newest failure by [`LAST_FAILURE`], through its host.
+///
+/// # Errors
+/// The read fails.
+pub async fn released_with_lost_machine(
+    pool: &SqlitePool,
+    host: &str,
+    placement: PlacementId,
+) -> Result<bool, FleetError> {
+    let detail: Option<String> = sqlx::query_scalar(LAST_FAILURE_DETAIL)
+        .bind(host)
+        .bind(placement.to_string())
+        .bind(PLACEMENT_FAILED_EVENT)
+        .fetch_optional(pool)
+        .await?;
+    Ok(detail
+        .and_then(|detail| serde_json::from_str::<Value>(&detail).ok())
+        .is_some_and(|detail| detail.get(MACHINE_LOST) == Some(&Value::Bool(true))))
+}
+
+/// [`LAST_FAILURE`], reading only the detail: the same index and order.
+pub(crate) const LAST_FAILURE_DETAIL: &str = "SELECT detail_json FROM fleet_events
   WHERE host_id=? AND placement_id=? AND kind=? ORDER BY cursor DESC LIMIT 1";
 
 /// Records the replacement of a runner, unless that was for one workflow run
@@ -67,6 +99,14 @@ pub(super) const INSERT_REPLACEMENT: &str = concat!(
     crate::run_needs_runner!("replaced.target_run_id", "replaced.target_run_label"),
     ")"
 );
+
+/// Makes a start request a retry. Binds its attempt, the failed placement, the
+/// machines to try last, when the failed request was made if the retry has its
+/// turn (else NULL), and the request. The request's operation keeps the time the
+/// retry was made, which its expiry counts from.
+const MARK_RETRY: &str = "UPDATE workload_intents
+    SET start_attempt=?,retry_of_placement_id=?,avoid_host_ids_json=?,created_at=COALESCE(?,created_at)
+  WHERE id=?";
 
 /// The replacement made for a failed start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,7 +196,7 @@ pub async fn retry_failed_start(
                            AND c.state IN ('pending','delivered','accepted','running','uncertain'))
                   AS unsettled,
                 i.id AS intent_id,i.kind,i.pool_id,i.profile_id,i.expected_profile_revision,
-                i.start_attempt,i.avoid_host_ids_json,
+                i.start_attempt,i.avoid_host_ids_json,i.created_at AS requested_at,
                 r.status AS runner_status,r.target_repository_id,
                 rp.name AS pool_name,rp.paused,rp.state AS pool_state,rp.configuration_version,
                 EXISTS (SELECT 1 FROM settings WHERE key='provisioningPaused' AND value='true')
@@ -290,16 +330,20 @@ pub async fn retry_failed_start(
     )
     .await?;
     let next_attempt = attempt + 1;
-    sqlx::query(
-        "UPDATE workload_intents SET start_attempt=?,retry_of_placement_id=?,avoid_host_ids_json=?
-          WHERE id=?",
-    )
-    .bind(next_attempt)
-    .bind(&id)
-    .bind(json!(avoided).to_string())
-    .bind(submission.operation_id.to_string())
-    .execute(&mut *tx)
-    .await?;
+    // The replacement itself is one of these when it is for a run.
+    let a_run_waits = sqlx::query(crate::per_run::QUEUED_RUN_STARTS)
+        .bind(row.get::<String, _>("pool_id"))
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+    sqlx::query(MARK_RETRY)
+        .bind(next_attempt)
+        .bind(&id)
+        .bind(json!(avoided).to_string())
+        .bind(a_run_waits.then(|| row.get::<i64, _>("requested_at")))
+        .bind(submission.operation_id.to_string())
+        .execute(&mut *tx)
+        .await?;
     let message = format!(
         "Started the runner again as {name} (attempt {next_attempt} of {MAX_START_ATTEMPTS}), trying other machines first."
     );

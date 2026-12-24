@@ -11,7 +11,7 @@
 use anyhow::Result;
 use gridops_core::{
     connect_database_path,
-    per_run::{SETTLED_RUN_RUNNERS, SETTLED_RUNNERS},
+    per_run::{CLAIM_SETTLED_RUNNER, SETTLED_RUN_RUNNERS, SETTLED_RUNNERS},
 };
 use sqlx::{Row as _, SqlitePool};
 
@@ -33,6 +33,7 @@ async fn check_plans(pool: &SqlitePool, when: &str) -> Result<()> {
     let mut wrong = Vec::new();
     for (name, statement, by_run) in [
         ("SETTLED_RUNNERS", SETTLED_RUNNERS, false),
+        ("CLAIM_SETTLED_RUNNER", CLAIM_SETTLED_RUNNER, false),
         ("SETTLED_RUN_RUNNERS", SETTLED_RUN_RUNNERS, true),
     ] {
         let steps = steps_on_taken(pool, statement).await?;
