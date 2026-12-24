@@ -80,6 +80,8 @@ async fn a_run_goes_to_another_pool_once_the_limit_is_reached() -> Result<()> {
     .await?;
     let at = path(database, &idle).await?;
     locked(&setup.github_registrations.runner_answers)
+        .insert(at.clone(), (500, json!({ "message": "It broke" })));
+    locked(&setup.github_registrations.removal_answers)
         .insert(at, (500, json!({ "message": "It broke" })));
     later(database, 5).await?;
     another_run(database, 200, 1).await?;

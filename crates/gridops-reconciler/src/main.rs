@@ -1367,16 +1367,19 @@ async fn reconcile_pool(
         .any(|purpose| matches!(purpose, RunnerPurpose::Run(_)));
     // One place costs one warm runner: a pass that gave one up for a run gives
     // up no other (#409).
-    if !provisioning_blocked
-        && starting.made_places == 0
-        && evict_idle_fleet_runner(app, view, pool, &mut starting.lookups, a_run_waits).await?
-    {
+    let may_give_one_up = !provisioning_blocked && starting.made_places == 0;
+    let gave_one_up = may_give_one_up
+        && evict_idle_fleet_runner(app, view, pool, &mut starting.lookups, a_run_waits).await?;
+    if gave_one_up {
         removed += 1;
     }
     let marked = unanswered::marked(&app.database, &pool.id).await?;
     // Also when nothing waits here any more: a marked runner counts again as soon
     // as GitHub answers about it (#434).
     starting.lookups.look_at(app, pool, &marked).await?;
+    if may_give_one_up && !gave_one_up && unanswered::let_one_go(app, view, pool).await? {
+        removed += 1;
+    }
     let final_runners = runners(app, &pool.id).await?;
     let desired = desired.saturating_add(per_run::active_for_runs(&final_runners));
     let active_count = final_runners
@@ -4327,6 +4330,23 @@ async fn delete_runner(
     pool: &Pool,
     runner: &Runner,
 ) -> Result<bool> {
+    retire_runner(app, view, pool, runner, None).await
+}
+
+/// How long GitHub may take to say that a registration is removed.
+const DEREGISTRATION_LIMIT: Duration = Duration::from_secs(10);
+
+/// [`delete_runner`], of a runner whose registration `deregistered` GitHub has
+/// removed already, if it is given: then GitHub is not asked again (#434). One that
+/// GitHub gives no answer about in time stays, unless it has failed: it may have a
+/// job, and whatever wanted it removed asks again.
+async fn retire_runner(
+    app: &Reconciler,
+    view: &ManagerView,
+    pool: &Pool,
+    runner: &Runner,
+    deregistered: Option<i64>,
+) -> Result<bool> {
     // A Tart start running beside the pass has no VM to remove yet; removing
     // its runner now would leave the VM it is about to start without one.
     // Whatever wanted it removed asks again once the start has ended.
@@ -4345,7 +4365,7 @@ async fn delete_runner(
         tracing::warn!(runner_id = %runner.id, error = ?error, "could not archive runner logs");
     }
     // The GitHub registration that was found and removed.
-    let mut removed: Option<i64> = None;
+    let mut removed = deregistered;
     if runner.ci_platform == "bitbucket" {
         // A runner whose registration failed never reached Bitbucket, so there
         // is nothing to deregister. Requiring a UUID here used to fail every
@@ -4357,10 +4377,14 @@ async fn delete_runner(
         // A failed GitLab delete is logged and left to the orphan sweep: it
         // never keeps the runner in service or fails the pass (#139).
         gitlab_lifecycle::deregister_runner(app, &pool.id, runner).await;
-    } else {
+    } else if removed.is_none() {
         let removed = &mut removed;
         let target = registration_target(pool, runner);
-        match installation_token(app, runner.installation_id).await {
+        let token = installation_token(app, runner.installation_id);
+        let token = tokio::time::timeout(DEREGISTRATION_LIMIT, token)
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("GitHub gave no token in time")));
+        match token {
             Ok(Some(token)) => {
                 let github_cleanup = async {
                     let github_runner_id = match runner.github_runner_id {
@@ -4386,8 +4410,20 @@ async fn delete_runner(
                     let gone = app.github.remove_runner(&path, &token).await?;
                     *removed = gone.then_some(github_runner_id);
                     Ok(gone)
-                }
-                .await;
+                };
+                let github_cleanup = match tokio::time::timeout(
+                    DEREGISTRATION_LIMIT,
+                    github_cleanup,
+                )
+                .await
+                {
+                    Ok(answer) => answer,
+                    Err(_) if runner.status != "failed" => {
+                        tracing::warn!(runner_id = %runner.id, "GitHub did not say in time whether it removed a runner's registration; keeping the runner");
+                        return Ok(false);
+                    }
+                    Err(_) => Err(anyhow::anyhow!("GitHub gave no answer in time")),
+                };
                 match github_cleanup {
                     Ok(false) if runner.status != "failed" => {
                         tracing::info!(runner_id = %runner.id, "GitHub says the runner is running a job; keeping it");

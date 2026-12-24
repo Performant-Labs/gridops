@@ -490,6 +490,9 @@ pub(crate) struct GitHubRegistrations {
     pub(crate) lookups_hang: Mutex<bool>,
     /// The paths of `GET`s to which alone an answer never comes (#434).
     pub(crate) hangs_about: Mutex<Vec<String>>,
+    /// What GitHub answers when asked to remove a runner's registration, by path;
+    /// else it removes it. With status 0 no answer ever comes (#434).
+    pub(crate) removal_answers: Mutex<HashMap<String, (u16, Value)>>,
     /// While set, every request whose path starts with the text gets this status,
     /// with GitHub's headers of a used-up rate limit if the flag is set (#434).
     pub(crate) outage: Mutex<Option<(&'static str, u16, bool)>>,
@@ -727,6 +730,16 @@ async fn fake_github() -> Result<(String, GitHubRemovals, Arc<GitHubRegistration
         })
         .layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let removal = (request.method() == axum::http::Method::DELETE)
+                    .then(|| {
+                        failing
+                            .removal_answers
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get(request.uri().path())
+                            .cloned()
+                    })
+                    .flatten();
                 let outage = *failing
                     .outage
                     .lock()
@@ -742,6 +755,14 @@ async fn fake_github() -> Result<(String, GitHubRemovals, Arc<GitHubRegistration
                     use axum::response::IntoResponse as _;
                     if hangs {
                         tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }
+                    if let Some((status, body)) = removal {
+                        if status == 0 {
+                            tokio::time::sleep(Duration::from_secs(3600)).await;
+                        }
+                        let status =
+                            Status::from_u16(status).unwrap_or(Status::INTERNAL_SERVER_ERROR);
+                        return (status, Json(body)).into_response();
                     }
                     match outage {
                         Some((prefix, status, limited))
