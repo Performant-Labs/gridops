@@ -991,3 +991,171 @@ async fn a_failed_start_is_replaced_whatever_waits_in_another_pool() -> Result<(
     }
     fleet.finish().await
 }
+
+/// An accepted limit (`docs/per-run-runners.md`): the first pool's machine takes the
+/// run's runner and fails every start. The other pool's request is gone by then, so
+/// the run waits until that machine takes runners again, though the other pool has
+/// room. It never has two runners, and gets its one then.
+#[tokio::test]
+async fn a_machine_that_fails_its_starts_holds_the_run_until_it_takes_runners_again() -> Result<()>
+{
+    let fleet = two_pools(1).await?;
+    let database = &fleet.setup.app.database;
+    moved_there_and_back(&fleet, 0).await?;
+    pass_with(&fleet, 0).await?;
+    for attempt in 1..=3 {
+        assert_eq!(
+            (
+                placed_for_the_run(database).await?,
+                waiting_in_the_other(database).await?.len()
+            ),
+            (attempt, 0),
+            "attempt {attempt}: (placed so far, requests in the other pool)"
+        );
+        let (_, placement) = fleet.newest().await?;
+        fleet
+            .failed(
+                placement,
+                "prepare_environment",
+                FailureCode::Dependency,
+                None,
+            )
+            .await?;
+        pass_with(&fleet, 0).await?;
+    }
+    room(database, OTHER_HOST, 1).await?;
+    for round in 1..=2 {
+        pass_with(&fleet, 0).await?;
+        assert_eq!(
+            (
+                placed_and_idle(database, 100).await?,
+                waiting_in_the_first(database).await?.len(),
+                waiting_in_the_other(database).await?.len()
+            ),
+            (0, 1, 0),
+            "pass {round} after three failures: (placed, waiting in the first pool, in the other)"
+        );
+    }
+    sql(
+        database,
+        &format!(
+            "UPDATE fleet_events SET created_at=created_at-{} WHERE kind='placement_failed'",
+            16 * MINUTE
+        ),
+    )
+    .await?;
+    for round in 1..=2 {
+        pass_with(&fleet, 0).await?;
+        assert_eq!(
+            (
+                placed_and_idle(database, 100).await?,
+                waiting_in_the_first(database).await?.len(),
+                waiting_in_the_other(database).await?.len()
+            ),
+            (1, 0, 0),
+            "pass {round} after 15 minutes: (placed, waiting in the first pool, in the other)"
+        );
+    }
+    fleet.finish().await
+}
+
+/// An accepted limit (`docs/per-run-runners.md`): both machines are full with a warm
+/// runner, and the run's one job costs both. The run gets one runner all the same,
+/// and the other pool its minimum back.
+#[tokio::test]
+async fn one_job_can_cost_a_warm_runner_in_both_pools() -> Result<()> {
+    let fleet = two_pools(0).await?;
+    let database = &fleet.setup.app.database;
+    for host in [HOST, OTHER_HOST] {
+        room(database, host, 1).await?;
+    }
+    sql(
+        database,
+        "UPDATE runner_pools SET min_count=1,desired_count=1 WHERE id IN ('pool-gh','pool-two')",
+    )
+    .await?;
+    pass_with(&fleet, 0).await?;
+    let warm = placements(&fleet).await?;
+    assert_eq!(warm.len(), 2, "the setup: a warm runner in each pool");
+    for placement in &warm {
+        fleet.prepared(*placement).await?;
+    }
+    pass_with(&fleet, 0).await?;
+    for placement in &warm {
+        fleet.started(*placement).await?;
+    }
+    pass_with(&fleet, 0).await?;
+    later(database, 5).await?;
+    seen_listening(&fleet.setup).await?;
+    // The other pool's has connected a minute ago.
+    let connected = |minutes: i64| {
+        let at = now_millis() - minutes * MINUTE;
+        format!(
+            "UPDATE runners SET registered_at={at},updated_at={at} WHERE pool_id='pool-two' AND target_run_id IS NULL"
+        )
+    };
+    sql(database, &connected(1)).await?;
+    sql(database, &job(1000, 100, 1, &per_run(100))).await?;
+    for _ in 0..2 {
+        pass_with(&fleet, 11).await?;
+    }
+    let warm_left = async || -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT pool_id FROM runners WHERE target_run_id IS NULL AND status='online' AND deleted_at IS NULL ORDER BY pool_id",
+        )
+        .fetch_all(database)
+        .await?)
+    };
+    assert_eq!(
+        (
+            warm_left().await?.len(),
+            waiting_in_the_other(database).await?.len()
+        ),
+        (2, 1),
+        "the setup: (warm runners, requests in the other pool)"
+    );
+
+    pass_with(&fleet, 0).await?;
+    assert_eq!(warm_left().await?, ["pool-two"], "the first pool's went");
+    sql(database, &connected(3)).await?;
+    pass_with(&fleet, 0).await?;
+    assert_eq!(warm_left().await?, Vec::<String>::new(), "and the other's");
+    assert_eq!(placed_for_the_run(database).await?, 0);
+
+    pass_with(&fleet, 0).await?;
+    for placement in [
+        placement_in(database, "pool-gh").await?,
+        placement_in(database, "pool-two").await?,
+    ] {
+        fleet.cleaned(placement).await?;
+        for round in 1..=2 {
+            pass_with(&fleet, 0).await?;
+            assert_eq!(
+                (
+                    placed_for_the_run(database).await?,
+                    rows_in_service(database, "pool-gh", Some(100)).await?,
+                    rows_in_service(database, "pool-two", Some(100)).await?
+                ),
+                (1, 1, 0),
+                "pass {round}: (placed for the run, its runners in the first pool, in the other)"
+            );
+        }
+    }
+    assert_eq!(rows_in_service(database, "pool-two", None).await?, 1);
+    fleet.finish().await
+}
+
+/// The placement of the pool's first runner.
+async fn placement_in(
+    database: &SqlitePool,
+    pool: &str,
+) -> Result<gridops_core::fleet::PlacementId> {
+    let id: String = sqlx::query_scalar(
+        "SELECT p.id FROM workload_placements p JOIN runners r ON r.id=p.workload_id
+          WHERE r.pool_id=? ORDER BY p.created_at,p.rowid LIMIT 1",
+    )
+    .bind(pool)
+    .fetch_one(database)
+    .await?;
+    Ok(id.parse()?)
+}
