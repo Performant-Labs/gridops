@@ -3530,9 +3530,10 @@ async fn start_next(
     Ok(Some(attempt))
 }
 
-/// The pool's plain runners in service. Binds the pool.
-const ACTIVE_PLAIN_RUNNERS: &str =
-    "SELECT COUNT(*) FROM runners WHERE pool_id=? AND deleted_at IS NULL AND target_run_id IS NULL
+/// The pool's plain runners in service, by the index whatever the planner's
+/// statistics say. Binds the pool.
+const ACTIVE_PLAIN_RUNNERS: &str = "SELECT COUNT(*) FROM runners INDEXED BY runners_pool_status_idx
+      WHERE pool_id=? AND deleted_at IS NULL AND target_run_id IS NULL
        AND status IN ('starting','online','idle','busy','paused','stopped')";
 
 async fn active_plain_runners(database: &SqlitePool, pool_id: &str) -> Result<i64> {

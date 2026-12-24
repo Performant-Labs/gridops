@@ -98,9 +98,11 @@ pub(super) const A_JOB_WAITS: &str =
 
 /// Whether a pass could start a runner for the pool: not while each of its places is
 /// held by a runner that has a job or is on its way up. One whose request still waits
-/// for a machine holds none: a run may get its place. Binds the pool.
+/// for a machine holds none: a run may get its place. The index is named, since the
+/// planner may else read every runner the pool ever had. Binds the pool.
 pub(super) const MAY_GET_A_RUNNER: &str = concat!(
-    "SELECT pool.max_count>(SELECT COUNT(*) FROM runners held WHERE held.pool_id=pool.id AND ",
+    "SELECT pool.max_count>(SELECT COUNT(*) FROM runners held INDEXED BY runners_pool_status_idx
+              WHERE held.pool_id=pool.id AND ",
     gridops_core::runner_in_service!("held"),
     " AND (held.busy=1 OR (held.status='starting' AND NOT EXISTS (
               SELECT 1 FROM workload_intents request

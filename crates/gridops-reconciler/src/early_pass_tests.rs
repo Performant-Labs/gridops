@@ -599,7 +599,12 @@ async fn a_run_that_waits_in_another_pool_gets_the_first_place_that_comes_free()
         ((1, 0), (0, 1)),
         "the setup: (placed, waiting) in each pool"
     );
-    sql(database(&fleet), "UPDATE runner_pools SET paused=0").await?;
+    // As the API resumes a pool.
+    sql(
+        database(&fleet),
+        "UPDATE runner_pools SET paused=0,state='active' WHERE id='pool-gh'",
+    )
+    .await?;
     ends(&fleet, &runner, 1).await?;
     round(&fleet).await?;
     assert_eq!(placed(&fleet).await?, [None, Some(100)]);
@@ -1101,6 +1106,9 @@ async fn the_reads_before_a_round_walk_no_history() -> Result<()> {
         ),
     )
     .await?;
+    // One that knows the statistics: which connection of the pool does is chance.
+    let mut connection = database(&fleet).acquire().await?;
+    sqlx::raw_sql("ANALYZE").execute(&mut *connection).await?;
     for (statement, indexes) in [
         (
             early_pass::A_JOB_WAITS,
@@ -1121,7 +1129,7 @@ async fn the_reads_before_a_round_walk_no_history() -> Result<()> {
         let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {statement}"
         )))
-        .fetch_all(database(&fleet))
+        .fetch_all(&mut *connection)
         .await?
         .iter()
         .map(|row| row.get("detail"))
@@ -1133,6 +1141,7 @@ async fn the_reads_before_a_round_walk_no_history() -> Result<()> {
             );
         }
     }
+    drop(connection);
     fleet.finish().await
 }
 
