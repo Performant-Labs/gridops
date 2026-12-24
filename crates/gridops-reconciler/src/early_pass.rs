@@ -154,7 +154,8 @@ async fn visit(
     }
     let desired = pool.desired_count.clamp(pool.min_count, pool.max_count);
     let short = active_plain_runners(&app.database, &pool.id).await? < desired;
-    if !short && !(pool.autoscaling_enabled && a_job_waits) {
+    let for_a_job = pool.autoscaling_enabled && a_job_waits;
+    if !(short || for_a_job) {
         return Ok(());
     }
     let profiles = fleet::profiles(app, &pool.id).await?;

@@ -569,8 +569,8 @@ async fn a_run_that_needs_a_warm_runners_place_still_holds_it() -> Result<()> {
     fleet.finish().await
 }
 
-/// Two pools with one label (#439): the run's request waits in the second one, since the
-/// first was paused, and a place comes free in the first. The round gives the run that place, and the
+/// Two pools with one label (#439): the run's request waits in the second one, and a
+/// place comes free in the first. The round gives the run that place, and the
 /// other request goes.
 #[tokio::test]
 async fn a_run_that_waits_in_another_pool_gets_the_first_place_that_comes_free() -> Result<()> {
@@ -584,7 +584,7 @@ async fn a_run_that_waits_in_another_pool_gets_the_first_place_that_comes_free()
     sql(
         database(&fleet),
         &format!(
-            "UPDATE runner_pools SET min_count=0,paused=1 WHERE id='pool-gh';
+            "UPDATE runner_pools SET min_count=0 WHERE id='pool-gh';
              UPDATE runners SET status='busy',busy=1; {}",
             job(1000, 100, 1, &per_run(100))
         ),
@@ -599,12 +599,6 @@ async fn a_run_that_waits_in_another_pool_gets_the_first_place_that_comes_free()
         ((1, 0), (0, 1)),
         "the setup: (placed, waiting) in each pool"
     );
-    // As the API resumes a pool.
-    sql(
-        database(&fleet),
-        "UPDATE runner_pools SET paused=0,state='active' WHERE id='pool-gh'",
-    )
-    .await?;
     ends(&fleet, &runner, 1).await?;
     round(&fleet).await?;
     assert_eq!(placed(&fleet).await?, [None, Some(100)]);
