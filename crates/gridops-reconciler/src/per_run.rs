@@ -152,6 +152,13 @@ impl KeptPlaces {
         }
     }
 
+    /// The run whose start has the pool's kept place, though its runner is not up yet.
+    pub(super) fn in_use(&self, pool: &Pool) -> Option<RunTarget> {
+        let pools = self.pools();
+        let kept = pools.get(&pool.id)?.run.as_ref()?;
+        kept.started.then(|| kept.run.clone())
+    }
+
     /// The place is no run's any more: the run started, or waits here no more.
     fn let_go(&self, pool: &Pool) {
         self.pools().remove(&pool.id);
@@ -238,18 +245,7 @@ pub(super) async fn kept_place(
     };
     let waits = demand.wanted.contains(&RunnerPurpose::Run(run.clone()));
     if started {
-        // The run's newest runner in the pool is that start's.
-        let newest: Option<(String, bool)> = sqlx::query_as(
-            "SELECT status,registered_at IS NOT NULL FROM runners
-              WHERE pool_id=? AND target_run_id=? AND lower(target_run_label)=lower(?)
-              ORDER BY created_at DESC,id LIMIT 1",
-        )
-        .bind(&pool.id)
-        .bind(run.run_id)
-        .bind(&run.label)
-        .fetch_optional(&app.database)
-        .await?;
-        match newest {
+        match newest_runner(app, pool, &run).await? {
             Some((_, true)) => {
                 app.kept_places.let_go(pool);
                 return Ok(None);
@@ -286,6 +282,51 @@ pub(super) async fn kept_place(
     Ok(Some(run))
 }
 
+/// The status of the run's newest runner in the pool, which is that of its last start,
+/// and whether it has registered.
+async fn newest_runner(
+    app: &Reconciler,
+    pool: &Pool,
+    run: &RunTarget,
+) -> Result<Option<(String, bool)>> {
+    Ok(sqlx::query_as(
+        "SELECT status,registered_at IS NOT NULL FROM runners
+          WHERE pool_id=? AND target_run_id=? AND lower(target_run_label)=lower(?)
+          ORDER BY created_at DESC,id LIMIT 1",
+    )
+    .bind(&pool.id)
+    .bind(run.run_id)
+    .bind(&run.label)
+    .fetch_optional(&app.database)
+    .await?)
+}
+
+/// The pool's places as the start being made, for `run` or a plain one, sees them:
+/// without those that are not for it ([`Starting::withheld`]). A kept place is the run's
+/// until its runner is up. A start on the Mac runs beside the pass and may fail at any
+/// moment of it, so whether it still has the place is asked after the places are read.
+async fn places_for(
+    app: &Reconciler,
+    pool: &Pool,
+    run: Option<&RunTarget>,
+    starting: &mut Starting<'_>,
+) -> Result<PoolPlaces> {
+    let places = pool_places(&app.database, &pool.id).await?;
+    let its_own = run.is_some_and(|run| starting.keeps_place_for(run));
+    let mut withheld = 0;
+    if starting.behind_the_kept_place() && !its_own {
+        withheld += 1 + requests_before(app, pool, run, starting).await?;
+    }
+    if let Some(started) = &starting.in_use
+        && run != Some(started)
+    {
+        let newest = newest_runner(app, pool, started).await?;
+        withheld += i64::from(!newest.is_some_and(|(status, _)| active_status(&status)));
+    }
+    starting.withheld = withheld;
+    Ok(places.without(withheld))
+}
+
 /// Notes that a start for `purpose` was made: a plain runner more, or the place kept for
 /// that run is in use.
 pub(super) fn made(
@@ -301,7 +342,7 @@ pub(super) fn made(
         }
         RunnerPurpose::Run(run) if starting.keeps_place_for(run) => {
             app.kept_places.started(pool, true);
-            starting.kept_place = None;
+            starting.in_use = starting.kept_place.take();
         }
         RunnerPurpose::Run(_) => {}
     }
@@ -463,8 +504,11 @@ pub(super) struct Starting<'a> {
     /// Its turn. None while its job doesn't wait as far as this pass knows: then the
     /// place is withheld from every start.
     pub(super) kept_turn: Option<usize>,
-    /// How many of the pool's places are not for the start being made: the kept one,
-    /// if that run had its turn, and those for the requests between the two.
+    /// The run whose start has the kept place ([`KeptPlaces::in_use`]).
+    pub(super) in_use: Option<RunTarget>,
+    /// How many of the pool's places are not for the start being made ([`places_for`]):
+    /// the kept one, if that run had its turn, those for the requests between the two,
+    /// and the one of a start that failed.
     pub(super) withheld: i64,
     /// The pool asked the Mac in this pass only to keep its turn.
     asked_for_a_turn: bool,
@@ -499,6 +543,7 @@ impl<'a> Starting<'a> {
             kept: 0,
             kept_place: None,
             kept_turn: None,
+            in_use: None,
             withheld: 0,
             asked_for_a_turn: false,
             host_waits: None,
@@ -1207,12 +1252,7 @@ pub(super) async fn has_place(
         RunnerPurpose::Plain => None,
         RunnerPurpose::Run(run) => Some(run),
     };
-    let its_own = run.is_some_and(|run| starting.keeps_place_for(run));
-    starting.withheld = if starting.behind_the_kept_place() && !its_own {
-        1 + requests_before(app, pool, run, starting).await?
-    } else {
-        0
-    };
+    let mut places = places_for(app, pool, run, starting).await?;
     // Once a run waits for a place, the runs after it find none either.
     if let (Some(run), Some(coming_back)) = (run, starting.coming_back) {
         if starting.kept < coming_back {
@@ -1221,9 +1261,6 @@ pub(super) async fn has_place(
         return Ok(false);
     }
     starting.makes_way = false;
-    let mut places = pool_places(&app.database, &pool.id)
-        .await?
-        .without(starting.withheld);
     // Beyond the desired count a runner starts only in exchange for a warm one, which
     // goes for a job ([`make_place`]). In a pool with room the desired count decides.
     if run.is_none() && starting.has_all_its_plain_runners() && places.plain > 0 {
@@ -1243,9 +1280,7 @@ pub(super) async fn has_place(
         }
         // Also when it made none: a place may have come free, or be on its way
         // back, since GitHub was asked.
-        places = pool_places(&app.database, &pool.id)
-            .await?
-            .without(starting.withheld);
+        places = places_for(app, pool, run, starting).await?;
     }
     if starting.ended(purpose) {
         return Ok(false);
@@ -1558,24 +1593,19 @@ pub(super) async fn make_way(
             starting.is_free_for_a_plain_start(places)
         }
     };
-    let withheld = starting.withheld;
-    let mut places = pool_places(&app.database, &pool.id)
-        .await?
-        .without(withheld);
+    let mut places = places_for(app, pool, run, starting).await?;
     if free(&places, starting) {
         return Ok(true);
     }
-    let (demand, lookups) = (starting.demand, &mut starting.lookups);
     let purpose = run.map_or(RunnerPurpose::Plain, |run| RunnerPurpose::Run(run.clone()));
-    let for_place = Some((&purpose, withheld));
+    let for_place = Some((&purpose, starting.withheld));
+    let (demand, lookups) = (starting.demand, &mut starting.lookups);
     let gave_one_up = places.coming_back == 0
         && make_room(app, view, pool, demand, room, for_place, lookups).await? == Freed::One;
     if gave_one_up {
         starting.made_places += 1;
     }
-    places = pool_places(&app.database, &pool.id)
-        .await?
-        .without(withheld);
+    places = places_for(app, pool, run, starting).await?;
     if free(&places, starting) {
         return Ok(true);
     }
