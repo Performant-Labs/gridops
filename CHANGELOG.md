@@ -286,6 +286,21 @@ Known problems in the current release are in the README's
   count, and with several machines the request now names that reason. A runner
   that GitHub shows offline past the limits below still leaves for any request.
   No migration and no agent change.
+- **Start requests of runners that are gone no longer hold up their pool (#295).**
+  A runner deleted or failed while it waited for a machine left its start request
+  behind. Such requests filled every scheduling pass, so the pool's new runners
+  were never placed, and a machine that came back spent its room on them. A
+  runner's request is now cancelled with it, and those left from before go with
+  the first pass after the update, so no clean-up by hand is needed. No migration
+  and no agent change.
+- **Deleting a pool or a runner while a runner starts no longer leaves its
+  container or its CI registration behind (#412).** The start notices that its
+  runner is gone and removes both again. A GitHub registration GridOps knows of
+  and can't remove at once is noted and tried again until it is gone; only if the
+  database can't be written to either does it stay, with an error in the log. A
+  runner that GridOps starts from the web app or the API is also no longer left
+  half started when the request takes longer than 30 seconds. No migration and no
+  agent change.
 - A runner that took a job is no longer cleaned up while the job runs. When a
   runner's start was never confirmed (the machine went silent just then), its
   placement went uncertain and its row failed; if the runner had really started

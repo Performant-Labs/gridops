@@ -19,6 +19,8 @@ mod tart_lane;
 // #344 (a): the daily cache-gate scan.
 #[cfg(test)]
 mod cache_gate_scan_tests;
+#[cfg(test)]
+mod delete_during_start_tests;
 // #410: a finished runner's slot is refilled within seconds.
 #[cfg(test)]
 mod fast_refill_tests;
@@ -79,6 +81,10 @@ use gridops_core::idle_runner::{
     LastShown, RUNNERS_WITH_AN_OPEN_JOB, jobs_need_runner, runners_jobs_need,
 };
 use gridops_core::per_run::SETTLED_RUNNERS;
+use gridops_core::provisioning::{
+    UnwantedRegistration, deleted_meanwhile, remove_registration, remove_registration_now,
+    still_wanted,
+};
 use gridops_core::retention::{self, RetentionTable};
 use gridops_core::{
     BitbucketClient, BitbucketRunnerTarget, Config, GitHubClient, GitHubWorkflowJob,
@@ -1036,7 +1042,7 @@ async fn reconcile_pool(
             }
             let heartbeat = now_millis();
             sqlx::query(
-                "UPDATE runners SET status=?,last_heartbeat_at=?,updated_at=CASE WHEN status<>? THEN ? ELSE updated_at END WHERE id=?",
+                "UPDATE runners SET status=?,last_heartbeat_at=?,updated_at=CASE WHEN status<>? THEN ? ELSE updated_at END WHERE id=? AND deleted_at IS NULL",
             )
                 .bind(status)
                 .bind(heartbeat)
@@ -2510,38 +2516,26 @@ async fn retry_github_runner_cleanup(app: &Reconciler) -> Result<()> {
     .await?;
     for cleanup in pending {
         let result = async {
-            let token = installation_token(app, cleanup.installation_id)
-                .await?
-                .context("GitHub App credentials are unavailable")?;
-            let target = match cleanup.target_repository.as_deref() {
-                Some(repository) => RunnerTarget::Repository {
-                    owner: &cleanup.target_owner,
-                    repository,
-                },
-                None => RunnerTarget::Organization {
-                    organization: &cleanup.target_owner,
-                },
+            let registration = UnwantedRegistration {
+                runner_id: &cleanup.id,
+                runner_name: &cleanup.runner_name,
+                installation_id: cleanup.installation_id,
+                owner: &cleanup.target_owner,
+                repository: cleanup.target_repository.as_deref(),
+                github_runner_id: cleanup.github_runner_id,
             };
-            let github_runner_id = match cleanup.github_runner_id {
-                Some(id) => Some(id),
-                None => app
-                    .github
-                    .runner_by_name(target, &token, &cleanup.runner_name)
-                    .await?
-                    .map(|runner| runner.id),
-            };
-            if let Some(github_runner_id) = github_runner_id {
-                let path = match cleanup.target_repository.as_deref() {
-                    Some(repository) => format!(
-                        "/repos/{}/{repository}/actions/runners/{github_runner_id}",
-                        cleanup.target_owner
-                    ),
-                    None => format!(
-                        "/orgs/{}/actions/runners/{github_runner_id}",
-                        cleanup.target_owner
-                    ),
-                };
-                app.github.delete(&path, &token).await?;
+            if cleanup.github_runner_id.is_some() {
+                return remove_from_github(app, &registration).await.map(drop);
+            }
+            // The container first, as in `undo_start`. If it stays and there is no
+            // registration, the runner may register yet: that is not the end of it.
+            let container = remove_leftover_container(app, &cleanup.id).await;
+            let removed = remove_from_github(app, &registration).await?;
+            if let Err(error) = container {
+                if removed.is_none() {
+                    return Err(error.context("the runner's container may still register it"));
+                }
+                tracing::warn!(runner_id = %cleanup.id, error = ?error, "could not remove the container of a deleted runner; it is removed once it has exited");
             }
             Result::<()>::Ok(())
         }
@@ -2562,7 +2556,7 @@ async fn retry_github_runner_cleanup(app: &Reconciler) -> Result<()> {
                 .await?;
             }
             Err(error) => {
-                let message = error.to_string().chars().take(2_000).collect::<String>();
+                let message = format!("{error:#}").chars().take(2_000).collect::<String>();
                 let attempts = cleanup.attempts.saturating_add(1);
                 let next_attempt_at = now.saturating_add(github_cleanup_backoff_ms(attempts));
                 sqlx::query(
@@ -3953,6 +3947,7 @@ async fn provision_on_host(
                 record_provision_failure(&app.database, pool).await?;
                 Err(error)
             }
+            StartOutcome::RunnerDeleted => per_run::not_recorded(app, &pool.id).await,
         };
     };
     // Its runner row is `starting` from now on, so the next pass counts it
@@ -3974,6 +3969,8 @@ async fn provision_on_host(
                 error,
                 counts: true,
             },
+            // Nothing for a pass to record. The claim wakes the next one.
+            Ok(StartOutcome::RunnerDeleted) => return,
             Err(error) => tart_lane::Finished::Failed {
                 error,
                 counts: false,
@@ -4015,10 +4012,18 @@ enum StartOutcome {
     /// Failed, with the runner and its event recorded; it counts towards the
     /// pool's provisioning circuit, which the caller records.
     Failed(anyhow::Error),
+    /// The runner was deleted meanwhile, by itself or with its pool, and what
+    /// the start made is removed again (#412).
+    RunnerDeleted,
 }
 
 /// Registers the admitted runner with GitHub, Bitbucket or GitLab and asks
 /// the manager to start it, then records how that ended.
+///
+/// The runner may be deleted at any moment of that (#412). A deletion that
+/// finds no container and no registration on the row removes none, so the start
+/// looks whether its row is still in service after it has registered the runner
+/// and after it has made the container, and undoes both if not.
 async fn start_admitted_runner(
     app: &Reconciler,
     pool: &Pool,
@@ -4043,6 +4048,10 @@ async fn start_admitted_runner(
     // The GitLab runner registered for this start, deleted again if the
     // start fails after it.
     let mut gitlab_runner_id: Option<i64> = None;
+    // The other two platforms' registrations, for `undo_start`.
+    let mut github_registration: Option<i64> = None;
+    let mut bitbucket_registration: Option<String> = None;
+    // Whether the runner's row was still in service when the start ended.
     let result = async {
         let mut request = json!({
             "runnerId": runner_id,
@@ -4073,6 +4082,7 @@ async fn start_admitted_runner(
                     &bitbucket_runner_labels(&pool.name, &labels)?,
                 )
                 .await?;
+            bitbucket_registration = Some(runner.uuid.clone());
             let oauth_secret = runner.oauth_client.secret.context(
                 "Bitbucket did not return the one-time runner OAuth secret",
             )?;
@@ -4144,33 +4154,13 @@ async fn start_admitted_runner(
                 (None, None)
             }
         };
-        if let Some(github_runner_id) = github_runner_id {
-            sqlx::query("UPDATE runners SET github_runner_id=?,updated_at=? WHERE id=?")
-                .bind(github_runner_id)
-                .bind(now_millis())
-                .bind(&runner_id)
-                .execute(&app.database)
-                .await?;
+        github_registration = github_runner_id;
+        if !still_wanted(&app.database, &runner_id, github_runner_id).await? {
+            return Ok(false);
         }
-        let created = match manager_request::<CreatedRunner>(app, Method::POST, "v1/runners", Some(request)).await {
-            Ok(created) => created,
-            Err(error) => {
-                if gridops_core::failure_cleanup(true, bitbucket_runner_uuid.is_some(), false)
-                    .remove_provider_runner
-                    && let (Some(connection), Some(bitbucket_runner_uuid)) = (&bitbucket_connection, &bitbucket_runner_uuid)
-                    && let Ok(Some(access_token)) = runtime_secret(app, &connection.access_token_key).await
-                {
-                    let _ = app.bitbucket.delete_runner(
-                        &BitbucketRunnerTarget::Workspace { workspace: connection.workspace.clone() },
-                        &access_token,
-                        bitbucket_runner_uuid,
-                    ).await;
-                }
-                return Err(error);
-            }
-        };
+        let created = manager_request::<CreatedRunner>(app, Method::POST, "v1/runners", Some(request)).await?;
         let updated = now_millis();
-        sqlx::query("UPDATE runners SET github_runner_id=?,bitbucket_runner_uuid=?,gitlab_runner_id=?,container_id=?,container_name=?,status=?,registered_at=?,last_heartbeat_at=?,updated_at=? WHERE id=?")
+        let recorded = sqlx::query("UPDATE runners SET github_runner_id=?,bitbucket_runner_uuid=?,gitlab_runner_id=?,container_id=?,container_name=?,status=?,registered_at=?,last_heartbeat_at=?,updated_at=? WHERE id=? AND deleted_at IS NULL")
             .bind(github_runner_id)
             .bind(&bitbucket_runner_uuid)
             .bind(gitlab_runner_id)
@@ -4183,9 +4173,29 @@ async fn start_admitted_runner(
             .bind(&runner_id)
             .execute(&app.database)
             .await?;
-        Result::<()>::Ok(())
+        Result::<bool>::Ok(recorded.rows_affected() > 0)
     }
         .await;
+    let deleted_start = DeletedStart {
+        pool,
+        runner_id: &runner_id,
+        runner_name: &runner_name,
+        provider: &provider,
+        platform,
+        repository: target_repository.as_ref(),
+        github_runner_id: github_registration,
+        bitbucket: bitbucket_connection
+            .as_ref()
+            .zip(bitbucket_registration.as_deref()),
+        gitlab: gitlab_connection.as_ref().zip(gitlab_runner_id),
+    };
+    if matches!(result, Ok(false)) {
+        if gridops_core::failure_cleanup(true, false, false).release_capacity {
+            release_runner_capacity(app, &capacity_lease).await;
+        }
+        undo_start(app, &deleted_start).await;
+        return Ok(StartOutcome::RunnerDeleted);
+    }
     if let Err(error) = result {
         if gridops_core::failure_cleanup(true, false, false).release_capacity {
             release_runner_capacity(app, &capacity_lease).await;
@@ -4204,6 +4214,13 @@ async fn start_admitted_runner(
             // The orphan sweep removes it later.
             tracing::warn!(runner_id = %runner_id, error = ?cleanup_error, "could not remove the GitLab runner of a failed start");
         }
+        // Wherever the start failed: its row never names the registration, so
+        // the runner's deletion could not remove it.
+        if let Some((connection, runner_uuid)) = deleted_start.bitbucket
+            && let Err(cleanup_error) = remove_bitbucket_runner(app, connection, runner_uuid).await
+        {
+            tracing::error!(runner_id = %runner_id, runner_uuid, error = ?cleanup_error, "could not remove the Bitbucket runner of a failed start; nothing tries again");
+        }
         let message = error.to_string().chars().take(2_000).collect::<String>();
         let cleanup = cleanup_unrecorded_manager_runner(app, &runner_id, &provider).await;
         let manager_cleanup = match cleanup.removed {
@@ -4214,12 +4231,19 @@ async fn start_admitted_runner(
                 json!({ "status": "failed", "error": cleanup_error.to_string().chars().take(500).collect::<String>() })
             }
         };
-        sqlx::query("UPDATE runners SET status='failed',failure_reason=?,updated_at=? WHERE id=?")
+        let recorded = sqlx::query("UPDATE runners SET status='failed',failure_reason=?,updated_at=? WHERE id=? AND deleted_at IS NULL")
             .bind(&message)
             .bind(now_millis())
             .bind(&runner_id)
             .execute(&app.database)
-            .await?;
+            .await;
+        if deleted_meanwhile(&app.database, &runner_id, recorded).await? {
+            // A failed start leaves its registration to the runner's deletion,
+            // and that is over.
+            tracing::info!(runner_id = %runner_id, error = %message, "the start of a deleted runner failed");
+            undo_start(app, &deleted_start).await;
+            return Ok(StartOutcome::RunnerDeleted);
+        }
         system_event(
             app,
             Some(&pool.id),
@@ -4301,6 +4325,8 @@ async fn delete_runner(
     {
         tracing::warn!(runner_id = %runner.id, error = ?error, "could not archive runner logs");
     }
+    // The GitHub registration that was found and removed.
+    let mut removed: Option<i64> = None;
     if runner.ci_platform == "bitbucket" {
         // A runner whose registration failed never reached Bitbucket, so there
         // is nothing to deregister. Requiring a UUID here used to fail every
@@ -4313,6 +4339,7 @@ async fn delete_runner(
         // never keeps the runner in service or fails the pass (#139).
         gitlab_lifecycle::deregister_runner(app, &pool.id, runner).await;
     } else {
+        let removed = &mut removed;
         let target = registration_target(pool, runner);
         match installation_token(app, runner.installation_id).await {
             Ok(Some(token)) => {
@@ -4337,7 +4364,9 @@ async fn delete_runner(
                             pool.account_login
                         ),
                     };
-                    app.github.remove_runner(&path, &token).await
+                    let gone = app.github.remove_runner(&path, &token).await?;
+                    *removed = gone.then_some(github_runner_id);
+                    Ok(gone)
                 }
                 .await;
                 match github_cleanup {
@@ -4370,13 +4399,61 @@ async fn delete_runner(
     if let Some(container_id) = &runner.container_id {
         remove_manager_container(app, container_id).await?;
     }
+    // One whose id is known was not removed above: the next pass tries again. A
+    // persistent runner registers itself, some seconds after its container
+    // started: if none was found above, maybe since. Now it can't any more, so it
+    // is looked for once more (#412). On a machine its container may still run;
+    // `fleet::finish` does this once that is gone.
+    if runner.ci_platform == "github"
+        && removed.is_none()
+        && (runner.github_runner_id.is_some() || runner.container_id.is_some())
+    {
+        let registration = UnwantedRegistration {
+            runner_id: &runner.id,
+            runner_name: &runner.name,
+            installation_id: runner.installation_id,
+            owner: runner
+                .repository_owner
+                .as_deref()
+                .unwrap_or(&pool.account_login),
+            repository: runner.repository_name.as_deref(),
+            github_runner_id: runner.github_runner_id,
+        };
+        remove_registration(&app.database, &registration).await?;
+    }
     let now = now_millis();
-    sqlx::query("UPDATE runners SET status='deleted',busy=0,deleted_at=?,updated_at=? WHERE id=?")
-        .bind(now)
-        .bind(now)
-        .bind(&runner.id)
-        .execute(&app.database)
-        .await?;
+    let mut tx = app.database.begin_with("BEGIN IMMEDIATE").await?;
+    // Not if a start has saved a container or a registration since `runner` was
+    // read: those were not removed above (#412).
+    let deleted = sqlx::query(
+        "UPDATE runners SET status='deleted',busy=0,deleted_at=?,updated_at=?,
+                github_runner_id=COALESCE(github_runner_id,?) WHERE id=?
+           AND (deleted_at IS NOT NULL
+                OR (container_id IS ? AND github_runner_id IS ? AND gitlab_runner_id IS ?))",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(removed)
+    .bind(&runner.id)
+    .bind(&runner.container_id)
+    .bind(runner.github_runner_id)
+    .bind(runner.gitlab_runner_id)
+    .execute(&mut *tx)
+    .await?;
+    if deleted.rows_affected() == 0 {
+        tx.rollback().await?;
+        let changed = runners(app, &pool.id)
+            .await?
+            .into_iter()
+            .find(|row| row.id == runner.id);
+        return match changed {
+            Some(changed) => Box::pin(delete_runner(app, view, pool, &changed)).await,
+            // Its pool was deleted, and the row with it.
+            None => Ok(true),
+        };
+    }
+    gridops_core::fleet::service::cancel_request_of_runner_in(&mut tx, &runner.id).await?;
+    tx.commit().await?;
     system_audit(
         app,
         "runner.deleted",
@@ -4517,6 +4594,130 @@ async fn cleanup_unrecorded_manager_runner(
             .map(|()| Some(container_id)),
         provider_answered: true,
     }
+}
+
+/// What a start on the built-in host made for a runner that was deleted
+/// meanwhile, as far as the start knows.
+struct DeletedStart<'a> {
+    pool: &'a Pool,
+    runner_id: &'a str,
+    runner_name: &'a str,
+    provider: &'a str,
+    /// GitHub, Bitbucket or GitLab.
+    platform: &'a str,
+    repository: Option<&'a RepositoryCapacity>,
+    /// Not known for a persistent runner, which registers itself.
+    github_runner_id: Option<i64>,
+    bitbucket: Option<(&'a BitbucketPoolConnection, &'a str)>,
+    gitlab: Option<(&'a gitlab_lifecycle::GitlabConnection, i64)>,
+}
+
+/// Removes what a start made for a runner that is deleted (#412): the
+/// container first, since a persistent runner registers itself from inside it,
+/// then the registration. What can't be removed is logged. GitHub's
+/// registration is left to [`retry_github_runner_cleanup`], which tries until it
+/// is gone, and removed here only if that can't be noted; GitLab's is left to the
+/// orphan sweep. A container that stayed goes with the retry too, or exits once
+/// its runner's registration is gone, and [`cleanup_orphaned_manager_containers`]
+/// takes it then. Nothing tries again for Bitbucket.
+async fn undo_start(app: &Reconciler, start: &DeletedStart<'_>) {
+    let runner_id = start.runner_id;
+    tracing::info!(runner_id, "undoing the start of a runner deleted meanwhile");
+    if let Err(error) = cleanup_unrecorded_manager_runner(app, runner_id, start.provider)
+        .await
+        .removed
+    {
+        tracing::error!(runner_id, error = ?error, "could not remove the container of a runner deleted during its start; it goes with its registration, or once it has exited");
+    }
+    let removed = if let Some((connection, gitlab_runner_id)) = start.gitlab {
+        let pool_id = &start.pool.id;
+        gitlab_lifecycle::deregister(app, pool_id, runner_id, &connection.id, gitlab_runner_id)
+            .await
+    } else if let Some((connection, runner_uuid)) = start.bitbucket {
+        remove_bitbucket_runner(app, connection, runner_uuid).await
+    } else if start.platform == "github" {
+        let registration = UnwantedRegistration {
+            runner_id,
+            runner_name: start.runner_name,
+            installation_id: start
+                .repository
+                .map_or(start.pool.installation_id, |repository| {
+                    repository.installation_id
+                }),
+            owner: start
+                .repository
+                .map_or(&start.pool.account_login, |repository| &repository.owner),
+            repository: start.repository.map(|repository| &*repository.name),
+            github_runner_id: start.github_runner_id,
+        };
+        match remove_registration(&app.database, &registration).await {
+            Ok(()) => Ok(()),
+            // Nothing else knows of it.
+            Err(error) => {
+                tracing::warn!(runner_id, error = ?error, "could not note a GitHub registration to remove; removing it now");
+                remove_from_github(app, &registration).await.map(drop)
+            }
+        }
+    } else {
+        // It was never registered.
+        Ok(())
+    };
+    if let Err(error) = removed {
+        tracing::error!(runner_id, platform = start.platform, error = ?error, "could not remove the registration of a runner deleted during its start");
+    }
+}
+
+/// Removes the registration from GitHub now; answers its id if there was one.
+async fn remove_from_github(
+    app: &Reconciler,
+    registration: &UnwantedRegistration<'_>,
+) -> Result<Option<i64>> {
+    let token = installation_token(app, registration.installation_id)
+        .await?
+        .context("GitHub App credentials are unavailable")?;
+    remove_registration_now(&app.github, &token, registration).await
+}
+
+/// Removes what the manager still has for a runner whose registration is looked
+/// for by name, unless the runner is in service: as long as its container runs,
+/// it may still register itself (#412). The container of a runner that had a
+/// placement is its machine's, and the manager knows nothing of it.
+async fn remove_leftover_container(app: &Reconciler, runner_id: &str) -> Result<()> {
+    let row: Option<(String, bool)> = sqlx::query_as(
+        "SELECT provider,deleted_at IS NULL
+                OR EXISTS (SELECT 1 FROM workload_placements WHERE workload_id=runners.id)
+           FROM runners WHERE id=?",
+    )
+    .bind(runner_id)
+    .fetch_optional(&app.database)
+    .await?;
+    // Of a runner whose pool is gone too, neither is known: the manager is asked,
+    // and if it can't ask one of its providers now, the container counts as gone.
+    let provider = match row {
+        Some((_, true)) => return Ok(()),
+        Some((provider, false)) => provider,
+        None => String::new(),
+    };
+    cleanup_unrecorded_manager_runner(app, runner_id, &provider)
+        .await
+        .removed
+        .map(drop)
+}
+
+async fn remove_bitbucket_runner(
+    app: &Reconciler,
+    connection: &BitbucketPoolConnection,
+    runner_uuid: &str,
+) -> Result<()> {
+    let access_token = runtime_secret(app, &connection.access_token_key)
+        .await?
+        .context("Bitbucket workspace credentials are unavailable")?;
+    let target = BitbucketRunnerTarget::Workspace {
+        workspace: connection.workspace.clone(),
+    };
+    app.bitbucket
+        .delete_runner(&target, &access_token, runner_uuid)
+        .await
 }
 
 async fn cleanup_orphaned_manager_containers(

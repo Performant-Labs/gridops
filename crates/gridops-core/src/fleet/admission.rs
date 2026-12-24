@@ -132,23 +132,26 @@ struct DomainRow {
     revision: i64,
 }
 
-pub(crate) async fn run_slice(
-    pool: &SqlitePool,
-    controller: &Principal,
-    limit: ScanLimit,
-) -> Result<SliceReport, FleetError> {
-    if !matches!(
-        controller,
-        Principal::Reconciler | Principal::Autoscaler | Principal::FixAgent
-    ) {
-        return Err(FleetError::Forbidden);
-    }
-    let rows = sqlx::query(
-        // Pools take turns: every pool's first waiting intent comes before
-        // any pool's second, so one busy pool can't starve the others. Within
-        // a pool, intents for a prioritised repository, or for one with a job
-        // queued longer than the pool's priority window, go first.
-        "SELECT i.id,i.workload_id,i.generation,i.kind,i.pool_id,i.profile_id,i.target_id,
+/// SQL: the runner intent `i` was to start is deleted or failed, so nobody
+/// waits for it (#295). False for an intent whose workload has no row in
+/// `runners`, such as a fix sandbox. One look-up by the runner's key.
+macro_rules! runner_is_gone {
+    () => {
+        "EXISTS (SELECT 1 FROM runners gone
+                         WHERE gone.id=i.workload_id AND gone.status IN ('deleted','failed'))"
+    };
+}
+pub(super) use runner_is_gone;
+
+/// The queued intents a slice looks at, in the order it tries them. Pools take
+/// turns: every pool's first waiting intent comes before any pool's second, so
+/// one busy pool can't starve the others. Within a pool, intents for a
+/// prioritised repository, or for one with a job queued longer than the pool's
+/// priority window, go first. An intent whose runner is gone is left out before
+/// the turns are given: such intents filled every slice of a pool, and its new
+/// ones were never looked at (#295). Binds now and the limit.
+pub(crate) const QUEUED_SCAN: &str = concat!(
+    "SELECT i.id,i.workload_id,i.generation,i.kind,i.pool_id,i.profile_id,i.target_id,
                 i.agent_run_id,i.expected_profile_revision,
                 ROW_NUMBER() OVER (
                   PARTITION BY i.pool_id
@@ -170,16 +173,44 @@ pub(crate) async fn run_slice(
           FROM workload_intents i
           WHERE i.status = 'queued'
             AND NOT EXISTS (SELECT 1 FROM workload_placements p WHERE p.intent_id=i.id)
+            AND NOT ",
+    runner_is_gone!(),
+    "
           ORDER BY turn,i.created_at,i.id
-          LIMIT ?",
-    )
-    .bind(crate::now_millis())
-    .bind(
-        i64::try_from(limit.get())
-            .map_err(|_| FleetError::InvalidRequest("scan limit overflow"))?,
-    )
-    .fetch_all(pool)
-    .await?;
+          LIMIT ?"
+);
+
+/// The intent [`evaluate`] settles, with its operation. Binds the intent.
+pub(crate) const INTENT_TO_ADMIT: &str = concat!(
+    "SELECT i.id,i.workload_id,i.generation,i.kind,i.pool_id,i.profile_id,i.target_id,
+                i.agent_run_id,i.expected_profile_revision,i.status AS intent_status,
+                o.status AS operation_status,i.reason_code AS intent_reason,
+                o.reason_code AS operation_reason,",
+    runner_is_gone!(),
+    " AS runner_is_gone
+           FROM workload_intents i JOIN fleet_operations o ON o.id=i.id
+          WHERE i.id=?"
+);
+
+pub(crate) async fn run_slice(
+    pool: &SqlitePool,
+    controller: &Principal,
+    limit: ScanLimit,
+) -> Result<SliceReport, FleetError> {
+    if !matches!(
+        controller,
+        Principal::Reconciler | Principal::Autoscaler | Principal::FixAgent
+    ) {
+        return Err(FleetError::Forbidden);
+    }
+    let rows = sqlx::query(QUEUED_SCAN)
+        .bind(crate::now_millis())
+        .bind(
+            i64::try_from(limit.get())
+                .map_err(|_| FleetError::InvalidRequest("scan limit overflow"))?,
+        )
+        .fetch_all(pool)
+        .await?;
     let mut report = SliceReport {
         scanned: rows.len(),
         ..SliceReport::default()
@@ -279,23 +310,20 @@ async fn evaluate(
     ) {
         return Err(FleetError::Forbidden);
     }
-    let Some(row) = sqlx::query(
-        "SELECT i.id,i.workload_id,i.generation,i.kind,i.pool_id,i.profile_id,i.target_id,
-                i.agent_run_id,i.expected_profile_revision,i.status AS intent_status,
-                o.status AS operation_status,i.reason_code AS intent_reason,
-                o.reason_code AS operation_reason
-           FROM workload_intents i JOIN fleet_operations o ON o.id=i.id
-          WHERE i.id=?",
-    )
-    .bind(operation_id)
-    .fetch_optional(&mut **tx)
-    .await?
+    let Some(row) = sqlx::query(INTENT_TO_ADMIT)
+        .bind(operation_id)
+        .fetch_optional(&mut **tx)
+        .await?
     else {
         return Err(FleetError::NotFound);
     };
     let intent_status: String = row.get("intent_status");
     let operation_status: String = row.get("operation_status");
-    if intent_status != "queued" || operation_status != "queued" {
+    // Its runner may have gone since the scan (#295).
+    if intent_status != "queued"
+        || operation_status != "queued"
+        || row.get::<bool, _>("runner_is_gone")
+    {
         return Ok(Some(AdmissionOutcome::Noop));
     }
     let recorded = Recorded {
