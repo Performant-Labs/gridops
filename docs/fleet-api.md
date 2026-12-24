@@ -36,7 +36,7 @@ bot-driven automation.
 | GET | `/api/v1/fleet/health` | browser, `fleet:read` | Fleet health over a window (`1h`, `24h`, `7d`), administrators only |
 | GET | `/api/v1/fleet/pools/{pool_id}/profile` | browser, `fleet:read` | Pool fleet execution profile |
 | GET | `/api/v1/fleet/pools/{pool_id}/queue` | browser, `fleet:read` | Queued runners and blocked hosts |
-| GET | `/api/v1/fleet/pools/{pool_id}/capacity` | browser, `fleet:read` | The pool's minimum, desired and maximum runner counts |
+| GET | `/api/v1/fleet/pools/{pool_id}/capacity` | browser, `fleet:read` | The pool's minimum, desired and maximum runner counts; the desired count is of plain runners only ([per-run runners](#per-run-runners) come on top, within the maximum) |
 | POST | `/api/v1/fleet/enrollments` | browser, `fleet:enroll` | Issue a single-use enrollment code |
 | GET | `/api/v1/fleet/enrollments/{enrollment_id}` | browser, `fleet:enroll` | Enrollment status |
 | POST | `/api/v1/fleet/enrollments/{enrollment_id}/revoke` | browser, `fleet:enroll` | Revoke an unused code |
@@ -453,6 +453,8 @@ pools with the booleans `chooseFirst` and `chooseLast`, on `POST` or `PUT
 /api/v1/runner-pools`; a `pools:read` token reads them back from the pool and
 from each item of the list. A `PUT` that leaves them out keeps the stored
 values. See [Choose-first and choose-last pools](#choose-first-and-choose-last-pools).
+The boolean `perRunRunners` is set and read in the same way; see
+[Per-run runners](#per-run-runners).
 
 ## Deleting a runner pool
 
@@ -833,9 +835,24 @@ its retention cleanup on each pass.
   - no open job names it (by runner name, GitHub runner id or current job)
     and no queued job that it can take waits in a repository it serves (for
     an organization's runner: any repository of the organization). A job held
-    for an approval, one that asks only for a GitHub-hosted label, and one that
-    asks for an architecture other than the runner's own (`x64`, `arm64`) do not
-    keep it.
+    for an approval, one that asks only for a GitHub-hosted label, one that
+    asks for an architecture other than the runner's own (`x64`, `arm64`), and
+    one that asks for its own run's label ([Per-run
+    runners](#per-run-runners)) do not keep it.
+
+  While a run waits for a runner of its own, a queued job keeps every runner that
+  could take it only for its first 2 minutes in the queue, counted from when
+  GridOps learned that it is queued. After that one idle runner stays for each
+  such job, and the others may make room for the run. The one that stays is one
+  GitHub showed online and not busy in the last 5 minutes. A runner GitHub shows offline
+  doesn't stay for such a job, and goes by the limits above. So GitHub is asked
+  about the runners that stay as well, after those that may go. A job queued for
+  longer that GitHub hands out at just that moment can lose its runner. See
+  [Runners for one workflow run](per-run-runners.md#what-the-pool-setting-does).
+
+  A runner registered for one run is never removed this way. In a pool at its
+  maximum a runner may also have to make room for a run; the same rule holds
+  then, and GitHub is asked the same question, within the same limits.
 
   The removal is claimed in the database again after GitHub answers, so a job
   that arrived meanwhile keeps the runner. GitLab and Bitbucket fleet runners
@@ -996,6 +1013,9 @@ ownership and the webhook), then the oldest pool. This applies to:
 - which pool a queued-job webhook raises;
 - the order of the reconciler's pass over the pools.
 
+In a pool with its [per-run setting](#per-run-runners) on, a job counts against
+the pool in the order the pool serves runs, not only by age.
+
 ### Choose-last pools drain first
 
 GitHub, not GridOps, decides which online runner takes a job: any idle
@@ -1023,3 +1043,27 @@ is busy and nothing is queued for them.
 Fleet admission (which pool's runner starts next on a shared machine) is not
 pool choice and is unchanged: it shares machine capacity among pools that
 already own work, so a Choose-first pool cannot starve the others there.
+
+## Per-run runners
+
+`perRunRunners` (boolean, `false` unless set) is a pool's setting for jobs that
+ask for `<pool label>--run-<run id>`, whose runners are registered for that one
+run: with it on, the pool serves runs in order, the merge queue's and those
+past `priorityWaitMinutes` first, then the longest-waiting, and removes a run's
+idle runners once the run has no job waiting. With it off such jobs still get
+their runners, in the order they were queued. Either way the pool needs
+`autoscalingEnabled`: a pool in manual mode starts no runner for them.
+
+`desiredCount`, here and in the pool action `scale`, means the pool's plain
+runners. Runners for one run are never counted in it; all of a pool's runners
+together stay within `maxCount`. A `reconcile` or `scale` that finds the last
+place taken by a pass of the reconciler in the same moment answers `409`.
+
+`POST /api/v1/runner-pools` takes it (default `false`), and so does `PUT
+/api/v1/runner-pools/{pool_id}`, where a body that leaves it out keeps the
+stored value. `GET` of a pool and each item of the pool list return it, and the
+`runner_pool.created` and `runner_pool.updated` audits record it. Changing it
+does not replace the pool's runners. Turn it on for every pool that carries the
+label before any workflow asks for one: [Runners for one workflow
+run](per-run-runners.md) has the steps, the way back and what a waiting job
+means.

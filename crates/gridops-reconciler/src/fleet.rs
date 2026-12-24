@@ -14,7 +14,7 @@
 
 use anyhow::{Context as _, Result};
 use gridops_core::{
-    JitRequest, RunnerTarget,
+    JitRequest, RunTarget, RunnerTarget,
     fleet::{
         CiTarget, ExternalId, FleetService, Principal, SubmitIntent, WorkloadKind,
         failure::PlacementFailure,
@@ -34,7 +34,7 @@ use serde_json::json;
 use sqlx::Row as _;
 
 use super::{
-    Pool, ProvisionAttempt, Reconciler, gitlab_lifecycle, installation_token,
+    Pool, ProvisionAttempt, Reconciler, gitlab_lifecycle, installation_token, per_run,
     runner_registration_url,
 };
 
@@ -185,6 +185,21 @@ pub(super) async fn choose_profile<'a>(
     .await?)
 }
 
+/// The platform a runner for one run should use; see [`targets::run_platform`].
+pub(super) async fn run_profile<'a>(
+    app: &Reconciler,
+    pool: &Pool,
+    profiles: &'a [Profile],
+    run: &RunTarget,
+) -> Result<Option<&'a Profile>> {
+    // A pass may ask for every waiting run, and the answer reads the queue.
+    if profiles.is_empty() {
+        return Ok(None);
+    }
+    let configured = serde_json::from_str::<Vec<String>>(&pool.labels).unwrap_or_default();
+    Ok(targets::run_platform(&app.database, &pool.id, &configured, profiles, run).await?)
+}
+
 /// The repository with queued jobs counted for this platform (see
 /// [`targets::platform_jobs`]), furthest behind, so a Windows runner isn't
 /// registered to a repository waiting on Linux, nor an x64 runner to one an
@@ -203,6 +218,10 @@ async fn repository_for_platform(
     for job in
         targets::platform_jobs(&app.database, &pool.id, &configured, profiles, &profile.id).await?
     {
+        // A plain runner can't take a job that waits for its run's own (#409).
+        if job.run_label.is_some() {
+            continue;
+        }
         let (queued, prioritised, since) = wanted.entry(job.repository_id).or_default();
         *queued += 1;
         if job.prioritised {
@@ -248,37 +267,81 @@ pub(super) fn host_serves(pool: &Pool, profile: &Profile) -> bool {
     }
 }
 
-/// Whether a fleet machine can take this pool's next runner now.
+/// Whether a fleet machine can take this pool's next runner now, for any job or
+/// for one run.
 pub(super) async fn machine_ready(
     app: &Reconciler,
     pool: &Pool,
     profile: &Profile,
+    run: Option<&RunTarget>,
 ) -> Result<bool> {
-    Ok(targets::machine_ready(&app.database, &pool.id, &profile.id).await?)
+    Ok(
+        targets::machine_ready(&app.database, &pool.id, &profile.id).await?
+            // What [`provision`] asks for a run's runner.
+            && (run.is_none() || targets::platform_eligible(&app.database, &profile.id).await?),
+    )
 }
 
+/// Records a fleet runner: only if the pool may still get one (#402, and its
+/// maximum) and, for a run's runner, only if the run still needs it (#409), as
+/// on the built-in host. The machine's own budget is kept by admission, which
+/// places the runner under the write lock. Binds the runner's columns, its run and label, and the pool.
+const INSERT_FLEET_RUNNER: &str = concat!(
+    "INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,gitlab_connection_id,
+       os,architecture,status,ephemeral,configuration_version,runtime,created_at,updated_at,
+       target_run_id,target_run_label)
+     SELECT ?,?,?,?,?,?,?,?,?,'starting',?,?,?,?,?,wanted.run_id,wanted.label
+       FROM (SELECT ? AS run_id,? AS label) wanted
+      WHERE ",
+    gridops_core::pool_takes_a_runner!("?", "wanted.run_id IS NOT NULL"),
+    " AND (wanted.run_id IS NULL OR ",
+    gridops_core::run_needs_runner!("wanted.run_id", "wanted.label"),
+    ")"
+);
+
 /// Creates one fleet runner for the pool on `profile`, one of its
-/// `profiles`, and tries to place it.
+/// `profiles`, for any job or for one run, and tries to place it. A run asks
+/// only when its request is the next one a machine of the platform would take
+/// (`per_run::requests_behind`): a request no machine can take now would hold
+/// back the runs behind it, and the run itself in every other pool.
 pub(super) async fn provision(
     app: &Reconciler,
     pool: &Pool,
     profiles: &[Profile],
     profile: &Profile,
+    run: Option<&RunTarget>,
+    starting: &mut per_run::Starting<'_>,
 ) -> Result<ProvisionAttempt> {
+    if let Some(run) = run {
+        let Some(behind) = per_run::requests_behind(app, pool, &profile.id, run, starting).await?
+        else {
+            return Ok(ProvisionAttempt::NoDemand);
+        };
+        per_run::give_way(app, &behind).await?;
+    }
     // A GitLab pool's runner is placed for its selected connection's own
-    // target, never the pool's first target (#139).
-    let gitlab_connection = gitlab_lifecycle::next_connection(app, &pool.id).await?;
+    // target, never the pool's first target (#139). A run is always GitHub's.
+    let gitlab_connection = if run.is_some() {
+        None
+    } else {
+        gitlab_lifecycle::next_connection(app, &pool.id).await?
+    };
     let (target_id, repository_id) = if let Some(connection) = &gitlab_connection {
         (
             gitlab_lifecycle::fleet_target(app, pool, profile, connection).await?,
             None,
         )
     } else if pool.scope == "repository" {
-        let repository = match repository_for_platform(app, pool, profiles, profile).await? {
-            Some(repository) => repository,
-            None => next_runner_repository(&app.database, &pool.id, pool.queue_scale_factor)
+        let repository = if let Some(run) = run {
+            per_run::repository(app, run).await?
+        } else if let Some(repository) =
+            repository_for_platform(app, pool, profiles, profile).await?
+        {
+            repository
+        } else {
+            next_runner_repository(&app.database, &pool.id, pool.queue_scale_factor)
                 .await?
-                .context("runner pool has no available repositories")?,
+                .context("runner pool has no available repositories")?
         };
         let target = targets::ensure_target(
             &app.database,
@@ -306,46 +369,43 @@ pub(super) async fn provision(
     let now = now_millis();
     // As on the built-in host: the pass loaded the pool earlier, so the insert
     // asks whether it is being deleted by now (#402).
-    let recorded = sqlx::query(
-        "INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,gitlab_connection_id,
-           os,architecture,status,ephemeral,configuration_version,runtime,created_at,updated_at)
-         SELECT ?,?,?,?,?,?,?,?,?,'starting',?,?,?,?,?
-          WHERE EXISTS (SELECT 1 FROM runner_pools WHERE id=? AND state!='deleting')",
-    )
-    .bind(runner_id.to_string())
-    .bind(&pool.id)
-    .bind(repository_id)
-    .bind(&name)
-    .bind(if docker { "docker" } else { "tart" })
-    .bind(if gitlab_connection.is_some() {
-        "gitlab"
-    } else {
-        "github"
-    })
-    .bind(
-        gitlab_connection
-            .as_ref()
-            .map(|connection| connection.id.as_str()),
-    )
-    .bind(match profile.input.execution_os {
-        gridops_core::fleet::ExecutionOs::Linux => "linux",
-        gridops_core::fleet::ExecutionOs::Macos => "macOS",
-        gridops_core::fleet::ExecutionOs::Windows => "windows",
-    })
-    .bind(match profile.input.architecture {
-        gridops_core::fleet::Architecture::X64 => "X64",
-        gridops_core::fleet::Architecture::Arm64 => "ARM64",
-    })
-    .bind(ephemeral)
-    .bind(pool.configuration_version)
-    .bind(if docker { "vm" } else { "native" })
-    .bind(now)
-    .bind(now)
-    .bind(&pool.id)
-    .execute(&app.database)
-    .await?;
+    let recorded = sqlx::query(INSERT_FLEET_RUNNER)
+        .bind(runner_id.to_string())
+        .bind(&pool.id)
+        .bind(repository_id)
+        .bind(&name)
+        .bind(if docker { "docker" } else { "tart" })
+        .bind(if gitlab_connection.is_some() {
+            "gitlab"
+        } else {
+            "github"
+        })
+        .bind(
+            gitlab_connection
+                .as_ref()
+                .map(|connection| connection.id.as_str()),
+        )
+        .bind(match profile.input.execution_os {
+            gridops_core::fleet::ExecutionOs::Linux => "linux",
+            gridops_core::fleet::ExecutionOs::Macos => "macOS",
+            gridops_core::fleet::ExecutionOs::Windows => "windows",
+        })
+        .bind(match profile.input.architecture {
+            gridops_core::fleet::Architecture::X64 => "X64",
+            gridops_core::fleet::Architecture::Arm64 => "ARM64",
+        })
+        .bind(ephemeral)
+        .bind(pool.configuration_version)
+        .bind(if docker { "vm" } else { "native" })
+        .bind(now)
+        .bind(now)
+        .bind(run.map(|run| run.run_id))
+        .bind(run.map(|run| run.label.as_str()))
+        .bind(&pool.id)
+        .execute(&app.database)
+        .await?;
     if recorded.rows_affected() == 0 {
-        return Ok(ProvisionAttempt::PoolDeleting);
+        return per_run::not_recorded(app, &pool.id).await;
     }
     let service = FleetService::new(app.database.clone());
     let submitted = service
@@ -373,14 +433,36 @@ pub(super) async fn provision(
             .await?;
         return Err(error.into());
     }
-    service.admit_queued(&Principal::Reconciler, 100).await?;
+    admit_waiting(app).await?;
     Ok(ProvisionAttempt::Provisioned)
+}
+
+/// Places the requests that wait for a machine, in their turn. Where a run is
+/// concerned, a start that failed gets its replacement first (#409): that has
+/// the turn of the failed request, but the room it left is already free. No
+/// other failed start is looked at, so a pool without such runs is served as
+/// before. A failure recorded while this runs is too late for it.
+async fn admit_waiting(app: &Reconciler) -> Result<()> {
+    for placement in placement::failed_before_admission(&app.database).await? {
+        // Another caller may be finishing it.
+        let Some(_claim) = EndClaim::take(&placement) else {
+            continue;
+        };
+        // It stays on the finish queue: the pass takes it off.
+        if let Err(error) = finish(app, &placement).await {
+            tracing::warn!(placement = %placement.id, error = ?error, "could not finish fleet runner");
+        }
+    }
+    FleetService::new(app.database.clone())
+        .admit_queued(&Principal::Reconciler, 100)
+        .await?;
+    Ok(())
 }
 
 /// One fleet pass: admit waiting work, then move every placement forward.
 pub(super) async fn tick(app: &Reconciler) -> Result<()> {
     let service = FleetService::new(app.database.clone());
-    service.admit_queued(&Principal::Reconciler, 100).await?;
+    admit_waiting(app).await?;
     retire_superseded_intents(&app.database, &service).await?;
     expire_queued(app, &service).await?;
     start_registering(app, AfterRefusal::RetryNow).await?;
@@ -428,7 +510,7 @@ pub(super) async fn tick(app: &Reconciler) -> Result<()> {
     }
     if retried {
         // Place the replacements now rather than on the next pass.
-        service.admit_queued(&Principal::Reconciler, 100).await?;
+        admit_waiting(app).await?;
     }
     Ok(())
 }
@@ -795,9 +877,7 @@ async fn refill(app: &Reconciler, now: i64) -> Result<()> {
         }
     }
     if finished {
-        FleetService::new(app.database.clone())
-            .admit_queued(&Principal::Reconciler, 100)
-            .await?;
+        admit_waiting(app).await?;
     }
     Ok(())
 }
@@ -878,9 +958,7 @@ async fn start_registering(app: &Reconciler, after_refusal: AfterRefusal) -> Res
         started |= left;
     }
     if started {
-        FleetService::new(app.database.clone())
-            .admit_queued(&Principal::Reconciler, 100)
-            .await?;
+        admit_waiting(app).await?;
     }
     Ok(())
 }
@@ -895,11 +973,14 @@ async fn placement_state(app: &Reconciler, placement: &Placement) -> Result<Opti
     )
 }
 
-/// Runners whose intent never found a host give up, so the pool can retry.
+/// Runners whose intent never found a host give up, so the pool can retry. The
+/// time counts from the operation: a retry's intent may have the turn, and so
+/// the time, of the request before it (#409).
 async fn expire_queued(app: &Reconciler, service: &FleetService) -> Result<()> {
     let stale = sqlx::query(
         "SELECT i.id,i.workload_id FROM workload_intents i JOIN runners r ON r.id=i.workload_id
-          WHERE i.status='queued' AND i.created_at<? AND r.status='starting'",
+           JOIN fleet_operations made ON made.id=i.id
+          WHERE i.status='queued' AND made.created_at<? AND r.status='starting'",
     )
     .bind(now_millis() - QUEUE_TIMEOUT_MILLIS)
     .fetch_all(&app.database)
@@ -1000,7 +1081,7 @@ async fn register_and_start(app: &Reconciler, placement: &Placement) -> Result<(
         .await?
         .context("prepare command is missing")?;
     let runner = sqlx::query(
-        "SELECT r.id,r.name,r.status,r.ci_platform,p.installation_id AS pool_installation,inst.account_login,p.scope,
+        "SELECT r.id,r.name,r.status,r.ci_platform,r.target_run_label,p.installation_id AS pool_installation,inst.account_login,p.scope,
                 p.labels,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.runner_group_id,repo.installation_id,repo.owner,repo.name AS repository
            FROM runners r JOIN runner_pools p ON p.id=r.pool_id
            JOIN installations inst ON inst.id=p.installation_id
@@ -1051,9 +1132,15 @@ async fn register_and_start(app: &Reconciler, placement: &Placement) -> Result<(
             organization: &account_login,
         },
     };
-    let labels: Vec<String> =
-        serde_json::from_str(&runner.get::<String, _>("labels")).unwrap_or_default();
-    let exclusive = runner.get::<bool, _>("exclusive_labels");
+    // A runner for one run has that run's label and no other of the pool's or
+    // the shared ones, so no other run's job is given to it (#409).
+    let (labels, exclusive) = match runner.get::<Option<String>, _>("target_run_label") {
+        Some(label) => (vec![label], true),
+        None => (
+            serde_json::from_str(&runner.get::<String, _>("labels")).unwrap_or_default(),
+            runner.get::<bool, _>("exclusive_labels"),
+        ),
+    };
     let material = if prepare.mode == RunnerMode::Ephemeral {
         let jit = app
             .github
@@ -1452,3 +1539,8 @@ fn runner_labels(
 fn external(value: i64) -> Result<ExternalId> {
     Ok(ExternalId::new(u64::try_from(value)?)?)
 }
+
+// #409: the fleet insert's own guard (T-owned mount).
+#[cfg(test)]
+#[path = "per_run_fleet_tests.rs"]
+mod per_run_tests;

@@ -135,27 +135,36 @@ impl FleetService {
         reason: &str,
     ) -> Result<bool, FleetError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let now = crate::now_millis();
-        let changed = sqlx::query(
-            "UPDATE workload_intents SET status='cancelled',reason_code=?,updated_at=?
-              WHERE id=? AND status='queued'
-                AND NOT EXISTS (SELECT 1 FROM workload_placements p WHERE p.intent_id=workload_intents.id)",
-        )
-        .bind(reason)
-        .bind(now)
-        .bind(operation_id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if changed == 1 {
-            sqlx::query("UPDATE fleet_operations SET status='cancelled',updated_at=? WHERE id=? AND status='queued'")
-                .bind(now)
-                .bind(operation_id)
-                .execute(&mut *tx)
-                .await?;
+        let cancelled = cancel_queued_in(&mut tx, operation_id, reason).await?;
+        tx.commit().await?;
+        Ok(cancelled)
+    }
+
+    /// [`FleetService::cancel_queued`] for a runner nobody needs any more
+    /// (#409): its row fails with `failure` in the same transaction, so there
+    /// is never a runner on the way whose start request is gone, nor a request
+    /// that takes a machine's room for a runner that is (#295).
+    pub async fn withdraw_queued(
+        &self,
+        operation_id: &str,
+        reason: &str,
+        failure: &str,
+    ) -> Result<bool, FleetError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let cancelled = cancel_queued_in(&mut tx, operation_id, reason).await?;
+        if cancelled {
+            sqlx::query(
+                "UPDATE runners SET status='failed',failure_reason=?,updated_at=?
+                  WHERE id=(SELECT workload_id FROM workload_intents WHERE id=?) AND status='starting'",
+            )
+            .bind(failure)
+            .bind(crate::now_millis())
+            .bind(operation_id)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
-        Ok(changed == 1)
+        Ok(cancelled)
     }
 
     #[must_use]
@@ -215,6 +224,34 @@ impl FleetService {
     ) -> Result<super::admission::SliceReport, FleetError> {
         super::admission::run_slice(&self.pool, controller, limit).await
     }
+}
+
+/// Cancels a start request that waits for a machine and has no placement.
+async fn cancel_queued_in(
+    connection: &mut sqlx::SqliteConnection,
+    operation_id: &str,
+    reason: &str,
+) -> Result<bool, FleetError> {
+    let now = crate::now_millis();
+    let changed = sqlx::query(
+            "UPDATE workload_intents SET status='cancelled',reason_code=?,updated_at=?
+              WHERE id=? AND status='queued'
+                AND NOT EXISTS (SELECT 1 FROM workload_placements p WHERE p.intent_id=workload_intents.id)",
+        )
+        .bind(reason)
+        .bind(now)
+        .bind(operation_id)
+        .execute(&mut *connection)
+        .await?
+        .rows_affected();
+    if changed == 1 {
+        sqlx::query("UPDATE fleet_operations SET status='cancelled',updated_at=? WHERE id=? AND status='queued'")
+                .bind(now)
+                .bind(operation_id)
+                .execute(&mut *connection)
+                .await?;
+    }
+    Ok(changed == 1)
 }
 
 /// Accepts an intent inside the caller's transaction, so a caller can create

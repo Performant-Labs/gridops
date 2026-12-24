@@ -156,6 +156,25 @@ pub const CLEANED_TO_FINISH: &str = select_placements!(
       ORDER BY p.created_at,p.id LIMIT ?1"
 );
 
+/// The failed placements to finish before any waiting request is placed (#409):
+/// their room is free, their runner is not yet replaced, and it is for one
+/// workflow run, or a request for such a runner waits in its pool. The
+/// replacement has the turn of the failed request, so that room is its. The
+/// finish queue leads, as for [`CLEANED_TO_FINISH`]. Binds nothing.
+pub const FAILED_BEFORE_ADMISSION: &str = select_placements!(
+    "placement_finish_queue q CROSS JOIN workload_placements p ON p.id=q.placement_id",
+    "WHERE p.state='failed' AND p.local_absence_proven_at IS NOT NULL
+        AND p.delayed_starts_excluded_at IS NOT NULL
+        AND EXISTS (SELECT 1 FROM runners replaced
+                     WHERE replaced.id=p.workload_id AND replaced.status='starting'
+                       AND (replaced.target_run_id IS NOT NULL
+                         OR EXISTS (SELECT 1 FROM workload_intents waiting
+                                      JOIN runners asking ON asking.id=waiting.workload_id
+                                     WHERE waiting.status='queued' AND waiting.pool_id=i.pool_id
+                                       AND asking.target_run_id IS NOT NULL)))
+      ORDER BY p.created_at,p.id"
+);
+
 /// How many inspects are open on one machine (`?1`) (#410), through the
 /// poll index: the planner would take `host_commands_host_kind_issued_idx`,
 /// which holds every inspect the machine was ever sent.
@@ -236,6 +255,13 @@ pub async fn cleaned_to_finish(
         .bind(limit)
         .fetch_all(pool)
         .await?;
+    to_placements(rows)
+}
+
+/// The failed placements to finish before any waiting request is placed
+/// ([`FAILED_BEFORE_ADMISSION`]).
+pub async fn failed_before_admission(pool: &SqlitePool) -> Result<Vec<Placement>, FleetError> {
+    let rows = sqlx::query(FAILED_BEFORE_ADMISSION).fetch_all(pool).await?;
     to_placements(rows)
 }
 
@@ -886,17 +912,12 @@ pub async fn issue_command(
 /// the statement names so that a different plan can't scan the finished ones
 /// (`workflow_jobs` is about 10 GB in production).
 ///
-/// Not for a runner somebody deleted or rebuilt in the console or through the
-/// API, or whose pool somebody deleted: that is an order to stop it, job or no
-/// job. The API marks the runner's `Runner deleted` event `ordered` for these,
-/// and only these; pausing, scaling or reconciling a pool removes runners too,
-/// without the mark. Found by `runner_events_runner_idx (runner_id,event,…)`.
+/// Not for a runner somebody ordered to stop
+/// ([`crate::open_job_keeps_runner!`]).
 pub const OPEN_JOB_NAMES_PLACEMENT_RUNNER: &str = concat!(
     "SELECT EXISTS (SELECT 1 FROM workload_placements p JOIN runners runner ON runner.id=p.workload_id
-      WHERE p.id=?1 AND NOT EXISTS (SELECT 1 FROM runner_events told
-                                     WHERE told.runner_id=runner.id AND told.event='Runner deleted'
-                                       AND json_extract(told.metadata,'$.ordered')=1) AND ",
-    crate::open_job_names_runner!(" INDEXED BY workflow_jobs_open_created_idx", "", "runner"),
+      WHERE p.id=?1 AND ",
+    crate::open_job_keeps_runner!("runner"),
     ")"
 );
 
@@ -1153,6 +1174,7 @@ mod end_worker_plan_tests {
             ("ENDED_RUNNER_HINTS", ENDED_RUNNER_HINTS),
             ("GONE_WITHOUT_CLEANUP", GONE_WITHOUT_CLEANUP),
             ("CLEANED_TO_FINISH", CLEANED_TO_FINISH),
+            ("FAILED_BEFORE_ADMISSION", FAILED_BEFORE_ADMISSION),
             ("OPEN_INSPECTS_ON_HOST", OPEN_INSPECTS_ON_HOST),
         ] {
             let plan = plan(&pool, statement).await?;
@@ -1161,7 +1183,7 @@ mod end_worker_plan_tests {
                 "ENDED_RUNNER_HINTS" | "GONE_WITHOUT_CLEANUP" => {
                     "SEARCH p USING INDEX workload_placements_state_idx"
                 }
-                "CLEANED_TO_FINISH" => "SCAN q",
+                "CLEANED_TO_FINISH" | "FAILED_BEFORE_ADMISSION" => "SCAN q",
                 _ => "SEARCH c USING INDEX host_commands_poll_idx",
             };
             assert!(
@@ -1172,7 +1194,7 @@ mod end_worker_plan_tests {
                 .iter()
                 .filter(|step| {
                     step.starts_with("SCAN ")
-                        && !(name == "CLEANED_TO_FINISH" && step.starts_with("SCAN q"))
+                        && !(expected == "SCAN q" && step.starts_with("SCAN q"))
                 })
                 .collect::<Vec<_>>();
             assert!(scans.is_empty(), "{name} scans {scans:?}: {plan:#?}");

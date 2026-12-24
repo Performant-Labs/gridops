@@ -18,12 +18,17 @@ use std::{
     time::Duration,
 };
 
+use gridops_core::idle_runner::LastShown;
 use tokio::time::Instant;
 
 /// A runner not asked about for this long is forgotten, which is how those that
 /// left by another way than [`Sightings::forget`] go. Longer than two passes can
 /// be apart: `reconcileIntervalSeconds` is an hour at most.
 const LIFETIME: Duration = Duration::from_hours(2);
+
+/// How long a runner shown listening counts as one that can take a job. A pass
+/// asks about a runner once a minute at most, and about eight per pool.
+const LISTENING_COUNTS_FOR: Duration = Duration::from_mins(5);
 
 /// How GitHub shows a runner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,6 +65,8 @@ pub(super) struct Sightings {
     seen: Mutex<HashMap<String, Sighting>>,
     /// When GitHub was last asked about a runner, answered or not.
     asked: Mutex<HashMap<String, Instant>>,
+    /// When the pass before this one began, and this one.
+    passes: Mutex<(Option<Instant>, Option<Instant>)>,
 }
 
 impl Sightings {
@@ -94,6 +101,44 @@ impl Sightings {
         }
     }
 
+    /// What GitHub last showed of every runner it was asked about: it decides
+    /// which one can be the one that stays for a queued job (#409). A runner
+    /// counts as listening only if it was shown so in the last few minutes
+    /// ([`LISTENING_COUNTS_FOR`]), or since the pass before this one began: passes
+    /// can be further apart.
+    pub(super) fn last_shown(&self) -> LastShown {
+        let now = Instant::now();
+        let previous_pass = self.passes().0;
+        let mut last = LastShown::default();
+        for (runner, sighting) in self.seen().iter() {
+            let recent = now.duration_since(sighting.last) < LISTENING_COUNTS_FOR
+                || previous_pass.is_some_and(|began| sighting.last >= began);
+            match sighting.shown {
+                Shown::Listening if recent => last.listening.insert(runner.clone()),
+                Shown::Offline => last.offline.insert(runner.clone()),
+                Shown::Listening | Shown::Busy => false,
+            };
+        }
+        last
+    }
+
+    fn passes(&self) -> MutexGuard<'_, (Option<Instant>, Option<Instant>)> {
+        self.passes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A pass over the pools begins.
+    pub(super) fn pass_begins(&self) {
+        let mut passes = self.passes();
+        *passes = (passes.1, Some(Instant::now()));
+    }
+
+    /// Whether GitHub last showed the runner listening for jobs.
+    pub(super) fn listens(&self, runner_id: &str) -> bool {
+        self.seen()
+            .get(runner_id)
+            .is_some_and(|sighting| sighting.shown == Shown::Listening)
+    }
+
     fn attempts(&self) -> MutexGuard<'_, HashMap<String, Instant>> {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -113,6 +158,11 @@ impl Sightings {
         self.attempts()
             .get(runner_id)
             .is_some_and(|at| Instant::now().duration_since(*at) < within)
+    }
+
+    /// When GitHub was last asked about the runner; never sorts first.
+    pub(super) fn last_asked(&self, runner_id: &str) -> Option<Instant> {
+        self.attempts().get(runner_id).copied()
     }
 
     /// The runner is being removed.

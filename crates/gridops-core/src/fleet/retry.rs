@@ -16,6 +16,11 @@
 //! job. One failed placement is retried at most once (a unique index on the
 //! intent enforces it), and a runner chain gets at most
 //! [`MAX_START_ATTEMPTS`] placements.
+//!
+//! Turn (#409): where a run waits in the pool, the replacement has the place of
+//! the failed request in the queue ([`MARK_RETRY`]). A start that always fails
+//! has it for the attempts of its chain only: what is asked for after them
+//! stands at the end, and the next in the queue is placed before.
 
 use serde_json::{Value, json};
 use sqlx::{Row as _, SqlitePool};
@@ -79,6 +84,30 @@ pub async fn released_with_lost_machine(
 pub(crate) const LAST_FAILURE_DETAIL: &str = "SELECT detail_json FROM fleet_events
   WHERE host_id=? AND placement_id=? AND kind=? ORDER BY cursor DESC LIMIT 1";
 
+/// Records the replacement of a runner, unless that was for one workflow run
+/// that needs no other runner ([`crate::run_needs_runner!`]). Binds the new id
+/// and name, the pool's configuration version, now twice, and the runner
+/// replaced.
+pub(super) const INSERT_REPLACEMENT: &str = concat!(
+    "INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,os,architecture,
+       status,ephemeral,configuration_version,runtime,gitlab_connection_id,target_run_id,target_run_label,
+       created_at,updated_at)
+     SELECT ?,pool_id,target_repository_id,?,provider,ci_platform,os,architecture,
+            'starting',ephemeral,?,runtime,gitlab_connection_id,target_run_id,target_run_label,?,?
+       FROM runners replaced
+      WHERE id=? AND (target_run_id IS NULL OR ",
+    crate::run_needs_runner!("replaced.target_run_id", "replaced.target_run_label"),
+    ")"
+);
+
+/// Makes a start request a retry. Binds its attempt, the failed placement, the
+/// machines to try last, when the failed request was made if the retry has its
+/// turn (else NULL), and the request. The request's operation keeps the time the
+/// retry was made, which its expiry counts from.
+const MARK_RETRY: &str = "UPDATE workload_intents
+    SET start_attempt=?,retry_of_placement_id=?,avoid_host_ids_json=?,created_at=COALESCE(?,created_at)
+  WHERE id=?";
+
 /// The replacement made for a failed start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Retry {
@@ -114,6 +143,9 @@ pub enum NotRetried {
     PoolNotProvisioning,
     /// The platform was switched off or changed since the runner was placed.
     ProfileChanged,
+    /// The runner was for one workflow run (#409), which has no job waiting for
+    /// it any more, or as many other runners on the way as it has.
+    RunNeedsNoRunner,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,7 +196,7 @@ pub async fn retry_failed_start(
                            AND c.state IN ('pending','delivered','accepted','running','uncertain'))
                   AS unsettled,
                 i.id AS intent_id,i.kind,i.pool_id,i.profile_id,i.expected_profile_revision,
-                i.start_attempt,i.avoid_host_ids_json,
+                i.start_attempt,i.avoid_host_ids_json,i.created_at AS requested_at,
                 r.status AS runner_status,r.target_repository_id,
                 rp.name AS pool_name,rp.paused,rp.state AS pool_state,rp.configuration_version,
                 EXISTS (SELECT 1 FROM settings WHERE key='provisioningPaused' AND value='true')
@@ -256,24 +288,30 @@ pub async fn retry_failed_start(
     let runner_id = Uuid::new_v4();
     let suffix = Uuid::new_v4().simple().to_string()[..8].to_owned();
     let name = format!("{}-{suffix}", row.get::<String, _>("pool_name"));
-    // The replacement is the same kind of runner for the same repository (or
+    // The runner that failed is done; the pool counts its replacement instead.
+    // First, so that it does not count as on the way for its run below.
+    sqlx::query("UPDATE runners SET status='failed',updated_at=? WHERE id=? AND status='starting'")
+        .bind(now)
+        .bind(&old_runner)
+        .execute(&mut *tx)
+        .await?;
+    // The replacement is the same kind of runner for the same run, if it was
+    // for one, and the same repository (or
     // GitLab connection), on the pool's current configuration. A GitLab
     // runner registers afresh, so its `gitlab_runner_id` is not copied.
-    sqlx::query(
-        "INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,os,architecture,
-           status,ephemeral,configuration_version,runtime,gitlab_connection_id,created_at,updated_at)
-         SELECT ?,pool_id,target_repository_id,?,provider,ci_platform,os,architecture,
-                'starting',ephemeral,?,runtime,gitlab_connection_id,?,?
-           FROM runners WHERE id=?",
-    )
-    .bind(runner_id.to_string())
-    .bind(&name)
-    .bind(row.get::<i64, _>("configuration_version"))
-    .bind(now)
-    .bind(now)
-    .bind(&old_runner)
-    .execute(&mut *tx)
-    .await?;
+    let replaced = sqlx::query(INSERT_REPLACEMENT)
+        .bind(runner_id.to_string())
+        .bind(&name)
+        .bind(row.get::<i64, _>("configuration_version"))
+        .bind(now)
+        .bind(now)
+        .bind(&old_runner)
+        .execute(&mut *tx)
+        .await?;
+    if replaced.rows_affected() == 0 {
+        // Nothing is kept: the caller retires the failed runner.
+        return Ok(RetryOutcome::NotRetried(NotRetried::RunNeedsNoRunner));
+    }
     let submission = submit_intent_in(
         &mut tx,
         &Principal::Reconciler,
@@ -292,20 +330,18 @@ pub async fn retry_failed_start(
     )
     .await?;
     let next_attempt = attempt + 1;
-    sqlx::query(
-        "UPDATE workload_intents SET start_attempt=?,retry_of_placement_id=?,avoid_host_ids_json=?
-          WHERE id=?",
-    )
-    .bind(next_attempt)
-    .bind(&id)
-    .bind(json!(avoided).to_string())
-    .bind(submission.operation_id.to_string())
-    .execute(&mut *tx)
-    .await?;
-    // The runner that failed is done; the pool counts its replacement instead.
-    sqlx::query("UPDATE runners SET status='failed',updated_at=? WHERE id=? AND status='starting'")
-        .bind(now)
-        .bind(&old_runner)
+    // The replacement itself is one of these when it is for a run.
+    let a_run_waits = sqlx::query(crate::per_run::QUEUED_RUN_STARTS)
+        .bind(row.get::<String, _>("pool_id"))
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+    sqlx::query(MARK_RETRY)
+        .bind(next_attempt)
+        .bind(&id)
+        .bind(json!(avoided).to_string())
+        .bind(a_run_waits.then(|| row.get::<i64, _>("requested_at")))
+        .bind(submission.operation_id.to_string())
         .execute(&mut *tx)
         .await?;
     let message = format!(

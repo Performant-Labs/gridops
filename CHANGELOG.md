@@ -69,12 +69,31 @@ Known problems in the current release are in the README's
   first; it also says how to roll back. (#402)
 - A pool that an older version left in `deleting` stays as it is after the
   upgrade: delete it again to finish it. (#402)
+- Migration `0068` adds the per-run setting to runner pools and, to runners, the
+  run and label each was registered for, with an index. No table is rewritten;
+  the index reads `runners` once (0.03 s for 200,000 rows). **Never roll back
+  while workflows ask for per-run labels:** an older version starts no runner
+  for them. See [Runners for one workflow
+  run](docs/per-run-runners.md#switch-it-off). (#409)
 - **Before rolling back** GridOps or an agent to a build from before #394,
   turn `inMemoryTmp` off on every pool that has it on and let the runners
   placed with it finish: the older build cannot read the setting. No
   migration. (#394)
 
 ### Added
+- **Runs are served in order, with runners registered for one run.** A job can
+  ask for `<pool label>--run-<run id>`. GridOps gives it a runner with that label
+  only, so GitHub can't hand the runner to a newer run. With the new pool setting
+  `perRunRunners` on, a pool serves merge queue runs and long waits first, then
+  the run that has waited longest, and removes a cancelled run's idle runners
+  after about 2 minutes. A run never gets more runners than it has waiting jobs,
+  over all pools. A run that can't be served now, because its Mac is full or
+  away for example, holds up no other job. Off by default. **Use it only for
+  labels whose pools are organization-wide with a minimum of 0, have one platform
+  each, on fleet machines, and share no machine** ([known limits](docs/per-run-runners.md#known-limits), #432). See
+  [Runners for one workflow run](docs/per-run-runners.md) for how to switch it on, and
+  [Changes for every pool](docs/per-run-runners.md#changes-for-every-pool) for
+  what changes without it. (#409)
 - **The Git cache can check its mirrors in memory.** Each check of a mirror's
   history writes a full copy of it to the machine's disk. Set
   `GRIDOPS_AGENT_GIT_CACHE_CHECK_MEMORY_MB` and the copies go in memory
@@ -195,6 +214,20 @@ Known problems in the current release are in the README's
 
 ### Changed
 
+- **A pool's maximum also holds when two passes run at once.** The statement that
+  records a runner checks it. A pool action that finds the last place just taken
+  answers `409`. (#409)
+- **A pool's desired count means its plain runners.** Runners for one run come on
+  top, within the pool's maximum, so a pool that serves such runs can show more
+  runners than its desired count. Nothing changes for other pools. (#409)
+- **An idle runner makes room for a waiting run although a plain job is queued,
+  once that job has waited 2 minutes.** Until then every idle runner that could
+  take the job stays; after that one stays for each such job, one that GitHub
+  shows online, and a runner that is offline stays for none. The time counts
+  from when GridOps learned that the job is queued. A job queued for longer that
+  GitHub hands out at just that moment can lose its runner. While no run waits, a
+  queued job keeps every machine runner that could take it, as before. No
+  migration. (#405, #409)
 - **A finished runner's slot is refilled within seconds when a request is
   already waiting for it.** A reconciler worker (every second) inspects the
   machine as soon as GitHub reports an ephemeral runner's job done, cleans the

@@ -153,6 +153,7 @@ struct PoolAccess {
     run_untagged: bool,
     choose_first: bool,
     choose_last: bool,
+    per_run_runners: bool,
     ephemeral: bool,
     paused: bool,
     state: String,
@@ -189,6 +190,10 @@ struct RunnerAccess {
     installation_id: i64,
     account_login: String,
     target_repository_id: Option<i64>,
+    /// Registered for one workflow run (#409). The reconciler removes it when
+    /// its run needs it no more, and knows when that is safe, so nothing here
+    /// removes it but an operator who asks for it.
+    for_a_run: bool,
     repository_owner: Option<String>,
     repository_name: Option<String>,
 }
@@ -821,7 +826,10 @@ pub async fn queued_jobs(
             let created_at = row.get::<i64, _>("created_at");
             let labels = json_array(row.get::<&str, _>("labels"));
             let missing_labels = if owner.is_none() {
-                offered.missing(&labels)
+                offered.missing(
+                    &gridops_core::per_run::requested_labels(&labels, row.get("run_id"))
+                        .pool_labels,
+                )
             } else {
                 Vec::new()
             };
@@ -1370,7 +1378,7 @@ pub async fn runner_pools(
         r#"SELECT p.id,p.name,p.scope,p.mode,p.provider,p.providers,p.labels,p.image,
           p.docker_image,p.tart_image,p.macos_runtime,p.desired_count,p.min_count,
           p.max_count,CAST(p.cpu_limit AS REAL) AS cpu_limit,p.memory_limit_mb,p.paused,p.state,
-          p.choose_first,p.choose_last,
+          p.choose_first,p.choose_last,p.per_run_runners,
           p.provision_failure_count,p.provision_retry_at,p.provision_circuit_open,i.account_login,
           (SELECT w.reason FROM runner_pool_waits w WHERE w.pool_id=p.id AND p.state IN ('waiting','provider-unavailable')) AS provision_wait_reason,
           CASE WHEN NOT EXISTS (
@@ -1427,6 +1435,7 @@ pub async fn runner_pools(
         "cpuLimit": row.get::<f64,_>("cpu_limit"), "memoryLimitMb": row.get::<i64,_>("memory_limit_mb"),
         "paused": row.get::<bool,_>("paused"), "state": row.get::<String,_>("state"), "accountLogin": row.get::<String,_>("account_login"),
         "chooseFirst": row.get::<bool,_>("choose_first"), "chooseLast": row.get::<bool,_>("choose_last"),
+        "perRunRunners": row.get::<bool,_>("per_run_runners"),
         "provisionFailureCount": row.get::<i64,_>("provision_failure_count"),
         "provisionRetryAt": iso_optional(row.try_get::<Option<i64>,_>("provision_retry_at").ok().flatten()),
         "provisionCircuitOpen": row.get::<bool,_>("provision_circuit_open"),
@@ -1589,6 +1598,7 @@ pub async fn runner_pool(
     detail["runUntagged"] = json!(pool.run_untagged);
     detail["chooseFirst"] = json!(pool.choose_first);
     detail["chooseLast"] = json!(pool.choose_last);
+    detail["perRunRunners"] = json!(pool.per_run_runners);
     detail["builtinRunnerHostEnabled"] = json!(builtin_enabled);
     detail["cannotRun"] = cannot_run(blocked);
     Ok(Json(detail))
@@ -1738,6 +1748,7 @@ pub async fn update_runner_pool(
     let choose_first = input.choose_first.unwrap_or(pool.choose_first);
     let choose_last = input.choose_last.unwrap_or(pool.choose_last);
     validate_pool_choice(choose_first, choose_last).map_err(ApiError::BadRequest)?;
+    let per_run_runners = input.per_run_runners.unwrap_or(pool.per_run_runners);
     let repository_ids = if pool.scope == "repository" {
         input.repository_ids.clone().unwrap_or_else(|| {
             if existing_repository_ids.is_empty() {
@@ -1853,7 +1864,7 @@ pub async fn update_runner_pool(
     let result = sqlx::query(
         r#"UPDATE runner_pools SET installation_id=?,name=?,mode=?,provider=?,providers=?,labels=?,image=?,docker_image=?,tart_image=?,macos_runtime=?,desired_count=?,min_count=?,
           max_count=?,cpu_limit=?,memory_limit_mb=?,ephemeral=?,runner_group_id=?,run_untagged=?,
-          choose_first=?,choose_last=?,
+          choose_first=?,choose_last=?,per_run_runners=?,
           autoscaling_enabled=?,queue_scale_factor=?,idle_timeout_minutes=?,
           repository_id=?,
           configuration_version=configuration_version+?,
@@ -1880,6 +1891,7 @@ pub async fn update_runner_pool(
     .bind(run_untagged)
     .bind(choose_first)
     .bind(choose_last)
+    .bind(per_run_runners)
     .bind(input.autoscaling_enabled)
     .bind(input.queue_scale_factor)
     .bind(input.idle_timeout_minutes)
@@ -1987,6 +1999,7 @@ pub async fn update_runner_pool(
             "runUntagged": run_untagged,
             "chooseFirst": choose_first,
             "chooseLast": choose_last,
+            "perRunRunners": per_run_runners,
             "configurationVersion": pool.configuration_version + version_increment,
         }),
     )
@@ -2268,7 +2281,8 @@ pub async fn workflow_run(
                     &user,
                     run.get::<i64, _>("repository_id"),
                     run.get::<i64, _>("installation_id"),
-                    &labels,
+                    // A label of this run stands for the pool label in it.
+                    &gridops_core::per_run::requested_labels(&labels, run.get("id")),
                     waiting.get(&row.get::<i64, _>("id")),
                 )
                 .await?,
@@ -2757,8 +2771,8 @@ pub async fn create_runner_pool(
           id,installation_id,repository_id,name,scope,mode,provider,providers,labels,image,docker_image,tart_image,macos_runtime,desired_count,min_count,
           max_count,cpu_limit,memory_limit_mb,ephemeral,paused,state,created_by,created_at,updated_at,
           runner_group_id,autoscaling_enabled,queue_scale_factor,idle_timeout_minutes,run_untagged,
-          choose_first,choose_last
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,'active',?,?,?,?,?,?,?,?,?,?)"#,
+          choose_first,choose_last,per_run_runners
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,'active',?,?,?,?,?,?,?,?,?,?,?)"#,
     )
     .bind(&pool_id).bind(primary_installation_id).bind(repository_ids.first().copied()).bind(&input.name)
     .bind(&input.scope).bind(&input.mode).bind(&primary_provider).bind(&encoded_providers)
@@ -2768,6 +2782,7 @@ pub async fn create_runner_pool(
     .bind(input.memory_limit_mb).bind(input.mode == "ephemeral").bind(&user.id).bind(now).bind(now)
     .bind(runner_group_id).bind(input.autoscaling_enabled).bind(input.queue_scale_factor).bind(input.idle_timeout_minutes)
     .bind(run_untagged).bind(input.choose_first).bind(input.choose_last)
+    .bind(input.per_run_runners)
     .execute(&mut *transaction).await;
     if let Err(sqlx::Error::Database(error)) = &result
         && error.is_unique_violation()
@@ -2814,7 +2829,7 @@ pub async fn create_runner_pool(
         "runner_pool.created",
         "runner_pool",
         Some(&pool_id),
-        json!({ "name": input.name, "scope": input.scope, "providers": providers, "repositoryIds": repository_ids, "bitbucketConnectionIds": bitbucket_connections, "gitlabConnectionIds": gitlab_connections, "runUntagged": run_untagged, "chooseFirst": input.choose_first, "chooseLast": input.choose_last, "desiredCount": input.desired_count }),
+        json!({ "name": input.name, "scope": input.scope, "providers": providers, "repositoryIds": repository_ids, "bitbucketConnectionIds": bitbucket_connections, "gitlabConnectionIds": gitlab_connections, "runUntagged": run_untagged, "chooseFirst": input.choose_first, "chooseLast": input.choose_last, "perRunRunners": input.per_run_runners, "desiredCount": input.desired_count }),
     )
     .await?;
     // A new pool has no fleet execution yet. With the built-in host off it
@@ -4457,8 +4472,15 @@ async fn provision(
     .await?;
     let now = now_millis();
     // The pool may have been marked `deleting` since it was read above, so the
-    // insert asks again (#402).
-    let recorded = sqlx::query("INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,bitbucket_connection_id,status,ephemeral,configuration_version,runtime,created_at,updated_at) SELECT ?,?,?,?,?,?,?,'starting',?,?,?,?,? WHERE EXISTS (SELECT 1 FROM runner_pools WHERE id=? AND state!='deleting')")
+    // insert asks again (#402), and whether it is below its maximum: a pass of
+    // the reconciler may have started runners meanwhile (#409).
+    // It names no run: this is always one of the pool's plain runners, and no
+    // run counts it as on the way, though the pool's per-run setting is on and
+    // runs wait (#409). The reconciler starts theirs.
+    let recorded = sqlx::query(concat!(
+        "INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,bitbucket_connection_id,status,ephemeral,configuration_version,runtime,created_at,updated_at) SELECT ?,?,?,?,?,?,?,'starting',?,?,?,?,? WHERE ",
+        gridops_core::pool_takes_a_runner!("?", "0"),
+    ))
         .bind(&runner_id).bind(pool_id)
         .bind((platform == "github").then(|| target_repository.as_ref().map(|repository| repository.repository_id)).flatten())
         .bind(&runner_name).bind(&provider).bind(platform).bind(bitbucket_connection.as_ref().map(|connection| &connection.id)).bind(runner_ephemeral)
@@ -4470,7 +4492,17 @@ async fn provision(
         release_runner_capacity(state, &capacity_lease).await;
     }
     if !recorded? {
-        return Err(pool_being_deleted());
+        let stays: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM runner_pools WHERE id=? AND state!='deleting')",
+        )
+        .bind(pool_id)
+        .fetch_one(&state.database)
+        .await?;
+        return Err(if stays {
+            ApiError::Conflict("The pool already has its maximum number of runners.".into())
+        } else {
+            pool_being_deleted()
+        });
     }
     let result = async {
         let mut request = json!({
@@ -4757,6 +4789,7 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
         .find(|runner| {
             runner.ci_platform != "bitbucket"
                 && !runner.busy
+                && !runner.for_a_run
                 && runner.configuration_version < pool.configuration_version
                 && !out_of_sight(runner)
         })
@@ -4769,7 +4802,10 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
             .await?
             .into_iter()
             .filter(|runner| {
-                !runner.busy && active_status(&runner.runner_status) && !out_of_sight(runner)
+                !runner.busy
+                    && !runner.for_a_run
+                    && active_status(&runner.runner_status)
+                    && !out_of_sight(runner)
             })
             .collect::<Vec<_>>();
         let removed = idle.len();
@@ -4795,10 +4831,20 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
         }));
     }
     let refreshed = runners_for_pool(state, pool_id).await?;
-    let active = refreshed
+    // The desired count is of the plain runners. Those registered for one run
+    // are the reconciler's to start and remove, and share the maximum (#409).
+    let plain_desired = pool.desired_count as usize;
+    let in_service = refreshed
         .iter()
         .filter(|runner| active_status(&runner.runner_status))
+        .count();
+    let plain = refreshed
+        .iter()
+        .filter(|runner| !runner.for_a_run && active_status(&runner.runner_status))
         .collect::<Vec<_>>();
+    let missing = plain_desired
+        .saturating_sub(plain.len())
+        .min((pool.max_count as usize).saturating_sub(in_service));
     let mut provisioned = 0;
     let mut removed = 0;
     let mut handed_over = 0;
@@ -4807,21 +4853,21 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
     // pool's runners on machines, and a pool without fleet execution is shown
     // as unable to run.
     let host_on = builtin_host_enabled(state).await;
-    if active.len() < pool.desired_count as usize {
+    if missing > 0 {
         if starts_belong_to_reconciler(
             &json_array(&pool.providers),
             gitlab::pool_has_gitlab_targets(state, pool_id).await?,
         ) {
-            handed_over = pool.desired_count as usize - active.len();
+            handed_over = missing;
         } else if host_on {
-            for _ in active.len()..pool.desired_count as usize {
+            for _ in 0..missing {
                 provision(state, user, pool_id, None).await?;
                 provisioned += 1;
             }
         }
-    } else if active.len() > pool.desired_count as usize {
-        let count = active.len() - pool.desired_count as usize;
-        for runner in active
+    } else if plain.len() > plain_desired {
+        let count = plain.len() - plain_desired;
+        for runner in plain
             .into_iter()
             .filter(|runner| {
                 runner.ci_platform != "bitbucket" && !runner.busy && !out_of_sight(runner)
@@ -4837,6 +4883,10 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
         .iter()
         .filter(|runner| active_status(&runner.runner_status))
         .count();
+    let final_plain = final_runners
+        .iter()
+        .filter(|runner| !runner.for_a_run && active_status(&runner.runner_status))
+        .count();
     let outdated = final_runners
         .iter()
         .filter(|runner| runner.configuration_version < pool.configuration_version)
@@ -4844,7 +4894,7 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
     sqlx::query("UPDATE runner_pools SET state=?,updated_at=? WHERE id=? AND state!='deleting'")
         .bind(if outdated > 0 {
             "updating"
-        } else if final_active > pool.desired_count as usize {
+        } else if final_plain > plain_desired {
             "draining"
         } else {
             "active"
@@ -5097,7 +5147,7 @@ async fn pool_access(state: &AppState, user: &AuthUser, pool_id: &str) -> ApiRes
       p.mode,p.provider,p.providers,p.labels,p.image,p.docker_image,p.tart_image,p.macos_runtime,
       p.desired_count,p.min_count,p.max_count,
       CAST(p.cpu_limit AS REAL) AS cpu_limit,p.memory_limit_mb,
-      p.runner_group_id,p.run_untagged,p.choose_first,p.choose_last,p.ephemeral,p.paused,p.state,p.autoscaling_enabled,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.queue_scale_factor,
+      p.runner_group_id,p.run_untagged,p.choose_first,p.choose_last,p.per_run_runners,p.ephemeral,p.paused,p.state,p.autoscaling_enabled,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.queue_scale_factor,
       p.idle_timeout_minutes,p.configuration_version,p.provision_failure_count,
       p.provision_retry_at,p.provision_circuit_open,
       (SELECT w.reason FROM runner_pool_waits w WHERE w.pool_id=p.id AND p.state IN ('waiting','provider-unavailable')) AS provision_wait_reason
@@ -5129,7 +5179,7 @@ async fn runner_access(
       r.last_job_id,p.id AS pool_id,p.name AS pool_name,
       COALESCE(repo.installation_id,p.installation_id) AS installation_id,
       COALESCE(target_installation.account_login,primary_installation.account_login) AS account_login,
-      r.target_repository_id,
+      r.target_repository_id,r.target_run_id IS NOT NULL AS for_a_run,
       repo.owner AS repository_owner,repo.name AS repository_name FROM runners r
       JOIN runner_pools p ON p.id=r.pool_id
       JOIN installations primary_installation ON primary_installation.id=p.installation_id
@@ -5152,7 +5202,7 @@ async fn runners_for_pool(state: &AppState, pool_id: &str) -> ApiResult<Vec<Runn
       r.last_job_id,p.id AS pool_id,p.name AS pool_name,
       COALESCE(repo.installation_id,p.installation_id) AS installation_id,
       COALESCE(target_installation.account_login,primary_installation.account_login) AS account_login,
-      r.target_repository_id,
+      r.target_repository_id,r.target_run_id IS NOT NULL AS for_a_run,
       repo.owner AS repository_owner,repo.name AS repository_name FROM runners r
       JOIN runner_pools p ON p.id=r.pool_id
       JOIN installations primary_installation ON primary_installation.id=p.installation_id
@@ -5496,7 +5546,8 @@ fn workflow_run_json(row: &sqlx::sqlite::SqliteRow, system_admin: bool) -> Value
 /// - `paused`: the pool is paused.
 /// - `incompatible`: it can't run the job's labels.
 /// - `manual`: it can run the job but is in manual mode, so nothing starts a
-///   runner for it; the job waits for one of the pool's own runners.
+///   runner for it; the job waits for one of the pool's own runners, and one
+///   that asks for its run's label (#409) for autoscaling to be turned on.
 /// - `circuit_open`: its provisioning circuit is open.
 /// - `ready`: it owns the job and has room to start or free a runner for it.
 /// - `at_capacity`: it can run the job but has used up its room (`max_count`
@@ -5509,10 +5560,11 @@ async fn diagnose_queued_job(
     user: &AuthUser,
     repository_id: i64,
     installation_id: i64,
-    requested_labels: &[String],
+    requested: &gridops_core::per_run::RequestedLabels,
     waiting: Option<&gridops_core::WaitingJobPools>,
 ) -> ApiResult<Value> {
     use gridops_core::{PoolStanding, WaitingJobOwner};
+    let requested_labels = requested.pool_labels.as_slice();
     let rows = sqlx::query(
         r#"SELECT p.id,p.name,p.labels,p.providers,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.paused,p.provision_circuit_open,p.max_count,
           (SELECT json_group_array(json_array(fp.execution_os,fp.architecture,fp.placement))
@@ -5659,6 +5711,12 @@ async fn diagnose_queued_job(
         (Some(WaitingJobOwner::Scaling(_)), None) => {
             "A pool that also covers repositories you can't access will start a runner for this job."
                 .to_owned()
+        }
+        (Some(WaitingJobOwner::Manual { .. }), Some(pool)) if requested.run_label.is_some() => {
+            format!(
+                "No autoscaling pool can start a runner for this job. {} matches it but is in manual mode: GridOps does not start runners for queued jobs in manual mode, and the pool's own runners can't take a job that asks for a runner of its workflow run. The job will not start until autoscaling is turned on.",
+                pool["name"].as_str().unwrap_or_default()
+            )
         }
         (Some(WaitingJobOwner::Manual { .. }), Some(pool)) => {
             let name = pool["name"].as_str().unwrap_or_default();
@@ -5862,7 +5920,10 @@ fn capacity_window(window: &str) -> Option<(i64, i64)> {
 /// runner took its first job. Each phase counts the runners that got through it.
 async fn runner_start_phases(state: &AppState, user_id: &str, since: i64) -> ApiResult<Value> {
     let rows = sqlx::query(
-        r#"SELECT i.created_at AS requested_at,pl.created_at AS placed_at,
+        // A retry may have the turn, and so the time, of the request before it (#409).
+        r#"SELECT CASE WHEN i.retry_of_placement_id IS NULL THEN i.created_at ELSE
+               (SELECT made.created_at FROM fleet_operations made WHERE made.id=i.id) END AS requested_at,
+             pl.created_at AS placed_at,
              (SELECT MIN(c.issued_at) FROM host_commands c
                WHERE c.placement_id=pl.id AND c.kind='prepare_environment') AS prepare_sent_at,
              (SELECT MIN(result.received_at) FROM host_commands c

@@ -7,6 +7,10 @@
 // A NEW TEST FILE (crates/<crate>/tests/<name>.rs) needs one line below: "test <name>", in the part that
 // holds its crate's other files. New tests inside a program that is already listed need nothing.
 //
+// A program too slow for one part is cut into slices by the names of its tests (`slices` below). The last
+// slice runs what no other slice names, so a new test is always in one. Before a slice runs, the script asks
+// the built program for its tests and fails unless every one is in exactly one slice.
+//
 // The programs come from cargo itself (`cargo metadata`), so a new one cannot be missed. Node builtins only.
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
@@ -16,12 +20,29 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 /**
+ * Program -> its slices. Slice "<program> 1" runs the tests whose name contains one of the first list's words, "<program> 2" those of the
+ * second list that slice 1 does not run, and so on; "<program> rest" runs every test that contains none of the words.
+ */
+export const slices = {
+  "bin gridops-reconciler": [
+    ["::place_kept::", "::plain_behind_runs::", "::queued_jobs::", "::silent_machines::", "::who_stays::"],
+    ["per_run_"],
+  ],
+};
+
+/**
+ * How many tests of a named slice run at once. A CI runner has 1.5 processors, which the test harness counts as one.
+ * The rest slice keeps the harness's own number: it holds tests that read the shared log or allow a second of real time.
+ */
+const SLICE_THREADS = 2;
+
+/**
  * Part -> its programs. Balanced by the seconds each program took in the job of 2026-12-23 on 4675c14 (in brackets where it took 10 or more),
  * and grouped by crate, so that a part compiles as little as it can.
  */
 export const parts = {
-  // 863 s
-  1: ["bin gridops-reconciler" /* 863 */],
+  // The reconciler takes parts 1, 4 and 5.
+  1: ["bin gridops-reconciler rest"],
   // about 660 s: gridops-api, and the test files of gridops-core
   2: [
     "bin gridops-api" /* 120 */,
@@ -55,6 +76,9 @@ export const parts = {
     "test gitlab_pool_fleet",
     "test gitlab_pools",
     "test gitlab_runner_script",
+    "test per_run_places_plan",
+    "test per_run_runners",
+    "test per_run_settled_plan",
     "test pool_delete" /* 18 */,
     "test retention",
     "test unused_provider_images",
@@ -87,7 +111,38 @@ export const parts = {
     "doc gridops_core",
     "doc gridops_host_agent",
   ],
+  4: ["bin gridops-reconciler 1"],
+  5: ["bin gridops-reconciler 2"],
 };
+
+/** The names a program has in `parts`: its own, or one for each of its slices. */
+export function partNames(program, sliced = slices) {
+  const cut = Object.hasOwn(sliced, program) ? sliced[program] : undefined;
+  return cut ? [...cut.map((_, i) => `${program} ${i + 1}`), `${program} rest`] : [program];
+}
+
+/** The test harness's arguments for each slice of `program`, by the slice's name. */
+export function sliceFilters(program, sliced = slices) {
+  const skip = (words) => words.flatMap((word) => ["--skip", word]);
+  const lists = sliced[program];
+  return new Map([...lists.map((words, i) => [`${program} ${i + 1}`, [...words, ...skip(lists.slice(0, i).flat())]]), [`${program} rest`, skip(lists.flat())]]);
+}
+
+/** What is wrong with a program's slices, one line each: `all` is its full list of tests, `bySlice` the list of each slice. */
+export function sliceProblems(all, bySlice) {
+  const errors = all.length === 0 ? ["the program lists no tests"] : [];
+  const count = new Map(all.map((test) => [test, []]));
+  if (count.size !== all.length) errors.push("the program lists a test twice");
+  for (const [slice, tests] of bySlice) {
+    if (tests.length === 0) errors.push(`${slice} holds no test`);
+    for (const test of tests) {
+      if (count.has(test)) count.get(test).push(slice);
+      else errors.push(`${slice} holds ${test}, which the program does not list`);
+    }
+  }
+  for (const [test, at] of count) if (at.length !== 1) errors.push(at.length === 0 ? `${test} is in no slice, so CI would not run it` : `${test} is in ${at.join(" and ")}: it must be in one`);
+  return errors;
+}
 
 /** The workspace's packages with their targets, as cargo reads them. Compiles nothing. */
 export function workspacePackages() {
@@ -116,11 +171,12 @@ export function testPrograms(packages) {
 }
 
 /** What is wrong with `parts` for these programs, one line each. */
-export function problems(parts, programs) {
+export function problems(parts, programs, sliced = slices) {
   const where = new Map();
   for (const [part, names] of Object.entries(parts)) for (const name of names) where.set(name, [...(where.get(name) ?? []), part]);
-  const known = new Set(programs.map((p) => p.name));
-  const errors = programs.filter((p) => !where.has(p.name)).map((p) => `${p.name} (crate ${p.package}) is in no part, so CI would not run it: add "${p.name}" to a part in scripts/rust-test-parts.mjs`);
+  const named = programs.flatMap((p) => partNames(p.name, sliced).map((name) => ({ ...p, name })));
+  const known = new Set(named.map((p) => p.name));
+  const errors = named.filter((p) => !where.has(p.name)).map((p) => `${p.name} (crate ${p.package}) is in no part, so CI would not run it: add "${p.name}" to a part in scripts/rust-test-parts.mjs`);
   for (const [name, at] of where) {
     if (at.length > 1) errors.push(`${name} is in parts ${at.join(" and ")}: keep it in one`);
     if (!known.has(name)) errors.push(`part ${at[0]} names ${name}, which is no test program: remove it, or correct the name`);
@@ -149,6 +205,28 @@ export function commands(names, packages) {
   return list;
 }
 
+/** The tests the built program lists with these harness arguments. */
+function listTests(program, filter) {
+  const args = ["test", "--workspace", "--locked", "--quiet", "--bin", program.slice("bin ".length), "--", "--list", "--format", "terse", ...filter];
+  const ran = spawnSync("cargo", args, { cwd: root, encoding: "utf8", maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "inherit"] });
+  if (ran.status !== 0) throw new Error(`cargo ${args.join(" ")} failed: ${ran.error ?? `exit ${ran.status}`}`);
+  return ran.stdout.split("\n").filter((line) => line.endsWith(": test")).map((line) => line.slice(0, -": test".length));
+}
+
+/** Runs one slice, after checking on the built program that every test is in exactly one slice. Returns the exit code. */
+function runSlice(program, slice) {
+  const filters = sliceFilters(program);
+  const all = listTests(program, []);
+  const bySlice = new Map([...filters].map(([name, filter]) => [name, listTests(program, filter)]));
+  const errors = sliceProblems(all, bySlice);
+  for (const error of errors) console.error(`error: ${error}`);
+  if (errors.length > 0) return 1;
+  console.log(`all ${all.length} tests of ${program} are in exactly one slice: ${[...bySlice].map(([name, tests]) => `${name.slice(program.length + 1)} has ${tests.length}`).join(", ")}`);
+  const args = ["test", "--workspace", "--locked", "--bin", program.slice("bin ".length), "--", ...(slice === `${program} rest` ? [] : [`--test-threads=${SLICE_THREADS}`]), ...filters.get(slice)];
+  console.log(`cargo ${args.join(" ")}`);
+  return spawnSync("cargo", args, { cwd: root, stdio: "inherit" }).status ?? 1;
+}
+
 function main([command, part]) {
   const packages = workspacePackages();
   const programs = testPrograms(packages);
@@ -159,7 +237,12 @@ function main([command, part]) {
     return errors.length === 0 ? 0 : 1;
   }
   if (command === "run" && Object.hasOwn(parts, part ?? "")) {
-    for (const args of commands(parts[part], packages)) {
+    const cut = Object.keys(slices).flatMap((program) => partNames(program).map((slice) => ({ program, slice }))).filter(({ slice }) => parts[part].includes(slice));
+    for (const { program, slice } of cut) {
+      const status = runSlice(program, slice);
+      if (status !== 0) return status;
+    }
+    for (const args of commands(parts[part].filter((name) => !cut.some(({ slice }) => slice === name)), packages)) {
       console.log(`cargo ${args.join(" ")}`);
       const ran = spawnSync("cargo", args, { cwd: root, stdio: "inherit" });
       if (ran.status !== 0) return ran.status ?? 1;

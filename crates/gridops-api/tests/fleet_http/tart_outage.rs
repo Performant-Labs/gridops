@@ -565,7 +565,7 @@ impl OldManagerMacAsleep {
 
 /// `method path` as the fixture's admin, with a JSON body: the status and
 /// the body as text.
-async fn send(
+pub(super) async fn send(
     f: &Fixture,
     method: reqwest::Method,
     path: &str,
@@ -726,7 +726,7 @@ async fn with_an_older_manager_a_refused_admission_does_not_name_the_agent() -> 
     assert_the_agent_is_not_named(&f, &manager, "an admission", "admission", answer).await
 }
 
-fn app_private_key() -> Result<String> {
+pub(super) fn app_private_key() -> Result<String> {
     use rsa::pkcs1::{EncodeRsaPrivateKey as _, LineEnding};
     let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)?;
     Ok(key.to_pkcs1_pem(LineEnding::LF)?.to_string())

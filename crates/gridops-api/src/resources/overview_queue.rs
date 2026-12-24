@@ -34,6 +34,9 @@ const MAX_MISSING_LABEL_ALERTS: usize = 3;
 #[derive(Debug, Clone)]
 pub(super) struct WaitingJob {
     pub id: i64,
+    /// What it asks a pool for: its labels, with its run's own label (#409)
+    /// replaced by the pool label in it, so that is what is reported missing
+    /// when no pool has it.
     pub labels: Vec<String>,
     pub created_at: i64,
 }
@@ -305,7 +308,11 @@ async fn pools_with_platforms(
 fn waiting_job(row: &SqliteRow) -> WaitingJob {
     WaitingJob {
         id: row.get::<i64, _>("id"),
-        labels: json_array(row.get::<&str, _>("labels")),
+        labels: gridops_core::per_run::requested_labels(
+            &json_array(row.get::<&str, _>("labels")),
+            row.get("run_id"),
+        )
+        .pool_labels,
         created_at: row.get::<i64, _>("created_at"),
     }
 }
@@ -343,7 +350,7 @@ pub(super) async fn queue_breakdown(
     now: i64,
 ) -> ApiResult<QueueBreakdown> {
     let job_rows = sqlx::query(concat!(
-        "SELECT wj.id,wj.labels,wj.created_at ",
+        "SELECT wj.id,wj.run_id,wj.labels,wj.created_at ",
         visible_queued_jobs!()
     ))
     .bind(&user.id)
@@ -374,7 +381,7 @@ pub(crate) async fn fleet_queue_breakdown(
     now: i64,
 ) -> ApiResult<FleetQueueBreakdown> {
     let job_rows = sqlx::query(concat!(
-        "SELECT wj.id,wj.labels,wj.created_at,wj.category ",
+        "SELECT wj.id,wj.run_id,wj.labels,wj.created_at,wj.category ",
         fleet_queued_jobs!()
     ))
     .fetch_all(database)

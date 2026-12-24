@@ -581,8 +581,10 @@ async fn a_job_queued_anywhere_in_its_organization_keeps_a_runner_that_could_tak
     sql(
         database,
         &format!(
-            "{}{}{} UPDATE workflow_runs SET status='completed' WHERE id=33;",
+            "{}{}{}{} UPDATE workflow_runs SET status='completed' WHERE id=33;",
             queued_job(31, 10, r#"["self-hosted","macos"]"#),
+            // The pool runs it, but only by a runner of its own run (#409).
+            queued_job(32, 11, r#"["linux-large--run-32"]"#),
             queued_job(33, 11, r#"["linux-large"]"#),
             queued_job(34, 20, r#"["linux-large"]"#),
         ),
@@ -859,21 +861,37 @@ async fn a_smaller_pool_loses_an_idle_runner_at_once_and_none_with_a_job() -> Re
 #[tokio::test]
 async fn the_pick_and_the_claim_read_runners_and_jobs_through_indexes() -> Result<()> {
     const OPEN: &str = "workflow_jobs_open_created_idx";
+    const RUNNERS: [&str; 2] = ["r", "taken"];
+    const JOBS: [&str; 2] = ["wj", "run"];
     let directory = tempfile::Builder::new()
         .prefix("gridops-eviction-plan-")
         .tempdir()?;
     let database = gridops_core::connect_database_path(&directory.path().join("db.sqlite")).await?;
     let mut wrong = Vec::new();
-    for (name, statement, runner_index) in [
+    for (name, statement, runner_index, reads) in [
         (
             "IDLE_FLEET_RUNNERS",
             IDLE_FLEET_RUNNERS,
             "runners_pool_status_idx",
+            RUNNERS.to_vec(),
         ),
         (
             "CLAIM_IDLE_FLEET_RUNNER",
             CLAIM_IDLE_FLEET_RUNNER,
             "sqlite_autoindex_runners_1",
+            [RUNNERS, JOBS].concat(),
+        ),
+        (
+            "IDLE_PLAIN_RUNNERS",
+            gridops_core::idle_runner::IDLE_PLAIN_RUNNERS,
+            "runners_pool_status_idx",
+            RUNNERS.to_vec(),
+        ),
+        (
+            "WAITING_PLAIN_JOBS",
+            gridops_core::idle_runner::WAITING_PLAIN_JOBS,
+            "none of them",
+            JOBS.to_vec(),
         ),
     ] {
         let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -907,9 +925,10 @@ async fn the_pick_and_the_claim_read_runners_and_jobs_through_indexes() -> Resul
                 (step.starts_with("SEARCH ") || step.contains(OPEN))
                     && indexes.iter().any(|index| step.contains(index))
             });
-            let used = indexes
-                .iter()
-                .all(|index| steps.iter().any(|step| step.contains(index)));
+            let used = !reads.contains(&table)
+                || indexes
+                    .iter()
+                    .all(|index| steps.iter().any(|step| step.contains(index)));
             if !(bounded && used) {
                 wrong.push(format!("{name}, {table}: {plan:#?}"));
             }
@@ -1036,6 +1055,73 @@ async fn a_job_for_another_architecture_of_its_pool_does_not_keep_an_idle_runner
         );
         full.finish().await?;
     }
+    Ok(())
+}
+
+/// The runner's own platform was switched off or archived, so only the built-in
+/// host's still says which labels the pool runs. A queued job that asks for that
+/// host's architecture by name keeps the runner: in the pick, and in the claim
+/// when the job comes while GitHub is asked. Both statements need the
+/// architecture's name for this, so it fails when a value lands in another's
+/// place, as when numbered and anonymous binds are mixed.
+#[tokio::test]
+async fn the_pick_and_the_claim_know_the_built_in_hosts_architecture() -> Result<()> {
+    let architecture = gridops_core::runner_arch_label().to_lowercase();
+    let job = queued_job(
+        40,
+        11,
+        &format!(r#"["self-hosted","linux","{architecture}"]"#),
+    );
+    let mut wrong = Vec::new();
+    for off in ["enabled=0", "archived_at=1"] {
+        let platform_off = format!(
+            "UPDATE pool_execution_profiles SET architecture='{architecture}',{off} WHERE pool_id='pool-gh';"
+        );
+
+        let full = Full::new(1).await?;
+        let database = full.database();
+        full.let_work_wait().await?;
+        let picked = || idle_fleet_runner_to_evict(database, "pool-gh", now_millis());
+        sql(database, &platform_off).await?;
+        assert_eq!(
+            picked().await?.as_ref(),
+            Some(&full.runners[0].id),
+            "the setup: without the job the runner is picked"
+        );
+        sql(database, &job).await?;
+        if picked().await?.is_some() {
+            wrong.push(format!("{off}: the pick takes the runner"));
+        }
+        full.finish().await?;
+
+        let full = Full::new(1).await?;
+        let database = full.database();
+        shows(full.github(), &full.runners[0], "online", false);
+        full.let_work_wait().await?;
+        assert_eq!(full.after_a_pass().await?, [0], "first seen listening");
+        wait(database, 3).await?;
+        let held = Arc::new(tokio::sync::Barrier::new(2));
+        *locked(&full.github().lookups_meet) = Some(Arc::clone(&held));
+        let asked_before = locked(&full.github().runners_asked).len();
+        let arrival = async {
+            while locked(&full.github().runners_asked).len() == asked_before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            sql(database, &format!("{platform_off}{job}")).await?;
+            held.wait().await;
+            anyhow::Ok(())
+        };
+        let (left, arrived) = tokio::time::timeout(PASS_LIMIT, async {
+            tokio::join!(full.after_a_pass(), arrival)
+        })
+        .await?;
+        arrived?;
+        if left? != [0] {
+            wrong.push(format!("{off}: the claim takes the runner"));
+        }
+        full.finish().await?;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     Ok(())
 }
 
