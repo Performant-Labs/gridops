@@ -116,6 +116,9 @@ jobs behind it go on. The exception is a place that a warm runner on a machine
 left for it: that one is kept for half an hour or longer (see
 [Known limits](#known-limits)). A start that is refused or put off, because the
 Mac's slots are taken for example, stops only the jobs that need the same provider.
+So it is with a plain job ahead of a run or behind it, in a pool that also uses the
+built-in host: when no runner for it can start now, the jobs for other platforms go
+on, and the pool still refills its minimum.
 On machines a pool has at most one start request waiting per platform for its
 runs, for the run it serves next. When a run with an earlier turn arrives, a
 request of a later run that still waits is withdrawn, and asked for again
@@ -211,7 +214,10 @@ platforms.
   reason than a lack of room. No job behind the run gets the place meanwhile, and a
   start request behind it that would take the place on a machine is withdrawn. If
   another idle runner is left that no job needs, it makes way for the next of those
-  jobs instead. A pool keeps one place at a time.
+  jobs instead, and that job's runner starts once its own place is free. A pool keeps
+  one place at a time, and none for a plain job: if there is no room for its runner
+  by then, the place can go to another job or to the pool's minimum, and the job can
+  cost one more idle runner later.
   After that a further idle runner goes for this run only once the host has admitted
   one, and the run keeps that place twice as long as the last one, up to 32 hours. On
   the built-in Docker host, which has no line, that is so from the start. The
