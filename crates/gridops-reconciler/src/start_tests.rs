@@ -497,7 +497,15 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
             get(move || {
                 let log = Arc::clone(&slots);
                 async move {
-                    let (in_use, free) = if log.every_slot_taken() {
+                    let line = log
+                        .mac_line
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        .map(|line| line.free.min(2) as u64);
+                    let (in_use, free) = if let Some(free) = line {
+                        (2 - free, free)
+                    } else if log.every_slot_taken() {
                         (2, 0)
                     } else {
                         (
@@ -912,6 +920,7 @@ impl Setup {
             tart: Arc::new(tart_lane::TartLane::new(Arc::default(), watch_interval)),
             sightings: Arc::default(),
             demands: Arc::default(),
+            kept_places: Arc::default(),
         };
         Ok(Self {
             app,
@@ -969,6 +978,7 @@ impl Setup {
             )),
             sightings: Arc::default(),
             demands: Arc::default(),
+            kept_places: Arc::default(),
             ..self.app.clone()
         })
     }

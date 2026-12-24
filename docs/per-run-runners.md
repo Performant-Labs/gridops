@@ -193,27 +193,15 @@ job asks for its run's label and the pool carries that label.
 **A pool that mixes platforms or hosts.** It has more than one platform, or it
 runs on fleet machines and on the built-in host: Linux on machines and macOS on
 the built-in Mac, for example, or arm64 machines beside a built-in Docker host on
-x64. A pool with exactly one platform, on fleet machines only, has none of these
-four limits. The first three need the built-in host beside machines, the last one
-two platforms.
+x64. A pool with exactly one platform, on fleet machines only, has neither of
+these limits. The first needs the built-in host beside machines, the second two
+platforms.
 
-- **A run can wait for as long as the built-in host stays busy.** The
-  run's runner is for the built-in host, the pool is full, and its idle plain
-  runner is on a machine. That runner can't make way at once: its place is free
-  only when the machine has proved it gone. So the host's admission is given
-  back, and on the Mac the pool starts again at the end of the line. When the
-  place is free the host may be full again, and a new plain runner takes the
-  place. Then it all starts again. Each round costs an idle runner. With room on
-  the host the run starts a few passes later.
-- **A younger run can start before an older plain job that no idle runner can
-  take.** An idle runner of the other kind fills the pool's desired count, and
-  the pool's maximum keeps that count from rising, so GridOps doesn't ask for a
-  runner for the job. The idle runner makes way for the run instead. The job
-  comes first again after that, when a runner is missing.
-- **A younger run can start before an older plain job while another run's start
-  request waits for a machine.** The plain job then gets no idle runner's place,
-  and the run for the built-in host does. It can happen again for as long as that
-  request waits. A place that comes free by itself goes to the job.
+- **A run on the built-in host can cost an idle runner on a machine and still
+  wait for the host.** When the run's turn comes and the pool is full, one idle
+  runner leaves its machine first, and the run keeps that place until the host
+  takes it. On the Mac the pool also keeps its turn in the line. A reconciler
+  that restarts forgets the kept place, so the run can cost one more runner.
 - **The next plain runner may not be for the oldest plain job.** A pool with two
   platforms starts it on the platform that lacks the most runners, not on the one
   of the oldest job. Only prioritised jobs, and those that have waited longer

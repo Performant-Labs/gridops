@@ -130,6 +130,8 @@ struct Reconciler {
     sightings: Arc<sightings::Sightings>,
     /// What each pool's demand was when this pass first asked (#405).
     demands: Arc<demands::PassDemands>,
+    /// The places pools keep for a run while the built-in host is busy (#432).
+    kept_places: Arc<per_run::KeptPlaces>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -548,6 +550,7 @@ async fn main() -> Result<()> {
         )),
         sightings: Arc::default(),
         demands: Arc::default(),
+        kept_places: Arc::default(),
     };
 
     tracing::info!("GridOps Rust reconciler started");
@@ -1175,7 +1178,11 @@ async fn reconcile_pool(
     let mut starts = Vec::new();
     if !provisioning_blocked && !pool.paused {
         let missing = usize::try_from(desired)?.saturating_sub(plain_active(&refreshed));
-        starts = per_run::starts(&demand, missing);
+        let full = gridops_core::pool_places(&app.database, &pool.id)
+            .await?
+            .plain
+            <= 0;
+        starts = per_run::starts(&demand, missing, full);
     }
     let runs_wait = starts
         .iter()
@@ -1185,6 +1192,10 @@ async fn reconcile_pool(
     let mut capacity_deferred = false;
     let mut held_back = false;
     let mut starting = per_run::Starting::new(&demand);
+    starting.kept_place = per_run::kept_place(app, view, pool, builtin_enabled, &demand);
+    starting.kept_turn = starts.iter().position(|purpose| {
+        matches!(purpose, RunnerPurpose::Run(run) if starting.kept_place.as_ref() == Some(run))
+    });
     if !provisioning_blocked && !pool.paused {
         per_run::hold_platforms_without_machines(app, pool, builtin_enabled, &mut starting).await?;
     }
@@ -1251,6 +1262,12 @@ async fn reconcile_pool(
                 break;
             }
         };
+        if matches!(
+            attempt,
+            ProvisionAttempt::Provisioned | ProvisionAttempt::Started
+        ) {
+            per_run::place_is_used(app, pool, purpose, &mut starting);
+        }
         match attempt {
             ProvisionAttempt::Provisioned => {
                 provisioned += 1;
@@ -6954,6 +6971,7 @@ mod tests {
             )),
             sightings: Arc::default(),
             demands: Arc::default(),
+            kept_places: Arc::default(),
         })
     }
 
