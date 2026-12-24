@@ -120,6 +120,12 @@ pub(super) async fn save_profile(
             FleetError::InvalidRequest(targets::NO_ROOM_FOR_IN_MEMORY_TMP) => {
                 invalid_field(context, "inMemoryTmp")
             }
+            // The setting is the pool's, not in this body: the answer says it.
+            FleetError::InvalidRequest(gridops_core::PER_RUN_NEEDS_EPHEMERAL) => context
+                .error_with_message(
+                    ErrorCode::InvalidRequest,
+                    gridops_core::PER_RUN_NEEDS_EPHEMERAL,
+                ),
             error => fleet_error(context, &error),
         })?;
     record_profile_saved(&state, context, user.principal(), &path.pool_id, &body).await?;

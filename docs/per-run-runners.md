@@ -411,7 +411,7 @@ server comes first.
      while read -r id; do
        curl -sS "$GRIDOPS_URL/api/v1/runner-pools/$id" \
          -H "Authorization: Bearer $GRIDOPS_API_TOKEN" |
-         jq -c '{id, name, paused, maxCount, autoscalingEnabled, perRunRunners}'
+         jq -c '{id, name, mode, paused, maxCount, autoscalingEnabled, perRunRunners}'
      done
    ```
 
@@ -421,6 +421,9 @@ server comes first.
    runners by its queue. If it has to stay manual, another pool with autoscaling
    must carry the label and have room for all its jobs; if none does, leave the
    label out of step 4.
+
+   A pool with a persistent mode, its own or its machine platforms', is refused
+   the setting: see [The pool must be ephemeral](#the-pool-must-be-ephemeral).
 
    Then for each of those pools:
 
@@ -473,6 +476,41 @@ label, which also means that no workflow writes such a label itself.
 **To see that it works,** open a new run's job on GitHub: its runner's labels
 are the system labels and `<pool label>--run-<run id>`. In GridOps the waiting
 job is under its pool on the Overview and in Queued jobs, as any job is.
+
+### The pool must be ephemeral
+
+A runner for one run is meant to take one job and go, so the setting can't be
+on in a pool with a persistent mode. Two places hold a mode: the pool itself,
+and its machine platforms (fleet execution). Each way to save a pool answers
+`400` when it would bring the two together, and leaves the pool, its platforms and
+their targets as they were. (A repository or organization that the refused save
+named for the first time can stay in the list of known targets; no pool uses it.)
+Refused are:
+
+- creating a pool with the setting on and `mode` `persistent`;
+- turning the setting on while the pool's mode, or that of its machine
+  platforms, is persistent;
+- making a pool, or its machine platforms, persistent while the setting is on.
+  Platforms that are switched off don't count until they are switched on.
+
+> Per-run runners must be ephemeral: set the pool's mode and its platforms' to
+> ephemeral, or turn `perRunRunners` off.
+
+A pool that had both before this was refused keeps working, and its other
+settings can still be changed. Set its modes to ephemeral, or turn the setting
+off; after that the combination is refused there too. This finds such pools:
+
+```sh
+sqlite3 -readonly gridops.sqlite "
+  SELECT id, name FROM runner_pools pool
+   WHERE per_run_runners=1 AND (mode='persistent' OR EXISTS (
+     SELECT 1 FROM pool_execution_profiles platform
+      WHERE platform.pool_id=pool.id AND platform.enabled=1
+        AND platform.archived_at IS NULL AND platform.mode='persistent'));"
+```
+
+With the setting **off** nothing changes: a job that asks for its run's label
+in a persistent pool still gets a persistent runner registered for that run.
 
 ## Switch it off
 

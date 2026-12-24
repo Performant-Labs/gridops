@@ -118,6 +118,9 @@ async fn delete_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> ApiRes
     for runner in &runners {
         delete_runner_resources(state, user, runner, Removal::Ordered).await?;
     }
+    // What a pass would still do for its runners on machines, with their rows (#412).
+    gridops_core::provisioning::look_again_for_registrations_of_pool(&state.database, pool_id)
+        .await?;
     if !targets::delete_pool(&state.database, pool_id)
         .await
         .map_err(|error| ApiError::Internal(error.into()))?

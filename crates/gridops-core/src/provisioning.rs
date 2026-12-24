@@ -1,7 +1,8 @@
 //! Shared provisioning decisions and lifecycle obligations.
 //!
 //! The API and reconciler own their I/O adapters, credentials, and persistence
-//! details. This module owns the decisions that must not drift between them.
+//! details. This module owns the decisions that must not drift between them, and
+//! the writes by which a start and a deletion of its runner learn of each other.
 
 use crate::fleet::CiPlatform;
 
@@ -300,6 +301,161 @@ pub fn failure_cleanup(
         remove_provider_runner: provider_runner_registered,
         remove_manager_runner: manager_runner_created,
     }
+}
+
+/// Records the GitHub registration of a runner that starts, if it has one yet,
+/// and answers whether the runner is still wanted: `false` when it was deleted,
+/// by itself or with its pool, since the start recorded its row (#412). The start
+/// then goes no further and undoes what it made, since the deletion could not
+/// find that on the row. Both kinds of write take turns, so either the start
+/// sees the deletion here, or the deletion sees what the start has recorded.
+pub async fn still_wanted(
+    database: &sqlx::SqlitePool,
+    runner_id: &str,
+    github_runner_id: Option<i64>,
+) -> Result<bool, sqlx::Error> {
+    let updated = sqlx::query(
+        "UPDATE runners SET github_runner_id=COALESCE(?,github_runner_id),updated_at=?
+          WHERE id=? AND deleted_at IS NULL",
+    )
+    .bind(github_runner_id)
+    .bind(crate::now_millis())
+    .bind(runner_id)
+    .execute(database)
+    .await?;
+    Ok(updated.rows_affected() > 0)
+}
+
+/// A GitHub registration that has to go, whether or not its runner's row is
+/// still there.
+#[derive(Debug, Clone, Copy)]
+pub struct UnwantedRegistration<'a> {
+    pub runner_id: &'a str,
+    pub runner_name: &'a str,
+    pub installation_id: i64,
+    /// The organization, or the owner of `repository`.
+    pub owner: &'a str,
+    pub repository: Option<&'a str>,
+    /// Looked up by the runner's name when it is not known.
+    pub github_runner_id: Option<i64>,
+}
+
+/// Whether a start that failed was of a runner deleted meanwhile, by what came of
+/// `written`, the update that records the failure on a row still in service
+/// (#412). When that could not be written, as while the database is locked, the
+/// row is read: a start that can't say that it failed still has to undo itself.
+pub async fn deleted_meanwhile(
+    database: &sqlx::SqlitePool,
+    runner_id: &str,
+    written: Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error>,
+) -> Result<bool, sqlx::Error> {
+    let error = match written {
+        Ok(written) => return Ok(written.rows_affected() == 0),
+        Err(error) => error,
+    };
+    let in_service = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM runners WHERE id=? AND deleted_at IS NULL)",
+    )
+    .bind(runner_id)
+    .fetch_one(database)
+    .await;
+    if matches!(in_service, Ok(false)) {
+        Ok(true)
+    } else {
+        Err(error)
+    }
+}
+
+/// Removes a registration now, by its id or else by the runner's name, and
+/// answers the id of the one removed; `None` when GitHub knows none.
+pub async fn remove_registration_now(
+    github: &crate::GitHubClient,
+    token: &str,
+    registration: &UnwantedRegistration<'_>,
+) -> anyhow::Result<Option<i64>> {
+    let owner = registration.owner;
+    let target = match registration.repository {
+        Some(repository) => crate::RunnerTarget::Repository { owner, repository },
+        None => crate::RunnerTarget::Organization {
+            organization: owner,
+        },
+    };
+    let id = match registration.github_runner_id {
+        Some(id) => Some(id),
+        None => github
+            .runner_by_name(target, token, registration.runner_name)
+            .await?
+            .map(|runner| runner.id),
+    };
+    if let Some(id) = id {
+        let path = match registration.repository {
+            Some(repository) => format!("/repos/{owner}/{repository}/actions/runners/{id}"),
+            None => format!("/orgs/{owner}/actions/runners/{id}"),
+        };
+        github.delete(&path, token).await?;
+    }
+    Ok(id)
+}
+
+/// Has the reconciler remove a registration: it does so at the start of its next
+/// pass, and tries again until GitHub has removed it or doesn't know it. So a
+/// removal outlives the process that asked for it.
+pub async fn remove_registration(
+    database: &sqlx::SqlitePool,
+    registration: &UnwantedRegistration<'_>,
+) -> Result<(), sqlx::Error> {
+    let now = crate::now_millis();
+    sqlx::query(
+        "INSERT INTO github_runner_cleanup (id,installation_id,target_owner,target_repository,
+           github_runner_id,runner_name,next_attempt_at,created_at,updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+           github_runner_id=COALESCE(excluded.github_runner_id,github_runner_cleanup.github_runner_id),
+           next_attempt_at=excluded.next_attempt_at,updated_at=excluded.updated_at",
+    )
+    .bind(registration.runner_id)
+    .bind(registration.installation_id)
+    .bind(registration.owner)
+    .bind(registration.repository)
+    .bind(registration.github_runner_id)
+    .bind(registration.runner_name)
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .execute(database)
+    .await?;
+    Ok(())
+}
+
+/// For a pool about to be deleted with its rows: has the reconciler look once
+/// more, by name, for the registrations of its deleted persistent runners whose
+/// container a machine has removed, where nobody has found one (#412). Such a
+/// runner registers itself, maybe after its deletion looked. A pass does this when
+/// it finishes the placement, which it can't any more once the rows are gone. The
+/// placements still to be finished lead, so the pool's history is not read.
+pub async fn look_again_for_registrations_of_pool(
+    database: &sqlx::SqlitePool,
+    pool_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO github_runner_cleanup (id,installation_id,target_owner,target_repository,
+           runner_name,next_attempt_at,created_at,updated_at)
+         SELECT r.id,COALESCE(repo.installation_id,pool.installation_id),
+                COALESCE(repo.owner,home.account_login),repo.name,r.name,?1,?1,?1
+           FROM placement_finish_queue unfinished
+           CROSS JOIN workload_placements placed ON placed.id=unfinished.placement_id
+           CROSS JOIN runners r ON r.id=placed.workload_id
+           CROSS JOIN runner_pools pool ON pool.id=r.pool_id
+           CROSS JOIN installations home ON home.id=pool.installation_id
+           LEFT JOIN repositories repo ON repo.id=r.target_repository_id
+          WHERE r.pool_id=?2 AND placed.state='cleaned' AND r.ci_platform='github'
+            AND r.ephemeral=0 AND r.deleted_at IS NOT NULL AND r.github_runner_id IS NULL
+         ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(crate::now_millis())
+    .bind(pool_id)
+    .execute(database)
+    .await?;
+    Ok(())
 }
 
 /// Wraps a runner launch so the job's console output reaches the container's

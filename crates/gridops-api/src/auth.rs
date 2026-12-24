@@ -368,6 +368,9 @@ async fn persist_user_role(
     Ok(())
 }
 
+/// Gives a user who has just signed in a session and returns its cookie.
+/// `Unauthorized` when the user holds no GitHub token: their authorization was
+/// revoked while they signed in (#408).
 pub async fn create_session(
     state: &AppState,
     user_id: &str,
@@ -376,9 +379,22 @@ pub async fn create_session(
     let token = random_token(32);
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_millis();
-    sqlx::query("INSERT INTO sessions (id,token_hash,user_id,user_agent,expires_at,last_seen_at,created_at) VALUES (?,?,?,?,?,?,?)")
-        .bind(id).bind(hash_token(&token)).bind(user_id).bind(user_agent).bind(now + SESSION_TTL_MILLIS).bind(now).bind(now)
-        .execute(&state.database).await?;
+    let created = sqlx::query(
+        "INSERT INTO sessions (id,token_hash,user_id,user_agent,expires_at,last_seen_at,created_at)
+         SELECT ?,?,id,?,?,?,? FROM users WHERE id=? AND access_token<>''",
+    )
+    .bind(id)
+    .bind(hash_token(&token))
+    .bind(user_agent)
+    .bind(now + SESSION_TTL_MILLIS)
+    .bind(now)
+    .bind(now)
+    .bind(user_id)
+    .execute(&state.database)
+    .await?;
+    if created.rows_affected() == 0 {
+        return Err(ApiError::Unauthorized);
+    }
     let signed = format!(
         "{token}.{}",
         state.vault.sign(&token).map_err(ApiError::Internal)?

@@ -1088,6 +1088,83 @@ where
     value.parse().map_err(FleetError::from)
 }
 
+/// The reason on a start request that was cancelled because its runner went.
+const RUNNER_GONE: &str = "runner_gone";
+
+/// The start request of a runner that still waits for a machine. Binds the
+/// runner.
+pub(crate) const REQUEST_OF_RUNNER: &str =
+    "SELECT id FROM workload_intents WHERE workload_id=? AND status='queued'";
+
+/// Cancels the start request of a runner that is being deleted, if it still
+/// waits for a machine (#295). In the caller's transaction, the one that marks
+/// the runner deleted: a request without its runner counts as work that waits
+/// until it goes. One look-up by the runner.
+///
+/// # Errors
+/// A read or a write failed.
+pub async fn cancel_request_of_runner_in(
+    connection: &mut sqlx::SqliteConnection,
+    runner_id: &str,
+) -> Result<(), FleetError> {
+    let waiting: Vec<String> = sqlx::query_scalar(REQUEST_OF_RUNNER)
+        .bind(runner_id)
+        .fetch_all(&mut *connection)
+        .await?;
+    for request in waiting {
+        cancel_queued_in(connection, &request, RUNNER_GONE).await?;
+    }
+    Ok(())
+}
+
+/// How many start requests one write transaction of the sweep cancels.
+const SWEEP_BATCH: usize = 100;
+
+/// The start requests that wait for a machine though their runner is deleted or
+/// failed. Binds how many.
+pub(crate) const REQUESTS_OF_GONE_RUNNERS: &str = concat!(
+    "SELECT i.id FROM workload_intents i
+      WHERE i.status='queued'
+        AND NOT EXISTS (SELECT 1 FROM workload_placements p WHERE p.intent_id=i.id)
+        AND ",
+    super::admission::runner_is_gone!(),
+    " LIMIT ?"
+);
+
+impl FleetService {
+    /// Cancels every start request that waits though its runner is deleted or
+    /// failed, and answers how many (#295): those of a runner that failed or was
+    /// deleted by another way than [`cancel_request_of_runner_in`], or before it
+    /// existed. Nobody waits for them, so whatever their age. Writes no runner's
+    /// row. A runner never comes back from either state, so they are read
+    /// before the write lock is taken, and a pass that finds none takes none.
+    ///
+    /// # Errors
+    /// A read or a write failed; the batches before it stay cancelled.
+    pub async fn cancel_requests_of_gone_runners(&self) -> Result<usize, FleetError> {
+        let mut cancelled = 0;
+        loop {
+            let gone: Vec<String> = sqlx::query_scalar(REQUESTS_OF_GONE_RUNNERS)
+                .bind(i64::try_from(SWEEP_BATCH).unwrap_or(i64::MAX))
+                .fetch_all(&self.pool)
+                .await?;
+            if gone.is_empty() {
+                return Ok(cancelled);
+            }
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            for request in &gone {
+                cancelled += usize::from(cancel_queued_in(&mut tx, request, RUNNER_GONE).await?);
+            }
+            tx.commit().await?;
+            if gone.len() < SWEEP_BATCH {
+                return Ok(cancelled);
+            }
+            // Lets another writer in between two batches.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "service_gitlab_tests.rs"]
 mod gitlab_access_tests;

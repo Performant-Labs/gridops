@@ -904,6 +904,35 @@ async fn rebalancing_takes_no_runner_that_connects_or_has_a_job() -> Result<()> 
     setup.finish().await
 }
 
+/// A runner deleted after a pass has read it, and before the pass writes what
+/// the manager says of its container, stays deleted (#412).
+#[tokio::test]
+async fn a_pass_does_not_put_a_deleted_runner_back_in_service() -> Result<()> {
+    let setup = built_in("organization", "NULL", 2).await?;
+    let database = &setup.app.database;
+    pass(&setup).await?;
+    let started = ci_runners(&setup).await?;
+    assert_eq!(started.len(), 2, "{started:?}");
+    let (older, newer) = (&started[0].id, &started[1].id);
+    // The newest is the first to be written, and the other one goes then.
+    sql(
+        database,
+        &format!(
+            "UPDATE runners SET created_at=created_at+1 WHERE id='{newer}';
+             CREATE TRIGGER meanwhile AFTER UPDATE OF last_heartbeat_at ON runners WHEN NEW.id='{newer}'
+               BEGIN UPDATE runners SET status='deleted',deleted_at=1 WHERE id='{older}'; END;"
+        ),
+    )
+    .await?;
+    pass(&setup).await?;
+    let status: String = sqlx::query_scalar("SELECT status FROM runners WHERE id=?")
+        .bind(older)
+        .fetch_one(database)
+        .await?;
+    assert_eq!(status, "deleted");
+    setup.finish().await
+}
+
 /// An operator lowers a pool's size: an idle runner goes at once, however new
 /// it is, and not the one an open job names though its row is not marked busy.
 #[tokio::test]
@@ -1522,5 +1551,338 @@ async fn the_eviction_adds_little_to_a_pass_on_a_large_database() -> Result<()> 
     )
     .await?;
     eprintln!("MEASURE one pool_demand call: {:?}", started.elapsed());
+    full.finish().await
+}
+
+// ---------------------------------------------------------------------------
+// Start requests whose runner is gone (#295)
+// ---------------------------------------------------------------------------
+
+/// The pool's start requests that wait for a machine, each with its runner, the
+/// oldest first.
+async fn waiting_requests(database: &SqlitePool) -> Result<Vec<(String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT id,workload_id FROM workload_intents
+          WHERE pool_id='pool-gh' AND status='queued' ORDER BY created_at,rowid",
+    )
+    .fetch_all(database)
+    .await?)
+}
+
+/// A start request with its operation, and its runner's row.
+#[derive(Debug, PartialEq, Eq, FromRow)]
+struct Asked {
+    request: String,
+    operation: String,
+    runner: String,
+    failure: Option<String>,
+}
+
+fn asked(request: &str, runner: &str, failure: Option<&str>) -> Asked {
+    Asked {
+        request: request.to_owned(),
+        operation: request.to_owned(),
+        runner: runner.to_owned(),
+        failure: failure.map(str::to_owned),
+    }
+}
+
+async fn request(database: &SqlitePool, id: &str) -> Result<Asked> {
+    sqlx::query_as(
+        "SELECT i.status AS request,o.status AS operation,r.status AS runner,r.failure_reason AS failure
+           FROM workload_intents i JOIN fleet_operations o ON o.id=i.id
+           JOIN runners r ON r.id=i.workload_id WHERE i.id=?",
+    )
+    .bind(id)
+    .fetch_one(database)
+    .await
+    .context("the start request")
+}
+
+impl Full {
+    /// One more runner is wanted than the machine has room for: its request and
+    /// its row. As [`Full::let_work_wait`], the pass that makes it takes none.
+    async fn let_one_wait(&self) -> Result<(String, String)> {
+        for runner in &self.runners {
+            self.online_for(runner, 0).await?;
+        }
+        want(self.database(), self.runners.len() + 1).await?;
+        self.fleet.pass().await?;
+        let mut waiting = waiting_requests(self.database()).await?;
+        anyhow::ensure!(waiting.len() == 1, "{waiting:?} wait, not one");
+        self.age().await?;
+        Ok(waiting.remove(0))
+    }
+
+    /// Whether the pool's platform counts as one a machine could start a runner
+    /// of right away.
+    async fn machine_ready(&self) -> Result<bool> {
+        self.fleet.fresh().await?;
+        let profile: String =
+            sqlx::query_scalar("SELECT id FROM pool_execution_profiles WHERE pool_id='pool-gh'")
+                .fetch_one(self.database())
+                .await?;
+        Ok(
+            gridops_core::fleet::targets::machine_ready(self.database(), "pool-gh", &profile)
+                .await?,
+        )
+    }
+}
+
+/// A runner's row goes without its start request, as before this was fixed.
+async fn gone(database: &SqlitePool, runner: &str, status: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE runners SET status=?1,deleted_at=CASE WHEN ?1='deleted' THEN 1 END WHERE id=?2",
+    )
+    .bind(status)
+    .bind(runner)
+    .execute(database)
+    .await?;
+    Ok(())
+}
+
+/// The machine's one warm runner is registered with `platform`. A runner of
+/// another than GitHub gives up its place for any request that waits, so a dead
+/// one costs it; GitHub's goes only for a job that waits (#405).
+async fn registered_with(full: &Full, platform: &str) -> Result<()> {
+    shows(full.github(), &full.runners[0], "online", false);
+    sqlx::query("UPDATE runners SET ci_platform=? WHERE id=?")
+        .bind(platform)
+        .bind(&full.runners[0].id)
+        .execute(full.database())
+        .await?;
+    Ok(())
+}
+
+/// A request whose runner is gone is no work that waits: the pass cancels it,
+/// so the pool's one warm runner is not given up for it, and its platform counts
+/// as ready again. While its runner was there the request did wait.
+#[tokio::test]
+async fn a_request_whose_runner_is_gone_costs_no_warm_runner() -> Result<()> {
+    for (platform, status) in [
+        ("github", "deleted"),
+        ("github", "failed"),
+        ("gitlab", "deleted"),
+        ("gitlab", "failed"),
+    ] {
+        let what = format!("{platform}, {status}");
+        let full = Full::new(1).await?;
+        registered_with(&full, platform).await?;
+        let (dead, runner) = full.let_one_wait().await?;
+        assert!(!full.machine_ready().await?, "a live request waits");
+        gone(full.database(), &runner, status).await?;
+        want(full.database(), 1).await?;
+        assert!(!full.machine_ready().await?, "{what}: before the pass");
+
+        assert_eq!(full.after_a_pass().await?, [0], "{what}: first seen");
+        assert!(full.machine_ready().await?, "{what}: after the pass");
+        assert_eq!(
+            request(full.database(), &dead).await?,
+            // A failed runner is deleted by the pass, as any is.
+            asked("cancelled", "deleted", None),
+            "{what}"
+        );
+        wait(full.database(), 3).await?;
+        assert_eq!(
+            full.after_a_pass().await?,
+            [0],
+            "{what}: listening for the grace period"
+        );
+        assert_eq!(full.removals(), Vec::<String>::new(), "{what}");
+        full.finish().await?;
+    }
+    Ok(())
+}
+
+/// Nor in the pass that deletes the runner: that pass has looked for such
+/// requests before it scales the pool down, and gives up warm runners after.
+#[tokio::test]
+async fn a_pass_that_deletes_a_waiting_runner_gives_up_no_warm_one_for_it() -> Result<()> {
+    for platform in ["github", "gitlab"] {
+        let full = Full::new(1).await?;
+        registered_with(&full, platform).await?;
+        let (request_id, waiting) = full.let_one_wait().await?;
+        if platform == "github" {
+            assert_eq!(full.after_a_pass().await?, [0], "first seen listening");
+            wait(full.database(), 3).await?;
+        }
+        want(full.database(), 1).await?;
+        for pass in ["the pass that scales down", "the next"] {
+            assert_eq!(full.after_a_pass().await?, [0], "{platform}, {pass}");
+            assert_eq!(
+                request(full.database(), &request_id).await?,
+                asked("cancelled", "deleted", None),
+                "{platform}, {pass}: the runner that waited is the one deleted"
+            );
+        }
+        assert!(!runner(full.database(), &waiting).await?.in_service);
+        assert_eq!(full.removals(), Vec::<String>::new());
+        full.finish().await?;
+    }
+    Ok(())
+}
+
+/// The issue's own test: a runner deleted while it starts takes its request with
+/// it, in the same step, and the next pass places the pool's newer request.
+#[tokio::test]
+async fn deleting_a_starting_runner_cancels_its_request_and_the_next_one_is_placed() -> Result<()> {
+    let full = Full::new(1).await?;
+    let (app, database) = (&full.fleet.setup.app, full.database());
+    let (older, starting) = full.let_one_wait().await?;
+    let pool = load_pool(database, "pool-gh").await?.context("the pool")?;
+    let view = ManagerView::from_list(
+        manager_request::<ManagerRunners>(app, Method::GET, MANAGER_RUNNER_LIST, None).await?,
+    );
+    let starting = runners(app, "pool-gh")
+        .await?
+        .into_iter()
+        .find(|runner| runner.id == starting)
+        .context("the runner that starts")?;
+    assert!(delete_runner(app, &view, &pool, &starting).await?);
+    assert_eq!(
+        request(database, &older).await?,
+        asked("cancelled", "deleted", None)
+    );
+
+    let (newer, _) = full.let_one_wait().await?;
+    sql(database, "UPDATE host_resource_domains SET cpu_millis=2000").await?;
+    full.fleet.pass().await?;
+    assert_eq!(request(database, &newer).await?.request, "admitted");
+    assert_eq!(request(database, &older).await?.request, "cancelled");
+    full.finish().await
+}
+
+/// A pool that prefers machines and may use the built-in host starts its next
+/// runner on the machine that has room, whatever dead request it had there.
+#[tokio::test]
+async fn a_dead_request_sends_no_runner_to_the_built_in_host() -> Result<()> {
+    let full = Full::new(1).await?;
+    let (_, dead) = full.let_one_wait().await?;
+    gone(full.database(), &dead, "deleted").await?;
+    sql(
+        full.database(),
+        "UPDATE pool_execution_profiles SET placement='machines_first' WHERE pool_id='pool-gh';
+         UPDATE host_resource_domains SET cpu_millis=2000;",
+    )
+    .await?;
+    full.fleet.pass().await?;
+    assert_eq!(
+        full.fleet.setup.manager.starts("docker"),
+        Vec::<String>::new(),
+        "started on the built-in host"
+    );
+    let placed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workload_placements")
+        .fetch_one(full.database())
+        .await?;
+    assert_eq!(placed, 2, "the machine has the next runner too");
+    full.finish().await
+}
+
+/// Requests of runners that are gone can't be cancelled now, as when the
+/// database stays locked. The rest of the pass goes on: here a live request that
+/// waited too long still ends.
+#[tokio::test]
+async fn a_sweep_that_fails_does_not_end_the_pass() -> Result<()> {
+    let full = Full::new(1).await?;
+    let database = full.database();
+    want(database, 3).await?;
+    full.fleet.pass().await?;
+    let waiting = waiting_requests(database).await?;
+    let [dead, old] = waiting.as_slice() else {
+        bail!("two requests wait: {waiting:?}");
+    };
+    gone(database, &dead.1, "deleted").await?;
+    sql(
+        database,
+        &format!(
+            "DROP TRIGGER fleet_operations_immutable_request;
+             UPDATE fleet_operations SET created_at=created_at-{} WHERE id='{}';
+             CREATE TRIGGER busy BEFORE UPDATE ON workload_intents WHEN NEW.id='{}'
+               BEGIN SELECT RAISE(ABORT,'database is locked'); END;",
+            11 * MINUTE,
+            old.0,
+            dead.0
+        ),
+    )
+    .await?;
+    full.fleet.fresh().await?;
+    fleet::tick(&full.fleet.setup.app).await?;
+    assert_eq!(request(database, &dead.0).await?.request, "queued");
+    assert_eq!(request(database, &old.0).await?.request, "cancelled");
+
+    sql(database, "DROP TRIGGER busy").await?;
+    fleet::tick(&full.fleet.setup.app).await?;
+    assert_eq!(request(database, &dead.0).await?.request, "cancelled");
+    full.finish().await
+}
+
+/// A dead request goes whatever its age, and its runner's row is not written: a
+/// deleted runner stays deleted, also when its platform was replaced, and a
+/// failed one keeps its reason. A live request keeps its ten minutes, and only
+/// then fails its runner.
+#[tokio::test]
+async fn requests_expire_by_their_runner_and_no_runner_that_is_gone_is_written() -> Result<()> {
+    let full = Full::new(1).await?;
+    let database = full.database();
+    want(database, 6).await?;
+    full.fleet.pass().await?;
+    let waiting = waiting_requests(database).await?;
+    let [young, old, deleted, failed, replaced] = waiting.as_slice() else {
+        bail!("five requests wait: {waiting:?}");
+    };
+    sql(database, "DROP TRIGGER fleet_operations_immutable_request").await?;
+    for (id, _) in [old, replaced] {
+        sqlx::query("UPDATE fleet_operations SET created_at=created_at-? WHERE id=?")
+            .bind(11 * MINUTE)
+            .bind(id)
+            .execute(database)
+            .await?;
+    }
+    for ((_, runner), status) in [
+        (deleted, "deleted"),
+        (failed, "failed"),
+        (replaced, "deleted"),
+    ] {
+        gone(database, runner, status).await?;
+        sqlx::query("UPDATE runners SET failure_reason='its own',updated_at=7 WHERE id=?")
+            .bind(runner)
+            .execute(database)
+            .await?;
+    }
+    sqlx::query("UPDATE workload_intents SET reason_code='stale_profile_revision' WHERE id=?")
+        .bind(&replaced.0)
+        .execute(database)
+        .await?;
+
+    full.fleet.fresh().await?;
+    fleet::tick(&full.fleet.setup.app).await?;
+
+    assert_eq!(
+        request(database, &young.0).await?,
+        asked("queued", "starting", None)
+    );
+    assert_eq!(
+        request(database, &old.0).await?,
+        asked(
+            "cancelled",
+            "failed",
+            Some("No fleet host had capacity for this runner.")
+        )
+    );
+    for ((id, runner), status) in [
+        (deleted, "deleted"),
+        (failed, "failed"),
+        (replaced, "deleted"),
+    ] {
+        assert_eq!(
+            request(database, id).await?,
+            asked("cancelled", status, Some("its own"))
+        );
+        let updated: i64 = sqlx::query_scalar("SELECT updated_at FROM runners WHERE id=?")
+            .bind(runner)
+            .fetch_one(database)
+            .await?;
+        assert_eq!(updated, 7, "a {status} runner was written");
+    }
     full.finish().await
 }

@@ -41,7 +41,7 @@ const SLICE_THREADS = 2;
  * and grouped by crate, so that a part compiles as little as it can.
  */
 export const parts = {
-  // The reconciler takes parts 1, 4 and 5.
+  // The reconciler takes parts 1, 4 and 5. After part 1, CI runs its delete_during_start_tests once more with the real API (#412).
   1: ["bin gridops-reconciler rest"],
   // about 660 s: gridops-api, and the test files of gridops-core
   2: [
@@ -76,6 +76,7 @@ export const parts = {
     "test gitlab_pool_fleet",
     "test gitlab_pools",
     "test gitlab_runner_script",
+    "test per_run_modes_plan",
     "test per_run_places_plan",
     "test per_run_runners",
     "test per_run_settled_plan",

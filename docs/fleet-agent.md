@@ -856,16 +856,18 @@ reads it (see [Security](#security)):
     keeps moving is never cut, and one that stalls is the 60 s rule's.
   - The cache's other requests (the authorization check, `info/refs` and
     anything else passed through, a warm-up's listing, the GitHub App's
-    token) are asked again on a new connection, three connections in all.
+    token) are asked again on a new connection, three connections per try.
     Only a request that got no connection is: one GitHub may have received
-    is not sent again for this.
+    is not sent again for this. A fetch passed through is tried up to three
+    times (below), so it can open nine.
 
   git has no setting for this, so the cache follows its own `git fetch`
   through git's HTTP trace (`GIT_TRACE_CURL`, without data and with
   credentials redacted), which it reads in memory and never logs or writes
   to a file. git still makes the connection itself, so TLS stays between git
   and GitHub, and `HTTPS_PROXY` and `NO_PROXY` in the agent's environment
-  apply as before.
+  apply as before. A `git` whose trace the cache can't read is not held to
+  the 10 s; the agent warns of it once, without quoting the trace.
 - **Busy mirrors are kept warm.** Every
   `GRIDOPS_AGENT_GIT_CACHE_WARM_INTERVAL_SECS` (default 180, plus up to a
   quarter more at random), the cache warms each mirror a job used within
@@ -2020,21 +2022,35 @@ Linux:
   10 s, 60 s and 300 s. A kernel without pressure stall information (PSI)
   has no such file, and the agent reports none.
 - **Disk latency and use** of the whole disks behind Docker's data root
-  (`/var/lib/docker`) and the runner workspaces
-  (`/var/lib/gridops-agent/work`), each once: the mean time an I/O took
-  (await) and the share of the time the disk was busy (util), from
-  `/proc/diskstats`. A partition counts as its disk. The rates cover the
-  time since the agent's previous reading, at least 5 seconds, so the agent's
-  first sample after it starts has none. A Docker daemon configured with
-  another `data-root`, and a folder on a filesystem that is not a block
-  device (an overlay, a tmpfs, a btrfs subvolume), add no disk.
+  (`data-root` in `/etc/docker/daemon.json`, else `/var/lib/docker`) and the
+  runner workspaces (`/var/lib/gridops-agent/work`), each once: the mean time
+  an I/O took (await) and the share of the time the disk was busy (util), from
+  `/proc/diskstats`. The rates cover the time since the agent's previous
+  reading, at least 5 seconds, so the agent's first sample after it starts has
+  none.
+
+The agent looks the disks up once, when it starts; restart it after you install
+Docker, move its data root or mount another disk there. A partition counts as
+its disk, and an LVM or other device-mapper volume as its `dm-N`. A work folder
+that doesn't exist yet counts as the disk of its nearest existing parent; a
+Docker data root that doesn't exist adds no disk. A folder on btrfs counts as
+the device it is mounted from (one of them, when the filesystem has several),
+and one on an overlay as the disk of the overlay's upper folder, when the agent
+can see it. A folder in memory (tmpfs) or on the network adds no disk.
+
+The agent's account must be able to read `/etc/docker/daemon.json` to follow
+its `data-root`. When it can't, the agent uses the default and says so with a
+warning in its log, which never shows what the file holds. A data root given to
+`dockerd` on its command line is not followed.
 
 macOS and Windows agents report neither. The values show under **Latest
 measurement** on the machine's page and in the machine's **Now** section on
 **Fleet → Health**, where a machine whose I/O pressure (`full`, 5-minute
 average) stays at 5 % or more for 15 minutes raises an **I/O pressure**
-concern naming the machine and its busiest disk. I/O pressure is not the
-machine's **Pressure** badge: it never stops GridOps placing work there.
+concern naming the machine and its busiest disk. More than two minutes without a
+sample in that time raises none: the machine was not measured throughout. I/O
+pressure is not the machine's **Pressure** badge: it never stops GridOps placing
+work there.
 
 Upgrade GridOps before its agents: an older GridOps refuses a sample from a
 newer agent.

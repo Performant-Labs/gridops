@@ -41,6 +41,8 @@ mod builtin_host_budget;
 mod busy_database;
 #[path = "fleet_http/compat.rs"]
 mod compat;
+#[path = "fleet_http/delete_during_start.rs"]
+mod delete_during_start;
 #[path = "fleet_http/disk_alerts.rs"]
 mod disk_alerts;
 #[path = "fleet_http/host_delete.rs"]
@@ -53,6 +55,8 @@ mod inventory;
 mod io_pressure;
 #[path = "fleet_http/macos_vm_slots.rs"]
 mod macos_vm_slots;
+#[path = "fleet_http/per_run_persistent.rs"]
+mod per_run_persistent;
 #[path = "fleet_http/per_run_runners.rs"]
 mod per_run_runners;
 #[path = "fleet_http/placement.rs"]

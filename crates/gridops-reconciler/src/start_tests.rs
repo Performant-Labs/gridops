@@ -419,7 +419,8 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
                         )
                             .into_response();
                     }
-                    Status::NO_CONTENT.into_response()
+                    // The manager's own answer: the API reads its body.
+                    Json(json!({ "status": "deleted" })).into_response()
                 }
             }),
         )

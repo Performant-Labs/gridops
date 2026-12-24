@@ -6517,21 +6517,20 @@ async fn a_push_whose_connection_hangs_reaches_github_whole_and_once() -> Result
         .build()?;
     // Far more than a socket holds, and not the same all through.
     let pushed: Vec<u8> = (0..=250_u8).cycle().take(1 << 20).collect();
+    let push = |client: &reqwest::Client, host: &str| {
+        client
+            .post(format!("{host}/{OWNER}/{WIDGETS}/git-receive-pack"))
+            .header("content-type", "application/x-git-receive-pack-request")
+            .header("user-agent", JOB_AGENT)
+            .header("authorization", format!("basic {}", credential(ADMIN)))
+            .body(pushed.clone())
+            .send()
+    };
     fixture.github.door.hang(&[true]);
-    let response = client
-        .post(format!(
-            "https://github.com/{OWNER}/{WIDGETS}/git-receive-pack"
-        ))
-        .header("content-type", "application/x-git-receive-pack-request")
-        .header("user-agent", JOB_AGENT)
-        .header("authorization", format!("basic {}", credential(ADMIN)))
-        .body(pushed.clone())
-        .send()
-        .await
-        .context(format!(
-            "the push got no answer; the connections GitHub was opened: {:?}",
-            fixture.github.door.since(0)
-        ))?;
+    let response = push(&client, "https://github.com").await.context(format!(
+        "the push got no answer; the connections GitHub was opened: {:?}",
+        fixture.github.door.since(0)
+    ))?;
     let status = response.status().as_u16();
     let got: Vec<Vec<u8>> = lock(&fixture.github.seen)
         .iter()
@@ -6550,7 +6549,18 @@ async fn a_push_whose_connection_hangs_reaches_github_whole_and_once() -> Result
         got[0].len(),
         pushed.len()
     );
-    ensure!(status != 502, "the job did not get GitHub's answer");
+    // #404: the same push sent to GitHub itself, no cache in the way.
+    let ca = fs::read(fixture.run.dir.join("github-ca.pem"))?;
+    let straight = reqwest::Client::builder()
+        .no_proxy()
+        .tls_certs_only([reqwest::Certificate::from_pem(&ca)?])
+        .timeout(STEP)
+        .build()?;
+    let direct = push(&straight, &fixture.upstream).await?.status().as_u16();
+    ensure!(
+        status == direct && status != 502,
+        "the job got {status}, not GitHub's answer to the push, {direct}"
+    );
     Ok(())
 }
 

@@ -421,14 +421,32 @@ async fn signal(identity: &LocalResourceIdentity, kill: bool) {
 #[cfg(not(windows))]
 async fn signal(identity: &LocalResourceIdentity, kill: bool) {
     if let LocalResourceIdentity::NativeProcess { process_id, .. } = identity {
-        let _ = Command::new("kill")
-            .args([
-                if kill { "-KILL" } else { "-TERM" },
-                "--",
-                &format!("-{}", process_id.get()),
-            ])
-            .status()
-            .await;
+        signal_group(process_id.get(), kill).await;
+    }
+}
+
+/// Signals every process of the process group `id`: to end, or killed at once
+/// with `kill`. The Git cache's `git fetch` is given up with it too. A signal
+/// that fails is only a warning: the caller goes on.
+#[cfg(not(windows))]
+pub(crate) async fn signal_group(id: u64, kill: bool) {
+    let signal = if kill { "-KILL" } else { "-TERM" };
+    let sent = Command::new("kill")
+        .args([signal, "--", &format!("-{id}")])
+        .stdin(Stdio::null())
+        // Its reason goes into the log: in the same words on every machine.
+        .env("LC_ALL", "C")
+        .output()
+        .await;
+    match sent {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => tracing::warn!(
+            "couldn't send {signal} to process group {id}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        Err(error) => {
+            tracing::warn!("couldn't run `kill` to send {signal} to process group {id}: {error}");
+        }
     }
 }
 
@@ -618,6 +636,76 @@ const fn failed(code: FailureCode, retryable: bool) -> HelperResponse {
 mod tests {
     use super::*;
     use gridops_core::fleet::ids::PreparedEnvironmentId;
+
+    /// Stopping a runner reaches every process of its group, with the signal
+    /// asked for (#404): the output pipe ends only once the shell and the
+    /// `sleep` it started are both gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signalling_a_runner_ends_its_whole_process_group() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
+
+        for (kill, expected) in [(false, 15), (true, 9)] {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "sleep 60 & echo up; wait"])
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            let pid = child.id().context("no process ID")?;
+            let mut output = BufReader::new(child.stdout.take().context("no output")?);
+            let mut line = String::new();
+            output.read_line(&mut line).await?;
+            anyhow::ensure!(line == "up\n", "the group did not start: {line:?}");
+            let identity = LocalResourceIdentity::NativeProcess {
+                boot_id: UpstreamText::new("boot")?,
+                process_id: gridops_core::fleet::protocol::primitives::BoundedInteger::new(
+                    u64::from(pid),
+                )?,
+                start_marker: UpstreamText::new("start")?,
+            };
+            signal(&identity, kill).await;
+            tokio::time::timeout(Duration::from_secs(20), output.read_to_end(&mut Vec::new()))
+                .await
+                .context("a process of the group is still running")??;
+            let status = child.wait().await?;
+            anyhow::ensure!(
+                status.signal() == Some(expected),
+                "the runner ended with {status}, not signal {expected}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A signal that did not reach the runner's group is in the agent's log,
+    /// with the group and what `kill` said: a stop is reported as done all
+    /// the same, so nothing else would tell (#404 review).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_signal_that_fails_is_a_warning_with_what_kill_said() -> Result<()> {
+        // No system gives a process an id this high, and `kill` still reads
+        // it as the number it is.
+        const NOWHERE: u64 = 2_000_000_000;
+        let logged = crate::logged::Logged::default();
+        let _logging = logged.start();
+        let identity = LocalResourceIdentity::NativeProcess {
+            boot_id: UpstreamText::new("boot")?,
+            process_id: gridops_core::fleet::protocol::primitives::BoundedInteger::new(NOWHERE)?,
+            start_marker: UpstreamText::new("start")?,
+        };
+        signal(&identity, false).await;
+        let log = logged.text();
+        anyhow::ensure!(
+            log.lines().any(|line| line.contains(" WARN ")
+                && line.contains(&NOWHERE.to_string())
+                && line.contains("No such process")),
+            "no warning names the group and what `kill` said; the log:\n{log}"
+        );
+        Ok(())
+    }
 
     /// A cleanup by placement that finds no runner settles the placement,
     /// so nothing reaches the environment again: discarding it removes its

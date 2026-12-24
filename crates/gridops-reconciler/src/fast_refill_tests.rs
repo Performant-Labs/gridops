@@ -838,7 +838,10 @@ async fn burst(machines: u32, wanted: usize, mode: Mode) -> Result<Burst> {
             }
             woken |= early_pass_tests::woken(app);
             if mode == Mode::Early && woken && t >= round_from {
-                let (logs, _guard) = gitlab_lifecycle_tests::Logs::capture(); early_pass::round(app).await?; let rows: Vec<(String, String, i64)> = sqlx::query_as("SELECT r.status, COALESCE(p.state,(SELECT status||coalesce(reason_code,0) FROM workload_intents i WHERE i.workload_id=r.id),0), COUNT(*) FROM runners r LEFT JOIN workload_placements p ON p.workload_id=r.id GROUP BY 1,2").fetch_all(database).await?; eprintln!("DEBUG t={t} {rows:?} {}", logs.text());
+                let (logs, _guard) = gitlab_lifecycle_tests::Logs::capture();
+                early_pass::round(app).await?;
+                let rows: Vec<(String, String, i64)> = sqlx::query_as("SELECT r.status, COALESCE(p.state,(SELECT status||coalesce(reason_code,0) FROM workload_intents i WHERE i.workload_id=r.id),0), COUNT(*) FROM runners r LEFT JOIN workload_placements p ON p.workload_id=r.id GROUP BY 1,2").fetch_all(database).await?;
+                eprintln!("DEBUG t={t} {rows:?} {}", logs.text());
                 woken = false;
                 round_from = t + i64::try_from(early_pass::ROUND_GAP.as_millis())?;
             }

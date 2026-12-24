@@ -130,6 +130,23 @@ describe("the CI workflow", () => {
     assert.match(job("rust-tests"), /GRIDOPS_TEST_REQUIRE_TMPFS: "1"/);
   });
 
+  it("runs the tests of a deletion during a start with the real API too, in the part that has built them", () => {
+    const step = /      - name: Test deletions during a start with the real API\n((?:        .*\n)+)/.exec(job("rust-tests"))?.[1] ?? "";
+    const part = /^        if: matrix\.part == (\d)$/m.exec(step)?.[1];
+    // With a test beside the program, cargo builds with the features of the tests; it must be one that exists.
+    const beside = /^          cargo build --workspace --locked --bin gridops-api --test (\w+)\n          export GRIDOPS_TEST_API_BIN="\$PWD\/target\/debug\/gridops-api"$/m.exec(step)?.[1];
+    assert.ok(programs.some((p) => p.name === `test ${beside}`), `test ${beside}`);
+    const [, bin, filter] = /check-temp-leaks\.sh cargo test --workspace --locked --bin (\S+) -- (\S+) --include-ignored/.exec(step) ?? [];
+    // The slice that takes them, by their names: none of the other slices' words is in the filter, nor in a name of theirs.
+    const source = readFileSync(join(root, `crates/${bin}/src/${filter.replace("::", ".rs")}`), "utf8");
+    const names = [...source.matchAll(/^async fn (\w+)\(/gm)].map((found) => `${filter}${found[1]}`);
+    const words = slices[`bin ${bin}`].flat();
+    assert.deepEqual(names.filter((name) => words.some((word) => name.includes(word))), []);
+    assert.ok(parts[part].includes(`bin ${bin} rest`));
+    // A filter that matches nothing passes: the tests are there, and so is the one that needs the API.
+    assert.equal(source.match(/^#\[ignore = "needs GRIDOPS_TEST_API_BIN/gm)?.length, 1);
+  });
+
   it("keeps one job with the old name, which needs every Rust job and runs even when one of them did not pass", () => {
     assert.equal(workflow.split("name: Rust format, lint, and tests\n").length, 2);
     const summary = job("rust");

@@ -158,8 +158,8 @@ impl<H: RuntimeHelper + 'static> Supervisor<H> {
     }
 
     /// Replaces how the rates of the disks behind Docker and the runner
-    /// workspaces are read (tests, or a host whose Docker data root is not
-    /// the default).
+    /// workspaces are read (tests, or a host whose disks the agent can't
+    /// find).
     #[must_use]
     pub fn with_disk_io(mut self, reader: probe::DiskIoReader) -> Self {
         self.disks = std::sync::Mutex::new(reader);
