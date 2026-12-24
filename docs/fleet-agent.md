@@ -2014,14 +2014,19 @@ Linux:
   reading, at least 5 seconds, so the agent's first sample after it starts has
   none.
 
-The agent looks the disks up once, when it starts; restart it after you move
-Docker's data root or mount another disk there. A partition counts as its disk,
-and an LVM or other device-mapper volume as its `dm-N`. A folder that doesn't
-exist yet counts as the disk of its nearest existing parent. A folder on btrfs
-counts as the device it is mounted from (one of them, when the filesystem has
-several), and one on an overlay as the disk of the overlay's upper folder, when
-the agent can see it. A folder in memory (tmpfs) or on the network adds no
-disk. A data root given to `dockerd` on its command line is not followed.
+The agent looks the disks up once, when it starts; restart it after you install
+Docker, move its data root or mount another disk there. A partition counts as
+its disk, and an LVM or other device-mapper volume as its `dm-N`. A work folder
+that doesn't exist yet counts as the disk of its nearest existing parent; a
+Docker data root that doesn't exist adds no disk. A folder on btrfs counts as
+the device it is mounted from (one of them, when the filesystem has several),
+and one on an overlay as the disk of the overlay's upper folder, when the agent
+can see it. A folder in memory (tmpfs) or on the network adds no disk.
+
+The agent's account must be able to read `/etc/docker/daemon.json` to follow
+its `data-root`. When it can't, the agent uses the default and says so with a
+warning in its log, which never shows what the file holds. A data root given to
+`dockerd` on its command line is not followed.
 
 macOS and Windows agents report neither. The values show under **Latest
 measurement** on the machine's page and in the machine's **Now** section on

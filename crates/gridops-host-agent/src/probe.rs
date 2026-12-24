@@ -2,13 +2,13 @@
 //! the platform adapters; until then the agent reports only its physical root
 //! domain, and unknown values stay unknown rather than zero.
 
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
 use std::{
     collections::HashMap,
     path::Path,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "linux")]
+use std::{io::ErrorKind, path::PathBuf};
 
 use gridops_core::fleet::{
     domain::{Architecture, ExecutionOs},
@@ -562,13 +562,61 @@ const DOCKER_DATA_ROOT: &str = "/var/lib/docker";
 #[cfg(target_os = "linux")]
 const MAX_OVERLAYS: usize = 4;
 
-/// What a mount's files are stored on.
+/// One line of `/proc/self/mountinfo`: `ID PARENT MAJOR:MINOR ROOT
+/// MOUNT-POINT OPTIONS [TAGS] - TYPE SOURCE SUPER-OPTIONS`.
 #[cfg(target_os = "linux")]
-enum MountSource {
-    /// A device node, such as `/dev/nvme0n1p2` or `/dev/mapper/vg-data`.
-    Device(PathBuf),
+struct Mount<'a> {
+    id: &'a str,
+    /// The mount this one is on, whose ID the table may not have.
+    parent: &'a str,
+    /// `MAJOR:MINOR`.
+    number: &'a str,
+    point: PathBuf,
+    kind: &'a str,
+    source: PathBuf,
+    options: &'a str,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> Mount<'a> {
+    fn parse(line: &'a str) -> Option<Self> {
+        let (mount, filesystem) = line.split_once(" - ")?;
+        let mut mount = mount.split(' ');
+        let mut filesystem = filesystem.split(' ');
+        Some(Self {
+            id: mount.next()?,
+            parent: mount.next()?,
+            number: mount.next()?,
+            point: unescaped(mount.nth(1)?),
+            kind: filesystem.next()?,
+            source: unescaped(filesystem.next()?),
+            options: filesystem.next()?,
+        })
+    }
+
+    fn depth(&self) -> usize {
+        self.point.components().count()
+    }
+
     /// The folder an overlay writes to.
-    OverlayUpper(PathBuf),
+    fn overlay_upper(&self) -> Option<PathBuf> {
+        self.options
+            .split(',')
+            .find_map(|option| option.strip_prefix("upperdir="))
+            .map(unescaped)
+            .filter(|upper| upper.is_absolute())
+    }
+
+    /// The whole disk of a mount whose source is a device, such as
+    /// `/dev/nvme0n1p2` or `/dev/mapper/vg-data`.
+    fn disk(&self, root: &Path) -> Option<String> {
+        whole_disk(&root.join("sys/dev/block").join(self.number)).or_else(|| {
+            // `/dev/mapper/NAME` is a link to `/dev/dm-N`, the name `/sys` has.
+            let source = self.source.starts_with("/dev").then_some(&self.source)?;
+            let node = std::fs::canonicalize(under(root, source)).ok()?;
+            whole_disk(&root.join("sys/class/block").join(node.file_name()?))
+        })
+    }
 }
 
 /// A path as `/proc/self/mountinfo` writes it, where a space, tab, newline or
@@ -593,40 +641,48 @@ fn unescaped(field: &str) -> PathBuf {
     std::ffi::OsString::from_vec(bytes).into()
 }
 
-/// What the mount holding `path` is stored on, from `/proc/self/mountinfo`:
-/// `ID PARENT MAJOR:MINOR ROOT MOUNT-POINT OPTIONS [TAGS] - TYPE SOURCE
-/// SUPER-OPTIONS`. The mount is the deepest one over `path`, and the last of
-/// several on the same folder, which hides the others. `None` when it is on
-/// neither a device nor an overlay (a tmpfs, a network share).
+/// `path` without links, as mount points are written. The part the agent may
+/// not reach stays as it is.
 #[cfg(target_os = "linux")]
-fn mount_source(root: &Path, path: &Path) -> Option<MountSource> {
-    // Mount points have no links in them, so neither may `path`.
-    let real = std::fs::canonicalize(under(root, path)).ok()?;
-    let path = Path::new("/").join(real.strip_prefix(std::fs::canonicalize(root).ok()?).ok()?);
-    let mountinfo = std::fs::read_to_string(root.join("proc/self/mountinfo")).ok()?;
-    let (_, filesystem) = mountinfo
-        .lines()
-        .filter_map(|line| {
-            let (mount, filesystem) = line.split_once(" - ")?;
-            let point = unescaped(mount.split(' ').nth(4)?);
-            path.starts_with(&point)
-                .then(|| (point.components().count(), filesystem))
-        })
-        .max_by_key(|(depth, _)| *depth)?;
-    let mut fields = filesystem.split(' ');
-    let (kind, source, options) = (fields.next()?, fields.next()?, fields.next()?);
-    if kind == "overlay" {
-        return options
-            .split(',')
-            .find_map(|option| option.strip_prefix("upperdir="))
-            .map(unescaped)
-            .filter(|upper| upper.is_absolute())
-            .map(MountSource::OverlayUpper);
+fn resolved(root: &Path, path: &Path) -> Option<PathBuf> {
+    let real_root = std::fs::canonicalize(root).ok()?;
+    path.ancestors().find_map(|known| {
+        let real = std::fs::canonicalize(under(root, known)).ok()?;
+        let rest = path.strip_prefix(known).ok()?;
+        Some(
+            Path::new("/")
+                .join(real.strip_prefix(&real_root).ok()?)
+                .join(rest),
+        )
+    })
+}
+
+/// The mount `path` (one without links) is on, found as the kernel walks to
+/// it: from the root's mount, always on to the first mount on the way that is
+/// on the current one. A deeper mount that a later one over its parent folder
+/// hides is thus never reached, in whatever order the table lists them.
+#[cfg(target_os = "linux")]
+fn mount_of<'a>(mounts: &'a [Mount<'a>], path: &Path) -> Option<&'a Mount<'a>> {
+    let over: Vec<&Mount<'_>> = mounts
+        .iter()
+        .filter(|mount| path.starts_with(&mount.point))
+        .collect();
+    // The first mount of all can be listed as its own parent.
+    let on =
+        |mount: &Mount<'_>, other: &Mount<'_>| mount.parent == other.id && mount.id != other.id;
+    let mut current = *over
+        .iter()
+        .filter(|mount| !mounts.iter().any(|other| on(mount, other)))
+        .min_by_key(|mount| mount.depth())?;
+    // Bounded, should the table's IDs ever lead round in a circle.
+    for _ in 0..over.len() {
+        let next = over.iter().filter(|mount| on(mount, current));
+        match next.min_by_key(|mount| mount.depth()) {
+            Some(next) => current = next,
+            None => break,
+        }
     }
-    let source = unescaped(source);
-    source
-        .starts_with("/dev")
-        .then_some(MountSource::Device(source))
+    Some(current)
 }
 
 /// The name of `/sys`'s block device `block`, or of the disk a partition is on
@@ -645,7 +701,8 @@ fn whole_disk(block: &Path) -> Option<String> {
 /// Docker's data root: `data-root` in `/etc/docker/daemon.json`, else the
 /// default. Read from the file rather than asked of Docker, which can hang on
 /// a saturated disk. The file can hold secrets (a proxy's password), so
-/// nothing else in it is kept and no error about it is logged.
+/// nothing else in it is kept, and a warning says only that it is of no use:
+/// not even the parser's error, which quotes values.
 #[cfg(target_os = "linux")]
 fn docker_data_root(root: &Path) -> PathBuf {
     #[derive(serde::Deserialize)]
@@ -653,31 +710,58 @@ fn docker_data_root(root: &Path) -> PathBuf {
         #[serde(rename = "data-root")]
         data_root: Option<PathBuf>,
     }
-    std::fs::read(root.join("etc/docker/daemon.json"))
-        .ok()
-        .and_then(|text| serde_json::from_slice::<DaemonConfig>(&text).ok())
-        .and_then(|config| config.data_root)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(DOCKER_DATA_ROOT))
+    let default = || PathBuf::from(DOCKER_DATA_ROOT);
+    let problem = match std::fs::read(root.join("etc/docker/daemon.json")) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return default(),
+        Err(error) => error.kind().to_string(),
+        Ok(text) => {
+            match serde_json::from_slice::<DaemonConfig>(&text).map(|config| config.data_root) {
+                Ok(None) => return default(),
+                // Docker takes an empty one for none.
+                Ok(Some(path)) if path.as_os_str().is_empty() => return default(),
+                Ok(Some(path)) if path.is_absolute() => return path,
+                _ => "no JSON object, or its data-root is no absolute path".to_owned(),
+            }
+        }
+    };
+    tracing::warn!(
+        problem,
+        "can't use /etc/docker/daemon.json; taking {DOCKER_DATA_ROOT} for Docker's data root, so the I/O readings may name the wrong disk"
+    );
+    default()
+}
+
+/// Whether a lookup failed only because the agent may not enter a folder on
+/// the way: what it looked for may well be there.
+#[cfg(target_os = "linux")]
+fn out_of_reach(error: &std::io::Error) -> bool {
+    error.kind() == ErrorKind::PermissionDenied
 }
 
 /// The whole disks behind Docker's data root and the runner workspaces
-/// (`SHARED_WORK_ROOT`), each once, as `/proc/diskstats` names them. A folder
-/// that doesn't exist yet counts as its nearest existing parent, whose disk it
-/// will be created on; one with no disk (a tmpfs, a network share) adds none.
-/// Every host file is read under `root`: `/`, or a test's folder.
+/// (`SHARED_WORK_ROOT`), each once, as `/proc/diskstats` names them. A work
+/// folder that doesn't exist yet counts as its nearest existing parent, whose
+/// disk it will be created on; a data root that doesn't exist (a machine
+/// without Docker) adds none, and neither does a folder with no disk (a tmpfs,
+/// a network share). Every host file is read under `root`: `/`, or a test's
+/// folder.
 #[cfg(target_os = "linux")]
 pub fn workspace_disks(root: &Path) -> Vec<String> {
+    let work = Path::new(gridops_core::fleet::SHARED_WORK_ROOT)
+        .ancestors()
+        .find(|path| {
+            std::fs::metadata(under(root, path)).map_or_else(|error| out_of_reach(&error), |_| true)
+        });
     let mut disks = Vec::new();
-    for path in [
-        docker_data_root(root),
-        PathBuf::from(gridops_core::fleet::SHARED_WORK_ROOT),
-    ] {
-        let existing = path.ancestors().find(|path| under(root, path).exists());
-        if let Some(disk) = existing.and_then(|path| backing_disk(root, path)) {
-            if !disks.contains(&disk) {
-                disks.push(disk);
-            }
+    for disk in [
+        backing_disk(root, &docker_data_root(root)),
+        work.and_then(|path| backing_disk(root, path)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !disks.contains(&disk) {
+            disks.push(disk);
         }
     }
     disks.truncate(gridops_core::fleet::protocol::inventory::MAX_SAMPLE_DISKS);
@@ -695,30 +779,38 @@ fn under(root: &Path, path: &Path) -> PathBuf {
     root.join(path.strip_prefix("/").unwrap_or(path))
 }
 
-/// The whole disk behind `path`, which exists: its filesystem's device, found
-/// through `/sys/dev/block/MAJOR:MINOR`. A filesystem whose device number
-/// `/sys` doesn't have (btrfs, an overlay) names the device its mount comes
-/// from.
+/// The whole disk behind `path`: its filesystem's device, found through
+/// `/sys/dev/block/MAJOR:MINOR`. A filesystem whose device number `/sys`
+/// doesn't have (btrfs, an overlay), or a folder the agent may not reach, names
+/// the device its mount comes from. `None` when `path` doesn't exist.
 #[cfg(target_os = "linux")]
 fn backing_disk(root: &Path, path: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt as _;
+    // One mount point that isn't UTF-8 must not cost the others.
+    let table = std::fs::read(root.join("proc/self/mountinfo")).unwrap_or_default();
+    let table = String::from_utf8_lossy(&table);
+    let mounts: Vec<Mount<'_>> = table.lines().filter_map(Mount::parse).collect();
     let mut path = path.to_path_buf();
     for _ in 0..=MAX_OVERLAYS {
-        let device = std::fs::metadata(under(root, &path)).ok()?.dev();
-        // glibc's `major` and `minor` of a `dev_t`.
-        let major = ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0x0000_0fff);
-        let minor = ((device >> 12) & 0xffff_ff00) | (device & 0x0000_00ff);
-        if let Some(disk) = whole_disk(&root.join(format!("sys/dev/block/{major}:{minor}"))) {
-            return Some(disk);
-        }
-        match mount_source(root, &path)? {
-            // `/dev/mapper/NAME` is a link to `/dev/dm-N`, the name `/sys` has.
-            MountSource::Device(node) => {
-                let node = std::fs::canonicalize(under(root, &node)).ok()?;
-                return whole_disk(&root.join("sys/class/block").join(node.file_name()?));
+        match std::fs::metadata(under(root, &path)) {
+            Ok(metadata) => {
+                let device = metadata.dev();
+                // glibc's `major` and `minor` of a `dev_t`.
+                let major = ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0x0000_0fff);
+                let minor = ((device >> 12) & 0xffff_ff00) | (device & 0x0000_00ff);
+                let number = format!("sys/dev/block/{major}:{minor}");
+                if let Some(disk) = whole_disk(&root.join(number)) {
+                    return Some(disk);
+                }
             }
-            MountSource::OverlayUpper(upper) => path = upper,
+            Err(error) if out_of_reach(&error) => {}
+            Err(_) => return None,
         }
+        let mount = mount_of(&mounts, &resolved(root, &path)?)?;
+        if mount.kind != "overlay" {
+            return mount.disk(root);
+        }
+        path = mount.overlay_upper()?;
     }
     None
 }
