@@ -88,6 +88,12 @@ Known problems in the current release are in the README's
   migration. (#394)
 
 ### Added
+- **A machine can be renamed.** `PUT /api/v1/fleet/hosts/{host_id}/name`
+  (`fleet:operate`) changes the name shown for a machine without a new
+  enrollment, and nothing else about it: its jobs go on, its agent needs no
+  restart, and the new name stays when the agent reconnects. API only for now.
+  No migration and no agent change. See
+  [Rename a machine](docs/fleet-agent.md#rename-a-machine). (#459)
 - **Runs are served in order, with runners registered for one run.** A job can
   ask for `<pool label>--run-<run id>`. GridOps gives it a runner with that label
   only, so GitHub can't hand the runner to a newer run. With the new pool setting

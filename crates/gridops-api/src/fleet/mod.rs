@@ -146,6 +146,7 @@ pub(crate) const TOKEN_SCOPED_ROUTES: &[(&str, &str, &str)] = &[
         "/api/v1/fleet/hosts/{host_id}/start-gate/lift",
         "fleet:operate",
     ),
+    ("PUT", "/api/v1/fleet/hosts/{host_id}/name", "fleet:operate"),
     (
         "PUT",
         "/api/v1/fleet/hosts/{host_id}/budget",
@@ -288,6 +289,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/v1/fleet/hosts/{host_id}/grants/{target_id}",
             post(enrollment::set_grant),
+        )
+        .route(
+            "/api/v1/fleet/hosts/{host_id}/name",
+            put(enrollment::rename),
         )
         .route(
             "/api/v1/fleet/hosts/{host_id}/budget",

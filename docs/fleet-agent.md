@@ -351,6 +351,37 @@ The full API sequence, with curl, is in
 `scripts/fleet-enroll-bot.sh recover <host-id>`, `approve --host <host-id>`
 and `activate <host-id>` run steps 1, 3 and 4.
 
+## Rename a machine
+
+`GRIDOPS_AGENT_NAME` names a machine only when it first enrolls. To change the
+name later, use an administrator's session or an API token that holds
+`fleet:operate`, with the machine's `policyRevision` from
+`GET /api/v1/fleet/hosts/{host_id}`:
+
+```sh
+curl -sS -X PUT "$GRIDOPS_URL/api/v1/fleet/hosts/$HOST_ID/name" \
+  -H "Authorization: Bearer $GRIDOPS_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"Comet","expectedRevision":<policyRevision>}'
+```
+
+- The answer is the stored `name` and the new `revision`. A stale
+  `expectedRevision` is `409 revision_conflict`: read the machine again.
+- Spaces around the name are removed. It must have 1 to 128 characters, no
+  control or invisible characters, and must not be the name of another machine that is not
+  retired, whatever the case. Otherwise the answer is `400 invalid_request`,
+  with the reason in `message`.
+- Only the shown name changes, in any lifecycle. The machine's id, credential,
+  grants, pools, budget and running jobs stay as they are, and the agent needs
+  no restart.
+- The name stays when the agent reconnects, reports its inventory or restarts,
+  whatever `GRIDOPS_AGENT_NAME` says, and after a recovery with
+  `enroll --replace`. A machine that enrolls anew, as a new machine, gets the
+  name its agent sends.
+- A rename raises the machine's revision, so a recovery code issued before it
+  no longer works: issue a new one.
+- The machine's events show **Machine renamed**. The stored event and the audit
+  entry (`fleet.host.renamed`) hold the old and the new name.
+
 ## Run as a service
 
 **macOS** (a LaunchAgent, so native jobs run as your user and Docker Desktop or
@@ -376,7 +407,7 @@ sudo systemctl enable --now gridops-host-agent
 |---|---|
 | `GRIDOPS_FLEET_URL` | GridOps address, overriding the one saved at enrollment. Must be HTTPS except on loopback. |
 | `GRIDOPS_AGENT_STATE_DIR` | Journal, credential, saved address, native runner files, the Git cache (`git-cache`), the package cache (`package-cache`), the runner cache (`runner-cache`) and the Playwright browser cache (`playwright-cache`) (default `~/.gridops/host-agent`). |
-| `GRIDOPS_AGENT_NAME` | Machine name shown in GridOps (default: hostname). |
+| `GRIDOPS_AGENT_NAME` | Machine name shown in GridOps (default: hostname), used when the machine first enrolls. To change it later, see [Rename a machine](#rename-a-machine). |
 | `GRIDOPS_AGENT_DOCKER_NETWORK` | Docker network for runner containers. |
 | `GRIDOPS_AGENT_DOCKER_SOCKET` | Host Docker socket (usually `/var/run/docker.sock`) to share with profiles that need Docker-in-job, when the machine's grant allows it. Must be set for the agent to advertise the capability at all; see below. |
 | `GRIDOPS_AGENT_HELPER_SOCKET` | Use a separate privileged helper (`gridops-host-agent helper <socket>`) instead of running runtimes in-process. The Git cache, the package cache, the runner cache and the Playwright browser cache do not run with it. |

@@ -832,6 +832,7 @@ const eventLabel: Record<HostEventReadV1["kind"], string> = {
   placement_failed: "Job failed",
   placement_retried: "Failed start retried",
   start_gate_lifted: "Start gate lifted",
+  host_renamed: "Machine renamed",
   placement_changed: "Job changed",
   command_changed: "Command changed",
   other: "Machine updated",

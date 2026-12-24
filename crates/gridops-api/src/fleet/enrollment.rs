@@ -368,6 +368,39 @@ pub(super) async fn lifecycle(
     Ok(StatusCode::OK.into_response())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct RenameBody {
+    name: String,
+    expected_revision: BrowserCounter,
+}
+
+#[derive(Serialize)]
+pub(super) struct RenameReceipt {
+    name: String,
+    revision: i64,
+}
+
+/// Changes the name shown for a machine, and nothing else about it (#459).
+pub(super) async fn rename(
+    State(state): State<AppState>,
+    context: RequestContext,
+    user: FleetWriteUser<Operate>,
+    FleetPath(host_id): FleetPath<HostId>,
+    FleetJson(body): FleetJson<RenameBody>,
+) -> Result<Json<RenameReceipt>, FleetApiError> {
+    let expected_revision = Revision::new(body.expected_revision.get())
+        .map_err(|_| context.error(ErrorCode::InvalidRequest))?;
+    let renamed = RegistryService::new(state.database, state.vault)
+        .rename_host(user.principal(), host_id, expected_revision, &body.name)
+        .await
+        .map_err(|error| context.registry_error(&error))?;
+    Ok(Json(RenameReceipt {
+        name: renamed.name,
+        revision: renamed.revision,
+    }))
+}
+
 /// What a start-gate lift did, with the machine's read after it (#397).
 #[derive(Serialize)]
 #[serde(

@@ -19,6 +19,7 @@ pub mod output;
 mod queries;
 #[cfg(test)]
 mod query_tests;
+mod rename;
 mod retire;
 pub mod snapshot_retention;
 mod start_gate;
@@ -28,6 +29,7 @@ mod tests;
 pub mod unconfirmed;
 
 pub use commands::{COMMAND_UNDELIVERED_EVENT, ResultDisposition};
+pub use rename::RenamedHost;
 pub use retire::RetirePolicy;
 pub use start_gate::StartGateLift;
 
@@ -208,6 +210,9 @@ pub enum RegistryError {
     StaleGeneration,
     #[error("registry request is invalid: {0}")]
     InvalidRequest(&'static str),
+    /// A new machine name that is malformed or taken, in words for the caller.
+    #[error("the machine name is refused: {0}")]
+    HostNameRefused(&'static str),
     #[error("the machine cannot be deleted yet")]
     HostNotDeletable(Vec<super::protocol::browser::HostDeleteBlocker>),
     #[error("an API token may not retire the machine yet")]

@@ -261,10 +261,10 @@ pub enum EnrollmentInputError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct HostName(String);
+pub(super) struct HostName(String);
 
 impl HostName {
-    fn new(value: String) -> Result<Self, EnrollmentInputError> {
+    pub(super) fn new(value: String) -> Result<Self, EnrollmentInputError> {
         let length = value.chars().count();
         if !(1..=128).contains(&length) {
             return Err(EnrollmentInputError::InvalidHostName);
@@ -275,7 +275,7 @@ impl HostName {
         Ok(Self(value))
     }
 
-    fn as_str(&self) -> &str {
+    pub(super) fn as_str(&self) -> &str {
         &self.0
     }
 }

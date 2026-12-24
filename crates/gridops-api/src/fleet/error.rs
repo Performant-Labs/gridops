@@ -82,6 +82,9 @@ impl RequestContext {
                 },
             );
         }
+        if let RegistryError::HostNameRefused(message) = error {
+            return self.error_with_message(ErrorCode::InvalidRequest, message);
+        }
         self.error(match error {
             RegistryError::Database(_) | RegistryError::Json(_) | RegistryError::Storage(_) => {
                 // Messages can carry stored values, so only the class and the
@@ -106,6 +109,7 @@ impl RequestContext {
             RegistryError::HostNotRetirable(_) => ErrorCode::HostNotRetirable,
             RegistryError::EnrollmentScopeMismatch
             | RegistryError::InvalidRequest(_)
+            | RegistryError::HostNameRefused(_)
             | RegistryError::InvalidIdentifier(_)
             | RegistryError::Credential(_)
             | RegistryError::Input(_) => ErrorCode::InvalidRequest,
