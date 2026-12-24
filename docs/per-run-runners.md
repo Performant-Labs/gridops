@@ -327,29 +327,36 @@ own, and the run waits in both:
   jobs waiting.
 - **The request keeps its run's turn in its pool,** although another pool counts
   the job by now: a younger run there goes behind it.
-- **A pool on the built-in host starts its runner at once.** As it records that
-  runner it withdraws a request that waits elsewhere for the same job.
+- **A pool on the built-in host starts its runner at once,** and is the exception
+  to the first point. As it records that runner it withdraws as many requests that
+  wait elsewhere as the run has too many, also when another of its jobs still waits.
 - **A start that fails gets its replacement in its own pool,** whatever waits in
   others.
 
-Three limits of a run that waits in two pools are accepted:
+Four limits are accepted. The last one also holds in a single pool:
 
 - **The pool that no longer counts the job doesn't ask again.** Its request goes
   when a run with an earlier turn there needs the machine, and after 10 minutes
   without a machine, as any request. From then on the run waits only in the pool
   that counts its job, as a run that never moved does.
-- **A broken machine can hold the run for up to 15 minutes.** Its pool's request is
-  placed there, so the one in the other pool goes. If three starts then fail, the
-  machine gets no new runner until the failures are 15 minutes old or an operator
-  lifts the pause. Meanwhile the pool still counts the job, though the other pool
-  may have room. Which pool counts a job depends on whether its machines are
-  online and allowed, not on how their last starts went: that is judged for each
-  machine when a runner is placed. To judge it for every queued job as well would
-  change how each pool's jobs are shared out.
+- **A broken machine can hold the run, 15 minutes at a time, for as long as its
+  starts fail.** Its pool's request is placed there, so the one in the other pool
+  goes. If three starts then fail, the machine gets no new runner until the
+  failures are 15 minutes old or an operator lifts the pause; then it is tried
+  again. Meanwhile the pool still counts the job, though the other pool may have
+  room. It ends when the machine works again, is taken offline or is paused. Which
+  pool counts a job depends on whether its machines are online and allowed, not on
+  how their last starts went: that is judged for each machine when a runner is
+  placed. To judge it for every queued job as well would change how each pool's
+  jobs are shared out.
 - **One job can cost a warm runner in both pools,** when each has one on a full
   machine and both are idle for long enough before the first place is free. No pool
   looks at the warm runners of another. No job waits longer for it, and a pool's
   minimum comes back when there is room.
+- **A run's next job can cost a warm runner although a place is about to come
+  back.** In a full pool, a runner that has finished its job but is not cleaned up
+  yet covers no other job, and its place doesn't count as coming back. The time
+  between is seconds on a healthy machine. No job waits longer for it.
 
 **Meanwhile GridOps may** withdraw a request that waits, give up a runner that
 could not be registered within 10 minutes (no start was sent, so none exists),
