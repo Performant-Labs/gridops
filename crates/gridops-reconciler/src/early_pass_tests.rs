@@ -883,6 +883,8 @@ async fn in_line(fleet: &Fleet) -> Result<Vec<Option<i64>>> {
 /// for it either. A start request that no machine has taken yet holds no place.
 #[tokio::test]
 async fn a_full_pool_the_round_leaves_out_holds_up_nobody() -> Result<()> {
+    const HOLDS_IT: &str = "d1000000-0000-4000-8000-000000000001";
+    const REQUEST: &str = "d2000000-0000-4000-8000-000000000001";
     for (status, busy, queued, placed) in [
         ("busy", 1, false, 1),
         ("online", 0, false, 0),
@@ -893,11 +895,11 @@ async fn a_full_pool_the_round_leaves_out_holds_up_nobody() -> Result<()> {
         let (fleet, runners) = fleet_with(1, 5).await?;
         room(&fleet, 1).await?;
         add_pool_first(&fleet, "machines_first").await?;
-        host_runner(&fleet, "pool-first", "holds-it", "NULL").await?;
+        host_runner(&fleet, "pool-first", HOLDS_IT, "NULL").await?;
         sql(
             database(&fleet),
             &format!(
-                "UPDATE runners SET busy={busy},status='{status}' WHERE id='holds-it';
+                "UPDATE runners SET busy={busy},status='{status}' WHERE id='{HOLDS_IT}';
                  UPDATE runner_pools SET min_count=0,desired_count=1,max_count=1 WHERE id='pool-first'"
             ),
         )
@@ -906,10 +908,14 @@ async fn a_full_pool_the_round_leaves_out_holds_up_nobody() -> Result<()> {
             // Of an older revision of the platform, so that no machine takes it here.
             sql(
                 database(&fleet),
-                "INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,target_id,expected_profile_revision,status,created_at,updated_at)
-                   SELECT 'request-first','holds-it',1,'ci_runner','pool-first',profile.id,target.target_id,profile.revision+7,'queued',1,1
-                     FROM pool_execution_profiles profile JOIN profile_ci_targets target ON target.profile_id=profile.id
-                    WHERE profile.pool_id='pool-first' LIMIT 1",
+                &format!(
+                    "INSERT INTO fleet_operations (id,kind,principal_kind,principal_scope,idempotency_key,request_hash,status,created_at,updated_at)
+                       VALUES ('{REQUEST}','submit_workload','reconciler','controller:reconciler','runner:{HOLDS_IT}','hash','queued',1,1);
+                     INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,target_id,expected_profile_revision,status,created_at,updated_at)
+                       SELECT '{REQUEST}','{HOLDS_IT}',1,'ci_runner','pool-first',profile.id,target.target_id,profile.revision+7,'queued',1,1
+                         FROM pool_execution_profiles profile JOIN profile_ci_targets target ON target.profile_id=profile.id
+                        WHERE profile.pool_id='pool-first' LIMIT 1"
+                ),
             )
             .await?;
             assert_eq!(requests(&fleet, "pool-first").await?, (0, 1), "{what}");
