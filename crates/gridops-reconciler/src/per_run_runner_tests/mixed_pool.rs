@@ -1142,8 +1142,7 @@ fn without_a_runner(at: usize) -> gridops_core::JobWithoutRunner {
 
 /// While a run waits every plain job without a runner is listed at its turn, whatever
 /// the desired count lacks, so that one that can't start hides none behind it. The
-/// starts for the desired count come last: what the jobs leave of it, and at least what
-/// the minimum lacks. Without a run the desired count alone decides.
+/// starts for the desired count come last. Without a run there are none besides.
 #[test]
 fn every_plain_job_without_a_runner_is_listed_while_a_run_waits() {
     use gridops_core::{PoolDemand, RunTarget, RunnerPurpose};
@@ -1162,18 +1161,16 @@ fn every_plain_job_without_a_runner_is_listed_while_a_run_waits() {
             .collect(),
         ..PoolDemand::default()
     };
-    let turns = |demand: &PoolDemand, missing, below_minimum| {
-        let starts = crate::per_run::starts(demand, missing, below_minimum, true);
+    let turns = |demand: &PoolDemand, missing| {
+        let starts = crate::per_run::starts(demand, missing, true);
         starts.into_iter().map(|(turn, _)| turn).collect::<Vec<_>>()
     };
     let jobs = demand(&[&plain, &plain, &run, &plain]);
-    assert_eq!(turns(&jobs, 0, 0), [0, 1, 2, 3]);
-    assert_eq!(turns(&jobs, 3, 0), [0, 1, 2, 3]);
-    assert_eq!(turns(&jobs, 3, 1), [0, 1, 2, 3, 4]);
-    assert_eq!(turns(&jobs, 5, 1), [0, 1, 2, 3, 4, 4]);
+    assert_eq!(turns(&jobs, 0), [0, 1, 2, 3]);
+    assert_eq!(turns(&jobs, 2), [0, 1, 2, 3, 4, 4]);
     let no_run = demand(&[&plain, &plain]);
-    assert!(turns(&no_run, 0, 0).is_empty());
-    assert_eq!(turns(&no_run, 1, 1), [0]);
+    assert!(turns(&no_run, 0).is_empty());
+    assert_eq!(turns(&no_run, 1), [0]);
 }
 
 /// A start that can't be made ends those that ask for the same: a job of another
@@ -1209,7 +1206,7 @@ fn a_start_that_cant_be_made_ends_only_those_with_the_same_need() {
         ],
         ..PoolDemand::default()
     };
-    let mut starting = crate::per_run::Starting::new(&demand, true, 1);
+    let mut starting = crate::per_run::Starting::new(&demand, true, 1, 1);
     let ended = |starting: &mut crate::per_run::Starting<'_>| {
         [&plain, &plain, &plain, &plain, &run, &plain]
             .into_iter()
@@ -1234,8 +1231,8 @@ fn a_start_that_cant_be_made_ends_only_those_with_the_same_need() {
         "and the desired count"
     );
 }
-/// Of the plain runners listed ahead of a run only those that are the first of their
-/// job go ahead of it, in exchange or because runners are missing. The others come
+/// Of the plain runners wanted ahead of a run only those that are the first of their
+/// job are listed there. A further one is among those for the desired count, which come
 /// last. In a pool that runs on machines only the list is as it was before #432.
 #[test]
 fn a_jobs_further_runners_come_after_the_runs() {
@@ -1254,11 +1251,10 @@ fn a_jobs_further_runners_come_after_the_runs() {
         spare_plain: vec!["warm".to_owned()],
         ..PoolDemand::default()
     };
-    let starts = |missing, mixed| crate::per_run::starts(&demand, missing, 0, mixed);
+    let starts = |missing, mixed| crate::per_run::starts(&demand, missing, mixed);
     assert_eq!(starts(0, true), [(1, plain.clone()), (2, run.clone())]);
-    assert_eq!(starts(1, true), [(1, plain.clone()), (2, run.clone())]);
     assert_eq!(
-        starts(2, true),
+        starts(1, true),
         [(1, plain.clone()), (2, run.clone()), (3, plain.clone())]
     );
     assert_eq!(starts(0, false), [(0, run.clone())]);
@@ -2549,7 +2545,7 @@ async fn a_start_that_fails_within_a_pass_leaves_the_run_its_place() -> Result<(
     let pool = load_pool(database, "pool-gh").await?.context("the pool")?;
     let kept = crate::per_run::kept_place(app, &view, &pool, true, &demand).await?;
     assert_eq!(kept.as_ref().map(|run| run.run_id), Some(100));
-    let mut starting = crate::per_run::Starting::new(&demand, true, 1);
+    let mut starting = crate::per_run::Starting::new(&demand, true, 1, 1);
     starting.kept_place = kept;
     let plain = [gridops_core::RunnerPurpose::Plain];
     assert!(
