@@ -23,9 +23,9 @@ pub mod runner_jobs;
 pub mod tart_host;
 
 pub use autoscaling::{
-    LINUX_RUNNER_LABEL, MACOS_RUNNER_LABEL, PoolDemand, PoolPlaces, PoolStanding, ProviderCapacity,
-    QueuedJob, QueuedJobOwner, QueuedStart, RepositoryCapacity, RequestElsewhere, RunTarget,
-    RunnerPurpose, WaitingJobOwner, WaitingJobPools, assigned_queued_jobs,
+    JobWithoutRunner, LINUX_RUNNER_LABEL, MACOS_RUNNER_LABEL, PoolDemand, PoolPlaces, PoolStanding,
+    ProviderCapacity, QueuedJob, QueuedJobOwner, QueuedStart, RepositoryCapacity, RequestElsewhere,
+    RunTarget, RunnerPurpose, WaitingJobOwner, WaitingJobPools, assigned_queued_jobs,
     compatible_runner_provider, effective_runner_labels, is_catch_all_label,
     is_runner_system_label, next_runner_provider, next_runner_repository, plain_queued_jobs,
     platform_eligibility, pool_demand, pool_places, pool_platform_labels, pool_room_for_runs,
@@ -45,9 +45,10 @@ pub use db::{
     now_millis, record_job_report,
 };
 pub use github::{
-    GitHubApp, GitHubClient, GitHubInstallation, GitHubOrganizationMembership, GitHubRepository,
-    GitHubUser, GitHubWorkflowJob, GitHubWorkflowRun, GitHubWorkflowStep, InstallationPage,
-    JitRequest, JitResponse, RepositoryPage, RunnerTarget, WorkflowJobPage, WorkflowRunPage,
+    GitHubApp, GitHubClient, GitHubInstallation, GitHubOrganizationMembership, GitHubRefused,
+    GitHubRepository, GitHubUser, GitHubWorkflowJob, GitHubWorkflowRun, GitHubWorkflowStep,
+    InstallationPage, JitRequest, JitResponse, RepositoryPage, RunnerRemoval, RunnerTarget,
+    WorkflowJobPage, WorkflowRunPage,
 };
 pub use models::{
     Alerts, ConfigurationState, CreateRunnerPool, PER_RUN_NEEDS_EPHEMERAL, PerRunModes,

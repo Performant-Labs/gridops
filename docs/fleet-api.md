@@ -834,8 +834,11 @@ its retention cleanup on each pass.
     reconciler has seen it so for 2 minutes. A runner without a GitHub id is
     looked up by name. A restart of the reconciler restarts the wait. GridOps
     asks GitHub about at most 8 runners per pool and pass, about one runner
-    at most once a minute, and waits at most 10 seconds for the answers;
-    any error keeps the runner;
+    at most once a minute, and waits at most 10 seconds for the answers, plus
+    at most 3 seconds to find out whether GitHub works when one fails;
+    any error keeps the runner, and one that lasts 10 minutes while GitHub
+    answers other questions ends its place counting as room for a run
+    ([details](per-run-runners.md#what-the-pool-setting-does), #434);
   - no open job names it (by runner name, GitHub runner id or current job)
     and no queued job that it can take waits in a repository it serves (for
     an organization's runner: any repository of the organization). A job held
@@ -853,6 +856,10 @@ its retention cleanup on each pass.
   about the runners that stay as well, after those that may go. A job queued for
   longer that GitHub hands out at just that moment can lose its runner. See
   [Runners for one workflow run](per-run-runners.md#what-the-pool-setting-does).
+
+  A runner GitHub has given no answer about for 10 minutes goes by another proof:
+  GitHub removes its registration, which it refuses while the runner has a job
+  ([details](per-run-runners.md#what-the-pool-setting-does), #434).
 
   A runner registered for one run is never removed this way. In a pool at its
   maximum a runner may also have to make room for a run; the same rule holds

@@ -24,16 +24,12 @@
 use std::{collections::HashSet, future::Future, time::Duration};
 
 use anyhow::Result;
-use gridops_core::{
-    assigned_queued_jobs,
-    fleet::targets::{self, Placement, Profile},
-    now_millis,
-};
+use gridops_core::{assigned_queued_jobs, fleet::targets, now_millis};
 use tokio::sync::{Mutex, MutexGuard, Notify};
 
 use super::{
-    ManagerView, Pool, Reconciler, active_plain_runners, builtin_host, fleet, load_pools,
-    machines_only, platform_placement, pool_providers, reconcile_pool, setting_bool,
+    ManagerView, Pool, Reconciler, active_plain_runners, fleet, load_pools, reconcile_pool,
+    setting_bool, starts_on_the_host,
 };
 
 /// The least time between the end of a round and the next one, so that a burst of
@@ -156,8 +152,9 @@ async fn visit(
         return Ok(());
     }
     let profiles = fleet::profiles(app, &pool.id).await?;
-    let left_out =
-        pool.provision_circuit_open || !on_machines_alone(pool, builtin_enabled, &profiles);
+    let left_out = pool.provision_circuit_open
+        || profiles.is_empty()
+        || starts_on_the_host(app, pool, builtin_enabled).await?;
     if left_out || !kept.is_empty() {
         let mut machines = Vec::new();
         for profile in &profiles {
@@ -184,17 +181,4 @@ async fn visit(
         PassKind::Early,
     ))
     .await
-}
-
-/// Whether every runner of the pool is started on a fleet machine now: the built-in
-/// host serves none of its platforms, nor the jobs that none of them runs
-/// (`provision`).
-fn on_machines_alone(pool: &Pool, builtin_enabled: bool, profiles: &[Profile]) -> bool {
-    !profiles.is_empty()
-        && profiles.iter().all(|profile| {
-            let (placement, host) = platform_placement(pool, builtin_enabled, profile);
-            placement == Placement::Machines || !host
-        })
-        && (machines_only(profiles)
-            || builtin_host::host_providers(builtin_enabled, pool_providers(pool)).is_empty())
 }

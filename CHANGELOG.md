@@ -243,6 +243,13 @@ Known problems in the current release are in the README's
   GitHub hands out at just that moment can lose its runner. While no run waits, a
   queued job keeps every machine runner that could take it, as before. No
   migration. (#405, #409)
+- **In a pool that mixes fleet machines with the built-in host, a waiting run no
+  longer loses its place again and again.** When an idle runner on a machine makes
+  way for a run on the built-in host, the run keeps that place for 30 minutes, and
+  longer if that was not enough. For the Mac the idle runner leaves before the
+  pool's turn comes, and the pool goes on asking for a slot meanwhile. An idle
+  runner on the built-in host leaves before one on a machine. A plain job that
+  waited longer than the run goes before it. No migration. (#432)
 - **A finished runner's slot is refilled within seconds when a request is
   already waiting for it.** A reconciler worker (every second) inspects the
   machine as soon as GitHub reports an ephemeral runner's job done, cleans the
@@ -261,6 +268,17 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **An idle runner that GitHub gives no answer about no longer holds up a waiting
+  run without a limit.** After 5 minutes of errors about one runner the pool's
+  Events show a warning; after 10 its place no longer counts as room for a run,
+  so another pool with the label can take the jobs. Then GridOps
+  asks GitHub to remove its registration, which GitHub refuses while a job runs,
+  and removes the runner once that is done. Without that waiting work gets no such
+  runner's place, and the place counts again as soon as GitHub answers.
+  An outage or a rate limit marks no runner. A suspended installation is
+  recognised from its status at GitHub and not waited for. A question that hangs
+  no longer keeps GridOps from asking about the other runners. No migration. See
+  [Per-run runners](docs/per-run-runners.md). (#434)
 - **The Git cache warns once about a `git` whose HTTP trace the agent can't
   read.** Its hung connections are not given up after 10 s, and its trace no
   longer goes into the failed-fetch warning. (#404)

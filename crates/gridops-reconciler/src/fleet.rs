@@ -186,6 +186,17 @@ pub(super) async fn choose_profile<'a>(
     .await?)
 }
 
+/// Those of `profiles` that run a job with `labels` which the pool has taken.
+pub(super) fn profiles_for(pool: &Pool, profiles: &[Profile], labels: &[String]) -> Vec<Profile> {
+    let configured = serde_json::from_str::<Vec<String>>(&pool.labels).unwrap_or_default();
+    let mut serving = profiles.to_vec();
+    serving.retain(|profile| {
+        let (os, architecture) = (profile.input.execution_os, profile.input.architecture);
+        targets::platform_supports_labels(os, architecture, labels, &configured, false)
+    });
+    serving
+}
+
 /// The platform a runner for one run should use; see [`targets::run_platform`].
 pub(super) async fn run_profile<'a>(
     app: &Reconciler,
@@ -323,9 +334,11 @@ pub(super) async fn provision(
         };
         per_run::give_way(app, &behind).await?;
     }
+    let asked_for = starting.asked_for(run);
     // A GitLab pool's runner is placed for its selected connection's own
-    // target, never the pool's first target (#139). A run is always GitHub's.
-    let gitlab_connection = if run.is_some() {
+    // target, never the pool's first target (#139). A run is always GitHub's, and
+    // so is a job that a start is for (#432).
+    let gitlab_connection = if asked_for.is_some() {
         None
     } else {
         gitlab_lifecycle::next_connection(app, &pool.id).await?
@@ -336,8 +349,8 @@ pub(super) async fn provision(
             None,
         )
     } else if pool.scope == "repository" {
-        let repository = if let Some(run) = run {
-            per_run::repository(app, run).await?
+        let repository = if let Some((repository, _)) = asked_for {
+            per_run::repository(app, repository).await?
         } else if let Some(repository) =
             repository_for_platform(app, pool, profiles, profile).await?
         {

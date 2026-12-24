@@ -169,7 +169,9 @@ macro_rules! pool_runs_job_on_runners_system {
 /// without such runners has the room it always had. A run also loses those of
 /// plain runners on a machine that can't clean up
 /// ([`on_a_machine_that_only_answers!`](crate::on_a_machine_that_only_answers)):
-/// only another runner can take its jobs, and theirs can't make way for it. The
+/// only another runner can take its jobs, and theirs can't make way for it. The same
+/// goes for those GitHub has long given no answer about
+/// ([`github_gives_no_answer!`](crate::github_gives_no_answer), #434). The
 /// placements are read only for a run, or once there has been a runner for one.
 /// Binds nothing.
 macro_rules! pool_room {
@@ -192,9 +194,11 @@ macro_rules! pool_room {
             crate::runner_out_of_sight!("runner"),
             ") OR (",
             $for_a_run,
-            " AND runner.target_run_id IS NULL AND runner.busy=0 AND ",
+            " AND runner.target_run_id IS NULL AND runner.busy=0 AND (",
             crate::on_a_machine_that_only_answers!("runner"),
-            ")))-CASE WHEN ",
+            " OR ",
+            crate::github_gives_no_answer!("runner"),
+            "))))-CASE WHEN ",
             $for_a_run,
             " OR EXISTS (SELECT 1 FROM runners once WHERE once.target_run_id IS NOT NULL) THEN ",
             crate::unsettled_without_row!(
@@ -306,6 +310,18 @@ impl PoolPlaces {
     #[must_use]
     pub fn full_for_a_run(&self) -> bool {
         self.for_a_run <= 0 && self.for_a_run + self.stuck >= 0 && self.to_come > 0
+    }
+
+    /// The places as a start sees them that `withheld` of them are not for: as if the
+    /// pool's maximum were that much lower.
+    #[must_use]
+    pub fn without(self, withheld: i64) -> Self {
+        Self {
+            plain: self.plain - withheld,
+            for_a_run: self.for_a_run - withheld,
+            to_come: self.to_come - withheld,
+            ..self
+        }
     }
 
     /// Whether a start, for a run or a plain one, may cost a warm runner: the pool
@@ -1554,6 +1570,10 @@ pub enum RunnerPurpose {
 pub struct PoolDemand {
     /// The runners still to start, in the order the pool serves its jobs.
     pub wanted: Vec<RunnerPurpose>,
+    /// The plain jobs of `GitHub` that no idle runner can take, one runner counted for
+    /// each, in the order of [`wanted`](Self::wanted). The other plain runners there are
+    /// further ones that a `queue_scale_factor` above one asks for (#432).
+    pub without_a_runner: Vec<JobWithoutRunner>,
     /// The pool's idle plain runners that may make room for a run: no waiting job
     /// needs them ([`runners_jobs_need`](crate::idle_runner::runners_jobs_need)).
     /// Read only when a run is wanted.
@@ -1572,6 +1592,16 @@ pub struct PoolDemand {
     /// a job this pool has room for: [`wanted`](Self::wanted) has a runner for it.
     /// The run needs one of the two only, and the one a machine takes first stays.
     pub waiting_elsewhere: Vec<RequestElsewhere>,
+}
+
+/// A job in [`PoolDemand::without_a_runner`], and what a runner for it needs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JobWithoutRunner {
+    /// The place of its first runner in [`PoolDemand::wanted`].
+    pub at: usize,
+    pub repository_id: i64,
+    /// What the job asks a pool for; see [`QueuedJob::labels`].
+    pub labels: Vec<String>,
 }
 
 /// A start request in [`PoolDemand::waiting_elsewhere`].
@@ -1759,6 +1789,8 @@ pub async fn pool_demand(
     }
 
     let mut spare = idle_plain_runners(database, pool_id).await?;
+    // The same, with one runner for each job: none of `spare` is missing here.
+    let mut one_each = spare.clone();
     let idle = spare
         .iter()
         .filter(|runner| !runner.queued)
@@ -1826,6 +1858,15 @@ pub async fn pool_demand(
                 demand.wanted.push(RunnerPurpose::Run(target(label)));
             }
             continue;
+        }
+        if let Some(at) = one_each.iter().position(|runner| runner.takes(github)) {
+            one_each.remove(at);
+        } else if let Some(github) = github {
+            demand.without_a_runner.push(JobWithoutRunner {
+                at: demand.wanted.len(),
+                repository_id: github.repository_id,
+                labels: github.labels.pool_labels.clone(),
+            });
         }
         for nth in 0..factor {
             if let Some(at) = spare.iter().position(|runner| runner.takes(github)) {
@@ -1925,7 +1966,7 @@ async fn manual_starts(
 }
 
 /// A plain runner of a pool with no job yet, on its way or up.
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 struct IdlePlainRunner {
     id: String,
     provider: String,
