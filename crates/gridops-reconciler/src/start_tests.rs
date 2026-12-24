@@ -56,6 +56,9 @@ pub(crate) struct ManagerLog {
     /// agent goes on answering the runner list: it crashed on the start, it
     /// is not away (round 3 of PR #123, finding 2).
     pub(crate) tart_start_drops: AtomicBool,
+    /// Refuse Tart admissions because the disk is full: for another reason than
+    /// a lack of slots or budget (#432).
+    pub(crate) tart_disk_full: AtomicBool,
     /// The body of every runner start asked for (`POST /v1/runners`), in order.
     pub(crate) bodies: Mutex<Vec<Value>>,
     /// Runner removals (`DELETE /v1/runners/{id}`) fail with `500`.
@@ -176,6 +179,7 @@ impl Default for ManagerLog {
             tart_down_error: Mutex::new(tart_unreachable()),
             docker_fails: AtomicBool::default(),
             tart_start_drops: AtomicBool::default(),
+            tart_disk_full: AtomicBool::default(),
             bodies: Mutex::default(),
             removal_fails: AtomicBool::default(),
             other_requests: Mutex::default(),
@@ -452,6 +456,15 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
                     }
                     if provider == "tart" && log.tart_down.load(Ordering::SeqCst) {
                         return tart_agent_unavailable();
+                    }
+                    if provider == "tart" && log.tart_disk_full.load(Ordering::SeqCst) {
+                        return (
+                            Status::INSUFFICIENT_STORAGE,
+                            Json(json!({
+                                "code": "host_disk_guardrail",
+                                "error": "the host has too little free disk space",
+                            })),
+                        );
                     }
                     let line = (provider == "tart")
                         .then(|| {
