@@ -83,7 +83,9 @@ async fn a_request_that_waits_in_another_pool_costs_the_run_no_place() -> Result
         let away = if paused == 1 { 0 } else { 11 };
         sql(
             database,
-            &format!("UPDATE runner_pools SET paused={paused} WHERE id='pool-gh'"),
+            &format!(
+                "UPDATE runner_pools SET paused={paused},min_count={minimum} WHERE id='pool-gh'"
+            ),
         )
         .await?;
         for _ in 0..2 {
@@ -97,10 +99,20 @@ async fn a_request_that_waits_in_another_pool_costs_the_run_no_place() -> Result
             (0, 1),
             "{why}, the setup: (runners in the first pool, requests in the other)"
         );
-        // With a minimum of 1 the pool would fill the place with a plain runner.
+        // With a minimum of 1 the pool would fill the place with a plain runner,
+        // which must not ask for one before its machine is back either.
+        assert_eq!(
+            number(
+                database,
+                "SELECT COUNT(*) FROM workload_intents WHERE pool_id='pool-gh' AND status='queued'"
+            )
+            .await?,
+            0,
+            "{why}: requests in the first pool meanwhile"
+        );
         sql(
             database,
-            &format!("UPDATE runner_pools SET paused=0,state='idle',min_count={minimum} WHERE id='pool-gh'"),
+            "UPDATE runner_pools SET paused=0,state='idle' WHERE id='pool-gh'",
         )
         .await?;
         for round in 1..=3 {
@@ -188,7 +200,7 @@ async fn moved_there_and_back(fleet: &Fleet, minimum: i64) -> Result<Vec<String>
     let database = &fleet.setup.app.database;
     sql(
         database,
-        "UPDATE runner_pools SET paused=1 WHERE id='pool-gh'",
+        &format!("UPDATE runner_pools SET paused=1,min_count={minimum} WHERE id='pool-gh'"),
     )
     .await?;
     for _ in 0..2 {
@@ -198,26 +210,40 @@ async fn moved_there_and_back(fleet: &Fleet, minimum: i64) -> Result<Vec<String>
     assert_eq!(waiting.len(), 1, "the setup: one request waits there");
     sql(
         database,
-        &format!(
-            "UPDATE runner_pools SET paused=0,state='idle',min_count={minimum} WHERE id='pool-gh'"
-        ),
+        "UPDATE runner_pools SET paused=0,state='idle' WHERE id='pool-gh'",
     )
     .await?;
     Ok(waiting)
 }
 
-/// While the first pool's machine is full, the run keeps its request in the other
-/// pool: whichever machine has room first takes the run, and only that one. No
+/// Why the first pool's machine takes no runner now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Refuses {
+    Full,
+    /// It has room, but prepares as many runners as it may at a time: that of the
+    /// older job.
+    BusyPreparing,
+}
+
+/// While the first pool's machine takes no runner, the run has a request in each
+/// pool: whichever machine can take it first gets the run, and only that one. No
 /// plain request waits in the first pool that would take the room there before the
 /// run, but for one of an older job.
 #[tokio::test]
-async fn while_no_machine_of_the_first_pool_has_room_the_request_stays() -> Result<()> {
-    for (first_has_room, older_job) in [(true, false), (false, false), (false, true)] {
+async fn while_the_first_pools_machine_takes_none_the_run_waits_in_both_pools() -> Result<()> {
+    for (refuses, first_opens, older_job) in [
+        (Refuses::Full, true, false),
+        (Refuses::Full, false, false),
+        (Refuses::Full, false, true),
+        (Refuses::BusyPreparing, true, true),
+        (Refuses::BusyPreparing, false, true),
+    ] {
         let what =
-            format!("room comes in the first pool: {first_has_room}, older job: {older_job}");
+            format!("{refuses:?}, the first pool opens: {first_opens}, older job: {older_job}");
         let fleet = two_pools(1).await?;
         let database = &fleet.setup.app.database;
-        room(database, HOST, 0).await?;
+        let busy = refuses == Refuses::BusyPreparing;
+        room(database, HOST, if busy { 2 } else { 0 }).await?;
         sql(
             database,
             "UPDATE runner_pools SET max_count=3 WHERE id='pool-gh'",
@@ -233,24 +259,39 @@ async fn while_no_machine_of_the_first_pool_has_room_the_request_stays() -> Resu
             assert_eq!(
                 (
                     rows_in_service(database, "pool-gh", Some(100)).await?,
-                    rows_in_service(database, "pool-gh", None).await?,
+                    plain_placed(database).await?,
                     waiting_in_the_other(database).await?
                 ),
-                (0, i64::from(older_job), waiting.clone()),
-                "{what}, pass {round}: (the run's in the first pool, plain ones there, the run's request)"
+                (
+                    i64::from(busy || !older_job),
+                    i64::from(busy),
+                    waiting.clone()
+                ),
+                "{what}, pass {round}: (the run's in the first pool, plain ones a machine took there, the run's request)"
             );
         }
-        room(database, if first_has_room { HOST } else { OTHER_HOST }, 1).await?;
+        if !first_opens {
+            room(database, OTHER_HOST, 1).await?;
+        } else if !busy {
+            room(database, HOST, 1).await?;
+        } else {
+            sql(
+                database,
+                &format!("UPDATE fleet_hosts SET max_pending_prepares=2 WHERE id='{HOST}'"),
+            )
+            .await?;
+        }
         for round in 1..=3 {
             pass_with(&fleet, 0).await?;
             assert_eq!(
                 (
                     rows_in_service(database, "pool-gh", Some(100)).await?,
                     rows_in_service(database, "pool-two", Some(100)).await?,
-                    waiting_in_the_other(database).await?.len()
+                    waiting_in_the_other(database).await?.len(),
+                    placed_for_the_run(database).await?
                 ),
-                (i64::from(first_has_room), i64::from(!first_has_room), 0),
-                "{what}, pass {round} with room: (the run's in the first pool, in the other, requests there)"
+                (i64::from(first_opens), i64::from(!first_opens), 0, 1),
+                "{what}, pass {round} after that: (the run's in the first pool, in the other, requests there, placed)"
             );
         }
         fleet.finish().await?;
@@ -258,11 +299,31 @@ async fn while_no_machine_of_the_first_pool_has_room_the_request_stays() -> Resu
     Ok(())
 }
 
+/// How many plain runners in service a machine of the first pool has taken. A plain
+/// request may wait there behind the run's.
+async fn plain_placed(database: &SqlitePool) -> Result<i64> {
+    number(
+        database,
+        "SELECT COUNT(*) FROM workload_placements p JOIN runners r ON r.id=p.workload_id
+          WHERE r.pool_id='pool-gh' AND r.target_run_id IS NULL AND r.deleted_at IS NULL",
+    )
+    .await
+}
+
+/// How many runners for run 100 a machine has taken.
+async fn placed_for_the_run(database: &SqlitePool) -> Result<i64> {
+    number(
+        database,
+        "SELECT COUNT(*) FROM workload_placements p JOIN runners r ON r.id=p.workload_id WHERE r.target_run_id=100",
+    )
+    .await
+}
+
 /// The first pool serves both jobs of the run again, and its machine is full. The
-/// run keeps two requests, one in each pool; with room for one more runner it has
-/// one runner and one request.
+/// request in the other pool stays until as many of the run's runners are placed as
+/// it has jobs, and then no request is left.
 #[tokio::test]
-async fn a_run_with_two_jobs_never_loses_one_of_its_requests() -> Result<()> {
+async fn a_run_with_two_jobs_keeps_its_request_until_both_have_a_runner() -> Result<()> {
     let fleet = two_pools(2).await?;
     let database = &fleet.setup.app.database;
     room(database, HOST, 0).await?;
@@ -271,46 +332,230 @@ async fn a_run_with_two_jobs_never_loses_one_of_its_requests() -> Result<()> {
         "UPDATE runner_pools SET max_count=3 WHERE id='pool-gh'",
     )
     .await?;
-    moved_there_and_back(&fleet, 0).await?;
-    for full in [true, false] {
-        if !full {
-            room(database, HOST, 1).await?;
-        }
+    let waiting = moved_there_and_back(&fleet, 0).await?;
+    for runners in 0..=2 {
+        room(database, HOST, runners).await?;
+        sql(
+            database,
+            &format!("UPDATE fleet_hosts SET max_pending_prepares=5 WHERE id='{HOST}'"),
+        )
+        .await?;
         for round in 1..=3 {
             pass_with(&fleet, 0).await?;
-            assert_eq!(
-                rows_in_service(database, "pool-gh", Some(100)).await?
-                    + rows_in_service(database, "pool-two", Some(100)).await?,
-                2,
-                "full: {full}, pass {round}"
-            );
-            assert_eq!(
-                number(
-                    database,
-                    "SELECT COUNT(*) FROM workload_placements p JOIN workload_intents i ON i.id=p.intent_id WHERE i.pool_id='pool-gh'"
-                )
-                .await?,
-                i64::from(!full),
-                "full: {full}, pass {round}: runners on the first pool's machine"
-            );
+            // In the pass in which the first one is placed the second is not
+            // asked for yet everywhere, so only the last pass counts for it.
+            assert!(placed_for_the_run(database).await? <= runners);
+            if runners < 2 {
+                assert_eq!(
+                    waiting_in_the_other(database).await?,
+                    waiting,
+                    "room for {runners}, pass {round}"
+                );
+            }
         }
+        assert_eq!(placed_for_the_run(database).await?, runners);
+    }
+    assert_eq!(
+        number(
+            database,
+            "SELECT COUNT(*) FROM workload_intents WHERE status='queued'"
+        )
+        .await?,
+        0,
+        "requests left with both jobs served"
+    );
+    fleet.finish().await
+}
+
+/// Copies the start request `request` and its runner to `pool`.
+async fn same_request_in(database: &SqlitePool, request: &str, pool: &str) -> Result<()> {
+    let (operation, runner) = (
+        "d1000000-0000-4000-8000-000000000001",
+        "d1000000-0000-4000-8000-000000000002",
+    );
+    let old: String = sqlx::query_scalar("SELECT workload_id FROM workload_intents WHERE id=?")
+        .bind(request)
+        .fetch_one(database)
+        .await?;
+    let platform: String = sqlx::query_scalar("SELECT profile_id FROM workload_intents WHERE id=?")
+        .bind(request)
+        .fetch_one(database)
+        .await?;
+    let its_platform = "d1000000-0000-4000-8000-000000000003";
+    for (table, key, new) in [
+        ("pool_execution_profiles", platform.as_str(), its_platform),
+        ("fleet_operations", request, operation),
+        ("runners", old.as_str(), runner),
+        ("workload_intents", request, operation),
+    ] {
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_xinfo(?) WHERE hidden=0")
+                .bind(table)
+                .fetch_all(database)
+                .await?;
+        let values = columns
+            .iter()
+            .map(|column| match column.as_str() {
+                "id" => format!("'{new}'"),
+                "idempotency_key" | "name" => format!("{column}||'-copy'"),
+                "workload_id" => format!("'{runner}'"),
+                "pool_id" => format!("'{pool}'"),
+                "profile_id" => format!("'{its_platform}'"),
+                _ => column.clone(),
+            })
+            .collect::<Vec<_>>();
+        sql(
+            database,
+            &format!(
+                "INSERT INTO {table} ({}) SELECT {} FROM {table} WHERE id='{key}'",
+                columns.join(","),
+                values.join(",")
+            ),
+        )
+        .await?;
+        if table == "pool_execution_profiles" {
+            sql(
+                database,
+                &format!(
+                    "INSERT INTO profile_ci_targets (profile_id,target_id,enabled)
+                       SELECT '{its_platform}',target_id,enabled FROM profile_ci_targets WHERE profile_id='{platform}'"
+                ),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// The run's request waits in two other pools, though it has one job. The first
+/// pool that serves the job starts the run's runner all the same, and both go.
+#[tokio::test]
+async fn requests_in_two_other_pools_cost_the_run_no_place() -> Result<()> {
+    let fleet = two_pools(1).await?;
+    let database = &fleet.setup.app.database;
+    sql(database, &pool("pool-three", 5, 30)).await?;
+    switch(database, true).await?;
+    let waiting = moved_there_and_back(&fleet, 1).await?;
+    same_request_in(database, &waiting[0], "pool-three").await?;
+    fleet.fresh().await?;
+    assert_eq!(
+        demand(&fleet).await?.waiting_elsewhere.len(),
+        2,
+        "the setup"
+    );
+    for round in 1..=2 {
+        pass_with(&fleet, 0).await?;
+        assert_eq!(
+            (
+                rows_in_service(database, "pool-gh", Some(100)).await?,
+                rows_in_service(database, "pool-gh", None).await?,
+                rows_in_service(database, "pool-two", Some(100)).await?,
+                rows_in_service(database, "pool-three", Some(100)).await?
+            ),
+            (1, 0, 0, 0),
+            "pass {round}: (the run's in the first pool, plain ones there, in the second, in the third)"
+        );
     }
     fleet.finish().await
 }
 
-/// The first pool's one place is held by a warm plain runner when its machine is
-/// back. It makes way for the run though the run's request waits in the other pool,
+/// One of the run's two jobs is cancelled while the other pool has a placed runner
+/// and a request for it. The placed one is for the job that is left, so the first
+/// pool needs none, though it counts that job now.
+#[tokio::test]
+async fn a_placed_runner_elsewhere_covers_the_job_whatever_waits_beside_it() -> Result<()> {
+    let fleet = two_pools(2).await?;
+    let database = &fleet.setup.app.database;
+    let waiting = moved_there_and_back(&fleet, 0).await?;
+    sql(
+        database,
+        "UPDATE runner_pools SET paused=1 WHERE id='pool-gh'",
+    )
+    .await?;
+    room(database, OTHER_HOST, 1).await?;
+    for _ in 0..3 {
+        pass_with(&fleet, 0).await?;
+    }
+    assert_eq!(
+        (
+            placed_for_the_run(database).await?,
+            waiting_in_the_other(database).await?.len()
+        ),
+        (1, 1),
+        "the setup: one placed and one waiting, from {waiting:?}"
+    );
+    cancel(database, 1001).await?;
+    sql(
+        database,
+        "UPDATE runner_pools SET paused=0,state='idle' WHERE id='pool-gh'",
+    )
+    .await?;
+    fleet.fresh().await?;
+    let wanted = demand(&fleet).await?.wanted;
+    assert!(wanted.is_empty(), "the pool wants {wanted:?}");
+    for _ in 0..2 {
+        pass_with(&fleet, 0).await?;
+        assert_eq!(rows_in_service(database, "pool-gh", Some(100)).await?, 0);
+        assert_eq!(placed_for_the_run(database).await?, 1);
+    }
+    fleet.finish().await
+}
+
+/// The first pool runs on the built-in host. Its runner starts at once, so the
+/// request that waits in the other pool goes with it.
+#[tokio::test]
+async fn the_built_in_host_takes_the_run_and_the_request_goes() -> Result<()> {
+    let fleet = two_pools(1).await?;
+    let database = &fleet.setup.app.database;
+    moved_there_and_back(&fleet, 0).await?;
+    sql(
+        database,
+        &format!(
+            "UPDATE runner_pools SET paused=1,choose_first=0 WHERE id='pool-gh'; {}
+             UPDATE runner_pools SET choose_first=1 WHERE id='ci';",
+            pool("ci", 5, 1)
+        ),
+    )
+    .await?;
+    switch(database, true).await?;
+    for round in 1..=2 {
+        pass_with(&fleet, 0).await?;
+        assert_eq!(
+            (
+                rows_in_service(database, "ci", Some(100)).await?,
+                rows_in_service(database, "pool-two", Some(100)).await?,
+                waiting_in_the_other(database).await?.len()
+            ),
+            (1, 0, 0),
+            "pass {round}: (the run's on the built-in host, in the other pool, requests there)"
+        );
+    }
+    fleet.finish().await
+}
+
+/// The first pool's one place, or the room of its machine in a pool with places
+/// left, is held by a warm plain runner when that machine is back. It makes way for the run though the run's request waits in the other pool,
 /// and the place, once the machine has proved it free, is the run's. Until then the
 /// request stays.
 #[tokio::test]
 async fn a_warm_runner_makes_way_for_a_run_whose_request_waits_elsewhere() -> Result<()> {
+    for places in [1, 3] {
+        a_warm_runner_makes_way(places)
+            .await
+            .with_context(|| format!("the pool has {places} places"))?;
+    }
+    Ok(())
+}
+
+async fn a_warm_runner_makes_way(places: i64) -> Result<()> {
     let fleet = two_pools(0).await?;
     let database = &fleet.setup.app.database;
     sql(
         database,
-        "UPDATE runner_pools SET min_count=1 WHERE id='pool-gh'",
+        &format!("UPDATE runner_pools SET min_count=1,max_count={places} WHERE id='pool-gh'"),
     )
     .await?;
+    room(database, HOST, 1).await?;
     let (warm, placed) = fleet.running().await?;
     later(database, 5).await?;
     seen_listening(&fleet.setup).await?;
@@ -329,11 +574,11 @@ async fn a_warm_runner_makes_way_for_a_run_whose_request_waits_elsewhere() -> Re
                     &format!("SELECT deleted_at IS NOT NULL FROM runners WHERE id='{warm}'")
                 )
                 .await?,
-                rows_in_service(database, "pool-gh", None).await?,
+                plain_placed(database).await?,
                 waiting_in_the_other(database).await?
             ),
             (1, 0, waiting.clone()),
-            "pass {round}: (the warm runner is gone, plain ones in its place, the run's request)"
+            "pass {round}: (the warm runner is gone, plain ones a machine took in its place, the run's request)"
         );
     }
     fleet.cleaned(placed).await?;
@@ -341,7 +586,7 @@ async fn a_warm_runner_makes_way_for_a_run_whose_request_waits_elsewhere() -> Re
     assert_eq!(
         (
             rows_in_service(database, "pool-gh", Some(100)).await?,
-            rows_in_service(database, "pool-gh", None).await?,
+            plain_placed(database).await?,
             rows_in_service(database, "pool-two", Some(100)).await?
         ),
         (1, 0, 0),
@@ -363,8 +608,8 @@ async fn demand(fleet: &Fleet) -> Result<gridops_core::PoolDemand> {
     .await?)
 }
 
-/// The request goes only together with the runner that takes its place: it stays if
-/// none is recorded. And one that a machine takes after the pool read its demand
+/// The request goes only together with the runner that takes its place on the built-in
+/// host: it stays if none is recorded. And one that a machine takes after the pool read its demand
 /// covers the run, which then needs no other runner.
 #[tokio::test]
 async fn the_request_goes_only_with_the_record_of_the_runner() -> Result<()> {
@@ -379,7 +624,7 @@ async fn the_request_goes_only_with_the_record_of_the_runner() -> Result<()> {
     };
     assert!(per_run::needs_runner(app, &demand, run).await?);
     let refused = sqlx::query("UPDATE runners SET name=name WHERE 0");
-    assert!(!per_run::record(app, &demand, Some(run), refused).await?);
+    assert!(!per_run::record_on_host(app, &demand, Some(run), refused).await?);
     assert_eq!(waiting_in_the_other(database).await?, waiting);
 
     room(database, OTHER_HOST, 1).await?;

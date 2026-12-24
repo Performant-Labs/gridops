@@ -1567,10 +1567,10 @@ pub struct PoolDemand {
     /// The runs that wait for the pool's label too, but whose jobs another pool
     /// counts while no platform of this one can take them.
     pub out_of_reach: Vec<RunOutOfReach>,
-    /// Start requests of other pools that still wait for a machine there, for
-    /// jobs this pool counts now: [`wanted`](Self::wanted) has a runner for each.
-    /// The run needs one of the two only, so the request goes when this pool
-    /// starts its own.
+    /// Start requests of other pools that still wait for a machine there, for no
+    /// job their pool counts, of runs this pool counts jobs of. They don't cover
+    /// a job this pool has room for: [`wanted`](Self::wanted) has a runner for it.
+    /// The run needs one of the two only, and the one a machine takes first stays.
     pub waiting_elsewhere: Vec<RequestElsewhere>,
 }
 
@@ -1713,9 +1713,16 @@ pub async fn pool_demand(
         }
     }
     let mut demand = PoolDemand::default();
-    let mut spare_requests = if coming_elsewhere.is_empty() || owned_by_run.is_empty() {
+    let mut queued_elsewhere = std::collections::HashMap::<(i64, String), i64>::new();
+    let mut spare_requests = if coming_elsewhere.is_empty() {
         std::collections::HashMap::new()
     } else {
+        let requests = run_requests_elsewhere(database, pool_id).await?;
+        for ((run_id, label, _), requests) in &requests {
+            *queued_elsewhere
+                .entry((*run_id, label.clone()))
+                .or_default() += i64::try_from(requests.len()).unwrap_or(i64::MAX);
+        }
         let mut served = std::collections::HashMap::<(i64, String, String), i64>::new();
         for (job, pool) in served_elsewhere {
             if let Some(github) = jobs.get(&job)
@@ -1726,32 +1733,26 @@ pub async fn pool_demand(
                     .or_default() += 1;
             }
         }
-        spare_requests_elsewhere(database, pool_id, &coming_elsewhere, &served).await?
+        spare_requests(requests, &coming_elsewhere, &served)
     };
     // Per run and label: how many of its jobs here have a runner on the way.
     let mut covered = std::collections::HashMap::<(i64, String), i64>::new();
     for (key, (owned, with_room)) in owned_by_run {
         let (here, everywhere) = coming.get(&key).copied().unwrap_or_default();
-        let short = waiting.get(&key).copied().unwrap_or_default() - everywhere;
-        let missing = (owned - here).min(short).max(0);
-        // Of the rest, those covered only by a request that waits in another pool.
+        let jobs = waiting.get(&key).copied().unwrap_or_default();
+        let missing = (owned - here).min(jobs - everywhere).max(0);
+        // Where the pool has room, a request that only waits in another pool, for
+        // no job of that one, covers none either.
         let requests = spare_requests.remove(&key).unwrap_or_default();
-        let uncovered = usize::try_from(with_room - here - missing).unwrap_or_default();
-        let before = demand.waiting_elsewhere.len();
+        let covering = everywhere - i64::try_from(requests.len()).unwrap_or(i64::MAX);
+        let missing = missing.max((with_room - here).min(jobs - covering));
         demand
             .waiting_elsewhere
-            .extend(
-                requests
-                    .into_iter()
-                    .take(uncovered)
-                    .map(|request| RequestElsewhere {
-                        request,
-                        run_id: key.0,
-                        label: key.1.clone(),
-                    }),
-            );
-        let taken_over = demand.waiting_elsewhere.len() - before;
-        let missing = missing + i64::try_from(taken_over).unwrap_or(i64::MAX);
+            .extend(requests.into_iter().map(|request| RequestElsewhere {
+                request,
+                run_id: key.0,
+                label: key.1.clone(),
+            }));
         covered.insert(key, owned - missing);
     }
 
@@ -1772,8 +1773,10 @@ pub async fn pool_demand(
                 labels: github.labels.pool_labels.clone(),
             };
             if owner.pool_id != pool_id {
+                // A request that waits elsewhere may still be served here first.
                 let (_, everywhere) = coming.get(&key).copied().unwrap_or_default();
-                if waiting.get(&key).is_some_and(|jobs| *jobs > everywhere)
+                let placed = everywhere - queued_elsewhere.get(&key).copied().unwrap_or_default();
+                if waiting.get(&key).is_some_and(|jobs| *jobs > placed)
                     && let Some(label) = &github.labels.run_label
                 {
                     demand.out_of_reach.push(RunOutOfReach {
@@ -1999,17 +2002,16 @@ async fn queued_run_starts(
     Ok(starts)
 }
 
+/// Start requests by run, label and pool.
+type RunRequests = std::collections::BTreeMap<(i64, String, String), Vec<String>>;
+
 /// The start requests for runs that wait for a machine in pools other than
-/// `pool_id` and are for no job their pool counts, by run and label, the newest
-/// first. `coming` has each of those pools' runners on the way, and `served` the
-/// jobs it counts; its runners that are up or placed are for the first of them.
-async fn spare_requests_elsewhere(
+/// `pool_id`, by run, label (lower case) and pool, the newest first.
+async fn run_requests_elsewhere(
     database: &SqlitePool,
     pool_id: &str,
-    coming: &std::collections::HashMap<(i64, String, String), i64>,
-    served: &std::collections::HashMap<(i64, String, String), i64>,
-) -> Result<std::collections::HashMap<(i64, String), Vec<String>>, sqlx::Error> {
-    let mut waiting = std::collections::BTreeMap::<(i64, String, String), Vec<String>>::new();
+) -> Result<RunRequests, sqlx::Error> {
+    let mut waiting = RunRequests::new();
     for (request, run_id, label, pool) in sqlx::query_as::<_, (String, i64, String, String)>(
         "SELECT request.id,runner.target_run_id,lower(runner.target_run_label),request.pool_id
            FROM workload_intents request JOIN runners runner ON runner.id=request.workload_id
@@ -2026,6 +2028,17 @@ async fn spare_requests_elsewhere(
             .or_default()
             .push(request);
     }
+    Ok(waiting)
+}
+
+/// Those of `waiting` that are for no job their pool counts, by run and label.
+/// `coming` has each of those pools' runners on the way, and `served` the jobs it
+/// counts; its runners that are up or placed are for the first of them.
+fn spare_requests(
+    waiting: RunRequests,
+    coming: &std::collections::HashMap<(i64, String, String), i64>,
+    served: &std::collections::HashMap<(i64, String, String), i64>,
+) -> std::collections::HashMap<(i64, String), Vec<String>> {
     let mut spare = std::collections::HashMap::<_, Vec<String>>::new();
     for (key, mut requests) in waiting {
         let on_the_way = coming.get(&key).copied().unwrap_or_default();
@@ -2035,7 +2048,7 @@ async fn spare_requests_elsewhere(
         let (run_id, label, _) = key;
         spare.entry((run_id, label)).or_default().extend(requests);
     }
-    Ok(spare)
+    spare
 }
 
 /// The pool's plain runners by provider, against the plain jobs it owns; a

@@ -137,7 +137,7 @@ impl<'a> Starting<'a> {
     /// Notes that `run` waits for `platform`, and withdraws the requests
     /// [`requests_behind`] found there: a machine would take them before a pass
     /// gets to ask for the run.
-    pub(super) async fn waits_for(
+    async fn waits_for(
         &mut self,
         app: &Reconciler,
         platform: &str,
@@ -493,12 +493,9 @@ pub(super) async fn give_way(app: &Reconciler, behind: &[String]) -> Result<()> 
     Ok(())
 }
 
-/// The requests for `run` in other pools that the pool's own runner would take the
-/// place of ([`PoolDemand::waiting_elsewhere`]).
-fn requests_elsewhere<'a>(
-    demand: &'a PoolDemand,
-    run: &'a RunTarget,
-) -> impl Iterator<Item = &'a str> {
+/// The start requests for `run` that wait for a machine in other pools, for no job
+/// of theirs ([`PoolDemand::waiting_elsewhere`]).
+fn requests_elsewhere<'a>(demand: &'a PoolDemand, run: &RunTarget) -> Vec<&'a str> {
     demand
         .waiting_elsewhere
         .iter()
@@ -506,76 +503,64 @@ fn requests_elsewhere<'a>(
             waiting.run_id == run.run_id && waiting.label.eq_ignore_ascii_case(&run.label)
         })
         .map(|waiting| waiting.request.as_str())
+        .collect()
 }
 
-/// Whether `run` is covered only by a request that still waits for a machine in
-/// another pool, though this one serves its job.
-pub(super) async fn waits_elsewhere(
-    app: &Reconciler,
-    demand: &PoolDemand,
-    run: &RunTarget,
-) -> Result<bool> {
-    let requests: Vec<&str> = requests_elsewhere(demand, run).collect();
-    if requests.is_empty()
-        || gridops_core::per_run::run_needs_runner(&app.database, run.run_id, &run.label).await?
-    {
-        return Ok(false);
-    }
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM workload_intents
-          WHERE id IN (SELECT value FROM json_each(?)) AND status='queued')",
-    )
-    .bind(serde_json::to_string(&requests)?)
-    .fetch_one(&app.database)
-    .await?)
+/// [`requests_elsewhere`] as the JSON array the statements take that ask whether
+/// the run needs a runner of this pool.
+pub(super) fn elsewhere(demand: &PoolDemand, run: Option<&RunTarget>) -> Result<String> {
+    let requests = run.map_or_else(Vec::new, |run| requests_elsewhere(demand, run));
+    Ok(serde_json::to_string(&requests)?)
 }
 
-/// Whether the pool may start a runner for `run`: the run has a job without one, or
-/// [`waits_elsewhere`]. The insert asks again ([`record`]).
+/// Whether the pool may start a runner for `run`. A machine's runner is a request at
+/// first, and may be one beside those that wait in other pools: the first one a
+/// machine takes withdraws the others. The insert asks again.
 pub(super) async fn needs_runner(
     app: &Reconciler,
     demand: &PoolDemand,
     run: &RunTarget,
 ) -> Result<bool> {
+    let elsewhere = elsewhere(demand, Some(run))?;
     Ok(
-        gridops_core::per_run::run_needs_runner(&app.database, run.run_id, &run.label).await?
-            || waits_elsewhere(app, demand, run).await?,
+        gridops_core::per_run::run_needs_runner(&app.database, run.run_id, &run.label, &elsewhere)
+            .await?,
     )
 }
 
-/// Records a new runner with `insert`, which records none that the pool or the run
-/// has no use for, and answers whether it did. Where the run is covered only by a
-/// request that waits in another pool, that request goes in the same transaction:
-/// it stays if the runner is not recorded, and one that a machine took meanwhile
-/// stays and covers the run. So the run has one of the two at any time, never both.
-pub(super) async fn record<'q>(
+/// Records a new runner of the built-in host with `insert`, which records none that
+/// the pool or the run has no use for, and answers whether it did. That runner
+/// starts at once, so the requests of its run that wait in other pools go in the
+/// same transaction, as many as the run has too many then. They stay if the runner
+/// is not recorded, and one that a machine took meanwhile stays and covers the run.
+pub(super) async fn record_on_host(
     app: &Reconciler,
     demand: &PoolDemand,
     run: Option<&RunTarget>,
-    insert: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
+    insert: sqlx::query::Query<'_, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
 ) -> Result<bool> {
-    let Some(run) = run.filter(|run| requests_elsewhere(demand, run).next().is_some()) else {
+    let waiting = run.map_or_else(Vec::new, |run| requests_elsewhere(demand, run));
+    let (Some(run), false) = (run, waiting.is_empty()) else {
         return Ok(insert.execute(&app.database).await?.rows_affected() > 0);
     };
     let mut tx = app.database.begin_with("BEGIN IMMEDIATE").await?;
-    let needs: bool = sqlx::query_scalar(gridops_core::per_run::RUN_NEEDS_RUNNER)
-        .bind(run.run_id)
-        .bind(&run.label)
-        .fetch_one(&mut *tx)
-        .await?;
-    if !needs {
-        for request in requests_elsewhere(demand, run) {
-            if gridops_core::fleet::service::withdraw_queued_in(
-                &mut tx,
-                request,
-                "served_by_another_pool",
-                "Another pool with the same label starts the workflow run's runner.",
-            )
-            .await?
-            {
-                break;
-            }
+    for request in waiting {
+        let needs: bool = sqlx::query_scalar(gridops_core::per_run::RUN_NEEDS_RUNNER)
+            .bind(run.run_id)
+            .bind(&run.label)
+            .bind("[]")
+            .fetch_one(&mut *tx)
+            .await?;
+        if needs {
+            break;
         }
+        gridops_core::fleet::service::withdraw_queued_in(
+            &mut tx,
+            request,
+            "placed_elsewhere",
+            "The built-in host started another runner for the workflow run's job first.",
+        )
+        .await?;
     }
     let recorded = insert.execute(&mut *tx).await?.rows_affected() > 0;
     if recorded {

@@ -360,6 +360,7 @@ async fn evaluate(
             return Ok(None);
         }
         insert_admission(tx, &intent, &candidate, now).await?;
+        withdraw_beside(tx, &intent.workload_id).await?;
         return Ok(Some(AdmissionOutcome::Admitted));
     }
     // A machine with room that only prepares too many runners takes it soon,
@@ -372,6 +373,38 @@ async fn evaluate(
         None => diagnose(tx, &intent, now).await?,
     };
     reject(tx, pass, &recorded, &intent.id, reason, now).await
+}
+
+/// Withdraws the start requests that the placement of `runner` leaves its workflow
+/// run no job for. A run whose request waits in one pool gets another in the pool
+/// that counts its job by now, and the machine that has room first decides (#439).
+/// One request too many goes for each runner placed, one of another pool if there
+/// is one, and all of them once every job has a placed runner. So a run never has
+/// more placed runners than jobs, and keeps every chance it has until then.
+async fn withdraw_beside(tx: &mut Transaction<'_, Sqlite>, runner: &str) -> Result<(), FleetError> {
+    let beside: Vec<(String, i64, i64, i64, bool)> =
+        sqlx::query_as(crate::per_run::REQUESTS_BESIDE)
+            .bind(runner)
+            .fetch_all(&mut **tx)
+            .await?;
+    let Some((_, coming, placed, jobs, _)) = beside.first() else {
+        return Ok(());
+    };
+    let too_many = if placed >= jobs {
+        beside.len()
+    } else {
+        usize::from(coming > jobs)
+    };
+    for (request, ..) in beside.iter().take(too_many) {
+        service::withdraw_queued_in(
+            tx,
+            request,
+            "placed_elsewhere",
+            "A machine took another runner for the workflow run's job first.",
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// The reason an intent and its operation already carry.

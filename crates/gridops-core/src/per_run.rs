@@ -431,9 +431,24 @@ macro_rules! run_runner_on_the_way {
 /// labels, and a runner carries one. Spliced into the statements that record
 /// a runner, so that two passes, pools or processes never start one too many
 /// between them: `SQLite` runs one write at a time. Binds nothing.
+///
+/// With `but_for $requests`, a JSON array, those start requests don't count while
+/// they wait for a machine: they wait in other pools, for a job this one counts
+/// ([`waiting_elsewhere`](crate::PoolDemand::waiting_elsewhere)).
 #[macro_export]
 macro_rules! run_needs_runner {
     ($run:literal, $label:literal) => {
+        $crate::run_needs_runner!(@counting $run, $label, "")
+    };
+    ($run:literal, $label:literal, but_for $requests:literal) => {
+        $crate::run_needs_runner!(@counting $run, $label, concat!(
+            " AND coming.id NOT IN (SELECT elsewhere.workload_id FROM workload_intents elsewhere
+                WHERE elsewhere.status='queued' AND elsewhere.id IN (SELECT value FROM json_each(",
+            $requests,
+            ")))"
+        ))
+    };
+    (@counting $run:literal, $label:literal, $and:expr) => {
         concat!(
             "((SELECT COUNT(*) FROM workflow_jobs waiting_job
                  JOIN workflow_runs waiting_run ON waiting_run.id=waiting_job.run_id
@@ -447,7 +462,9 @@ macro_rules! run_needs_runner {
             $crate::run_runner_on_the_way!("coming"),
             " AND lower(coming.target_run_label)=lower(",
             $label,
-            ")))"
+            ")",
+            $and,
+            "))"
         )
     };
 }
@@ -478,12 +495,44 @@ macro_rules! run_wants_runner {
     };
 }
 
-/// Whether run `?1` needs another runner with label `?2`
+/// Whether run `?1` needs another runner with label `?2`, not counting the start
+/// requests in the JSON array `?3` that still wait for a machine
 /// ([`run_needs_runner!`](crate::run_needs_runner)).
 pub const RUN_NEEDS_RUNNER: &str = concat!(
     "SELECT ",
-    crate::run_needs_runner!("wanted.run_id", "wanted.label"),
+    crate::run_needs_runner!("wanted.run_id", "wanted.label", but_for "?3"),
     " FROM (SELECT ?1 AS run_id,?2 AS label) wanted"
+);
+
+/// The start requests that still wait for a machine for the run of runner `?1`,
+/// which a machine has just taken, the newest first and those of other pools
+/// before the runner's own. With each, how many runners the run has on the way,
+/// how many of them no longer wait, and how many jobs wait for them.
+pub const REQUESTS_BESIDE: &str = concat!(
+    "SELECT request.id,
+            (SELECT COUNT(*) FROM runners coming WHERE coming.target_run_id=placed.target_run_id
+               AND lower(coming.target_run_label)=lower(placed.target_run_label) AND ",
+    crate::run_runner_on_the_way!("coming"),
+    "),
+            (SELECT COUNT(*) FROM runners coming WHERE coming.target_run_id=placed.target_run_id
+               AND lower(coming.target_run_label)=lower(placed.target_run_label) AND ",
+    crate::run_runner_on_the_way!("coming"),
+    " AND NOT EXISTS (SELECT 1 FROM workload_intents waits
+                        WHERE waits.workload_id=coming.id AND waits.status='queued')),
+            (SELECT COUNT(*) FROM workflow_jobs waiting_job
+               JOIN workflow_runs waiting_run ON waiting_run.id=waiting_job.run_id
+              WHERE waiting_job.run_id=placed.target_run_id AND waiting_job.status='queued'
+                AND waiting_run.status!='completed' AND ",
+    crate::asks_only_for!("waiting_job", "placed.target_run_label"),
+    "),
+            request.pool_id!=placed.pool_id
+       FROM runners placed
+       JOIN runners other ON other.target_run_id=placed.target_run_id AND other.id!=placed.id
+        AND lower(other.target_run_label)=lower(placed.target_run_label)
+        AND other.status='starting' AND other.deleted_at IS NULL
+       JOIN workload_intents request ON request.workload_id=other.id AND request.status='queued'
+      WHERE placed.id=?1
+      ORDER BY 5 DESC,request.created_at DESC,request.id DESC"
 );
 
 /// The runners on the way for the runs in the JSON array `?1`, by run, label
@@ -557,7 +606,8 @@ pub const CLAIM_SETTLED_RUNNER: &str = concat!(
 );
 
 /// Whether run `run_id` has more jobs waiting for `label` than runners with it
-/// on the way. The statement that records the runner asks again.
+/// on the way, but for the start requests `elsewhere` (a JSON array) that still
+/// wait for a machine. The statement that records the runner asks again.
 ///
 /// # Errors
 /// The read failed.
@@ -565,10 +615,12 @@ pub async fn run_needs_runner(
     database: &SqlitePool,
     run_id: i64,
     label: &str,
+    elsewhere: &str,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(RUN_NEEDS_RUNNER)
         .bind(run_id)
         .bind(label)
+        .bind(elsewhere)
         .fetch_one(database)
         .await
 }

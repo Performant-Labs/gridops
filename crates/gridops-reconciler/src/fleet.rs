@@ -285,7 +285,10 @@ pub(super) async fn machine_ready(
 /// Records a fleet runner: only if the pool may still get one (#402, and its
 /// maximum) and, for a run's runner, only if the run still needs it (#409), as
 /// on the built-in host. The machine's own budget is kept by admission, which
-/// places the runner under the write lock. Binds the runner's columns, its run and label, and the pool.
+/// places the runner under the write lock. The run's requests that wait in other
+/// pools for no job of theirs don't count: the first one a machine takes withdraws
+/// the others (#439). Binds the runner's columns, its run and label, the pool, and
+/// those requests as a JSON array.
 const INSERT_FLEET_RUNNER: &str = concat!(
     "INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,gitlab_connection_id,
        os,architecture,status,ephemeral,configuration_version,runtime,created_at,updated_at,
@@ -295,7 +298,7 @@ const INSERT_FLEET_RUNNER: &str = concat!(
       WHERE ",
     gridops_core::pool_takes_a_runner!("?", "wanted.run_id IS NOT NULL"),
     " AND (wanted.run_id IS NULL OR ",
-    gridops_core::run_needs_runner!("wanted.run_id", "wanted.label"),
+    gridops_core::run_needs_runner!("wanted.run_id", "wanted.label", but_for "?"),
     ")"
 );
 
@@ -317,15 +320,6 @@ pub(super) async fn provision(
         else {
             return Ok(ProvisionAttempt::NoDemand);
         };
-        // A request in another pool goes only for a runner that starts now, not for
-        // one that would wait for a machine here instead. The place that comes free
-        // next is the run's all the same.
-        if per_run::waits_elsewhere(app, starting.demand, run).await?
-            && !targets::platform_machines(&app.database, profile).await?.1
-        {
-            starting.waits_for(app, &profile.id, run, &behind).await?;
-            return Ok(ProvisionAttempt::NoDemand);
-        }
         per_run::give_way(app, &behind).await?;
     }
     // A GitLab pool's runner is placed for its selected connection's own
@@ -378,7 +372,7 @@ pub(super) async fn provision(
     let now = now_millis();
     // As on the built-in host: the pass loaded the pool earlier, so the insert
     // asks whether it is being deleted by now (#402).
-    let insert = sqlx::query(INSERT_FLEET_RUNNER)
+    let recorded = sqlx::query(INSERT_FLEET_RUNNER)
         .bind(runner_id.to_string())
         .bind(&pool.id)
         .bind(repository_id)
@@ -410,8 +404,11 @@ pub(super) async fn provision(
         .bind(now)
         .bind(run.map(|run| run.run_id))
         .bind(run.map(|run| run.label.as_str()))
-        .bind(&pool.id);
-    if !per_run::record(app, starting.demand, run, insert).await? {
+        .bind(&pool.id)
+        .bind(per_run::elsewhere(starting.demand, run)?)
+        .execute(&app.database)
+        .await?;
+    if recorded.rows_affected() == 0 {
         return per_run::not_recorded(app, &pool.id).await;
     }
     let service = FleetService::new(app.database.clone());

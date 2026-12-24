@@ -3907,7 +3907,7 @@ async fn provision_on_host(
         .bind(run.map(|run| run.run_id))
         .bind(run.map(|run| run.label.as_str()))
         .bind(&pool.id);
-    let recorded = per_run::record(app, starting.demand, run, insert).await;
+    let recorded = per_run::record_on_host(app, starting.demand, run, insert).await;
     if !matches!(recorded, Ok(true))
         && gridops_core::failure_cleanup(true, false, false).release_capacity
     {
