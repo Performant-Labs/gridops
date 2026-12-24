@@ -151,18 +151,7 @@ impl FleetService {
         failure: &str,
     ) -> Result<bool, FleetError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let cancelled = cancel_queued_in(&mut tx, operation_id, reason).await?;
-        if cancelled {
-            sqlx::query(
-                "UPDATE runners SET status='failed',failure_reason=?,updated_at=?
-                  WHERE id=(SELECT workload_id FROM workload_intents WHERE id=?) AND status='starting'",
-            )
-            .bind(failure)
-            .bind(crate::now_millis())
-            .bind(operation_id)
-            .execute(&mut *tx)
-            .await?;
-        }
+        let cancelled = withdraw_queued_in(&mut tx, operation_id, reason, failure).await?;
         tx.commit().await?;
         Ok(cancelled)
     }
@@ -252,6 +241,32 @@ async fn cancel_queued_in(
                 .await?;
     }
     Ok(changed == 1)
+}
+
+/// [`FleetService::withdraw_queued`] inside the caller's transaction, so that a
+/// caller can record what takes the runner's place in the same commit.
+///
+/// # Errors
+/// A write failed.
+pub async fn withdraw_queued_in(
+    connection: &mut sqlx::SqliteConnection,
+    operation_id: &str,
+    reason: &str,
+    failure: &str,
+) -> Result<bool, FleetError> {
+    let cancelled = cancel_queued_in(connection, operation_id, reason).await?;
+    if cancelled {
+        sqlx::query(
+            "UPDATE runners SET status='failed',failure_reason=?,updated_at=?
+              WHERE id=(SELECT workload_id FROM workload_intents WHERE id=?) AND status='starting'",
+        )
+        .bind(failure)
+        .bind(crate::now_millis())
+        .bind(operation_id)
+        .execute(connection)
+        .await?;
+    }
+    Ok(cancelled)
 }
 
 /// Accepts an intent inside the caller's transaction, so a caller can create

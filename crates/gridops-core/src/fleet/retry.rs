@@ -85,7 +85,9 @@ pub(crate) const LAST_FAILURE_DETAIL: &str = "SELECT detail_json FROM fleet_even
   WHERE host_id=? AND placement_id=? AND kind=? ORDER BY cursor DESC LIMIT 1";
 
 /// Records the replacement of a runner, unless that was for one workflow run
-/// that needs no other runner ([`crate::run_needs_runner!`]). Binds the new id
+/// that needs no other runner ([`crate::run_needs_runner!`]). The run's requests
+/// that wait in other pools don't count: the first one a machine takes decides
+/// (#439), and the replacement knows the machines to try last. Binds the new id
 /// and name, the pool's configuration version, now twice, and the runner
 /// replaced.
 pub(super) const INSERT_REPLACEMENT: &str = concat!(
@@ -96,7 +98,7 @@ pub(super) const INSERT_REPLACEMENT: &str = concat!(
             'starting',ephemeral,?,runtime,gitlab_connection_id,target_run_id,target_run_label,?,?
        FROM runners replaced
       WHERE id=? AND (target_run_id IS NULL OR ",
-    crate::run_needs_runner!("replaced.target_run_id", "replaced.target_run_label"),
+    crate::run_needs_runner!("replaced.target_run_id", "replaced.target_run_label", in_pool "replaced.pool_id"),
     ")"
 );
 

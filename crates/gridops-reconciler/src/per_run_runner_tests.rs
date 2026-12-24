@@ -16,6 +16,7 @@ mod plain_behind_runs;
 mod queued_jobs;
 mod retried_starts;
 mod silent_machines;
+mod two_pools;
 // A warm runner is not swapped for a cold one (#405).
 mod warm_runner;
 mod who_stays;

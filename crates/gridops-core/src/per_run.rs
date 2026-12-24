@@ -419,8 +419,30 @@ macro_rules! run_runner_on_the_way {
             ".busy=0 AND ",
             $runner,
             ".deleted_at IS NULL AND NOT ",
+            $crate::run_runner_has_its_job!($runner),
+            " AND NOT ",
             $crate::runner_out_of_sight!($runner),
             ")"
+        )
+    };
+}
+
+/// SQL: `runners` row `$runner`, registered for one run, has a job of that run or
+/// has had its last: such a job names it, whatever the runner's own row says. The
+/// job's row is written first, and after the job the runner is shown online without
+/// one until its machine has cleaned up. An ephemeral runner takes no other job after
+/// it (#439). The run's index finds those jobs. Binds nothing.
+#[macro_export]
+macro_rules! run_runner_has_its_job {
+    ($runner:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM workflow_jobs its_job WHERE its_job.run_id=",
+            $runner,
+            ".target_run_id AND its_job.runner_name=",
+            $runner,
+            ".name AND (its_job.status='in_progress' OR (its_job.status='completed' AND ",
+            $runner,
+            ".ephemeral=1)))"
         )
     };
 }
@@ -431,9 +453,41 @@ macro_rules! run_runner_on_the_way {
 /// labels, and a runner carries one. Spliced into the statements that record
 /// a runner, so that two passes, pools or processes never start one too many
 /// between them: `SQLite` runs one write at a time. Binds nothing.
+///
+/// With `but_for $requests`, a JSON array, those start requests don't count while
+/// they wait for a machine: they wait in other pools, for a job this one counts
+/// ([`waiting_elsewhere`](crate::PoolDemand::waiting_elsewhere)).
+///
+/// With `placed` no runner counts that still waits for a machine: whether the run
+/// has a job left for the next one that a machine takes. With `in_pool $pool` none
+/// counts that waits for a machine in another pool than `$pool`.
 #[macro_export]
 macro_rules! run_needs_runner {
     ($run:literal, $label:literal) => {
+        $crate::run_needs_runner!(@counting $run, $label, "")
+    };
+    ($run:literal, $label:literal, placed) => {
+        $crate::run_needs_runner!(@counting $run, $label,
+            " AND NOT EXISTS (SELECT 1 FROM workload_intents waits
+                WHERE waits.workload_id=coming.id AND waits.status='queued')")
+    };
+    ($run:literal, $label:literal, in_pool $pool:literal) => {
+        $crate::run_needs_runner!(@counting $run, $label, concat!(
+            " AND NOT EXISTS (SELECT 1 FROM workload_intents waits
+                WHERE waits.workload_id=coming.id AND waits.status='queued' AND waits.pool_id!=",
+            $pool,
+            ")"
+        ))
+    };
+    ($run:literal, $label:literal, but_for $requests:literal) => {
+        $crate::run_needs_runner!(@counting $run, $label, concat!(
+            " AND coming.id NOT IN (SELECT elsewhere.workload_id FROM workload_intents elsewhere
+                WHERE elsewhere.status='queued' AND elsewhere.id IN (SELECT value FROM json_each(",
+            $requests,
+            ")))"
+        ))
+    };
+    (@counting $run:literal, $label:literal, $and:expr) => {
         concat!(
             "((SELECT COUNT(*) FROM workflow_jobs waiting_job
                  JOIN workflow_runs waiting_run ON waiting_run.id=waiting_job.run_id
@@ -447,7 +501,9 @@ macro_rules! run_needs_runner {
             $crate::run_runner_on_the_way!("coming"),
             " AND lower(coming.target_run_label)=lower(",
             $label,
-            ")))"
+            ")",
+            $and,
+            "))"
         )
     };
 }
@@ -478,13 +534,33 @@ macro_rules! run_wants_runner {
     };
 }
 
-/// Whether run `?1` needs another runner with label `?2`
+/// Whether run `?1` needs another runner with label `?2`, not counting the start
+/// requests in the JSON array `?3` that still wait for a machine
 /// ([`run_needs_runner!`](crate::run_needs_runner)).
 pub const RUN_NEEDS_RUNNER: &str = concat!(
     "SELECT ",
-    crate::run_needs_runner!("wanted.run_id", "wanted.label"),
+    crate::run_needs_runner!("wanted.run_id", "wanted.label", but_for "?3"),
     " FROM (SELECT ?1 AS run_id,?2 AS label) wanted"
 );
+
+/// Whether the run of runner `?1` has more jobs waiting for the runner's label than
+/// runners that a machine or the built-in host has taken
+/// ([`run_needs_runner!`](crate::run_needs_runner)). No row for a runner that is for
+/// any job.
+pub const RUN_NEEDS_A_PLACED_RUNNER: &str = concat!(
+    "SELECT ",
+    crate::run_needs_runner!("asking.target_run_id", "asking.target_run_label", placed),
+    " FROM runners asking WHERE asking.id=?1 AND asking.target_run_id IS NOT NULL"
+);
+
+/// The other start requests that still wait for a machine for the run and label of
+/// runner `?1`, in whichever pool.
+pub const REQUESTS_BESIDE: &str = "SELECT request.id FROM runners placed
+       JOIN runners other ON other.target_run_id=placed.target_run_id AND other.id!=placed.id
+        AND lower(other.target_run_label)=lower(placed.target_run_label)
+        AND other.status='starting' AND other.deleted_at IS NULL
+       JOIN workload_intents request ON request.workload_id=other.id AND request.status='queued'
+      WHERE placed.id=?1";
 
 /// The runners on the way for the runs in the JSON array `?1`, by run, label
 /// (lower case) and pool.
@@ -557,7 +633,8 @@ pub const CLAIM_SETTLED_RUNNER: &str = concat!(
 );
 
 /// Whether run `run_id` has more jobs waiting for `label` than runners with it
-/// on the way. The statement that records the runner asks again.
+/// on the way, but for the start requests `elsewhere` (a JSON array) that still
+/// wait for a machine. The statement that records the runner asks again.
 ///
 /// # Errors
 /// The read failed.
@@ -565,10 +642,12 @@ pub async fn run_needs_runner(
     database: &SqlitePool,
     run_id: i64,
     label: &str,
+    elsewhere: &str,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(RUN_NEEDS_RUNNER)
         .bind(run_id)
         .bind(label)
+        .bind(elsewhere)
         .fetch_one(database)
         .await
 }

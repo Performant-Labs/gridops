@@ -3449,7 +3449,7 @@ async fn provision(
     // Asked again where the runner is recorded; here it saves the manager or
     // the fleet a request for capacity nobody uses.
     if let Some(run) = run
-        && !gridops_core::per_run::run_needs_runner(&app.database, run.run_id, &run.label).await?
+        && !per_run::needs_runner(app, starting.demand, run).await?
     {
         return Ok(ProvisionAttempt::NoDemand);
     }
@@ -3584,7 +3584,7 @@ async fn run_start(
     starting: &mut per_run::Starting<'_>,
 ) -> Result<RunStart> {
     use gridops_core::fleet::targets::{self, Placement};
-    if !gridops_core::per_run::run_needs_runner(&app.database, run.run_id, &run.label).await? {
+    if !per_run::needs_runner(app, starting.demand, run).await? {
         return Ok(RunStart::Impossible);
     }
     let on_host = || {
@@ -3876,7 +3876,7 @@ async fn provision_on_host(
     // the pool's runners against its maximum and the run's against its jobs
     // too, so that no other pass, pool or process adds one between the count
     // and the row (#409).
-    let recorded = sqlx::query(INSERT_HOST_RUNNER)
+    let insert = sqlx::query(INSERT_HOST_RUNNER)
         .bind(&runner_id)
         .bind(&pool.id)
         .bind(
@@ -3906,10 +3906,8 @@ async fn provision_on_host(
         .bind(now)
         .bind(run.map(|run| run.run_id))
         .bind(run.map(|run| run.label.as_str()))
-        .bind(&pool.id)
-        .execute(&app.database)
-        .await
-        .map(|inserted| inserted.rows_affected() > 0);
+        .bind(&pool.id);
+    let recorded = per_run::record_on_host(app, starting.demand, run, insert).await;
     if !matches!(recorded, Ok(true))
         && gridops_core::failure_cleanup(true, false, false).release_capacity
     {

@@ -285,7 +285,10 @@ pub(super) async fn machine_ready(
 /// Records a fleet runner: only if the pool may still get one (#402, and its
 /// maximum) and, for a run's runner, only if the run still needs it (#409), as
 /// on the built-in host. The machine's own budget is kept by admission, which
-/// places the runner under the write lock. Binds the runner's columns, its run and label, and the pool.
+/// places the runner under the write lock. The run's requests that wait in other
+/// pools for no job of theirs don't count: the first one a machine takes withdraws
+/// the others (#439). Binds the runner's columns, its run and label, the pool, and
+/// those requests as a JSON array.
 const INSERT_FLEET_RUNNER: &str = concat!(
     "INSERT INTO runners (id,pool_id,target_repository_id,name,provider,ci_platform,gitlab_connection_id,
        os,architecture,status,ephemeral,configuration_version,runtime,created_at,updated_at,
@@ -295,7 +298,7 @@ const INSERT_FLEET_RUNNER: &str = concat!(
       WHERE ",
     gridops_core::pool_takes_a_runner!("?", "wanted.run_id IS NOT NULL"),
     " AND (wanted.run_id IS NULL OR ",
-    gridops_core::run_needs_runner!("wanted.run_id", "wanted.label"),
+    gridops_core::run_needs_runner!("wanted.run_id", "wanted.label", but_for "?"),
     ")"
 );
 
@@ -402,6 +405,7 @@ pub(super) async fn provision(
         .bind(run.map(|run| run.run_id))
         .bind(run.map(|run| run.label.as_str()))
         .bind(&pool.id)
+        .bind(per_run::elsewhere(starting.demand, run)?)
         .execute(&app.database)
         .await?;
     if recorded.rows_affected() == 0 {

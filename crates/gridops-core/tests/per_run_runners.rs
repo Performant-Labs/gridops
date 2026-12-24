@@ -14,8 +14,9 @@ use gridops_core::{
     fleet::targets::{self, FleetSettingsInput},
     now_millis,
     per_run::{
-        CLAIM_SETTLED_RUNNER, RUN_NEEDS_RUNNER, RUNNERS_ON_THE_WAY, SETTLED_RUN_RUNNERS,
-        SETTLED_RUNNERS, UNWANTED_RUN_STARTS, parse_run_label, requested_labels,
+        CLAIM_SETTLED_RUNNER, REQUESTS_BESIDE, RUN_NEEDS_A_PLACED_RUNNER, RUN_NEEDS_RUNNER,
+        RUNNERS_ON_THE_WAY, SETTLED_RUN_RUNNERS, SETTLED_RUNNERS, UNWANTED_RUN_STARTS,
+        parse_run_label, requested_labels,
     },
     queued_job_ownership,
 };
@@ -376,9 +377,19 @@ async fn the_count_and_the_clean_up_scan_neither_runners_nor_workflow_jobs() -> 
         (
             "RUN_NEEDS_RUNNER",
             RUN_NEEDS_RUNNER,
-            &["waiting_job", "coming"][..],
+            &["waiting_job", "coming", "its_job"][..],
         ),
-        ("RUNNERS_ON_THE_WAY", RUNNERS_ON_THE_WAY, &["runners"]),
+        (
+            "RUNNERS_ON_THE_WAY",
+            RUNNERS_ON_THE_WAY,
+            &["runners", "its_job"],
+        ),
+        (
+            "RUN_NEEDS_A_PLACED_RUNNER",
+            RUN_NEEDS_A_PLACED_RUNNER,
+            &["asking", "coming", "waiting_job", "its_job", "waits"],
+        ),
+        ("REQUESTS_BESIDE", REQUESTS_BESIDE, &["placed", "other"]),
         (
             "SETTLED_RUN_RUNNERS",
             SETTLED_RUN_RUNNERS,
