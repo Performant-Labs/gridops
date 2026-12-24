@@ -41,6 +41,8 @@ mod builtin_host_budget;
 mod busy_database;
 #[path = "fleet_http/compat.rs"]
 mod compat;
+#[path = "fleet_http/delete_during_start.rs"]
+mod delete_during_start;
 #[path = "fleet_http/disk_alerts.rs"]
 mod disk_alerts;
 #[path = "fleet_http/host_delete.rs"]
