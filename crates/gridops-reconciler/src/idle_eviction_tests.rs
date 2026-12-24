@@ -1262,7 +1262,11 @@ async fn a_github_that_does_not_answer_holds_a_pass_for_ten_seconds_at_most() ->
 
     *locked(&full.github().lookups_hang) = false;
     seconds_pass(61).await;
-    assert_eq!(full.after_a_pass().await?, [1], "GitHub answers again");
+    assert_eq!(
+        full.after_a_pass().await?,
+        [0],
+        "GitHub answers again, about the runner it was not asked about just now first"
+    );
     full.finish().await
 }
 
@@ -1316,13 +1320,24 @@ async fn a_pass_reads_each_pools_demand_once_however_many_runners_are_idle() -> 
             shows(full.github(), runner, "online", false);
         }
         full.let_work_wait().await?;
+        // The other pool's job is done, its start request still waits: no runner
+        // goes, so each of them is looked at in one pass.
+        sql(
+            full.database(),
+            "UPDATE workflow_jobs SET status='completed' WHERE id=9000",
+        )
+        .await?;
+        full.fleet.pass().await?;
         let app = &full.fleet.setup.app;
         let before = ["pool-gh", "pool-two"].map(|pool| app.demands.reads_of(pool));
         wait(full.database(), 3).await?;
         locked(&full.github().runners_asked).clear();
-        full.after_a_pass().await?;
-        let asked = locked(&full.github().runners_asked).len();
-        assert!(asked > 0, "the runners were idle and were looked at");
+        assert_eq!(full.after_a_pass().await?.len(), runners, "none goes");
+        assert_eq!(
+            locked(&full.github().runners_asked).len(),
+            runners,
+            "every runner had listened for the grace period and was looked at"
+        );
         reads.push(
             ["pool-gh", "pool-two"]
                 .into_iter()
