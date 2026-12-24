@@ -245,6 +245,40 @@ fn normalize_scopes(scopes: &[ApiTokenScope]) -> Result<Vec<ApiTokenScope>, ApiT
     Ok(sorted)
 }
 
+/// Revokes the tokens of the user with GitHub id `?1` that are not revoked yet.
+pub const REVOKE_ALL_OF_GITHUB_USER: &str = "UPDATE api_tokens SET revoked_at=?2 \
+     WHERE revoked_at IS NULL AND user_id IN (SELECT id FROM users WHERE github_id=?1) \
+     RETURNING id,user_id,name";
+
+/// Revoke every token of the user with this GitHub id, in the caller's
+/// transaction: they revoked their GitHub authorization (#408). As with
+/// [`ApiTokenService::revoke_admin`], each token gets its
+/// `api_token.revoked` audit event, and one revoked earlier stays as it is.
+/// An unknown id revokes nothing.
+pub async fn revoke_all_of_github_user(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    github_id: i64,
+    now: i64,
+) -> Result<(), ApiTokenError> {
+    let revoked: Vec<(String, String, String)> = sqlx::query_as(REVOKE_ALL_OF_GITHUB_USER)
+        .bind(github_id)
+        .bind(now)
+        .fetch_all(&mut **tx)
+        .await?;
+    for (token_id, user_id, name) in revoked {
+        audit_event(
+            tx,
+            Some(&user_id),
+            "api_token.revoked",
+            &token_id,
+            serde_json::json!({"name": name, "reason": "github_authorization_revoked"}),
+            now,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Storage and lookup for API tokens. No HTTP here; the API crate's
 /// extractors and management routes call this service.
 pub struct ApiTokenService {
@@ -364,7 +398,9 @@ impl ApiTokenService {
     /// admin, honours an idempotency key, and writes the `api_token.created`
     /// audit event in the same transaction as the insert. A replay of the
     /// same key with the same request returns the row's metadata only; the
-    /// same key with a different request is a conflict.
+    /// same key with a different request is a conflict. A user whose GitHub
+    /// authorization was revoked after the request was let in (#408) gets
+    /// `AuthenticationFailed`.
     pub async fn create_admin(
         &self,
         actor_user_id: &str,
@@ -379,12 +415,18 @@ impl ApiTokenService {
         Self::validate_expiry(now, expires_at)?;
 
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id=?")
-            .bind(actor_user_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if role.as_deref() != Some("admin") {
-            return Err(ApiTokenError::NotAdmin);
+        // An empty access token that expired at 0 is what the revocation
+        // leaves (`sign_out_revoked_user` in the API crate).
+        let actor: Option<(String, bool)> = sqlx::query_as(
+            "SELECT role,access_token='' AND access_token_expires_at IS 0 FROM users WHERE id=?",
+        )
+        .bind(actor_user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match actor {
+            Some((_, true)) => return Err(ApiTokenError::AuthenticationFailed),
+            Some((role, _)) if role == "admin" => {}
+            _ => return Err(ApiTokenError::NotAdmin),
         }
         if let Some(row) = sqlx::query(
             "SELECT id,name,display_prefix,scopes_json,created_at,expires_at,

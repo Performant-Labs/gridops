@@ -305,6 +305,10 @@ Token metadata is `id`, `name`, `displayPrefix` (the first eight characters
 after `gat_`), `scopes`, `createdAt`, `expiresAt`, `lastUsedAt` and
 `revokedAt`.
 
+When a user revokes GridOps' authorization on GitHub, all their tokens are
+revoked too, once GitHub's webhook is processed. Signing in again does not
+bring them back: create new ones.
+
 ## Retiring a machine
 
 `POST /api/v1/fleet/hosts/{host_id}/retire` with `{ "expectedRevision": n }`

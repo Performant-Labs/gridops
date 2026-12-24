@@ -7,7 +7,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use gridops_core::{
     GitHubInstallation, GitHubOrganizationMembership, GitHubRepository, GitHubUser,
-    InstallationPage, crypto::hash_token, now_millis,
+    InstallationPage, api_tokens::revoke_all_of_github_user, crypto::hash_token, now_millis,
 };
 use reqwest::Method;
 use serde::Deserialize;
@@ -809,19 +809,20 @@ async fn delete_sessions(
 /// Leaves an access token that has expired and no refresh token, which
 /// [`user_access_token`] answers as signed out. A `NULL` expiry would mean a
 /// token that never expires. The empty token cannot be unsealed either.
+/// `ApiTokenService::create_admin` knows a revoked user by these two values.
 const FORGET_GITHUB_TOKENS: &str = "UPDATE users SET access_token = '', \
      access_token_expires_at = 0, refresh_token = NULL, refresh_token_expires_at = NULL, \
      updated_at = ?2 WHERE github_id = ?1";
 
 /// Signs out the account with this GitHub id after its owner revoked their
 /// GitHub authorization (#408): deletes its sessions and its stored GitHub
-/// tokens. The user row stays, since the fleet history names it and deleting
-/// it would read that history under the write lock; signing in again fills it
-/// with new tokens. An unknown account is no error.
+/// tokens, and revokes its `GridOps` API tokens. The user row stays, since the
+/// fleet history names it and deleting it would read that history under the
+/// write lock; signing in again fills it with new GitHub tokens, but the API
+/// tokens stay revoked. An unknown account is no error.
 ///
-/// Nothing else changes: the user keeps their role, their access to
-/// installations and their `GridOps` API tokens, which stay valid until they
-/// expire or are revoked.
+/// Nothing else changes: the user keeps their role and their access to
+/// installations.
 #[cfg_attr(
     not(test),
     expect(
@@ -833,13 +834,17 @@ pub(crate) async fn sign_out_revoked_user(
     database: &sqlx::SqlitePool,
     github_id: i64,
 ) -> ApiResult<()> {
+    let now = now_millis();
     let mut transaction = database.begin().await?;
     delete_sessions(&mut *transaction, github_id).await?;
     sqlx::query(FORGET_GITHUB_TOKENS)
         .bind(github_id)
-        .bind(now_millis())
+        .bind(now)
         .execute(&mut *transaction)
         .await?;
+    revoke_all_of_github_user(&mut transaction, github_id, now)
+        .await
+        .map_err(|error| ApiError::Internal(error.into()))?;
     transaction.commit().await?;
     Ok(())
 }
@@ -854,7 +859,9 @@ fn error_redirect(state: &AppState, message: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gridops_core::api_tokens::{ApiTokenError, ApiTokenScope, ApiTokenService};
+    use gridops_core::api_tokens::{
+        ApiTokenError, ApiTokenScope, ApiTokenService, REVOKE_ALL_OF_GITHUB_USER,
+    };
 
     #[test]
     fn installation_permissions_follow_account_ownership() {
@@ -1417,6 +1424,20 @@ mod tests {
         const MAX_STEPS: u64 = 2_000;
         let users = SignedIn::new(HISTORY).await?;
         let database = &users.state.database;
+        users.api_token(&users.octocat, "ci").await?;
+        sqlx::query(
+            "INSERT INTO audit_events (id,actor_user_id,actor_label,action,target_type,created_at)
+             SELECT id,actor_user_id,'octocat','api_token.revoked','api_token',created_at FROM fleet_events",
+        )
+        .execute(database)
+        .await?;
+        sqlx::query(
+            "INSERT INTO api_tokens (id,user_id,name,verifier,display_prefix,scopes_json,created_at,expires_at)
+             SELECT id,?,id,id,'','[]',1,1 FROM fleet_events",
+        )
+        .bind(&users.other)
+        .execute(database)
+        .await?;
         let steps = Arc::new(AtomicU64::new(0));
         let mut connections = Vec::new();
         for _ in 0..database.options().get_max_connections() {
@@ -1438,6 +1459,11 @@ mod tests {
 
         let steps = steps.load(Ordering::Relaxed);
         assert!(steps <= MAX_STEPS, "{steps} SQLite steps");
+        let live: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE revoked_at IS NULL")
+                .fetch_one(database)
+                .await?;
+        assert_eq!(live, HISTORY, "only the other user's API tokens stay");
         users.assert_only_octocat_is_signed_out().await?;
         assert_eq!(users.history().await?, (HISTORY, HISTORY));
         Ok(())
@@ -1445,10 +1471,16 @@ mod tests {
 
     /// `EXPLAIN` lists every table and index a statement opens, those of its
     /// foreign-key checks included, which `EXPLAIN QUERY PLAN` leaves out.
+    /// The audit events of the revoked API tokens are plain inserts.
     #[tokio::test]
-    async fn revoking_opens_only_users_and_sessions_and_scans_neither() -> anyhow::Result<()> {
+    async fn revoking_reads_only_users_sessions_and_api_tokens_and_scans_none() -> anyhow::Result<()>
+    {
         let (_directory, database) = test_database().await?;
-        for statement in [DELETE_SESSIONS, FORGET_GITHUB_TOKENS] {
+        for statement in [
+            DELETE_SESSIONS,
+            FORGET_GITHUB_TOKENS,
+            REVOKE_ALL_OF_GITHUB_USER,
+        ] {
             let mut opened = std::collections::BTreeSet::new();
             for step in sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN {statement}")))
                 .bind(7)
@@ -1466,7 +1498,7 @@ mod tests {
                 }
             }
             assert!(opened.contains("users"), "{statement}: {opened:?}");
-            opened.retain(|table| !["users", "sessions"].contains(&table.as_str()));
+            opened.retain(|table| !["users", "sessions", "api_tokens"].contains(&table.as_str()));
             assert!(opened.is_empty(), "{statement} also opens {opened:?}");
 
             let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
