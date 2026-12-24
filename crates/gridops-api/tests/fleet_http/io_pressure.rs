@@ -204,10 +204,24 @@ fn backing_disk(path: &std::path::Path) -> Option<String> {
     Some(disk.file_name()?.to_str()?.to_owned())
 }
 
+/// The whole disk behind this machine's Docker data root: `data-root` in its
+/// `daemon.json` (#374), else the default. `None` as [`backing_disk`]'s, or
+/// when the folder isn't there.
+#[cfg(target_os = "linux")]
+fn docker_disk() -> Option<String> {
+    let moved = fs::read("/etc/docker/daemon.json")
+        .ok()
+        .and_then(|text| serde_json::from_slice::<Value>(&text).ok())
+        .and_then(|config| Some(config.get("data-root")?.as_str()?.to_owned()))
+        .filter(|path| path.starts_with('/'));
+    backing_disk(std::path::Path::new(
+        moved.as_deref().unwrap_or("/var/lib/docker"),
+    ))
+}
+
 /// The real agent, with no measurement injected, on this host. It needs
-/// `/proc/pressure/io` (Linux with PSI) for the pressure, and Docker's
-/// default data root on a block device for the disk; a host without them
-/// skips that part.
+/// `/proc/pressure/io` (Linux with PSI) for the pressure, and Docker's data
+/// root on a block device for the disk; a host without them skips that part.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_agent_reports_the_hosts_io_pressure_and_the_disk_behind_docker() -> Result<()> {
@@ -215,9 +229,9 @@ async fn the_agent_reports_the_hosts_io_pressure_and_the_disk_behind_docker() ->
     use tokio::sync::oneshot;
 
     let psi = fs::read_to_string("/proc/pressure/io").is_ok();
-    let docker_disk = backing_disk(std::path::Path::new("/var/lib/docker"));
+    let docker_disk = docker_disk();
     if !psi && docker_disk.is_none() {
-        eprintln!("skipped: no /proc/pressure/io and no /var/lib/docker on a block device");
+        eprintln!("skipped: no /proc/pressure/io and no Docker data root on a block device");
         return Ok(());
     }
     let f = Fixture::new().await?;
@@ -300,7 +314,7 @@ async fn the_agent_leaves_its_io_readings_out_for_a_server_on_protocol_1() -> Re
     use tokio::sync::oneshot;
 
     let psi = fs::read_to_string("/proc/pressure/io").is_ok();
-    let docker_disk = backing_disk(std::path::Path::new("/var/lib/docker"));
+    let docker_disk = docker_disk();
     if !psi && docker_disk.is_none() {
         eprintln!("skipped: the agent would have no I/O readings to leave out");
         return Ok(());
