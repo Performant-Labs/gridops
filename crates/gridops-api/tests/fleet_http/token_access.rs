@@ -1039,6 +1039,53 @@ async fn lift_route_negative_matrix() -> Result<()> {
     Ok(())
 }
 
+/// #459: renaming a machine takes `fleet:operate` (or an administrator's
+/// session), like its budget and lifecycle; every other credential shape is
+/// refused and renames nothing.
+#[tokio::test]
+async fn rename_route_negative_matrix() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_second_owner(&f).await?;
+    sqlx::query("UPDATE users SET role='member' WHERE id='pool-owner'")
+        .execute(&f.database)
+        .await?;
+    let scope = ApiTokenScope::FleetOperate;
+    let credentials = Credentials::new(&f, scope, "rename").await?;
+    for caller in CALLERS {
+        let host = machine(&f, &format!("rename-{caller:?}"), "active", 0).await?;
+        let revision: i64 = sqlx::query_scalar("SELECT revision FROM fleet_hosts WHERE id=?")
+            .bind(&host)
+            .fetch_one(&f.database)
+            .await?;
+        let response = with_caller(
+            &f,
+            f.client.put(f.url(&format!("/hosts/{host}/name"))),
+            caller,
+            &credentials,
+        )
+        .json(&json!({"name": format!("Comet {caller:?}"), "expectedRevision": revision}))
+        .send()
+        .await?;
+        let renames: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM fleet_events WHERE host_id=? AND kind='fleet.host.renamed'",
+        )
+        .bind(&host)
+        .fetch_one(&f.database)
+        .await?;
+        match caller {
+            Caller::RightScope | Caller::Cookie => {
+                assert_eq!(response.status(), StatusCode::OK, "{caller:?}");
+                assert_eq!(renames, 1, "{caller:?}");
+            }
+            _ => {
+                assert_refusal(response, caller, scope, Anonymous::FleetUnauthenticated).await?;
+                assert_eq!(renames, 0, "{caller:?} renamed the machine");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_retire_token_retires_only_a_machine_that_cannot_hurt_the_fleet() -> Result<()> {
     let f = Fixture::new().await?;
