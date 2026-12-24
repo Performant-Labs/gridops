@@ -97,11 +97,15 @@ pub(super) const A_JOB_WAITS: &str =
               ORDER BY created_at LIMIT 1) IS NOT NULL";
 
 /// Whether a pass could start a runner for the pool: not while each of its places is
-/// held by a runner that has a job or is on its way up. Binds the pool.
+/// held by a runner that has a job or is on its way up. One whose request still waits
+/// for a machine holds none: a run may get its place. Binds the pool.
 pub(super) const MAY_GET_A_RUNNER: &str = concat!(
     "SELECT pool.max_count>(SELECT COUNT(*) FROM runners held WHERE held.pool_id=pool.id AND ",
     gridops_core::runner_in_service!("held"),
-    " AND (held.busy=1 OR held.status='starting')) FROM runner_pools pool WHERE pool.id=?"
+    " AND (held.busy=1 OR (held.status='starting' AND NOT EXISTS (
+              SELECT 1 FROM workload_intents request
+               WHERE request.workload_id=held.id AND request.status='queued'))))
+       FROM runner_pools pool WHERE pool.id=?"
 );
 
 async fn may_get_a_runner(app: &Reconciler, pool: &Pool) -> Result<bool> {

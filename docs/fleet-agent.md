@@ -97,7 +97,7 @@ long ones (#318):
     a failure starts nothing in a pass either;
   - every pool behind such a one that uses the same machines, while the first one
     is short of runners, or has a job waiting and a place that is not held by a
-    busy or starting runner: it must not lose its turn.
+    busy runner or one that a machine is starting: it must not lose its turn.
 - **The runner image.** A prepare pulls the image only when needed. An image
   named by its digest (`…@sha256:…`) that is already on the machine is used
   as it is. Otherwise the agent compares the digest the local copy was pulled

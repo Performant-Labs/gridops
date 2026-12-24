@@ -859,10 +859,16 @@ async fn a_round_withdraws_only_the_request_behind_an_older_run() -> Result<()> 
 
 /// A pool that is left out and has no place for another runner, since each is held by
 /// a busy one, keeps no machine from the pools behind it: a pass would start nothing
-/// for it either.
+/// for it either. A start request that no machine has taken yet holds no place.
 #[tokio::test]
 async fn a_full_pool_the_round_leaves_out_holds_up_nobody() -> Result<()> {
-    for (busy, placed) in [(1, 1), (0, 0)] {
+    for (status, busy, queued, placed) in [
+        ("busy", 1, false, 1),
+        ("online", 0, false, 0),
+        ("starting", 0, false, 1),
+        ("starting", 0, true, 0),
+    ] {
+        let what = format!("its runner is {status}, its request waits: {queued}");
         let (fleet, runners) = fleet_with(1, 5).await?;
         room(&fleet, 1).await?;
         add_pool_first(&fleet, "machines_first").await?;
@@ -870,24 +876,36 @@ async fn a_full_pool_the_round_leaves_out_holds_up_nobody() -> Result<()> {
         sql(
             database(&fleet),
             &format!(
-                "UPDATE runners SET busy={busy} WHERE id='holds-it';
+                "UPDATE runners SET busy={busy},status='{status}' WHERE id='holds-it';
                  UPDATE runner_pools SET min_count=0,desired_count=1,max_count=1 WHERE id='pool-first'"
             ),
         )
         .await?;
+        if queued {
+            // Of an older revision of the platform, so that no machine takes it here.
+            sql(
+                database(&fleet),
+                "INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,target_id,expected_profile_revision,status,created_at,updated_at)
+                   SELECT 'request-first','holds-it',1,'ci_runner','pool-first',profile.id,target.target_id,profile.revision+7,'queued',1,1
+                     FROM pool_execution_profiles profile JOIN profile_ci_targets target ON target.profile_id=profile.id
+                    WHERE profile.pool_id='pool-first' LIMIT 1",
+            )
+            .await?;
+            assert_eq!(requests(&fleet, "pool-first").await?, (0, 1), "{what}");
+        }
         plain_job(&fleet, 200, 1, LABEL).await?;
         plain_job(&fleet, 201, 9, "first").await?;
         assert_eq!(
             assigned_queued_jobs(database(&fleet), "pool-first").await?,
             1,
-            "its job waits"
+            "its job waits; {what}"
         );
         ends(&fleet, &runners[0], 1).await?;
         round(&fleet).await?;
         assert_eq!(
             requests(&fleet, "pool-gh").await?,
             (1 + placed, 0),
-            "its runner is busy: {busy}"
+            "{what}"
         );
         fleet.finish().await?;
     }
