@@ -56,6 +56,9 @@ pub(crate) struct ManagerLog {
     /// agent goes on answering the runner list: it crashed on the start, it
     /// is not away (round 3 of PR #123, finding 2).
     pub(crate) tart_start_drops: AtomicBool,
+    /// Refuse Tart admissions because the disk is full: for another reason than
+    /// a lack of slots or budget (#432).
+    pub(crate) tart_disk_full: AtomicBool,
     /// The body of every runner start asked for (`POST /v1/runners`), in order.
     pub(crate) bodies: Mutex<Vec<Value>>,
     /// Runner removals (`DELETE /v1/runners/{id}`) fail with `500`.
@@ -67,6 +70,94 @@ pub(crate) struct ManagerLog {
     /// for as the barrier counts (or after two seconds), so that many passes
     /// are between their decision and their runner's row at once (#409).
     pub(crate) admissions_meet: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// While set, Tart admissions are decided as the real manager does, by one
+    /// line for the Mac's slots (#432), and not by `refuse_tart`.
+    pub(crate) mac_line: Mutex<Option<MacLine>>,
+}
+
+/// The Mac's VM slots and the line for them, by the rules of the manager's
+/// `vm_slots`: a pool that misses a whole pass leaves the line, and a slot goes to
+/// the pool that has waited longest.
+pub(crate) struct MacLine {
+    free: usize,
+    /// `GridOps`'s own budget on the Mac has no room, whatever slots are free.
+    pub(crate) budget_full: bool,
+    round: u64,
+    last_pass: Option<i64>,
+    waiters: Vec<(String, u64)>,
+    /// The admissions not used yet: lease and pool.
+    leases: Vec<(String, String)>,
+    returned: Vec<String>,
+}
+
+impl MacLine {
+    pub(crate) fn new(free: usize) -> Self {
+        Self {
+            free,
+            budget_full: false,
+            round: 0,
+            last_pass: None,
+            waiters: Vec::new(),
+            leases: Vec::new(),
+            returned: Vec::new(),
+        }
+    }
+
+    /// A VM ended.
+    pub(crate) fn freed(&mut self) {
+        self.free += 1;
+    }
+
+    /// How many admissions `pool` gave back without starting a VM.
+    pub(crate) fn returned(&self, pool: &str) -> usize {
+        self.returned.iter().filter(|gave| *gave == pool).count()
+    }
+
+    /// The pools in line, first to last.
+    pub(crate) fn pools(&self) -> Vec<String> {
+        self.waiters.iter().map(|(pool, _)| pool.clone()).collect()
+    }
+
+    /// The lease `pool` gets for a slot, or `None`: it waits.
+    fn ask(&mut self, pool: &str, pass: i64) -> Option<String> {
+        if self.last_pass != Some(pass) {
+            self.last_pass = Some(pass);
+            self.round += 1;
+        }
+        let round = self.round;
+        self.waiters.retain(|(_, asked)| round - asked < 2);
+        let at = self
+            .waiters
+            .iter()
+            .position(|(waits, _)| waits == pool)
+            .unwrap_or_else(|| {
+                self.waiters.push((pool.to_owned(), round));
+                self.waiters.len() - 1
+            });
+        self.waiters[at].1 = round;
+        if self.budget_full || at >= self.free {
+            return None;
+        }
+        self.waiters.remove(at);
+        self.free -= 1;
+        let lease = uuid::Uuid::new_v4().to_string();
+        self.leases.push((lease.clone(), pool.to_owned()));
+        Some(lease)
+    }
+
+    /// A VM starts with one of `pool`'s admissions.
+    fn used(&mut self, pool: &str) {
+        if let Some(at) = self.leases.iter().position(|(_, of)| of == pool) {
+            self.leases.remove(at);
+        }
+    }
+
+    fn gave_back(&mut self, lease: &str) {
+        if let Some(at) = self.leases.iter().position(|(id, _)| id == lease) {
+            self.returned.push(self.leases.remove(at).1);
+            self.free += 1;
+        }
+    }
 }
 
 impl Default for ManagerLog {
@@ -88,10 +179,12 @@ impl Default for ManagerLog {
             tart_down_error: Mutex::new(tart_unreachable()),
             docker_fails: AtomicBool::default(),
             tart_start_drops: AtomicBool::default(),
+            tart_disk_full: AtomicBool::default(),
             bodies: Mutex::default(),
             removal_fails: AtomicBool::default(),
             other_requests: Mutex::default(),
             admissions_meet: Mutex::default(),
+            mac_line: Mutex::default(),
         }
     }
 }
@@ -282,6 +375,15 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
                             body["poolId"].as_str().unwrap_or_default().to_owned(),
                             provider.clone(),
                         ));
+                    if provider == "tart"
+                        && let Some(line) = log
+                            .mac_line
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_mut()
+                    {
+                        line.used(body["poolId"].as_str().unwrap_or_default());
+                    }
                     if provider == "docker" && log.docker_fails.load(Ordering::SeqCst) {
                         return (
                             Status::INTERNAL_SERVER_ERROR,
@@ -355,7 +457,33 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
                     if provider == "tart" && log.tart_down.load(Ordering::SeqCst) {
                         return tart_agent_unavailable();
                     }
-                    if provider == "tart" && log.every_slot_taken() {
+                    if provider == "tart" && log.tart_disk_full.load(Ordering::SeqCst) {
+                        return (
+                            Status::INSUFFICIENT_STORAGE,
+                            Json(json!({
+                                "code": "host_disk_guardrail",
+                                "error": "the host has too little free disk space",
+                            })),
+                        );
+                    }
+                    let line = (provider == "tart")
+                        .then(|| {
+                            log.mac_line
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .as_mut()
+                                .map(|line| {
+                                    line.ask(
+                                        body["poolId"].as_str().unwrap_or_default(),
+                                        body["reconcilePass"].as_i64().unwrap_or_default(),
+                                    )
+                                })
+                        })
+                        .flatten();
+                    if let Some(Some(lease)) = &line {
+                        return (Status::OK, Json(json!({ "leaseId": lease })));
+                    }
+                    if line.is_some() || (provider == "tart" && log.every_slot_taken()) {
                         return (
                             Status::TOO_MANY_REQUESTS,
                             Json(json!({
@@ -385,7 +513,24 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
             get(move || {
                 let log = Arc::clone(&slots);
                 async move {
-                    let (in_use, free) = if log.every_slot_taken() {
+                    let line = log
+                        .mac_line
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        .map(|line| {
+                            let queue = line
+                                .pools()
+                                .iter()
+                                .map(|pool| json!({ "poolId": pool }))
+                                .collect::<Vec<_>>();
+                            (line.free.min(2) as u64, queue)
+                        });
+                    let (in_use, free) = if let Some((free, queue)) = line {
+                        return Json(json!({
+                            "vmSlots": { "limit": 2, "inUse": 2 - free, "free": free, "queue": queue }
+                        }));
+                    } else if log.every_slot_taken() {
                         (2, 0)
                     } else {
                         (
@@ -429,6 +574,15 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
             move |method: axum::http::Method, uri: axum::http::Uri| {
                 let log = Arc::clone(&others);
                 async move {
+                    if let Some(lease) = uri.path().strip_prefix("/v1/admissions/")
+                        && let Some(line) = log
+                            .mac_line
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_mut()
+                    {
+                        line.gave_back(lease);
+                    }
                     log.other_requests
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -830,6 +984,7 @@ impl Setup {
             tart: Arc::new(tart_lane::TartLane::new(Arc::default(), watch_interval)),
             sightings: Arc::default(),
             demands: Arc::default(),
+            kept_places: Arc::default(),
         };
         Ok(Self {
             app,
@@ -887,6 +1042,7 @@ impl Setup {
             )),
             sightings: Arc::default(),
             demands: Arc::default(),
+            kept_places: Arc::default(),
             ..self.app.clone()
         })
     }

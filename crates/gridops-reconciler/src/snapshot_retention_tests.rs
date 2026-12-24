@@ -94,6 +94,7 @@ impl Harness {
             )),
             sightings: Arc::default(),
             demands: Arc::default(),
+            kept_places: Arc::default(),
         };
         let harness = Self {
             app,

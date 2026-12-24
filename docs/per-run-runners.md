@@ -66,13 +66,18 @@ when there is room. It stays when the pool can't start the run's runner now,
 for example because the Mac its jobs need is out of reach or full. When the
 runner is for the built-in host or its Mac, GridOps asks there first, and gives
 up the warm runner only once the host has admitted the new one. If the host is
-full, only a warm runner of the same kind, Docker or macOS, can make way. One
-exception: for a platform that runs both on machines and on the built-in host, a
-machine that is up counts as able to start the runner, even when it is full.
+full, only a warm runner of the same kind, Docker or macOS, can make way. Two
+exceptions. For the Mac's line for VM slots, an idle runner on a machine leaves
+first (see [below](#known-limits)), because its place takes a while to come free
+and the turn would be lost. And for a platform that runs both on machines and on
+the built-in host, a machine that is up counts as able to start the runner, even
+when it is full.
 
-A pool can lose its place in the line for the Mac's slots. It is in the line only
-while it asks for a slot, and it doesn't ask while another of its places is on
-its way back. When it has missed a whole pass it starts again at the end.
+A pool is in the line for the Mac's slots only while it asks for a slot. It also
+asks while a place of its own is on its way back for a waiting run, so it keeps
+its turn. When its turn comes before the place does, the slot goes to the next
+pool and this one starts again at the end. So does a pool that has missed a whole
+pass.
 
 If a job for the plain label has waited longer than that run, it gets the place
 the warm runner leaves, also when its own runner goes to a machine. If its
@@ -107,8 +112,13 @@ machines all take no work (below), and costs it no warm runner.
 It starts in another pool with room, or here once a machine is back.
 
 **A run that can't be served now keeps its turn but holds no place,** so the
-jobs behind it go on. A start that is refused or put off, because the Mac's
-slots are taken for example, stops only the jobs that need the same provider.
+jobs behind it go on. The exception is a place that a warm runner on a machine
+left for it: that one is kept for half an hour or longer (see
+[Known limits](#known-limits)). A start that is refused or put off, because the
+Mac's slots are taken for example, stops only the jobs that need the same provider.
+So it is with a plain job ahead of a run or behind it, in a pool that also uses the
+built-in host: when no runner for it can start now, the jobs for other platforms go
+on, and the pool still refills its minimum.
 On machines a pool has at most one start request waiting per platform for its
 runs, for the run it serves next. When a run with an earlier turn arrives, a
 request of a later run that still waits is withdrawn, and asked for again
@@ -200,38 +210,40 @@ number of runners. Those have the plain label, so they can't take a per-run job.
 ## Known limits
 
 [The check before you switch it on](#switch-it-on) excludes all of these but the
-last group (#432).
+last two groups (#432).
 They don't depend on a pool's own `perRunRunners` setting: it is enough that a
 job asks for its run's label and the pool carries that label.
 
 **A pool that mixes platforms or hosts.** It has more than one platform, or it
 runs on fleet machines and on the built-in host: Linux on machines and macOS on
 the built-in Mac, for example, or arm64 machines beside a built-in Docker host on
-x64. A pool with exactly one platform, on fleet machines only, has none of these
-four limits. The first three need the built-in host beside machines, the last one
-two platforms.
+x64. A pool with exactly one platform, on fleet machines only, has neither of
+these limits. The first needs the built-in host beside machines, the second two
+platforms.
 
-- **A run can wait for as long as the built-in host stays busy.** The
-  run's runner is for the built-in host, the pool is full, and its idle plain
-  runner is on a machine. That runner can't make way at once: its place is free
-  only when the machine has proved it gone. So the host's admission is given
-  back, and on the Mac the pool starts again at the end of the line. When the
-  place is free the host may be full again, and a new plain runner takes the
-  place. Then it all starts again. Each round costs an idle runner. With room on
-  the host the run starts a few passes later.
-- **A younger run can start before an older plain job that no idle runner can
-  take.** An idle runner of the other kind fills the pool's desired count, and
-  the pool's maximum keeps that count from rising, so GridOps doesn't ask for a
-  runner for the job. The idle runner makes way for the run instead. The job
-  comes first again after that, when a runner is missing.
-- **A younger run can start before an older plain job while another run's start
-  request waits for a machine.** The plain job then gets no idle runner's place,
-  and the run for the built-in host does. It can happen again for as long as that
-  request waits. A place that comes free by itself goes to the job.
+- **A run on the built-in host can cost an idle runner on a machine and still
+  wait for the host.** In a full pool the idle runner's place comes free only when
+  its machine has proved it gone, and the host may be full by then. The run keeps
+  the place for half an hour the first time, or until the host refuses it for another
+  reason than a lack of room. No job behind the run gets the place meanwhile, and a
+  start request behind it that would take the place on a machine is withdrawn. If
+  another idle runner is left that no job needs, it makes way for the next of those
+  jobs instead, and that job's runner starts once its own place is free. A pool keeps
+  one place at a time, and none for a plain job: if there is no room for its runner
+  by then, the place can go to another job or to the pool's minimum, and the job can
+  cost one more idle runner later.
+  After that a further idle runner goes for this run only once the host has admitted
+  one, and the run keeps that place twice as long as the last one, up to 32 hours. On
+  the built-in Docker host, which has no line, that is so from the start. The
+  reconciler has the kept place in memory only: after a restart, or when a second
+  reconciler has filled the place, the run can cost one more runner. In the second
+  case its time goes on and does not start again.
 - **The next plain runner may not be for the oldest plain job.** A pool with two
   platforms starts it on the platform that lacks the most runners, not on the one
   of the oldest job. Only prioritised jobs, and those that have waited longer
-  than the pool's priority window, go by age there.
+  than the pool's priority window, go by age there. While a run waits in a pool that
+  also uses the built-in host, a job that no idle runner can take gets a runner of
+  its own platform and repository instead.
 
 **Two pools with the same label that share a machine** have no common start
 order. Each serves its own waiting jobs in order, but when both want the
@@ -247,6 +259,12 @@ of the other.
   its repository is prioritised or has an older job waiting. Such a pool can also
   hold back its plain jobs behind a run whose repository no machine is allowed to
   serve.
+
+**A pool on fleet machines only whose `queueScaleFactor` is above 1.** While older
+plain jobs stay queued that nobody takes, a full pool can swap its idle runners for
+new ones of the same kind, and a younger run waits as long: a job's second runner
+goes before the run. The check doesn't look for it. In a pool that also uses the
+built-in host a job's further runners come after the runs.
 
 **These can happen in every pool.** They change no order between waiting jobs for
 longer than a moment, so the check doesn't look for them:
@@ -350,8 +368,8 @@ own, and the run waits in both:
 Four limits are accepted. The last one also holds in a single pool:
 
 - **The pool that no longer counts the job doesn't ask again.** Its request goes
-  when a run with an earlier turn there needs the machine, and after 10 minutes
-  without a machine, as any request. From then on the run waits only in the pool
+  when a run with an earlier turn there needs the machine or keeps the place it
+  would take, and after 10 minutes without a machine, as any request. From then on the run waits only in the pool
   that counts its job, as a run that never moved does.
 - **A broken machine can hold the run, 15 minutes at a time, for as long as its
   starts fail.** Its pool's request is placed there, so the one in the other pool
