@@ -6,7 +6,10 @@
 //! Without a reconciler nothing removes the GitHub registration here. The tests
 //! look at the removal the API leaves for it.
 
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+    atomic::{AtomicBool, Ordering},
+};
 
 use axum::{
     Json, Router,
@@ -62,6 +65,8 @@ struct World {
     holds: bool,
     held: Notify,
     go_on: Notify,
+    /// GitHub registers the runner, and its answer does not arrive.
+    loses_the_answer: AtomicBool,
 }
 
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -114,6 +119,9 @@ impl World {
             }
             "POST /orgs/octo-org/actions/runners/generate-jitconfig" => {
                 self.reached(During::Registration).await?;
+                if self.loses_the_answer.load(Ordering::SeqCst) {
+                    bail!("GitHub's answer was lost");
+                }
                 json!({
                     "runner": { "id": 7, "name": body["name"], "status": "offline", "busy": false },
                     "encoded_jit_config": "jit",
@@ -180,6 +188,7 @@ async fn scene(
         holds,
         held: Notify::new(),
         go_on: Notify::new(),
+        loses_the_answer: AtomicBool::default(),
     });
     let stand_in = Arc::clone(&world);
     let app = Router::new().fallback(move |method: Method, uri: Uri, body: Bytes| {
@@ -292,6 +301,48 @@ async fn a_runner_deleted_while_the_api_starts_it_leaves_nothing() -> Result<()>
             }
         }
     }
+    Ok(())
+}
+
+/// The database can't be written to when the start wants the reconciler to remove
+/// its registration. Nothing else knows of that, so the API removes it itself.
+#[tokio::test]
+async fn a_registration_whose_removal_cannot_be_noted_is_removed_at_once() -> Result<()> {
+    let (f, world) = scene("ephemeral", What::Runner, During::Registration, false).await?;
+    sqlx::raw_sql(
+        "CREATE TRIGGER busy BEFORE INSERT ON github_runner_cleanup
+           BEGIN SELECT RAISE(ABORT,'database is locked'); END;",
+    )
+    .execute(&f.database)
+    .await?;
+    let (_, answer) = reconcile(&f).await?;
+    assert_eq!(rows(&f).await?, [("deleted".to_owned(), false)], "{answer}");
+    assert!(
+        world.called("DELETE /orgs/octo-org/actions/runners/7"),
+        "{:?}",
+        lock(&world.calls)
+    );
+    Ok(())
+}
+
+/// GitHub's answer is lost, and the start can't write that it failed. It still
+/// sees that its runner was deleted meanwhile, and has the registration that
+/// GitHub may have made looked for by name.
+#[tokio::test]
+async fn a_failed_start_that_cannot_say_so_still_undoes_itself() -> Result<()> {
+    let (f, world) = scene("ephemeral", What::Runner, During::Registration, false).await?;
+    world.loses_the_answer.store(true, Ordering::SeqCst);
+    // Only what writes a failure's reason fails, as if the lock came just then.
+    sqlx::raw_sql("ALTER TABLE runners RENAME COLUMN failure_reason TO hidden")
+        .execute(&f.database)
+        .await?;
+    let (_, answer) = reconcile(&f).await?;
+    let (runner, _) = lock(&world.deleted).clone().context("deleted")?;
+    let removals = removals(&f).await?;
+    assert!(
+        matches!(removals.as_slice(), [(id, _, None)] if *id == runner),
+        "{removals:?}: {answer}"
+    );
     Ok(())
 }
 

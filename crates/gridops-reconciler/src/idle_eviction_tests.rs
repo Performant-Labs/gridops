@@ -1778,6 +1778,44 @@ async fn a_dead_request_sends_no_runner_to_the_built_in_host() -> Result<()> {
     full.finish().await
 }
 
+/// Requests of runners that are gone can't be cancelled now, as when the
+/// database stays locked. The rest of the pass goes on: here a live request that
+/// waited too long still ends.
+#[tokio::test]
+async fn a_sweep_that_fails_does_not_end_the_pass() -> Result<()> {
+    let full = Full::new(1).await?;
+    let database = full.database();
+    want(database, 3).await?;
+    full.fleet.pass().await?;
+    let waiting = waiting_requests(database).await?;
+    let [dead, old] = waiting.as_slice() else {
+        bail!("two requests wait: {waiting:?}");
+    };
+    gone(database, &dead.1, "deleted").await?;
+    sql(
+        database,
+        &format!(
+            "DROP TRIGGER fleet_operations_immutable_request;
+             UPDATE fleet_operations SET created_at=created_at-{} WHERE id='{}';
+             CREATE TRIGGER busy BEFORE UPDATE ON workload_intents WHEN NEW.id='{}'
+               BEGIN SELECT RAISE(ABORT,'database is locked'); END;",
+            11 * MINUTE,
+            old.0,
+            dead.0
+        ),
+    )
+    .await?;
+    full.fleet.fresh().await?;
+    fleet::tick(&full.fleet.setup.app).await?;
+    assert_eq!(request(database, &dead.0).await?.request, "queued");
+    assert_eq!(request(database, &old.0).await?.request, "cancelled");
+
+    sql(database, "DROP TRIGGER busy").await?;
+    fleet::tick(&full.fleet.setup.app).await?;
+    assert_eq!(request(database, &dead.0).await?.request, "cancelled");
+    full.finish().await
+}
+
 /// A dead request goes whatever its age, and its runner's row is not written: a
 /// deleted runner stays deleted, also when its platform was replaced, and a
 /// failed one keeps its reason. A live request keeps its ten minutes, and only

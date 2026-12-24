@@ -134,6 +134,11 @@ struct World {
     /// The next runner whose container the manager is asked to remove registers
     /// itself just before that.
     registers_at_the_last_moment: AtomicBool,
+    /// While set, a persistent runner in the built-in host's container has not
+    /// registered itself yet.
+    registers_late: AtomicBool,
+    /// GitHub registers a runner, and its answer does not arrive.
+    loses_the_answer: AtomicBool,
     api: Option<Api>,
     /// Taken by the first start that reaches [`World::during`].
     armed: Mutex<Option<Reconciler>>,
@@ -536,6 +541,11 @@ async fn pass_on(
     }
     let answer = request.send().await?;
     let status = answer.status();
+    if path.ends_with("/generate-jitconfig")
+        && world.is_some_and(|world| world.loses_the_answer.load(Ordering::SeqCst))
+    {
+        bail!("GitHub's answer was lost");
+    }
     let content_type = answer.headers().get(header::CONTENT_TYPE).cloned();
     let body = answer.bytes().await?;
     if let (Some(world), Verb::DELETE, true, Some(container)) = (
@@ -732,7 +742,8 @@ impl Scene {
                 .ever_registered()
                 .iter()
                 .any(|(_, registered)| registered == name);
-            if runs && !known && body["registrationToken"].is_string() {
+            let late = self.world.registers_late.load(Ordering::SeqCst);
+            if runs && !known && !late && body["registrationToken"].is_string() {
                 lock(&self.world.self_registered).push(name.to_owned());
             }
             if self.world.deregistered(name) {
@@ -960,6 +971,8 @@ async fn arm_with(
         self_registered: Mutex::default(),
         connecting: Mutex::default(),
         registers_at_the_last_moment: AtomicBool::default(),
+        registers_late: AtomicBool::default(),
+        loses_the_answer: AtomicBool::default(),
         api: if with_the_api {
             Api::from_env(&setup.app).await?
         } else {
@@ -1202,11 +1215,9 @@ async fn a_deletion_that_a_start_overtakes_leaves_nothing() -> Result<()> {
 }
 
 /// The manager can't remove the container when the start undoes itself. The
-/// runner registers and runs on until its registration is removed, which is
-/// tried later; then it exits, and the clean-up of stopped containers no runner
-/// row accounts for takes its container.
+/// runner registers and runs on until the next pass, which removes both.
 #[tokio::test]
-async fn a_container_that_could_not_be_removed_goes_after_its_registration() -> Result<()> {
+async fn a_container_that_could_not_be_removed_goes_with_the_next_pass() -> Result<()> {
     let scene = Scene::with_a_persistent_runner(What::Runner, During::ContainerStart).await?;
     let manager = Arc::clone(&scene.world.manager);
     manager.removal_fails.store(true, Ordering::SeqCst);
@@ -1214,7 +1225,98 @@ async fn a_container_that_could_not_be_removed_goes_after_its_registration() -> 
     assert_eq!(scene.left(&start), ONE_OF_EACH);
     manager.removal_fails.store(false, Ordering::SeqCst);
     let after = after_the_deletion(scene, &start).await?;
-    assert_eq!(gone_after(&after.seen), Some(1), "{after:?}");
+    assert_eq!(gone_after(&after.seen), Some(0), "{after:?}");
+    Ok(())
+}
+
+/// The manager still can't remove it minutes later, and the runner takes longer
+/// than that to register itself. As long as it may still do so, looking for its
+/// registration and finding none is not the end of it.
+#[tokio::test]
+async fn a_container_that_stays_is_not_forgotten_before_its_runner_has_registered() -> Result<()> {
+    let scene = Scene::with_a_persistent_runner(What::Runner, During::ContainerStart).await?;
+    let world = Arc::clone(&scene.world);
+    world.manager.removal_fails.store(true, Ordering::SeqCst);
+    world.registers_late.store(true, Ordering::SeqCst);
+    let start = scene.start().await?;
+    for _ in 0..3 {
+        later(&scene.app().database, 5).await?;
+        scene.pass().await?;
+    }
+    world.registers_late.store(false, Ordering::SeqCst);
+    scene.pass().await?;
+    assert_eq!(scene.left(&start), ONE_OF_EACH, "the set-up");
+    world.manager.removal_fails.store(false, Ordering::SeqCst);
+    assert_clean(&[after_the_deletion(scene, &start).await?]);
+    Ok(())
+}
+
+/// The database can't be written to when the start wants to have its
+/// registration removed. Nothing else knows of that, so it goes at once.
+#[tokio::test]
+async fn a_registration_whose_removal_cannot_be_noted_is_removed_at_once() -> Result<()> {
+    let scene = Scene::with_pool(
+        "pool-linux",
+        "CREATE TRIGGER busy BEFORE INSERT ON github_runner_cleanup
+           BEGIN SELECT RAISE(ABORT,'database is locked'); END;",
+        What::Runner,
+        During::Registration,
+    )
+    .await?;
+    let start = scene.start().await?;
+    assert_eq!(start.deletion, Deletion::Done);
+    assert_eq!(scene.world.ever_registered().len(), 1, "the set-up");
+    assert_eq!(scene.left(&start), NOTHING);
+    scene.finish().await
+}
+
+/// GitHub registers a runner that is deleted meanwhile, its answer is lost, and
+/// the start can't even write that it failed: it still sees that its runner is
+/// gone, and has the registration looked for by name.
+#[tokio::test]
+async fn a_failed_start_that_cannot_say_so_still_undoes_itself() -> Result<()> {
+    let scene = Scene::on_the_built_in_host(What::Runner, During::Registration).await?;
+    let database = &scene.app().database;
+    scene.world.loses_the_answer.store(true, Ordering::SeqCst);
+    // Only what writes a failure's reason fails, as if the lock came just then.
+    let rename = "ALTER TABLE runners RENAME COLUMN";
+    idle_eviction_tests::sql(database, &format!("{rename} failure_reason TO hidden")).await?;
+    let start = scene.start().await?;
+    assert_eq!(scene.left(&start).registrations, 1, "the set-up");
+    idle_eviction_tests::sql(database, &format!("{rename} hidden TO failure_reason")).await?;
+    scene.world.loses_the_answer.store(false, Ordering::SeqCst);
+    assert_clean(&[after_the_deletion(scene, &start).await?]);
+    Ok(())
+}
+
+/// The ordinary deletion of a persistent runner that has registered: the
+/// deletion finds the registration by name and removes it, and nothing looks for
+/// it again.
+#[tokio::test]
+async fn a_registered_persistent_runner_is_deleted_without_a_second_look() -> Result<()> {
+    for scene in [
+        Scene::with_a_persistent_runner(What::Nothing, During::ContainerStart).await?,
+        Scene::with_a_persistent_runner_on_a_machine(What::Nothing, During::ContainerStart).await?,
+    ] {
+        let pool = scene.world.pool;
+        let mut start = scene.start().await?;
+        scene.pass().await?;
+        assert_eq!(scene.left(&start), ONE_OF_EACH, "{pool}: the set-up");
+        scene.delete_after(&mut start).await?;
+        assert_eq!(scene.left(&start).registrations, 0, "{pool}");
+        for _ in 0..4 {
+            scene.pass().await?;
+        }
+        assert_eq!(scene.left(&start), NOTHING, "{pool}");
+        let looks: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM github_runner_cleanup)
+                  + (SELECT COUNT(*) FROM audit_events WHERE action='runner.github_cleanup_completed')",
+        )
+        .fetch_one(&scene.app().database)
+        .await?;
+        assert_eq!(looks, 0, "{pool}");
+        scene.finish().await?;
+    }
     Ok(())
 }
 

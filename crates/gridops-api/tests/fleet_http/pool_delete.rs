@@ -409,6 +409,67 @@ async fn a_pool_being_deleted_starts_none_of_its_runners() -> Result<()> {
     Ok(())
 }
 
+/// A persistent runner registers itself, so a deletion may come too early to find
+/// its registration (#412). The reconciler looks again once the machine has
+/// removed the container; a pool deleted before that takes the runner's row with
+/// it, so the deletion leaves the look to be done. Not for a runner whose
+/// registration was found, nor for one already looked after.
+#[tokio::test]
+async fn deleting_a_pool_keeps_the_last_look_for_a_registration() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_administered_pool(&f, SMALL, false).await?;
+    for (runner, github, ephemeral, settled) in [
+        ("late", None, false, false),
+        ("found", Some(7_i64), false, false),
+        ("ephemeral", None, true, false),
+        ("settled", None, false, true),
+    ] {
+        for statement in [
+            "INSERT INTO runners (id,pool_id,name,status,deleted_at,github_runner_id,ephemeral,created_at,updated_at)
+               VALUES (?1,?2,?1 || '-name','deleted',2,?3,?4,1,2)",
+            "INSERT INTO fleet_operations (id,kind,principal_kind,principal_scope,idempotency_key,request_hash,status,created_at,updated_at)
+               VALUES (?1 || '-op','submit_workload','reconciler',?2,?1,'hash','succeeded',1,1)",
+            "INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,target_id,expected_profile_revision,status,created_at,updated_at)
+               SELECT ?1 || '-op',?1,1,'ci_runner',?2,profile_id,target_id,1,'admitted',1,1 FROM profile_ci_targets WHERE profile_id=?2 || '-profile'",
+            "INSERT INTO workload_placements (id,intent_id,workload_id,generation,host_id,backend_id,host_epoch,profile_revision,target_id,config_snapshot_json,cpu_millis,memory_mib,disk_bytes,state,created_at,updated_at,local_absence_proven_at,delayed_starts_excluded_at)
+               SELECT ?1 || '-placement',?1 || '-op',?1,1,host_id,backend_id,host_epoch,1,target_id,'{}',1000,1024,0,'cleaned',1,2,2,2
+                 FROM workload_placements WHERE id=?2 || '-placement-1'",
+        ] {
+            sqlx::query(statement)
+                .bind(runner)
+                .bind(POOL)
+                .bind(github)
+                .bind(ephemeral)
+                .execute(&f.database)
+                .await?;
+        }
+        if settled {
+            sqlx::query("DELETE FROM placement_finish_queue WHERE placement_id=?1 || '-placement'")
+                .bind(runner)
+                .execute(&f.database)
+                .await?;
+        }
+    }
+    assert_eq!(delete(&f).send().await?.status(), StatusCode::OK);
+    assert!(!pool_exists(&f).await?);
+    let looks: Vec<(String, String, String, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT id,runner_name,target_owner,target_repository,github_runner_id FROM github_runner_cleanup",
+    )
+    .fetch_all(&f.database)
+    .await?;
+    assert_eq!(
+        looks,
+        [(
+            "late".to_owned(),
+            "late-name".to_owned(),
+            "fixture".to_owned(),
+            None,
+            None
+        )]
+    );
+    Ok(())
+}
+
 /// A runner the API deletes while it waits for a machine takes its start request
 /// with it, whether an operator deletes it or pauses its pool (#295). The
 /// request of another runner stays.
