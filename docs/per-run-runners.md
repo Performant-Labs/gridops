@@ -117,6 +117,12 @@ job behind a run that waits there for its turn or its place, plain or of a later
 run, gets or keeps a request, even when another place is left. Other platforms go
 on, and a run no machine can take now holds nothing back.
 
+**A runner whose start fails on a machine keeps its turn.** Its replacement
+stands where the failed request stood, before every request made after that one.
+The same goes for a plain runner while a run's request waits in the pool. A
+start that fails every time has its turn three times. Then the next request that
+waits is placed, and the run asks again.
+
 **The pool's desired count means its plain runners.** Those for one run come on
 top, and all of them together stay within the pool's maximum. The same goes for
 the number you give when you scale a pool: a pool scaled to five keeps five plain
