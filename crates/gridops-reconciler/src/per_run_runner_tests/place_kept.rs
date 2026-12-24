@@ -1197,7 +1197,8 @@ async fn a_full_docker_host_costs_no_warm_macos_runner() -> Result<()> {
 /// The warm runner is on a machine and the run's runner is for the built-in
 /// host. The warm runner goes first, and its place is free only when the machine
 /// proves it: the host is not asked before, the plain runner the pool is short of
-/// does not take the place, and the run starts then. The pool's other place is a busy runner of an earlier run.
+/// does not take the place, and the run starts then. The pool's other place is a
+/// busy runner of an earlier run.
 #[tokio::test]
 async fn a_warm_machine_runner_makes_way_for_a_run_on_the_built_in_host() -> Result<()> {
     let (fleet, runners) = warm_fleet(1, 1, 1).await?;

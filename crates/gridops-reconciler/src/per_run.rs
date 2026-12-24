@@ -69,8 +69,9 @@ pub(super) fn active_for_runs(runners: &[Runner]) -> i64 {
     i64::try_from(active).unwrap_or(i64::MAX)
 }
 
-/// How long a run keeps a place that a warm runner left for it, the first time. The built-in host
-/// may be full for hours, and the place could serve other jobs.
+/// How long a run keeps a place that a warm runner left for it, the first time
+/// ([`KeptPlaces::limit`]). The built-in host may be full for hours, and the place
+/// could serve other jobs.
 const KEPT_FOR_MILLIS: i64 = 30 * 60_000;
 
 /// The place each pool keeps for one run, by pool (#432): a warm runner on a
@@ -193,7 +194,7 @@ impl KeptPlaces {
 /// The run `pool` keeps a place for now: none while its runner starts, which has
 /// the place, and it is the run's again when that start fails. The place is let go
 /// once the runner is up, when the run waits here no more, when nothing of the
-/// built-in host that is in reach runs its jobs, and after [`KEPT_FOR_MILLIS`].
+/// built-in host that is in reach runs its jobs, and after [`KeptPlaces::limit`].
 pub(super) async fn kept_place(
     app: &Reconciler,
     view: &ManagerView,
@@ -306,6 +307,98 @@ pub(super) fn host_refused(
         starting.kept_place = None;
         app.kept_places.let_go_in_vain(pool, false);
     }
+}
+
+/// Keeps the place that a warm runner on a machine has just left for `run`, whose
+/// turn it is ([`KeptPlaces`]).
+async fn keep_for(
+    app: &Reconciler,
+    pool: &Pool,
+    run: &RunTarget,
+    starting: &mut Starting<'_>,
+) -> Result<()> {
+    starting.kept_place = Some(run.clone());
+    starting.kept_turn = Some(starting.at);
+    app.kept_places.keep(pool, run);
+    free_the_kept_place(app, pool, starting).await
+}
+
+/// Withdraws the start requests behind the run that keeps a place, plain or for a
+/// later run, that would take it: a machine takes them as soon as it has room, and
+/// they hold no place until then. As many stay as the pool has other places, the
+/// first of them.
+pub(super) async fn free_the_kept_place(
+    app: &Reconciler,
+    pool: &Pool,
+    starting: &Starting<'_>,
+) -> Result<()> {
+    let Some(turn) = starting
+        .kept_place
+        .as_ref()
+        .and_then(|run| starting.turn(run))
+    else {
+        return Ok(());
+    };
+    let waiting = waiting_requests(app, pool).await?;
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let places = pool_places(&app.database, &pool.id).await?;
+    let others = usize::try_from(places.for_a_run + places.coming_back - 1).unwrap_or_default();
+    let too_many = waiting.len().saturating_sub(others);
+    let mut behind: Vec<(usize, String)> = waiting
+        .into_iter()
+        .filter_map(|(request, runner, _)| Some((after(starting.demand, &runner)?, request)))
+        .filter(|(after, _)| *after > turn)
+        .collect();
+    // Stable, so requests for one turn stay the last first.
+    behind.sort_by_key(|(after, _)| std::cmp::Reverse(*after));
+    let behind: Vec<String> = behind
+        .into_iter()
+        .take(too_many)
+        .map(|(_, request)| request)
+        .collect();
+    give_way(app, &behind).await
+}
+
+/// The pool's start requests that wait for a machine, the last first, each with its
+/// runner and whether that is for a run.
+async fn waiting_requests(app: &Reconciler, pool: &Pool) -> Result<Vec<(String, String, bool)>> {
+    Ok(sqlx::query_as(
+        "SELECT request.id,request.workload_id,asking.target_run_id IS NOT NULL
+           FROM workload_intents request JOIN runners asking ON asking.id=request.workload_id
+          WHERE request.status='queued' AND request.pool_id=?
+            AND asking.status='starting' AND asking.deleted_at IS NULL
+          ORDER BY request.created_at DESC,request.id DESC",
+    )
+    .bind(&pool.id)
+    .fetch_all(&app.database)
+    .await?)
+}
+
+/// How many requests that wait for a machine go before the start being made, for
+/// `run` or a plain one, which comes after a run that keeps a place. Each is to have
+/// one of the pool's other places; a start that took it would only be withdrawn
+/// again ([`free_the_kept_place`]). A plain start counts those for runs: the plain
+/// ones are in [`PoolPlaces::left_behind_runs`].
+async fn requests_before(
+    app: &Reconciler,
+    pool: &Pool,
+    run: Option<&RunTarget>,
+    starting: &Starting<'_>,
+) -> Result<i64> {
+    let turn = run
+        .and_then(|run| starting.turn(run))
+        .unwrap_or(starting.at);
+    let before = waiting_requests(app, pool)
+        .await?
+        .iter()
+        .filter(|(_, runner, for_a_run)| {
+            (run.is_some() || *for_a_run)
+                && after(starting.demand, runner).is_none_or(|after| after <= turn)
+        })
+        .count();
+    Ok(i64::try_from(before).unwrap_or(i64::MAX - 1))
 }
 
 /// What a pass knows while it starts a pool's runners.
@@ -995,7 +1088,12 @@ pub(super) async fn has_place(
     }
     let Some(run) = run else {
         let behind_kept = starting.behind_the_kept_place();
-        let kept = starting.kept.max(i64::from(behind_kept));
+        let kept = if behind_kept {
+            let before = requests_before(app, pool, None, starting).await?;
+            starting.kept.max(1 + before)
+        } else {
+            starting.kept
+        };
         let free = places.plain > 0
             && (places.left_behind_runs(kept) > 0
                 || !behind_kept && !an_earlier_run_waits(app, pool, starting).await?);
@@ -1005,7 +1103,11 @@ pub(super) async fn has_place(
         return Ok(free);
     };
     // The only free place is another run's, whose turn was earlier.
-    if places.for_a_run == 1 && !starting.keeps_place_for(run) && starting.behind_the_kept_place() {
+    if places.for_a_run > 0
+        && !starting.keeps_place_for(run)
+        && starting.behind_the_kept_place()
+        && places.for_a_run <= 1 + requests_before(app, pool, Some(run), starting).await?
+    {
         starting.done.push(purpose.clone());
         return Ok(false);
     }
@@ -1238,9 +1340,7 @@ async fn make_place(
                     let room = Room::Anywhere;
                     match make_room(app, view, pool, demand, room, first, lookups).await? {
                         Freed::One => {
-                            starting.kept_place = Some(run.clone());
-                            starting.kept_turn = Some(starting.at);
-                            app.kept_places.keep(pool, run);
+                            keep_for(app, pool, run, starting).await?;
                             Freed::One
                         }
                         Freed::Soon | Freed::None => Freed::Soon,
@@ -1318,9 +1418,7 @@ pub(super) async fn make_way(
     if let Some(run) = run {
         // It was a machine's, and the host is asked again once it is gone (#432).
         if gave_one_up {
-            starting.kept_place = Some(run.clone());
-            starting.kept_turn = Some(starting.at);
-            app.kept_places.keep(pool, run);
+            keep_for(app, pool, run, starting).await?;
         }
         keep_place(app, pool, run, places.coming_back, starting).await?;
     }
