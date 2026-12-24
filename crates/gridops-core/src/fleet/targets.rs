@@ -1681,6 +1681,24 @@ pub(crate) const HELD_BY_DOMAIN: &str =
    FROM capacity_allocations INDEXED BY capacity_allocations_held_idx
   WHERE state != 'released' GROUP BY host_id,domain_id";
 
+/// The room, by pool, machine and domain, that placements hold whose runner has left
+/// service, unless they are [`not_coming_back!`](crate::not_coming_back). It is read
+/// from the same rows as [`HELD_BY_DOMAIN`], so room that has been given back is in
+/// neither. Binds nothing.
+const LEAVING: &str = concat!(
+    "SELECT gone_intent.pool_id,held.host_id,held.domain_id,held.cpu_millis,held.memory_mib,held.disk_bytes
+       FROM capacity_allocations held INDEXED BY capacity_allocations_held_idx
+      CROSS JOIN workload_placements left_over ON left_over.id=held.placement_id
+      CROSS JOIN workload_intents gone_intent ON gone_intent.id=left_over.intent_id
+      CROSS JOIN fleet_hosts gone_host ON gone_host.id=left_over.host_id
+       LEFT JOIN runners gone ON gone.id=left_over.workload_id
+      WHERE held.state!='released' AND gone_intent.kind='ci_runner'
+        AND (gone.id IS NULL OR NOT ",
+    crate::runner_in_service!("gone"),
+    ") AND NOT ",
+    crate::not_coming_back!()
+);
+
 /// The resource domains, less what is allocated of them if `in_use`.
 async fn load_domains(pool: &SqlitePool, in_use: bool) -> Result<Domains, sqlx::Error> {
     let mut free = std::collections::HashMap::new();
@@ -1990,7 +2008,13 @@ async fn pinned_pools(pool: &SqlitePool) -> Result<Vec<PinnedPool>, sqlx::Error>
 /// counted as free.
 ///
 /// A job of a run is also served by the place of a plain runner without a job, which
-/// makes way for it (#409), if the machine may take a new one.
+/// makes way for it (#409), if the machine may take a new one and GitHub answers about
+/// the runner ([`github_gives_no_answer!`](crate::github_gives_no_answer), #434).
+///
+/// The room of a runner of the pool that has left service is the pool's until its
+/// machine gives it back, as in the pool's room under its maximum
+/// ([`not_coming_back!`](crate::not_coming_back)). Otherwise a job of a run would go
+/// to another pool as soon as a plain runner had made way for it.
 ///
 /// Pools that share a machine each count all its free room, until a runner of one of
 /// them is placed there.
@@ -2004,9 +2028,10 @@ pub(crate) async fn pinned_rooms(
     let now = crate::now_millis();
     let (free, parents) = load_domains(pool, true).await?;
     // Each runner without a job that holds its room on a machine that is heard from.
-    let jobless: Vec<(String, String, String, bool, String, String)> = sqlx::query_as(concat!(
-        "SELECT DISTINCT runner.pool_id,runner.id,placed.host_id,runner.target_run_id IS NOT NULL,
-                served.execution_os,served.architecture
+    let jobless: Vec<(String, String, String, bool, bool, String, String)> = sqlx::query_as(concat!(
+        "SELECT DISTINCT runner.pool_id,runner.id,placed.host_id,runner.target_run_id IS NOT NULL,NOT ",
+        crate::github_gives_no_answer!("runner"),
+        ",served.execution_os,served.architecture
            FROM capacity_allocations held INDEXED BY capacity_allocations_held_idx
           CROSS JOIN workload_placements placed ON placed.id=held.placement_id
           CROSS JOIN runners runner ON runner.id=placed.workload_id
@@ -2020,6 +2045,9 @@ pub(crate) async fn pinned_rooms(
     .bind(now - 45_000)
     .fetch_all(pool)
     .await?;
+    // What each runner that has left service still holds, if that is on its way back.
+    let leaving: Vec<(String, String, String, i64, i64, i64)> =
+        sqlx::query_as(LEAVING).fetch_all(pool).await?;
     let mut rooms = std::collections::HashMap::with_capacity(pinned.len());
     for pinned in pinned {
         let mut backends = Vec::with_capacity(pinned.platforms.len());
@@ -2039,8 +2067,19 @@ pub(crate) async fn pinned_rooms(
                 .await?,
             );
         }
+        // Only a machine with a backend here can take the runner that is wanted.
+        let mut free = free.clone();
+        for (_, host, domain, cpu, memory, disk) in
+            leaving.iter().filter(|(owner, ..)| *owner == pinned.id)
+        {
+            if let Some(free) = free.get_mut(&(host.clone(), domain.clone())) {
+                for (free, held) in free.iter_mut().zip([cpu, memory, disk]) {
+                    *free += held;
+                }
+            }
+        }
         let room = Room {
-            free: free.clone(),
+            free,
             parents: parents.clone(),
             backends,
             request: pinned.platforms.iter().map(|one| one.request).collect(),
@@ -2049,16 +2088,19 @@ pub(crate) async fn pinned_rooms(
         let jobless = jobless
             .iter()
             .filter(|(owner, runner, ..)| *owner == pinned.id && seen.insert(runner))
-            .map(|(_, _, machine, for_a_run, os, architecture)| Jobless {
-                os: os.clone(),
-                architecture: architecture.clone(),
-                for_a_run: *for_a_run
-                    || room
-                        .backends
-                        .iter()
-                        .flatten()
-                        .any(|(host, _)| host == machine),
-            })
+            .map(
+                |(_, _, machine, for_a_run, answered, os, architecture)| Jobless {
+                    os: os.clone(),
+                    architecture: architecture.clone(),
+                    for_a_run: *for_a_run
+                        || (*answered
+                            && room
+                                .backends
+                                .iter()
+                                .flatten()
+                                .any(|(host, _)| host == machine)),
+                },
+            )
             .collect();
         rooms.insert(
             pinned.id,

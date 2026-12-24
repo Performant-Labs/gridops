@@ -624,6 +624,19 @@ async fn jobs_of_a_run_overflow_when_the_pinned_machine_is_full() -> Result<()> 
         "the idle one makes way"
     );
 
+    // It doesn't when GitHub has long given no answer about it (#434).
+    queue
+        .sql(
+            "INSERT INTO runner_events (id,runner_id,event,message,created_at)
+               SELECT 'unanswered',id,'runner.github_unanswered_limit','no answer',1 FROM runners WHERE busy=0;",
+        )
+        .await?;
+    let owners = queue.scaler_owners().await?;
+    assert!(owners.iter().all(|(_, pool)| pool == "linux"), "{owners:?}");
+    queue
+        .sql("DELETE FROM runner_events WHERE id='unanswered';")
+        .await?;
+
     queue
         .sql("UPDATE runners SET target_run_id=20 WHERE busy=0;")
         .await?;
@@ -751,5 +764,111 @@ async fn a_pinned_machine_without_a_grant_holds_none() -> Result<()> {
         ))
         .await?;
     assert_eq!(pools_over_their_machines(&queue.db).await?[0].fits, 4);
+    queue.close().await
+}
+
+/// A plain runner GitHub has long given no answer about (#434) is still a place for a
+/// plain job, which may go to it: only a run can't wait for it to make way.
+#[tokio::test]
+async fn a_runner_github_gives_no_answer_about_is_still_room_for_a_plain_job() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    for number in 0..3 {
+        queue.placed(number, HOST_I, true, None).await?;
+    }
+    queue.placed(3, HOST_I, false, None).await?;
+    queue
+        .sql(
+            "INSERT INTO runner_events (id,runner_id,event,message,created_at)
+               SELECT 'unanswered',id,'runner.github_unanswered_limit','no answer',1 FROM runners WHERE busy=0;",
+        )
+        .await?;
+    queue.linux_jobs(2).await?;
+    assert_eq!(queue.demand().await?, (1, 1));
+    queue.close().await
+}
+
+/// A plain runner that makes way for a job of a run leaves service at once, and its
+/// machine gives the room back later. In between the room is still the pool's, or the
+/// job would go to another pool and the runner had left for nothing (#409). It counts
+/// once, before, during and after.
+#[tokio::test]
+async fn the_place_of_a_runner_that_leaves_stays_the_pools() -> Result<()> {
+    let id = "40000000-0000-4000-8000-000000000003";
+    let steps = [
+        ("idle", String::new()),
+        (
+            "leaving",
+            format!(
+                "UPDATE runners SET status='offline',deleted_at=unixepoch()*1000,updated_at=unixepoch()*1000 WHERE id='{id}';
+                 UPDATE workload_placements SET state='stopping' WHERE id='{id}';"
+            ),
+        ),
+        (
+            "proven gone, its room still held",
+            format!(
+                "UPDATE workload_placements SET state='cleaned',local_absence_proven_at=2,delayed_starts_excluded_at=2 WHERE id='{id}';"
+            ),
+        ),
+        (
+            "released",
+            format!(
+                "UPDATE capacity_allocations SET state='released',released_at=2 WHERE placement_id='{id}';"
+            ),
+        ),
+    ];
+    for labels in [r#"["shared--run-20"]"#, r#"["shared"]"#] {
+        let queue = Queue::new(&overflow_pools()).await?;
+        queue
+            .sql("UPDATE runner_pools SET labels='[\"shared\"]',per_run_runners=1;")
+            .await?;
+        for number in 0..3 {
+            queue.placed(number, HOST_I, true, None).await?;
+        }
+        queue.placed(3, HOST_I, false, None).await?;
+        let start = now_millis() - 60_000;
+        for index in 0..2 {
+            queue.github_job(100 + index, labels, start + index).await?;
+        }
+        for (step, sql) in &steps {
+            queue.sql(sql).await?;
+            assert_eq!(queue.demand().await?, (1, 1), "{labels}: {step}");
+        }
+        queue.close().await?;
+    }
+    Ok(())
+}
+
+/// The room of a runner that left service is no longer waited for once its machine has
+/// not given it back for ten minutes, nor on a machine that takes no new work.
+#[tokio::test]
+async fn a_place_that_does_not_come_back_is_no_room() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    for number in 0..3 {
+        queue.placed(number, HOST_I, true, None).await?;
+    }
+    queue.placed(3, HOST_I, false, None).await?;
+    queue.linux_jobs(1).await?;
+    queue
+        .sql(
+            "UPDATE runners SET status='offline',deleted_at=unixepoch()*1000,updated_at=unixepoch()*1000 WHERE busy=0;
+             UPDATE workload_placements SET state='stopping' WHERE id IN (SELECT id FROM runners WHERE busy=0);",
+        )
+        .await?;
+    assert_eq!(queue.demand().await?, (1, 0));
+
+    queue
+        .sql(&format!(
+            "UPDATE fleet_hosts SET lifecycle_state='draining' WHERE id='{HOST_I}';"
+        ))
+        .await?;
+    assert_eq!(queue.demand().await?, (0, 1), "draining");
+
+    queue
+        .sql(&format!(
+            "UPDATE fleet_hosts SET lifecycle_state='active' WHERE id='{HOST_I}';
+             UPDATE runners SET deleted_at=deleted_at-660000,updated_at=updated_at-660000 WHERE busy=0;"
+        ))
+        .await?;
+    assert_eq!(queue.demand().await?, (0, 1), "stuck");
     queue.close().await
 }
