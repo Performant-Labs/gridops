@@ -407,12 +407,7 @@ pub const ANOTHER_RUNNER_IS_CLAIMED: &str = "SELECT EXISTS (SELECT 1 FROM runner
 /// ([`runner_out_of_sight!`](crate::runner_out_of_sight)). Everything that asks
 /// whether a job still needs a runner uses this, so a runner that stops counting
 /// stops counting everywhere. It keeps its place in its own pool all the same.
-///
-/// A job of the run that names the runner is the one it has, or had, whatever the
-/// runner's row says: the job's row is written first, and after the job the runner
-/// is shown online without one until its machine has cleaned up. An ephemeral
-/// runner takes no other after it (#439). The run's index finds those jobs. Binds
-/// nothing.
+/// Binds nothing.
 #[macro_export]
 macro_rules! run_runner_on_the_way {
     ($runner:literal) => {
@@ -423,16 +418,31 @@ macro_rules! run_runner_on_the_way {
             $runner,
             ".busy=0 AND ",
             $runner,
-            ".deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM workflow_jobs its_job
-                WHERE its_job.run_id=",
+            ".deleted_at IS NULL AND NOT ",
+            $crate::run_runner_has_its_job!($runner),
+            " AND NOT ",
+            $crate::runner_out_of_sight!($runner),
+            ")"
+        )
+    };
+}
+
+/// SQL: `runners` row `$runner`, registered for one run, has a job of that run or
+/// has had its last: such a job names it, whatever the runner's own row says. The
+/// job's row is written first, and after the job the runner is shown online without
+/// one until its machine has cleaned up. An ephemeral runner takes no other job after
+/// it (#439). The run's index finds those jobs. Binds nothing.
+#[macro_export]
+macro_rules! run_runner_has_its_job {
+    ($runner:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM workflow_jobs its_job WHERE its_job.run_id=",
             $runner,
             ".target_run_id AND its_job.runner_name=",
             $runner,
             ".name AND (its_job.status='in_progress' OR (its_job.status='completed' AND ",
             $runner,
-            ".ephemeral=1))) AND NOT ",
-            $crate::runner_out_of_sight!($runner),
-            ")"
+            ".ephemeral=1)))"
         )
     };
 }

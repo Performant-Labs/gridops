@@ -1913,8 +1913,8 @@ pub async fn run_platform<'a>(
 
 /// The pool's fleet runners that are up or on their way: each one's platform,
 /// the repository it is registered to, its label if it is registered for one
-/// run (#409), and whether it is on a job. One for a run that is out of sight is
-/// left out: it covers no job, and must not tie the job to its platform.
+/// run (#409), and whether it is on a job. One for a run that is out of sight or has
+/// its job is left out: it covers no other, and must not tie one to its platform.
 async fn pool_runners(
     pool: &SqlitePool,
     pool_id: &str,
@@ -1924,9 +1924,11 @@ async fn pool_runners(
            FROM runners r JOIN workload_intents i ON i.workload_id=r.id
           WHERE r.pool_id=? AND r.deleted_at IS NULL
             AND r.status IN ('starting','online','idle','busy','paused','stopped')
-            AND (r.target_run_id IS NULL OR NOT ",
+            AND (r.target_run_id IS NULL OR NOT (",
         crate::runner_out_of_sight!("r"),
-        ")"
+        " OR ",
+        crate::run_runner_has_its_job!("r"),
+        "))"
     ))
     .bind(pool_id)
     .fetch_all(pool)
