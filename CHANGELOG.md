@@ -254,6 +254,15 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **An idle runner that GitHub gives no answer about no longer holds up a waiting
+  run without a limit.** After 5 minutes of errors about one runner the pool's
+  Events show a warning; after 10 its place no longer counts as room for a run,
+  so another pool with the label can take the jobs. The runner is never removed
+  for it, since it may have a job, and it counts again as soon as GitHub answers.
+  An outage or a rate limit marks no runner. A suspended installation is
+  recognised from its status at GitHub and not waited for. A question that hangs
+  no longer keeps GridOps from asking about the other runners. No migration. See
+  [Per-run runners](docs/per-run-runners.md). (#434)
 - **The Git cache warns once about a `git` whose HTTP trace the agent can't
   read.** Its hung connections are not given up after 10 s, and its trace no
   longer goes into the failed-fetch warning. (#404)

@@ -1021,7 +1021,11 @@ pub(super) async fn make_room(
     };
     let unchanged_since = now_millis() - GRACE_MILLIS;
     let mut freed = Freed::None;
-    for runner in runners(app, &pool.id).await?.iter().filter(|runner| {
+    let mut idle = runners(app, &pool.id).await?;
+    // One whose question hangs uses up the pass's time, so those GitHub gave no
+    // answer about last time come last. The rest keep their order (#434).
+    idle.sort_by_key(|runner| app.sightings.unanswered.failed_at(&runner.id));
+    for runner in idle.iter().filter(|runner| {
         settled.contains_key(&runner.id)
             && runner.ci_platform == "github"
             // Another pass may just have claimed it.

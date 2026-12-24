@@ -253,6 +253,43 @@ macro_rules! on_a_machine_that_only_answers {
     };
 }
 
+/// The event that tells the operator that GitHub has given no answer about a
+/// runner for some minutes (#434).
+pub const GITHUB_IS_LATE_EVENT: &str = "runner.github_unanswered";
+/// The event that marks a runner whose place is no room for a run any more
+/// ([`github_gives_no_answer!`](crate::github_gives_no_answer)).
+pub const GITHUB_GIVES_NO_ANSWER_EVENT: &str = "runner.github_unanswered_limit";
+/// The event that ends both.
+pub const GITHUB_ANSWERS_AGAIN_EVENT: &str = "runner.github_answered";
+
+/// SQL: GitHub has given no answer about `runners` row `$runner` for so long that
+/// nobody can say when it will make way (#434): the reconciler has recorded
+/// [`GITHUB_GIVES_NO_ANSWER_EVENT`] and no [`GITHUB_ANSWERS_AGAIN_EVENT`] since. The
+/// runner may have a job, so this removes nothing and frees no capacity. Binds
+/// nothing.
+#[macro_export]
+macro_rules! github_gives_no_answer {
+    ($runner:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM runner_events unanswered WHERE unanswered.runner_id=",
+            $runner,
+            ".id AND unanswered.event='runner.github_unanswered_limit'
+               AND NOT EXISTS (SELECT 1 FROM runner_events answered
+                 WHERE answered.runner_id=unanswered.runner_id AND answered.event='runner.github_answered'
+                   AND answered.created_at>=unanswered.created_at))"
+        )
+    };
+}
+
+/// The idle runners of a pool that are marked so
+/// ([`github_gives_no_answer!`](crate::github_gives_no_answer)). Binds the pool.
+pub const UNANSWERED_RUNNERS: &str = concat!(
+    "SELECT r.id FROM runners r WHERE r.pool_id=? AND ",
+    crate::runner_in_service!("r"),
+    " AND r.busy=0 AND ",
+    crate::github_gives_no_answer!("r")
+);
+
 /// SQL: `runners` row `$runner` was placed in an earlier epoch of its machine,
 /// which has been recovered or enrolled again since. It can't be inspected any
 /// more, only cleaned up. Binds nothing.

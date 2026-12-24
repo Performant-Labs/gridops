@@ -488,6 +488,11 @@ pub(crate) struct GitHubRegistrations {
     /// While set, an answer about one runner never comes (within an hour on
     /// `tokio`'s clock), as when GitHub hangs (#405).
     pub(crate) lookups_hang: Mutex<bool>,
+    /// The paths of `GET`s to which alone an answer never comes (#434).
+    pub(crate) hangs_about: Mutex<Vec<String>>,
+    /// While set, every request whose path starts with the text gets this status,
+    /// with GitHub's headers of a used-up rate limit if the flag is set (#434).
+    pub(crate) outage: Mutex<Option<(&'static str, u16, bool)>>,
 }
 
 impl GitHubRegistrations {
@@ -573,6 +578,7 @@ async fn fake_github() -> Result<(String, GitHubRemovals, Arc<GitHubRegistration
     let asking = Arc::clone(&registrations);
     let asking_repositories = Arc::clone(&registrations);
     let removed_from_repositories = Arc::clone(&removals);
+    let failing = Arc::clone(&registrations);
     let app = Router::new()
         .route(
             "/app/installations/{id}/access_tokens",
@@ -718,7 +724,40 @@ async fn fake_github() -> Result<(String, GitHubRemovals, Arc<GitHubRegistration
                     None => (Status::NOT_FOUND, Json(json!({ "message": "Not Found" }))),
                 }
             }
-        });
+        })
+        .layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let outage = *failing
+                    .outage
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let hangs = request.method() == axum::http::Method::GET
+                    && failing
+                        .hangs_about
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .iter()
+                        .any(|path| path == request.uri().path());
+                async move {
+                    use axum::response::IntoResponse as _;
+                    if hangs {
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }
+                    match outage {
+                        Some((prefix, status, limited))
+                            if request.uri().path().starts_with(prefix) =>
+                        {
+                            let status =
+                                Status::from_u16(status).unwrap_or(Status::INTERNAL_SERVER_ERROR);
+                            let left = if limited { "0" } else { "4000" };
+                            let body = Json(json!({ "message": "GitHub is out" }));
+                            (status, [("x-ratelimit-remaining", left)], body).into_response()
+                        }
+                        _ => next.run(request).await,
+                    }
+                }
+            },
+        ));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let url = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move { axum::serve(listener, app).await });

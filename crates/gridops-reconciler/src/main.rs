@@ -15,6 +15,7 @@ mod gitlab_poll;
 mod per_run;
 mod sightings;
 mod tart_lane;
+mod unanswered;
 
 // #344 (a): the daily cache-gate scan.
 #[cfg(test)]
@@ -1372,6 +1373,10 @@ async fn reconcile_pool(
     {
         removed += 1;
     }
+    let marked = unanswered::marked(&app.database, &pool.id).await?;
+    // Also when nothing waits here any more: a marked runner counts again as soon
+    // as GitHub answers about it (#434).
+    starting.lookups.look_at(app, pool, &marked).await?;
     let final_runners = runners(app, &pool.id).await?;
     let desired = desired.saturating_add(per_run::active_for_runs(&final_runners));
     let active_count = final_runners
@@ -1649,6 +1654,8 @@ enum GivesUp {
 struct Lookups {
     left: usize,
     time_left: Duration,
+    /// What it may ask besides, about GitHub itself, once a question fails.
+    doubt: unanswered::Doubt,
 }
 
 impl Lookups {
@@ -1656,11 +1663,13 @@ impl Lookups {
         Self {
             left: FLEET_EVICTION_LOOKUPS,
             time_left: FLEET_EVICTION_LOOKUP_LIMIT,
+            doubt: unanswered::Doubt::new(),
         }
     }
 
     /// Whether `runner`, running since `running_since`, may lose its place by
-    /// GitHub's word ([`gives_up_its_place`]). Without an answer it keeps it. A
+    /// GitHub's word ([`gives_up_its_place`]). Without an answer it keeps it, and
+    /// how long that lasts is noted ([`unanswered`]). A
     /// runner asked about a moment ago is not asked about again, and does not
     /// use up the pass's share of questions.
     async fn give_up(
@@ -1680,16 +1689,25 @@ impl Lookups {
         self.left -= 1;
         app.sightings.asking(&runner.id);
         let asked = tokio::time::Instant::now();
+        let worked = app.sightings.unanswered.works(runner.installation_id);
+        let time = self.time_left;
         let answer = gives_up_its_place(app, pool, runner, running_since);
-        let answer = tokio::time::timeout(self.time_left, answer).await;
+        let answer = tokio::time::timeout(time, answer).await;
         self.time_left = self.time_left.saturating_sub(asked.elapsed());
         match answer {
-            Ok(Ok(gives_up)) => gives_up,
+            Ok(Ok(gives_up)) => {
+                unanswered::answered(app, pool, runner).await;
+                gives_up
+            }
             Ok(Err(error)) => {
+                let failure = unanswered::Failure::Error(&error);
+                unanswered::failed(app, pool, runner, failure, worked, &mut self.doubt).await;
                 tracing::warn!(runner_id = %runner.id, error = ?error, "could not ask GitHub whether a fleet runner is idle; keeping it");
                 GivesUp::Nothing
             }
             Err(_) => {
+                let failure = unanswered::Failure::NoAnswerIn(time);
+                unanswered::failed(app, pool, runner, failure, worked, &mut self.doubt).await;
                 tracing::warn!(pool = %pool.id, runner_id = %runner.id, "GitHub did not say in time which fleet runners are idle; keeping them");
                 self.left = 0;
                 GivesUp::Nothing
@@ -1977,8 +1995,9 @@ async fn gives_up_its_place(
     use sightings::Shown;
 
     let token = installation_token(app, runner.installation_id)
-        .await?
-        .context("GitHub App credentials are unavailable")?;
+        .await
+        .context(unanswered::NoToken)?
+        .context(unanswered::NoToken)?;
     let target = registration_target(pool, runner);
     let answer = match runner.github_runner_id {
         Some(id) => app.github.runner(target, &token, id).await?,
