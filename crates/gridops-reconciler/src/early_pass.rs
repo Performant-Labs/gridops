@@ -1,45 +1,180 @@
 //! Replacement runners soon after a place is freed, not at the next pass (#426).
+//!
+//! The end worker finishes a cleaned runner within seconds and places the
+//! requests that already wait (#410). Where none waits the replacement has still
+//! to be asked for, and only the pool loop of a pass does that, up to 30 s later.
+//! So the end worker wakes an *early round*: that same loop over all pools, in the
+//! same order and by the same rules (`reconcile_pool`), without what a round has no
+//! ground for:
+//!
+//! - It removes nothing and asks GitHub nothing. What it finds missing is started;
+//!   what is too much is the pass's.
+//! - It has no list of the runner manager's, so it takes only pools that run on
+//!   fleet machines alone.
+//! - It leaves the probe of an open circuit to the pass.
+//!
+//! All pools, since a pool earlier in the order may have an older job for the place
+//! that was freed. One that the round has to leave out, but that a pass would give
+//! runners to, keeps its machines from the pools behind it.
+//!
+//! The pool loop of a pass and a round never overlap ([`EarlyPass::gate`]): each
+//! reads what is there after the other has ended. A lost wake costs time only.
 
-use std::{future::Future, time::Duration};
+use std::{collections::HashSet, future::Future, time::Duration};
 
 use anyhow::Result;
-use tokio::sync::Notify;
+use gridops_core::{
+    assigned_queued_jobs,
+    fleet::targets::{self, Placement, Profile},
+    now_millis,
+};
+use tokio::sync::{Mutex, MutexGuard, Notify};
 
-use super::Reconciler;
+use super::{
+    ManagerView, Pool, Reconciler, active_plain_runners, builtin_host, fleet, load_pools,
+    machines_only, platform_placement, pool_providers, reconcile_pool, setting_bool,
+};
 
-/// The least time between the end of a round and the next one.
+/// The least time between the end of a round and the next one, so that a burst of
+/// endings makes a few rounds and not one for each.
 pub(super) const ROUND_GAP: Duration = Duration::from_secs(3);
 
-/// Who runs `reconcile_pool`.
+/// Whether `reconcile_pool` runs in the scheduled pass or in an early round.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum PassKind {
-    /// The scheduled pass.
     Normal,
-    /// An early round: it only starts runners.
+    /// Starts runners, and removes none.
     Early,
 }
 
+/// What wakes the early rounds, and what keeps them apart from the passes.
 #[derive(Debug, Default)]
 pub(super) struct EarlyPass {
     pub(super) wakes: Notify,
+    gate: Mutex<()>,
 }
 
 impl EarlyPass {
-    pub(super) fn wake(&self) {}
+    /// A place was freed. Many wakes before the next round are one.
+    pub(super) fn wake(&self) {
+        self.wakes.notify_one();
+    }
+
+    /// Held by the pool loop of a pass, and by a round, from before it reads the
+    /// pools to its end.
+    pub(super) async fn gate(&self) -> MutexGuard<'_, ()> {
+        self.gate.lock().await
+    }
 }
 
-/// Whether a job waits for a runner, in whatever pool.
-pub(super) const A_JOB_WAITS: &str = "SELECT 0";
+/// Runs the early rounds. `main` spawns it beside the end worker.
+pub(super) async fn worker(app: Reconciler) {
+    bundled(&app.early, || round(&app)).await;
+}
 
-/// Runs `round` for the wakes that come.
-pub(super) async fn bundled<F, Fut>(_early: &EarlyPass, _round: F)
+/// Runs `round` once for the wakes that came since the last one began, and lets
+/// [`ROUND_GAP`] pass after each. One that fails is not tried again: the next wake
+/// or the pass does its work.
+pub(super) async fn bundled<F, Fut>(early: &EarlyPass, mut round: F)
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<()>>,
 {
+    loop {
+        early.wakes.notified().await;
+        if let Err(error) = round().await {
+            tracing::warn!(error = ?error, "an early round failed; the next pass does its work");
+        }
+        tokio::time::sleep(ROUND_GAP).await;
+    }
 }
 
-/// One early round.
-pub(super) async fn round(_app: &Reconciler) -> Result<()> {
+/// Whether a job waits for a runner, in whatever pool. The first condition on each
+/// table and the order are those of its partial index of open jobs: else `SQLite`
+/// reads every job there ever was.
+pub(super) const A_JOB_WAITS: &str =
+    "SELECT (SELECT 1 FROM workflow_jobs WHERE status<>'completed' AND status='queued'
+              ORDER BY created_at LIMIT 1) IS NOT NULL
+         OR (SELECT 1 FROM gitlab_jobs
+              WHERE status IN ('created','waiting_for_resource','preparing','pending','running') AND status='pending'
+              ORDER BY created_at LIMIT 1) IS NOT NULL";
+
+/// One early round: every pool in the order of a pass. A pool that fails is logged
+/// and left to the pass, which records it if it fails there too.
+pub(super) async fn round(app: &Reconciler) -> Result<()> {
+    let _gate = app.early.gate().await;
+    if setting_bool(&app.database, "provisioningPaused", false).await {
+        return Ok(());
+    }
+    let builtin_enabled = gridops_core::builtin_host::is_enabled(&app.database).await;
+    let a_job_waits: bool = sqlx::query_scalar(A_JOB_WAITS)
+        .fetch_one(&app.database)
+        .await?;
+    let mut kept = HashSet::new();
+    for pool in load_pools(&app.database).await? {
+        if let Err(error) = visit(app, &pool, builtin_enabled, a_job_waits, &mut kept).await {
+            tracing::warn!(pool_id = %pool.id, pool = %pool.name, error = ?error, "an early round failed for a pool; the next pass does its work");
+        }
+    }
+    // A pass may have begun meanwhile: what this read is older than its own steps.
+    app.demands.begin_pass().await;
     Ok(())
+}
+
+/// Reconciles `pool` if a round may. `kept` are the machines that pools before it,
+/// left out of this round, would be given a place on by a pass.
+async fn visit(
+    app: &Reconciler,
+    pool: &Pool,
+    builtin_enabled: bool,
+    a_job_waits: bool,
+    kept: &mut HashSet<String>,
+) -> Result<()> {
+    if pool.paused || pool.retry_deferred(now_millis()) {
+        return Ok(());
+    }
+    let desired = pool.desired_count.clamp(pool.min_count, pool.max_count);
+    let short = active_plain_runners(&app.database, &pool.id).await? < desired;
+    if !short && !(pool.autoscaling_enabled && a_job_waits) {
+        return Ok(());
+    }
+    let profiles = fleet::profiles(app, &pool.id).await?;
+    let left_out =
+        pool.provision_circuit_open || !on_machines_alone(pool, builtin_enabled, &profiles);
+    if left_out || !kept.is_empty() {
+        let mut machines = Vec::new();
+        for profile in &profiles {
+            machines.extend(targets::platform_machines(&app.database, profile).await?.0);
+        }
+        if left_out || machines.iter().any(|machine| kept.contains(machine)) {
+            if short || assigned_queued_jobs(&app.database, &pool.id).await? > 0 {
+                kept.extend(machines);
+            }
+            return Ok(());
+        }
+    }
+    let view = ManagerView::default();
+    // Boxed, as in the pass.
+    Box::pin(reconcile_pool(
+        app,
+        pool,
+        &view,
+        false,
+        builtin_enabled,
+        PassKind::Early,
+    ))
+    .await
+}
+
+/// Whether every runner of the pool is started on a fleet machine now: the built-in
+/// host serves none of its platforms, nor the jobs that none of them runs
+/// (`provision`).
+fn on_machines_alone(pool: &Pool, builtin_enabled: bool, profiles: &[Profile]) -> bool {
+    !profiles.is_empty()
+        && profiles.iter().all(|profile| {
+            let (placement, host) = platform_placement(pool, builtin_enabled, profile);
+            placement == Placement::Machines || !host
+        })
+        && (machines_only(profiles)
+            || builtin_host::host_providers(builtin_enabled, pool_providers(pool)).is_empty())
 }

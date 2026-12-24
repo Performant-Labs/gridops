@@ -854,7 +854,10 @@ async fn clean_gone(app: &Reconciler, now: i64) -> Result<()> {
 
 /// Step C (#410): a placement the agent has cleaned (its capacity was
 /// released by that result, nothing here releases any) is finished, and then
-/// the requests that waited for its room are placed, once for the tick.
+/// the requests that waited for its room are placed, once for the tick. After
+/// them an early round asks for the runners that are still missing
+/// ([`early_pass`](super::early_pass), #426). The pass's own [`tick`] wakes none:
+/// its pool loop follows.
 async fn refill(app: &Reconciler, now: i64) -> Result<()> {
     let mut finished = false;
     for placement in placement::cleaned_to_finish(&app.database, END_BATCH).await? {
@@ -882,6 +885,8 @@ async fn refill(app: &Reconciler, now: i64) -> Result<()> {
     }
     if finished {
         admit_waiting(app).await?;
+        // Whoever has no request for such a place yet is asked now (#426).
+        app.early.wake();
     }
     Ok(())
 }

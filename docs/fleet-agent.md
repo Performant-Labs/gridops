@@ -76,12 +76,25 @@ long ones (#318):
      the worker issues it (the pass would, within 30 seconds).
   3. When the agent answers `Cleaned`, the worker finishes the placement and
      places the requests that waited for its room.
+  4. Then it wakes an **early round (#426)**, which asks for the runners that are
+     still missing, so that a pool with no request waiting gets its replacement
+     too without waiting for the next pass.
 
   The message is only a hint: a lost, late, repeated or wrong one changes
   nothing but the time, since only the agent's own answers decide, and the pass
   still finds every finished runner. Capacity is released only by the agent's
-  `Cleaned` result, as before. A pool whose runner was removed and which has no
-  request waiting still asks for its replacement on the next pass.
+  `Cleaned` result, as before.
+
+  An early round goes over all pools in the order of a pass and starts runners by
+  the same rules, but it removes none and asks neither GitHub nor the runner
+  manager. At least 3 seconds lie between two rounds, however many places come
+  free, and none runs while a pass goes over the pools. It leaves to the pass:
+  - a pool that may use the built-in host (its platforms are not all on machines
+    only, and that host is on);
+  - a pool whose provisioning circuit is open. One that is paused or pauses after
+    a failure starts nothing in a pass either;
+  - every pool behind such a one that uses the same machines, if a pass would
+    start runners for the first one: it must not lose its turn.
 - **The runner image.** A prepare pulls the image only when needed. An image
   named by its digest (`…@sha256:…`) that is already on the machine is used
   as it is. Otherwise the agent compares the digest the local copy was pulled
