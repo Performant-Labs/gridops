@@ -250,6 +250,13 @@ Known problems in the current release are in the README's
 - **The Git cache warns once about a `git` whose HTTP trace the agent can't
   read.** Its hung connections are not given up after 10 s, and its trace no
   longer goes into the failed-fetch warning. (#404)
+- **The I/O readings name the right disk on more machines.** The agent follows
+  `data-root` in `/etc/docker/daemon.json` (and warns in its log when it can't
+  read the file), finds the disk behind btrfs and overlay folders, and counts a
+  work folder that doesn't exist yet as the disk of its nearest parent. The
+  **I/O pressure** concern no longer counts 15 minutes across a gap of more than
+  two minutes in a machine's samples. See
+  [Fleet machines](docs/fleet-agent.md#io-pressure). (#374)
 - **The Git cache rewrites a mirror far less often, and not while jobs start.**
   `git gc` ran every hour on each mirror that had changed, which rewrites the
   whole mirror, and could stall the disk as jobs started. It now runs only on a
