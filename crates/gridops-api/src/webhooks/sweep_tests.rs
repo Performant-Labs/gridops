@@ -338,6 +338,13 @@ async fn a_revoked_authorization_signs_the_user_out_and_keeps_their_history() ->
         .await?;
     tokens.authenticate(token.expose()).await?;
     sqlx::query(
+        "UPDATE users SET access_token='sealed',access_token_expires_at=?1,
+           refresh_token='sealed',refresh_token_expires_at=?1 WHERE id='admin-1'",
+    )
+    .bind(now_millis() + HOUR)
+    .execute(&h.database)
+    .await?;
+    sqlx::query(
         "INSERT INTO fleet_events (id,actor_user_id,kind,created_at) VALUES ('event-1','admin-1','host_paused',1)",
     )
     .execute(&h.database)
@@ -364,6 +371,17 @@ async fn a_revoked_authorization_signs_the_user_out_and_keeps_their_history() ->
     .fetch_one(&h.database)
     .await?;
     assert_eq!(left, (1, 0, 1), "user, sessions, events");
+    let stored: (String, Option<i64>, Option<String>, Option<i64>) = sqlx::query_as(
+        "SELECT access_token,access_token_expires_at,refresh_token,refresh_token_expires_at
+           FROM users WHERE id='admin-1'",
+    )
+    .fetch_one(&h.database)
+    .await?;
+    assert_eq!(
+        stored,
+        (String::new(), Some(0), None, None),
+        "GitHub tokens"
+    );
     assert!(matches!(
         tokens.authenticate(token.expose()).await,
         Err(ApiTokenError::AuthenticationFailed)

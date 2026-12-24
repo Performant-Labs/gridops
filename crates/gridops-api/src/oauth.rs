@@ -154,24 +154,11 @@ pub async fn callback(
     {
         return Ok(error_redirect(&state, denial.message()));
     }
-    let user_id = save_signed_in_user(&state, &profile, &access_token, &token).await?;
-
-    if state
-        .github_app_credentials()
-        .await
-        .map_err(ApiError::Internal)?
-        .is_some()
-    {
-        sync_user_installations(&state, &user_id, &access_token).await?;
-    } else {
-        tracing::info!(
-            user = %profile.login,
-            "bootstrap OAuth login completed; installation sync awaits GitHub App setup"
-        );
-    }
-    let cookie = create_session(
+    let cookie = finish_sign_in(
         &state,
-        &user_id,
+        &profile,
+        &access_token,
+        &token,
         headers
             .get(header::USER_AGENT)
             .and_then(|value| value.to_str().ok()),
@@ -196,6 +183,36 @@ pub async fn callback(
             .map_err(|error| ApiError::Internal(anyhow::Error::new(error)))?,
     );
     Ok(response)
+}
+
+/// Stores the admitted account and its tokens, syncs its installations and
+/// returns the cookie of its new session.
+///
+/// The order matters when the user revokes the authorization meanwhile
+/// (#408). Before the tokens are stored, GitHub refuses them to the sync,
+/// which ends the sign-in; after that, [`create_session`] finds them gone.
+async fn finish_sign_in(
+    state: &AppState,
+    profile: &GitHubUser,
+    access_token: &str,
+    token: &TokenResponse,
+    user_agent: Option<&str>,
+) -> ApiResult<String> {
+    let user_id = save_signed_in_user(state, profile, access_token, token).await?;
+    if state
+        .github_app_credentials()
+        .await
+        .map_err(ApiError::Internal)?
+        .is_some()
+    {
+        sync_user_installations(state, &user_id, access_token).await?;
+    } else {
+        tracing::info!(
+            user = %profile.login,
+            "bootstrap OAuth login completed; installation sync awaits GitHub App setup"
+        );
+    }
+    create_session(state, &user_id, user_agent).await
 }
 
 /// Stores the account that signed in with its new tokens and returns its user
@@ -927,9 +944,22 @@ mod tests {
                 ),
             }
         }
+        async fn installations(headers: HeaderMap) -> (StatusCode, Json<Value>) {
+            if headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.contains("good-token"))
+            {
+                (StatusCode::OK, Json(json!({ "installations": [] })))
+            } else {
+                (StatusCode::UNAUTHORIZED, Json(json!({})))
+            }
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
-        let router = axum::Router::new().route("/user/memberships/orgs/{org}", get(membership));
+        let router = axum::Router::new()
+            .route("/user/memberships/orgs/{org}", get(membership))
+            .route("/user/installations", get(installations));
         tokio::spawn(async move { axum::serve(listener, router).await });
         let config = gridops_core::Config::from_env()?
             .with_github_api_url(url::Url::parse(&format!("http://{address}"))?);
@@ -1290,6 +1320,39 @@ mod tests {
         let cookie = create_session(&users.state, &user, None).await;
         users.assert_only_octocat_is_signed_out().await?;
         assert!(matches!(cookie, Err(ApiError::Unauthorized)));
+        Ok(())
+    }
+
+    /// The revocation can also come before the sign-in stores its tokens:
+    /// then it finds nothing of them, but GitHub refuses them to the sync.
+    #[tokio::test]
+    async fn a_sign_in_with_tokens_revoked_before_they_are_stored_gets_no_session()
+    -> anyhow::Result<()> {
+        let mut users = SignedIn::new(1).await?;
+        users.state.github = fake_github().await?;
+        for key in [
+            crate::state::GITHUB_APP_ID,
+            crate::state::GITHUB_APP_PRIVATE_KEY,
+        ] {
+            sqlx::query("INSERT INTO runtime_secrets (key,value,updated_at) VALUES (?,?,1)")
+                .bind(key)
+                .bind(users.state.vault.seal("set")?)
+                .execute(&users.state.database)
+                .await?;
+        }
+        sign_out_revoked_user(&users.state.database, 7, now_millis()).await?;
+        for (token, sessions) in [("revoked-token", 0), ("good-token", 1)] {
+            let cookie = finish_sign_in(
+                &users.state,
+                &profile(),
+                token,
+                &tokens(Some("refresh")),
+                None,
+            )
+            .await;
+            assert_eq!(cookie.is_ok(), sessions == 1, "{token}");
+            assert_eq!(users.sessions(&users.octocat).await?, sessions, "{token}");
+        }
         Ok(())
     }
 
