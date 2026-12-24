@@ -254,6 +254,11 @@ Known problems in the current release are in the README's
   which no runner or job started. A restart of the agent does not start the day
   again. The size limit is still applied every hour. See
   [Disk use and upkeep](docs/fleet-agent.md#disk-use-and-upkeep). (#413)
+- Two pools with one label, each with machines of its own: a workflow run whose
+  start request only waits for a machine in one pool gets the free place in the
+  other as soon as that one serves its job. Until now the request counted as the
+  run's runner, so a plain runner could take the place. Nothing changes while no
+  job asks for its run's label. (#439)
 - **A fleet runner that is still connecting, or has accepted a job, is no longer
   removed to make room for waiting work (#405).** The wait before a runner may
   give up its place now starts when GitHub first shows it online, not when its

@@ -3450,6 +3450,7 @@ async fn provision(
     // the fleet a request for capacity nobody uses.
     if let Some(run) = run
         && !gridops_core::per_run::run_needs_runner(&app.database, run.run_id, &run.label).await?
+        && !per_run::take_over(app, starting.demand, run).await?
     {
         return Ok(ProvisionAttempt::NoDemand);
     }

@@ -493,6 +493,33 @@ pub(super) async fn give_way(app: &Reconciler, behind: &[String]) -> Result<()> 
     Ok(())
 }
 
+/// Withdraws a request for `run` that only waits for a machine in another pool,
+/// so that this pool can start the runner the run needs, and answers whether it
+/// did ([`PoolDemand::waiting_elsewhere`]). Asked for only once this pool has a
+/// place for the run. One that a machine took meanwhile stays, and covers the run.
+pub(super) async fn take_over(
+    app: &Reconciler,
+    demand: &PoolDemand,
+    run: &RunTarget,
+) -> Result<bool> {
+    let service = FleetService::new(app.database.clone());
+    for waiting in demand.waiting_elsewhere.iter().filter(|waiting| {
+        waiting.run_id == run.run_id && waiting.label.eq_ignore_ascii_case(&run.label)
+    }) {
+        if service
+            .withdraw_queued(
+                &waiting.request,
+                "served_by_another_pool",
+                "Another pool with the same label starts the workflow run's runner.",
+            )
+            .await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The pool's start requests for plain runners that wait for a machine, the last
 /// first, each with its platform and its runner.
 const QUEUED_PLAIN_STARTS: &str = "SELECT request.id,request.profile_id,request.workload_id
