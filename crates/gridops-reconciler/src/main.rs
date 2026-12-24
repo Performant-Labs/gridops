@@ -19,6 +19,8 @@ mod tart_lane;
 // #344 (a): the daily cache-gate scan.
 #[cfg(test)]
 mod cache_gate_scan_tests;
+#[cfg(test)]
+mod delete_during_start_tests;
 // #410: a finished runner's slot is refilled within seconds.
 #[cfg(test)]
 mod fast_refill_tests;
