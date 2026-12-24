@@ -44,6 +44,7 @@ bot-driven automation.
 | POST | `/api/v1/fleet/hosts/{host_id}/retire` | browser, `fleet:retire` (guard rails) | Retire a host (see [Retiring a machine](#retiring-a-machine)) |
 | POST | `/api/v1/fleet/hosts/{host_id}/lifecycle` | browser, `fleet:operate` | Set host intent (active, paused, draining, maintenance) |
 | POST | `/api/v1/fleet/hosts/{host_id}/start-gate/lift` | browser, `fleet:operate` | Lift the machine's start gate now, so it takes new runners again (see the start gate under [Domain relationships](#domain-relationships)) |
+| PUT | `/api/v1/fleet/hosts/{host_id}/name` | browser, `fleet:operate` | Change the name shown for the machine (see [Rename a machine](fleet-agent.md#rename-a-machine)) |
 | PUT | `/api/v1/fleet/hosts/{host_id}/budget` | browser, `fleet:operate` | Set the machine's physical budget (CPU, memory, disk), up to what it reports |
 | POST | `/api/v1/fleet/hosts/{host_id}/backends/{backend_id}/enabled` | browser, `fleet:operate` | Turn a runtime on or off |
 | POST | `/api/v1/fleet/hosts/{host_id}/grants/{target_id}` | browser, `fleet:operate` | Set a target grant |
@@ -216,6 +217,7 @@ cookie-only on purpose. Paths not listed here answer `404`.
 | GET | `/api/v1/fleet/hosts/{host_id}/unconfirmed` | required | `fleet:read` | — | accepted |
 | POST | `/api/v1/fleet/hosts/{host_id}/unconfirmed/repair` | required | — | exact | 403 `token_not_accepted` |
 | GET | `/api/v1/fleet/hosts/{host_id}/logs` | required | — | — | 403 `token_not_accepted` |
+| PUT | `/api/v1/fleet/hosts/{host_id}/name` | required | `fleet:operate` | exact | accepted |
 | PUT | `/api/v1/fleet/hosts/{host_id}/budget` | required | `fleet:operate` | exact | accepted |
 | POST | `/api/v1/fleet/hosts/{host_id}/lifecycle` | required | `fleet:operate` | exact | accepted |
 | POST | `/api/v1/fleet/hosts/{host_id}/start-gate/lift` | required | `fleet:operate` | exact | accepted |
@@ -659,6 +661,7 @@ Mutating browser routes protect replays in one of two ways:
 | `POST /fleet/hosts/{id}/credentials/rotate` | `Idempotency-Key` (required) | The original result |
 | `POST /fleet/hosts/{id}/approve` | `expectedRevision` | `revision_conflict` with `details.currentRevision`; if the host reads back `enrollment: "approved"`, the call already succeeded |
 | `POST /fleet/hosts/{id}/lifecycle` | `expectedRevision` | as above, with `lifecycle` as the readback |
+| `PUT /fleet/hosts/{id}/name` | `expectedRevision` | as above, with `name` as the readback |
 | `POST /fleet/hosts/{id}/start-gate/lift` | idempotent by state | `200` with `status: "not_gated"`: the gate is already lifted, and nothing is recorded again |
 | `DELETE /fleet/hosts/{id}` | idempotent by state | `404 not_found`: the machine is already gone |
 | `POST /fleet/hosts/{id}/backends/{backend_id}/enabled` | last-write-wins | the new state |

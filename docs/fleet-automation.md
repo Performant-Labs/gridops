@@ -45,7 +45,7 @@ Give a token only the scopes its job needs. No scope implies another:
 | `fleet:read` | Read hosts, backends, grants, events, targets, queues, operations |
 | `fleet:enroll` | Issue, check and revoke enrollment codes |
 | `fleet:approve` | Approve a pending host |
-| `fleet:operate` | Turn runtimes on/off, set lifecycle intent, set grants, set a machine's budget, save a pool's fleet execution profile, set a pool's runner counts, delete a retired machine (`DELETE /api/v1/fleet/hosts/{host_id}`, see [Deleting a machine](fleet-api.md#deleting-a-machine)) |
+| `fleet:operate` | Turn runtimes on/off, set lifecycle intent, set grants, set a machine's budget, rename a machine, save a pool's fleet execution profile, set a pool's runner counts, delete a retired machine (`DELETE /api/v1/fleet/hosts/{host_id}`, see [Deleting a machine](fleet-api.md#deleting-a-machine)) |
 | `fleet:retire` | Retire a machine that is already out of service (not `active`), has been silent for the quiet period (15 minutes by default) and runs nothing; refused with every reason otherwise (see [Retiring a machine](fleet-api.md#retiring-a-machine)) |
 | `pools:read` | List and read runner pools, their events and capacity history, and the pool form's options (installations, Bitbucket workspaces, defaults) |
 | `pools:manage` | Create, edit and remove runner pools, with exactly the web form's validation (see [Runner pools with a token](fleet-api.md#runner-pools-with-a-token)) |
@@ -132,7 +132,7 @@ Revoke it when the release is closed out (checklist step 23).
 **What it can do:** every `fleet:read` route (machines, backends, events,
 grants, targets, queues, pool profiles and capacity, operations) and every
 `fleet:operate` route: set a machine's lifecycle (active, paused, draining,
-maintenance), turn runtimes on or off, set target grants and budgets, save a
+maintenance), turn runtimes on or off, set target grants and budgets, rename a machine, save a
 pool's fleet profile and runner counts, and delete a retired machine.
 `fleet:operate` is broad, which is why the token lives for days, not months.
 With the extra scopes it can also create, edit and remove runner pools
