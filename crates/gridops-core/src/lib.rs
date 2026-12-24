@@ -50,6 +50,7 @@ pub use github::{
     JitRequest, JitResponse, RepositoryPage, RunnerTarget, WorkflowJobPage, WorkflowRunPage,
 };
 pub use models::{
-    Alerts, ConfigurationState, CreateRunnerPool, UpdateRunnerPool, Viewer, validate_pool_choice,
+    Alerts, ConfigurationState, CreateRunnerPool, PER_RUN_NEEDS_EPHEMERAL, PerRunModes,
+    UpdateRunnerPool, Viewer, validate_per_run_mode, validate_pool_choice,
 };
 pub use provisioning::{FailureCleanup, ProvisioningPlan, failure_cleanup};

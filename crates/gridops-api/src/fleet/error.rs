@@ -31,6 +31,22 @@ impl RequestContext {
             code,
             context: self,
             details: None,
+            message: None,
+        }
+    }
+
+    /// An error that says why in its own words, where the code's general
+    /// message would not tell a person what to change.
+    pub(super) const fn error_with_message(
+        self,
+        code: ErrorCode,
+        message: &'static str,
+    ) -> FleetApiError {
+        FleetApiError {
+            code,
+            context: self,
+            details: None,
+            message: Some(message),
         }
     }
 
@@ -45,6 +61,7 @@ impl RequestContext {
             code,
             context: self,
             details: Some(details),
+            message: None,
         }
     }
 
@@ -121,6 +138,8 @@ pub(super) struct FleetApiError {
     code: ErrorCode,
     context: RequestContext,
     details: Option<gridops_core::fleet::protocol::browser::ErrorDetails>,
+    /// Replaces the code's general message.
+    message: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -171,7 +190,7 @@ impl IntoResponse for FleetApiError {
             [(header::CACHE_CONTROL, "no-store")],
             Json(ErrorBody {
                 code: self.code,
-                message,
+                message: self.message.unwrap_or(message),
                 request_id: self.context.id,
                 details: self.details,
             }),

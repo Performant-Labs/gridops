@@ -76,6 +76,7 @@ export const parts = {
     "test gitlab_pool_fleet",
     "test gitlab_pools",
     "test gitlab_runner_script",
+    "test per_run_modes_plan",
     "test per_run_places_plan",
     "test per_run_runners",
     "test per_run_settled_plan",

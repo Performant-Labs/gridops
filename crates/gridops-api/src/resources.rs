@@ -16,16 +16,16 @@ use chrono::{SecondsFormat, Utc};
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use gridops_core::{
     ConfigurationState, CreateRunnerPool, GitHubRepository, GitHubWorkflowJob, GitHubWorkflowStep,
-    JitRequest, RepositoryCapacity, RepositoryPage, RunnerTarget, UpdateRunnerPool, build_info,
-    compatible_runner_provider, effective_runner_labels,
-    fleet::registry::snapshot_retention,
+    JitRequest, PerRunModes, RepositoryCapacity, RepositoryPage, RunnerTarget, UpdateRunnerPool,
+    build_info, compatible_runner_provider, effective_runner_labels,
+    fleet::{registry::snapshot_retention, targets::per_run_modes},
     job_log::{LogAnnotation, StructuredLogStep, structure_job_log},
     next_runner_provider, next_runner_repository, now_millis,
     provisioning::{
         UnwantedRegistration, deleted_meanwhile, remove_registration, remove_registration_now,
         still_wanted,
     },
-    retention, validate_pool_choice,
+    retention, validate_per_run_mode, validate_pool_choice,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1865,7 +1865,19 @@ pub async fn update_runner_pool(
         || pool.run_untagged != run_untagged;
     let version_increment = i64::from(runtime_changed);
     let now = now_millis();
-    let mut transaction = state.database.begin().await?;
+    // The write lock comes first: a fleet save must not make the platforms
+    // persistent between this check and the update (#420).
+    let mut transaction = state.database.begin_with("BEGIN IMMEDIATE").await?;
+    let modes = per_run_modes(&mut *transaction, &pool_id).await?;
+    validate_per_run_mode(
+        modes,
+        PerRunModes {
+            per_run: per_run_runners,
+            pool_persistent: input.mode == "persistent",
+            ..modes
+        },
+    )
+    .map_err(|message| ApiError::BadRequest(message.into()))?;
     let result = sqlx::query(
         r#"UPDATE runner_pools SET installation_id=?,name=?,mode=?,provider=?,providers=?,labels=?,image=?,docker_image=?,tart_image=?,macos_runtime=?,desired_count=?,min_count=?,
           max_count=?,cpu_limit=?,memory_limit_mb=?,ephemeral=?,runner_group_id=?,run_untagged=?,
