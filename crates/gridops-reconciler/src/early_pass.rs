@@ -7,8 +7,9 @@
 //! same order and by the same rules (`reconcile_pool`), without what a round has no
 //! ground for:
 //!
-//! - It removes nothing and asks GitHub nothing. What it finds missing is started;
-//!   what is too much is the pass's.
+//! - It removes no runner that a machine has taken, and asks GitHub nothing. What it
+//!   finds missing is started; what is too much is the pass's. A start request that
+//!   waits behind an earlier run is withdrawn, as in a pass: that is the order.
 //! - It has no list of the runner manager's, so it takes only pools that run on
 //!   fleet machines alone.
 //! - It leaves the probe of an open circuit to the pass.
@@ -99,6 +100,22 @@ pub(super) const A_JOB_WAITS: &str =
               WHERE status IN ('created','waiting_for_resource','preparing','pending','running') AND status='pending'
               ORDER BY created_at LIMIT 1) IS NOT NULL";
 
+/// Whether a pass could start a runner for the pool: not while each of its places is
+/// held by a runner that has a job or is on its way up. Binds the pool.
+pub(super) const MAY_GET_A_RUNNER: &str = concat!(
+    "SELECT pool.max_count>(SELECT COUNT(*) FROM runners held WHERE held.pool_id=pool.id AND ",
+    gridops_core::runner_in_service!("held"),
+    " AND (held.busy=1 OR held.status='starting')) FROM runner_pools pool WHERE pool.id=?"
+);
+
+async fn may_get_a_runner(app: &Reconciler, pool: &Pool) -> Result<bool> {
+    Ok(sqlx::query_scalar(MAY_GET_A_RUNNER)
+        .bind(&pool.id)
+        .fetch_optional(&app.database)
+        .await?
+        .unwrap_or(false))
+}
+
 /// One early round: every pool in the order of a pass. A pool that fails is logged
 /// and left to the pass, which records it if it fails there too.
 pub(super) async fn round(app: &Reconciler) -> Result<()> {
@@ -147,7 +164,10 @@ async fn visit(
             machines.extend(targets::platform_machines(&app.database, profile).await?.0);
         }
         if left_out || machines.iter().any(|machine| kept.contains(machine)) {
-            if short || assigned_queued_jobs(&app.database, &pool.id).await? > 0 {
+            if short
+                || (may_get_a_runner(app, pool).await?
+                    && assigned_queued_jobs(&app.database, &pool.id).await? > 0)
+            {
                 kept.extend(machines);
             }
             return Ok(());

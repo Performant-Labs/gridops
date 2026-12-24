@@ -86,15 +86,18 @@ long ones (#318):
   `Cleaned` result, as before.
 
   An early round goes over all pools in the order of a pass and starts runners by
-  the same rules, but it removes none and asks neither GitHub nor the runner
-  manager. At least 3 seconds lie between two rounds, however many places come
+  the same rules, but it removes none that a machine has taken (a start request
+  that waits behind an earlier run is withdrawn, as in a pass) and asks neither
+  GitHub nor the runner manager, so it also goes on while the manager does not
+  answer and the passes skip their pools. At least 3 seconds lie between two rounds, however many places come
   free, and none runs while a pass goes over the pools. It leaves to the pass:
   - a pool that may use the built-in host (its platforms are not all on machines
     only, and that host is on);
   - a pool whose provisioning circuit is open. One that is paused or pauses after
     a failure starts nothing in a pass either;
-  - every pool behind such a one that uses the same machines, if a pass would
-    start runners for the first one: it must not lose its turn.
+  - every pool behind such a one that uses the same machines, while the first one
+    is short of runners, or has a job waiting and a place that is not held by a
+    busy or starting runner: it must not lose its turn.
 - **The runner image.** A prepare pulls the image only when needed. An image
   named by its digest (`…@sha256:…`) that is already on the machine is used
   as it is. Otherwise the agent compares the digest the local copy was pulled

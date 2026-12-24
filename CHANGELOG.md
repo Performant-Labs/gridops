@@ -254,7 +254,7 @@ Known problems in the current release are in the README's
   request is waiting.** It used to wait for the next 30-second pass, 16 s at the
   median on a busy host. The reconciler now runs an early round over its pools
   as soon as a place is freed, at most one every 3 seconds: the same rules, order
-  and limits as a pass, but it removes no runner and asks GitHub nothing. Only
+  and limits as a pass, but it removes no running runner and asks GitHub nothing. Only
   pools that run on fleet machines alone take part; one that may use the built-in
   host waits for the pass as before. No setting, no migration, no agent change.
   (#426)

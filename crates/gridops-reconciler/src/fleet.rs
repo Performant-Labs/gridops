@@ -885,9 +885,11 @@ async fn refill(app: &Reconciler, now: i64) -> Result<()> {
         }
     }
     if finished {
-        admit_waiting(app).await?;
-        // Whoever has no request for such a place yet is asked now (#426).
+        let admitted = admit_waiting(app).await;
+        // Whoever has no request for such a place yet is asked now (#426), also
+        // when that failed: nothing else says that a place came free.
         app.early.wake();
+        admitted?;
     }
     Ok(())
 }

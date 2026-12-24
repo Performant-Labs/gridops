@@ -773,9 +773,126 @@ async fn a_round_and_a_pass_at_once_start_no_runner_twice() -> Result<()> {
     fleet.finish().await
 }
 
+/// No round runs while a pass goes over the pools, and no pass while a round does:
+/// the pass waits at its pool loop until the round is over.
+#[tokio::test]
+async fn a_pass_goes_over_the_pools_only_once_the_round_is_over() -> Result<()> {
+    let (fleet, _) = fleet_with(0, 10).await?;
+    plain_job(&fleet, 200, 1, LABEL).await?;
+    let app = &fleet.setup.app;
+    let lists = fleet.setup.manager.list_queries().len();
+    let round_runs = app.early.gate().await;
+    let watched = async {
+        while fleet.setup.manager.list_queries().len() == lists {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let started = number(&fleet, "SELECT COUNT(*) FROM runners").await;
+        drop(round_runs);
+        started
+    };
+    let (passed, started) = tokio::join!(fleet.pass(), watched);
+    passed?;
+    assert_eq!(started?, 0, "while the round runs");
+    assert_eq!(number(&fleet, "SELECT COUNT(*) FROM runners").await?, 1);
+    fleet.finish().await
+}
+
+/// The wake is not lost when placing the requests that wait fails.
+#[tokio::test]
+async fn a_place_wakes_the_round_although_the_waiting_requests_could_not_be_placed() -> Result<()> {
+    let (fleet, runners) = fleet_with(1, 2).await?;
+    room(&fleet, 1).await?;
+    plain_job(&fleet, 200, 1, LABEL).await?;
+    sql(
+        database(&fleet),
+        "UPDATE runners SET status='busy',busy=1;
+         UPDATE runner_pools SET desired_count=2 WHERE id='pool-gh'",
+    )
+    .await?;
+    fleet.pass().await?;
+    assert_eq!(requests(&fleet, "pool-gh").await?, (1, 1), "the setup");
+    woken(&fleet.setup.app);
+    sqlx::raw_sql(
+        "CREATE TRIGGER no_placement BEFORE INSERT ON workload_placements
+         BEGIN SELECT RAISE(ABORT,'no placement'); END;",
+    )
+    .execute(database(&fleet))
+    .await?;
+    ends(&fleet, &runners[0], 1).await?;
+    assert_eq!(requests(&fleet, "pool-gh").await?, (1, 1), "not placed");
+    assert!(woken(&fleet.setup.app), "the round is woken");
+    fleet.finish().await
+}
+
+/// A round withdraws a younger plain request that waits in front of a machine an
+/// older run needs, as a pass does; the runner that is up stays, and the pass after
+/// it does not bring the request back.
+#[tokio::test]
+async fn a_round_withdraws_only_the_request_behind_an_older_run() -> Result<()> {
+    let (fleet, runners) = fleet_with(1, 2).await?;
+    room(&fleet, 1).await?;
+    plain_job(&fleet, 200, 1, LABEL).await?;
+    sql(
+        database(&fleet),
+        "UPDATE runners SET status='busy',busy=1;
+         UPDATE runner_pools SET desired_count=2 WHERE id='pool-gh'",
+    )
+    .await?;
+    fleet.pass().await?;
+    assert_eq!(requests(&fleet, "pool-gh").await?, (1, 1), "the setup");
+    waiting_run(&fleet, 100, 6).await?;
+    let waiting = "SELECT COALESCE(MAX(r.target_run_id),0) FROM workload_intents i JOIN runners r ON r.id=i.workload_id WHERE i.status='queued'";
+    round(&fleet).await?;
+    for after in ["the round", "the pass"] {
+        assert_eq!(requests(&fleet, "pool-gh").await?, (1, 1), "after {after}");
+        assert_eq!(number(&fleet, waiting).await?, 100, "after {after}");
+        assert!(!removed(&fleet, &runners[0].0).await?, "after {after}");
+        fleet.pass().await?;
+    }
+    fleet.finish().await
+}
+
 // ---------------------------------------------------------------------------
 // Which pools
 // ---------------------------------------------------------------------------
+
+/// A pool that is left out and has no place for another runner, since each is held by
+/// a busy one, keeps no machine from the pools behind it: a pass would start nothing
+/// for it either.
+#[tokio::test]
+async fn a_full_pool_the_round_leaves_out_holds_up_nobody() -> Result<()> {
+    for (busy, placed) in [(1, 1), (0, 0)] {
+        let (fleet, runners) = fleet_with(1, 5).await?;
+        room(&fleet, 1).await?;
+        add_pool_first(&fleet, "machines_first").await?;
+        host_runner(&fleet, "pool-first", "holds-it", "NULL").await?;
+        sql(
+            database(&fleet),
+            &format!(
+                "UPDATE runners SET busy={busy} WHERE id='holds-it';
+                 UPDATE runner_pools SET min_count=0,desired_count=1,max_count=1 WHERE id='pool-first'"
+            ),
+        )
+        .await?;
+        plain_job(&fleet, 200, 1, LABEL).await?;
+        plain_job(&fleet, 201, 9, "first").await?;
+        assert_eq!(
+            assigned_queued_jobs(database(&fleet), "pool-first").await?,
+            1,
+            "its job waits"
+        );
+        ends(&fleet, &runners[0], 1).await?;
+        round(&fleet).await?;
+        assert_eq!(
+            requests(&fleet, "pool-gh").await?,
+            (1 + placed, 0),
+            "its runner is busy: {busy}"
+        );
+        fleet.finish().await?;
+    }
+    Ok(())
+}
 
 /// A pool that may use the built-in host is left to the pass. One that may not is
 /// served, with that host on or off, and its runners still on that host keep their
@@ -949,6 +1066,10 @@ async fn the_reads_before_a_round_walk_no_history() -> Result<()> {
         ),
         (
             ACTIVE_PLAIN_RUNNERS,
+            ["(pool_id=? AND status=?)", "runners_pool_status_idx"],
+        ),
+        (
+            early_pass::MAY_GET_A_RUNNER,
             ["(pool_id=? AND status=?)", "runners_pool_status_idx"],
         ),
     ] {
