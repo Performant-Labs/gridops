@@ -416,6 +416,7 @@ async fn a_pool_being_deleted_starts_none_of_its_runners() -> Result<()> {
 /// registration was found, nor for one already looked after.
 #[tokio::test]
 async fn deleting_a_pool_keeps_the_last_look_for_a_registration() -> Result<()> {
+    type Look = (String, String, String, Option<String>, Option<i64>);
     let f = Fixture::new().await?;
     seed_administered_pool(&f, SMALL, false).await?;
     for (runner, github, ephemeral, settled) in [
@@ -452,7 +453,7 @@ async fn deleting_a_pool_keeps_the_last_look_for_a_registration() -> Result<()> 
     }
     assert_eq!(delete(&f).send().await?.status(), StatusCode::OK);
     assert!(!pool_exists(&f).await?);
-    let looks: Vec<(String, String, String, Option<String>, Option<i64>)> = sqlx::query_as(
+    let looks: Vec<Look> = sqlx::query_as(
         "SELECT id,runner_name,target_owner,target_repository,github_runner_id FROM github_runner_cleanup",
     )
     .fetch_all(&f.database)

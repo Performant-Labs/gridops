@@ -981,12 +981,19 @@ async fn placement_state(app: &Reconciler, placement: &Placement) -> Result<Opti
 /// Requests whose runner is deleted or failed go first, whatever their age:
 /// nobody waits for them (#295).
 async fn expire_queued(app: &Reconciler, service: &FleetService) -> Result<()> {
-    let gone = service.cancel_requests_of_gone_runners().await?;
-    if gone > 0 {
-        tracing::info!(
-            gone,
-            "cancelled fleet start requests whose runners are gone"
-        );
+    // The next pass goes on where a failed one stopped. Until then such requests
+    // do no harm that is worth the rest of this pass, its starts among them.
+    match service.cancel_requests_of_gone_runners().await {
+        Ok(0) => {}
+        Ok(gone) => {
+            tracing::info!(
+                gone,
+                "cancelled fleet start requests whose runners are gone"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(error = ?error, "could not cancel the fleet start requests of runners that are gone");
+        }
     }
     let stale = sqlx::query(
         "SELECT i.id,i.workload_id FROM workload_intents i JOIN runners r ON r.id=i.workload_id
@@ -1230,7 +1237,7 @@ async fn register_and_start(app: &Reconciler, placement: &Placement) -> Result<(
                 repository: repository.as_deref(),
                 github_runner_id,
             };
-            remove_registration(&app.database, &registration, now_millis()).await?;
+            remove_registration(&app.database, &registration).await?;
         }
         placement::abandon_unstarted(
             &app.database,
@@ -1543,7 +1550,8 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
 
 /// Has the GitHub registration of a deleted runner looked for once more, by the
 /// runner's name (#412), if the runner is `ephemeral` or persistent as asked. The
-/// deletion looked for it too, but it may have been made since.
+/// deletion looked for it too, and notes the one it removed on the runner's row;
+/// if it found none, one may have been made since.
 async fn remove_late_registration(
     app: &Reconciler,
     runner_id: &str,
@@ -1555,7 +1563,8 @@ async fn remove_late_registration(
            FROM runners r JOIN runner_pools p ON p.id=r.pool_id
            JOIN installations inst ON inst.id=p.installation_id
            LEFT JOIN repositories repo ON repo.id=r.target_repository_id
-          WHERE r.id=? AND r.ephemeral=? AND r.ci_platform='github' AND r.deleted_at IS NOT NULL",
+          WHERE r.id=? AND r.ephemeral=? AND r.ci_platform='github' AND r.deleted_at IS NOT NULL
+            AND r.github_runner_id IS NULL",
     )
     .bind(runner_id)
     .bind(ephemeral)
@@ -1570,7 +1579,7 @@ async fn remove_late_registration(
             repository: repository.as_deref(),
             github_runner_id: None,
         };
-        remove_registration(&app.database, &registration, now_millis()).await?;
+        remove_registration(&app.database, &registration).await?;
     }
     Ok(())
 }

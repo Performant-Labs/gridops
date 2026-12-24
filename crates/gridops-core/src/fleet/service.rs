@@ -1076,6 +1076,11 @@ where
 /// The reason on a start request that was cancelled because its runner went.
 const RUNNER_GONE: &str = "runner_gone";
 
+/// The start request of a runner that still waits for a machine. Binds the
+/// runner.
+pub(crate) const REQUEST_OF_RUNNER: &str =
+    "SELECT id FROM workload_intents WHERE workload_id=? AND status='queued'";
+
 /// Cancels the start request of a runner that is being deleted, if it still
 /// waits for a machine (#295). In the caller's transaction, the one that marks
 /// the runner deleted: a request without its runner counts as work that waits
@@ -1087,12 +1092,10 @@ pub async fn cancel_request_of_runner_in(
     connection: &mut sqlx::SqliteConnection,
     runner_id: &str,
 ) -> Result<(), FleetError> {
-    let waiting: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM workload_intents WHERE workload_id=? AND status='queued'",
-    )
-    .bind(runner_id)
-    .fetch_all(&mut *connection)
-    .await?;
+    let waiting: Vec<String> = sqlx::query_scalar(REQUEST_OF_RUNNER)
+        .bind(runner_id)
+        .fetch_all(&mut *connection)
+        .await?;
     for request in waiting {
         cancel_queued_in(connection, &request, RUNNER_GONE).await?;
     }

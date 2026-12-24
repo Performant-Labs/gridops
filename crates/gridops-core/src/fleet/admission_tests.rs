@@ -4584,6 +4584,28 @@ async fn whether_a_requests_runner_is_gone_is_looked_up_by_its_key() -> Result<(
     database.close().await
 }
 
+/// A deletion looks its runner's request up under the write lock, so it goes by
+/// the runner and doesn't read every request that waits (#295).
+#[tokio::test]
+async fn a_deletion_looks_its_request_up_by_the_runner() -> Result<()> {
+    let database = Database::ready().await?;
+    let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN QUERY PLAN {}",
+        crate::fleet::service::REQUEST_OF_RUNNER
+    )))
+    .fetch_all(&database.pool)
+    .await?
+    .iter()
+    .map(|row| row.get("detail"))
+    .collect();
+    assert!(
+        matches!(plan.as_slice(), [step] if step.starts_with("SEARCH workload_intents USING INDEX ")
+            && step.ends_with(" (workload_id=?)")),
+        "{plan:?}"
+    );
+    database.close().await
+}
+
 /// The sweep cancels every waiting request of a runner that is deleted or
 /// failed, also more than one transaction takes, with their operations, and no
 /// other: not one of a runner that starts or runs, nor of a workload without a

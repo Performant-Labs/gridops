@@ -22,7 +22,7 @@ use gridops_core::{
     job_log::{LogAnnotation, StructuredLogStep, structure_job_log},
     next_runner_provider, next_runner_repository, now_millis,
     provisioning::{
-        REGISTRATION_AFTER_CONTAINER_MILLIS, UnwantedRegistration, remove_registration,
+        UnwantedRegistration, deleted_meanwhile, remove_registration, remove_registration_now,
         still_wanted,
     },
     retention, validate_pool_choice,
@@ -4650,8 +4650,8 @@ async fn provision_to_its_end(
             .bind(now_millis())
             .bind(&runner_id)
             .execute(&state.database)
-            .await?;
-        if recorded.rows_affected() > 0 {
+            .await;
+        if !deleted_meanwhile(&state.database, &runner_id, recorded).await? {
             sqlx::query("INSERT INTO runner_events (id,runner_id,pool_id,level,event,message,created_at) VALUES (?,?,?,'error','Runner provisioning failed',?,?)")
                 .bind(uuid::Uuid::new_v4().to_string()).bind(&runner_id).bind(pool_id).bind(message).bind(now_millis()).execute(&state.database).await?;
             return Err(error);
@@ -4660,6 +4660,7 @@ async fn provision_to_its_end(
     }
     undo_start(
         state,
+        user,
         &DeletedStart {
             pool: &pool,
             runner_id: &runner_id,
@@ -4981,12 +4982,26 @@ async fn delete_runner_resources(
     {
         tracing::warn!(runner_id = %runner.runner_id, error = ?error, "could not archive runner logs");
     }
+    // The GitHub registration that was found and removed.
+    let mut removed: Option<i64> = None;
+    let registration = UnwantedRegistration {
+        runner_id: &runner.runner_id,
+        runner_name: &runner.runner_name,
+        installation_id: runner.installation_id,
+        owner: runner
+            .repository_owner
+            .as_deref()
+            .unwrap_or(&runner.account_login),
+        repository: runner.repository_name.as_deref(),
+        github_runner_id: runner.github_runner_id,
+    };
     // Each platform removes its own registration first, and the event below
     // names only that platform's cleanup.
     let (cleanup_key, cleanup_error, deferred_note) = match runner.ci_platform.as_str() {
         "github" => {
-            let github_cleanup_error = cleanup_github_runner(state, user, runner)
-                .await
+            let github_cleanup = remove_from_github(state, user, &registration).await;
+            removed = *github_cleanup.as_ref().unwrap_or(&None);
+            let github_cleanup_error = github_cleanup
                 .err()
                 .map(|error| error.to_string().chars().take(2_000).collect::<String>());
             if let Some(error) = &github_cleanup_error {
@@ -5073,21 +5088,10 @@ async fn delete_runner_resources(
             }
         }
         // A persistent runner registers itself, some seconds after its container
-        // started: maybe since it was looked for above. Now it can't any more, so
+        // started: if none was found above, maybe since. Now it can't any more, so
         // the reconciler looks for it once more (#412).
-        if runner.ci_platform == "github" && runner.github_runner_id.is_none() {
-            let registration = UnwantedRegistration {
-                runner_id: &runner.runner_id,
-                runner_name: &runner.runner_name,
-                installation_id: runner.installation_id,
-                owner: runner
-                    .repository_owner
-                    .as_deref()
-                    .unwrap_or(&runner.account_login),
-                repository: runner.repository_name.as_deref(),
-                github_runner_id: None,
-            };
-            remove_registration(&state.database, &registration, now_millis()).await?;
+        if runner.ci_platform == "github" && removed.is_none() {
+            remove_registration(&state.database, &registration).await?;
         }
     }
     let now = now_millis();
@@ -5095,12 +5099,14 @@ async fn delete_runner_resources(
     // Not if a start has saved a container or a registration since `runner` was
     // read: those were not removed above (#412).
     let deleted = sqlx::query(
-        "UPDATE runners SET status='deleted',busy=0,deleted_at=?,updated_at=? WHERE id=?
+        "UPDATE runners SET status='deleted',busy=0,deleted_at=?,updated_at=?,
+                github_runner_id=COALESCE(github_runner_id,?) WHERE id=?
            AND (deleted_at IS NOT NULL
                 OR (container_id IS ? AND github_runner_id IS ? AND gitlab_runner_id IS ?))",
     )
     .bind(now)
     .bind(now)
+    .bind(removed)
     .bind(&runner.runner_id)
     .bind(&runner.container_id)
     .bind(runner.github_runner_id)
@@ -5141,44 +5147,16 @@ async fn delete_runner_resources(
     Ok(())
 }
 
-async fn cleanup_github_runner(
+/// Removes the registration from GitHub now; answers its id if there was one.
+async fn remove_from_github(
     state: &AppState,
     user: &AuthUser,
-    runner: &RunnerAccess,
-) -> ApiResult<()> {
-    let token = control_token(state, &user.id, runner.installation_id).await?;
-    let target = match (&runner.repository_owner, &runner.repository_name) {
-        (Some(owner), Some(repository)) => RunnerTarget::Repository { owner, repository },
-        _ => RunnerTarget::Organization {
-            organization: &runner.account_login,
-        },
-    };
-    let github_runner_id = match runner.github_runner_id {
-        Some(id) => Some(id),
-        None => state
-            .github
-            .runner_by_name(target, &token, &runner.runner_name)
-            .await
-            .map_err(ApiError::Internal)?
-            .map(|runner| runner.id),
-    };
-    if let Some(github_runner_id) = github_runner_id {
-        let path = match (&runner.repository_owner, &runner.repository_name) {
-            (Some(owner), Some(repository)) => {
-                format!("/repos/{owner}/{repository}/actions/runners/{github_runner_id}")
-            }
-            _ => format!(
-                "/orgs/{}/actions/runners/{github_runner_id}",
-                runner.account_login
-            ),
-        };
-        state
-            .github
-            .delete(&path, &token)
-            .await
-            .map_err(ApiError::Internal)?;
-    }
-    Ok(())
+    registration: &UnwantedRegistration<'_>,
+) -> ApiResult<Option<i64>> {
+    let token = control_token(state, &user.id, registration.installation_id).await?;
+    remove_registration_now(&state.github, &token, registration)
+        .await
+        .map_err(ApiError::Internal)
 }
 
 async fn cleanup_bitbucket_runner(state: &AppState, runner: &RunnerAccess) -> ApiResult<()> {
@@ -5409,16 +5387,15 @@ struct DeletedStart<'a> {
 /// reconciler's `undo_start` does: the container first, since a persistent
 /// runner registers itself from inside it, then the registration. What can't be
 /// removed is logged. GitHub's registration is left to the reconciler, which
-/// tries until it is gone; a container that stayed exits then, and the
-/// reconciler's clean-up of stopped containers takes it. Nothing tries again for
-/// Bitbucket.
-async fn undo_start(state: &AppState, start: &DeletedStart<'_>) {
+/// tries until it is gone, and removed here only if that can't be noted. A
+/// container that stayed goes with the reconciler's retry too, or exits once the
+/// registration is gone, and its clean-up of stopped containers takes it. Nothing
+/// tries again for Bitbucket.
+async fn undo_start(state: &AppState, user: &AuthUser, start: &DeletedStart<'_>) {
     let runner_id = start.runner_id;
     tracing::info!(runner_id, "undoing the start of a runner deleted meanwhile");
-    let mut due = now_millis();
     if let Err(error) = remove_container_of(state, runner_id, start.provider).await {
-        tracing::error!(runner_id, error = ?error, "could not remove the container of a runner deleted during its start; it is removed once it has exited");
-        due += REGISTRATION_AFTER_CONTAINER_MILLIS;
+        tracing::error!(runner_id, error = ?error, "could not remove the container of a runner deleted during its start; it goes with its registration, or once it has exited");
     }
     let removed = match (start.bitbucket, start.bitbucket_runner_uuid) {
         (Some(connection), Some(runner_uuid)) => {
@@ -5439,9 +5416,16 @@ async fn undo_start(state: &AppState, start: &DeletedStart<'_>) {
                 repository: start.repository.map(|repository| &*repository.name),
                 github_runner_id: start.github_runner_id,
             };
-            remove_registration(&state.database, &registration, due)
-                .await
-                .map_err(Into::into)
+            match remove_registration(&state.database, &registration).await {
+                Ok(()) => Ok(()),
+                // Nothing else knows of it.
+                Err(error) => {
+                    tracing::warn!(runner_id, error = ?error, "could not note a GitHub registration to remove; removing it now");
+                    remove_from_github(state, user, &registration)
+                        .await
+                        .map(drop)
+                }
+            }
         }
     };
     if let Err(error) = removed {
