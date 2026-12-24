@@ -1647,33 +1647,67 @@ async fn no_more_requests_wait_beside_a_kept_place_than_the_pool_has_other_place
 // ---------------------------------------------------------------------------
 
 /// The same with plain jobs only: the first one's request waits for the one other place,
-/// and the second makes none, though its machine is another one.
+/// and the second makes none, though its machine is another one. So it is while a third
+/// place is on its way back.
 #[tokio::test]
 async fn no_more_plain_requests_wait_beside_a_kept_place_than_there_are_other_places() -> Result<()>
 {
-    let (fleet, warm) = with_a_full_second_machine(1).await?;
-    let database = &fleet.setup.app.database;
-    the_mac_run_keeps_the_place(&fleet, &warm).await?;
-    sql(
-        database,
-        &format!(
-            "UPDATE runner_pools SET min_count=0,desired_count=0,max_count=2 WHERE id='pool-gh';
-             UPDATE host_resource_domains SET cpu_millis=0 WHERE host_id='{HOST}'; {}{}{}",
-            run(200, "pull_request", "topic"),
-            job(2000, 200, 9, &format!("{LABEL}\",\"arm64")),
-            job(2001, 200, 5, &format!("{LABEL}\",\"x64"))
-        ),
-    )
-    .await?;
-    for pass in 1..=3 {
-        fleet.pass().await?;
-        assert_eq!(
-            plain_ever(database).await?,
-            2,
-            "pass {pass}: plain runners so far with the warm one"
-        );
+    for coming_back in [false, true] {
+        let (fleet, _) = mixed_with(2, 2).await?;
+        let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+        add_platform(database, false, 0).await?;
+        linux_off_the_built_in_host(database).await?;
+        sql(
+            database,
+            &format!(
+                "UPDATE runner_pools SET idle_timeout_minutes=100000000 WHERE id='pool-gh';
+                 UPDATE pool_execution_profiles SET placement='machines_first' WHERE pool_id='pool-gh'; {}{}",
+                run(100, "pull_request", "topic"),
+                job_on(1000, 100, 20, "macos")
+            ),
+        )
+        .await?;
+        seen_listening(setup).await?;
+        mac(setup, 0);
+        round(&fleet).await?;
+        round(&fleet).await?;
+        assert_eq!(setup.app.kept_places.run("pool-gh"), Some(100), "the setup");
+        // The other warm runner leaves too. Its place comes back at once, or later.
+        sql(
+            database,
+            "UPDATE runners SET status='deleted',deleted_at=unixepoch()*1000,updated_at=unixepoch()*1000 WHERE pool_id='pool-gh' AND deleted_at IS NULL",
+        )
+        .await?;
+        if !coming_back {
+            fleet.fresh().await?;
+            crate::fleet::tick(&setup.app).await?;
+            machine_works(&fleet).await?;
+        }
+        let places = gridops_core::pool_places(database, "pool-gh").await?;
+        assert_eq!(places.coming_back, i64::from(coming_back), "the setup");
+        sql(
+            database,
+            &format!(
+                "UPDATE runner_pools SET min_count=0,desired_count=0,max_count=2+{} WHERE id='pool-gh';
+                 UPDATE host_resource_domains SET cpu_millis=0 WHERE host_id='{HOST}'; {}{}{}",
+                i64::from(coming_back),
+                run(200, "pull_request", "topic"),
+                job(2000, 200, 9, &format!("{LABEL}\",\"arm64")),
+                job(2001, 200, 5, &format!("{LABEL}\",\"x64"))
+            ),
+        )
+        .await?;
+        for pass in 1..=2 {
+            fleet.pass().await?;
+            assert_eq!(
+                plain_ever(database).await?,
+                3,
+                "a third place on its way back: {coming_back}, pass {pass}: plain runners so far with the warm ones"
+            );
+        }
+        fleet.finish().await?;
     }
-    fleet.finish().await
+    Ok(())
 }
 
 /// Two warm runners, and the Mac is full. One makes way for the run on the Mac, which
@@ -2295,6 +2329,30 @@ async fn a_jobs_second_runner_costs_the_run_no_place() -> Result<()> {
     fleet.finish().await
 }
 
+/// `queue_scale_factor` 2 in a pool with room: once the job has its runner, the further
+/// one starts too, in the same pass, though a run waits for the Mac.
+#[tokio::test]
+async fn a_jobs_further_runner_starts_once_the_job_has_one() -> Result<()> {
+    let (fleet, _) = mixed_with(0, 4).await?;
+    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+    linux_off_the_built_in_host(database).await?;
+    sql(
+        database,
+        &format!(
+            "UPDATE runner_pools SET queue_scale_factor=2 WHERE id='pool-gh'; {}{}{}{}",
+            run(200, "pull_request", "topic"),
+            job(2000, 200, 30, &format!("{LABEL}\",\"x64")),
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 20, "macos")
+        ),
+    )
+    .await?;
+    mac(setup, 0);
+    fleet.pass().await?;
+    assert_eq!(on_the_mac_and_the_machine(database).await?, (0, 2));
+    fleet.finish().await
+}
+
 /// `queue_scale_factor` 2 with an older plain macOS job among the Linux ones. The idle
 /// Linux runner too many makes way for it, and the new runner is for that job, not
 /// one more for the Linux jobs. In a pool of repositories it is one of that job's
@@ -2560,6 +2618,59 @@ async fn a_start_that_fails_within_a_pass_leaves_the_run_its_place() -> Result<(
     let kept = crate::per_run::kept_place(app, &view, &pool, true, &demand).await?;
     assert_eq!(kept, None, "once the run is cancelled");
     fleet.finish().await
+}
+
+/// The start on the Mac fails while a pass goes on that has made it, or that found it
+/// running. The kept place is the run's again at once: nothing takes it in that pass.
+/// Another place of the pool is free for the others all the time.
+#[tokio::test]
+async fn a_start_that_fails_while_the_pass_goes_on_leaves_the_run_its_place() -> Result<()> {
+    for (made_in_this_pass, max) in [(true, 1), (false, 1), (true, 2), (false, 2)] {
+        let what = format!("made in this pass: {made_in_this_pass}, maximum {max}");
+        let fleet = with_a_kept_place().await?;
+        let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+        let app = &setup.app;
+        let settled = now_millis() - 2 * MINUTE;
+        let shown = app.sightings.last_shown();
+        let before = gridops_core::pool_demand(database, "pool-gh", 1, settled, &shown).await?;
+        let permits = setup.manager.tart_gate.forget_permits(50);
+        a_slot_is_free(setup);
+        fleet.pass().await?;
+        assert!(app.tart.claimed(), "the setup: the start runs, {what}");
+        sql(
+            database,
+            &format!("UPDATE runner_pools SET max_count={max} WHERE id='pool-gh'"),
+        )
+        .await?;
+        let listed =
+            manager_request::<ManagerRunners>(app, Method::GET, MANAGER_RUNNER_LIST, None).await?;
+        let view = ManagerView::from_list(listed);
+        let pool = load_pool(database, "pool-gh").await?.context("the pool")?;
+
+        let mut starting = crate::per_run::Starting::new(&before, true, 1, 1);
+        if made_in_this_pass {
+            let [run @ gridops_core::RunnerPurpose::Run(target)] = before.wanted.as_slice() else {
+                bail!("the pool wants {:?}", before.wanted);
+            };
+            starting.kept_place = Some(target.clone());
+            starting.kept_turn = Some(0);
+            crate::per_run::made(app, &pool, run, &mut starting);
+        } else {
+            starting.in_use = app.kept_places.in_use(&pool);
+        }
+        starting.at = 1;
+        setup.manager.tart_start_drops.store(true, Ordering::SeqCst);
+        setup.manager.tart_gate.add_permits(permits);
+        setup.tart_start_ended().await?;
+        let plain = [gridops_core::RunnerPurpose::Plain];
+        assert_eq!(
+            crate::per_run::has_place(app, &view, &pool, true, &plain, &mut starting).await?,
+            max == 2,
+            "a plain runner has a place, {what}"
+        );
+        fleet.finish().await?;
+    }
+    Ok(())
 }
 
 /// A place that comes back beside the kept one is not the run's. The pool's minimum

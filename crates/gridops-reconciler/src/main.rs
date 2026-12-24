@@ -1190,6 +1190,7 @@ async fn reconcile_pool(
     let mut held_back = false;
     let mut starting = per_run::Starting::new(&demand, mixed, missing, below_minimum);
     starting.kept_place = per_run::kept_place(app, view, pool, builtin_enabled, &demand).await?;
+    starting.in_use = app.kept_places.in_use(pool);
     let kept = starts.iter().position(|purpose| {
         matches!(purpose, RunnerPurpose::Run(run) if starting.kept_place.as_ref() == Some(run))
     });
