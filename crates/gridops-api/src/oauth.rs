@@ -833,6 +833,7 @@ const FORGET_GITHUB_TOKENS: &str = "UPDATE users SET access_token = '', \
 pub(crate) async fn sign_out_revoked_user(
     database: &sqlx::SqlitePool,
     github_id: i64,
+    _received_at: i64,
 ) -> ApiResult<()> {
     let now = now_millis();
     let mut transaction = database.begin().await?;
@@ -1195,12 +1196,12 @@ mod tests {
     async fn revoking_signs_out_a_user_with_fleet_history_and_keeps_the_history()
     -> anyhow::Result<()> {
         let users = SignedIn::new(3).await?;
-        sign_out_revoked_user(&users.state.database, 7).await?;
+        sign_out_revoked_user(&users.state.database, 7, now_millis()).await?;
         users.assert_only_octocat_is_signed_out().await?;
         assert_eq!(users.history().await?, (3, 3));
 
         // GitHub can deliver the same event again.
-        sign_out_revoked_user(&users.state.database, 7).await?;
+        sign_out_revoked_user(&users.state.database, 7, now_millis()).await?;
         users.assert_only_octocat_is_signed_out().await?;
         assert_eq!(users.history().await?, (3, 3));
         Ok(())
@@ -1209,7 +1210,7 @@ mod tests {
     #[tokio::test]
     async fn revoking_an_unknown_github_account_changes_nothing() -> anyhow::Result<()> {
         let users = SignedIn::new(1).await?;
-        sign_out_revoked_user(&users.state.database, 9).await?;
+        sign_out_revoked_user(&users.state.database, 9, now_millis()).await?;
         assert_eq!(rows(&users.state.database).await?, (2, 4));
         for (user, token) in [
             (&users.octocat, "octocat-token"),
@@ -1225,7 +1226,7 @@ mod tests {
     #[tokio::test]
     async fn a_revoked_user_signs_in_again_to_the_same_row() -> anyhow::Result<()> {
         let users = SignedIn::new(1).await?;
-        sign_out_revoked_user(&users.state.database, 7).await?;
+        sign_out_revoked_user(&users.state.database, 7, now_millis()).await?;
         let again =
             save_signed_in_user(&users.state, &profile(), "new-token", &tokens(None)).await?;
         create_session(&users.state, &again, None).await?;
@@ -1266,7 +1267,7 @@ mod tests {
         );
 
         let read_before = sealed_refresh().await?;
-        sign_out_revoked_user(&state.database, 7).await?;
+        sign_out_revoked_user(&state.database, 7, now_millis()).await?;
         let late = save_refreshed_tokens(state, octocat, &read_before, "late", &next).await;
         users.assert_only_octocat_is_signed_out().await?;
         assert!(matches!(late, Err(ApiError::Unauthorized)), "{late:?}");
@@ -1280,7 +1281,7 @@ mod tests {
         let users = SignedIn::new(1).await?;
         let user =
             save_signed_in_user(&users.state, &profile(), "new-token", &tokens(None)).await?;
-        sign_out_revoked_user(&users.state.database, 7).await?;
+        sign_out_revoked_user(&users.state.database, 7, now_millis()).await?;
         let cookie = create_session(&users.state, &user, None).await;
         users.assert_only_octocat_is_signed_out().await?;
         assert!(matches!(cookie, Err(ApiError::Unauthorized)));
@@ -1358,12 +1359,12 @@ mod tests {
             assert_eq!(users.answers(token).await?, ACCEPTED);
         }
 
-        sign_out_revoked_user(database, 9).await?;
+        sign_out_revoked_user(database, 9, now_millis()).await?;
         assert_eq!(users.answers(&first).await?, ACCEPTED, "unknown account");
 
         // GitHub can deliver the same event again.
         for _ in 0..2 {
-            sign_out_revoked_user(database, 7).await?;
+            sign_out_revoked_user(database, 7, now_millis()).await?;
             assert_eq!(users.answers(&first).await?, REFUSED);
             assert_eq!(users.answers(&second).await?, REFUSED);
             assert_eq!(users.answers(&others).await?, ACCEPTED);
@@ -1400,7 +1401,7 @@ mod tests {
                 )
                 .await
         };
-        sign_out_revoked_user(&users.state.database, 7).await?;
+        sign_out_revoked_user(&users.state.database, 7, now_millis()).await?;
         let late = create("late").await;
         assert!(
             matches!(late, Err(ApiTokenError::AuthenticationFailed)),
@@ -1410,6 +1411,98 @@ mod tests {
         save_signed_in_user(&users.state, &profile(), "new-token", &tokens(None)).await?;
         create("again").await?;
         Ok(())
+    }
+
+    impl SignedIn {
+        /// Makes everything there is now a second old, and answers when a
+        /// delivery after that and before anything newer was received.
+        async fn received_after_all_this(&self) -> anyhow::Result<i64> {
+            for statement in [
+                "UPDATE users SET last_login_at=last_login_at-1000",
+                "UPDATE sessions SET created_at=created_at-1000",
+                "UPDATE api_tokens SET created_at=created_at-1000",
+            ] {
+                sqlx::query(statement).execute(&self.state.database).await?;
+            }
+            Ok(now_millis() - 500)
+        }
+
+        /// Whether `token` still authenticates.
+        async fn accepts(&self, token: &str) -> bool {
+            ApiTokenService::new(self.state.database.clone())
+                .authenticate(token)
+                .await
+                .is_ok()
+        }
+    }
+
+    /// A failed delivery is retried for hours, and by hand whenever someone
+    /// asks. The user may have authorized `GridOps` again since.
+    #[tokio::test]
+    async fn a_late_delivery_spares_what_the_user_made_after_signing_in_again() -> anyhow::Result<()>
+    {
+        let users = SignedIn::new(1).await?;
+        let database = &users.state.database;
+        let old = users.api_token(&users.octocat, "old").await?;
+        let received_at = users.received_after_all_this().await?;
+        save_signed_in_user(&users.state, &profile(), "new-token", &tokens(None)).await?;
+        create_session(&users.state, &users.octocat, None).await?;
+        let new = users.api_token(&users.octocat, "new").await?;
+
+        for _ in 0..2 {
+            sign_out_revoked_user(database, 7, received_at).await?;
+            assert!(users.accepts(&new).await, "the new API token");
+            assert!(!users.accepts(&old).await, "the old API token");
+            assert_eq!(users.sessions(&users.octocat).await?, 1, "the new one");
+            assert_eq!(
+                user_access_token(&users.state, &users.octocat).await?,
+                "new-token"
+            );
+        }
+        Ok(())
+    }
+
+    /// Without a new sign-in, what was made between the delivery and its
+    /// processing rests on the revoked authorization.
+    #[tokio::test]
+    async fn a_late_delivery_ends_what_was_made_without_signing_in_again() -> anyhow::Result<()> {
+        let users = SignedIn::new(1).await?;
+        let received_at = users.received_after_all_this().await?;
+        create_session(&users.state, &users.octocat, None).await?;
+        let since = users.api_token(&users.octocat, "since").await?;
+        sign_out_revoked_user(&users.state.database, 7, received_at).await?;
+        assert!(!users.accepts(&since).await);
+        users.assert_only_octocat_is_signed_out().await
+    }
+
+    /// The user is never left signed out with working API tokens: a failure
+    /// at the last write undoes all of it, and the retry does all of it.
+    #[tokio::test]
+    async fn revoking_is_all_or_nothing() -> anyhow::Result<()> {
+        let users = SignedIn::new(1).await?;
+        let database = &users.state.database;
+        let token = users.api_token(&users.octocat, "ci").await?;
+        sqlx::query(
+            "CREATE TRIGGER test_refuses_the_audit_event BEFORE INSERT ON audit_events
+             BEGIN SELECT RAISE(ABORT,'refused by the test'); END",
+        )
+        .execute(database)
+        .await?;
+        let failed = sign_out_revoked_user(database, 7, now_millis()).await;
+        assert!(matches!(failed, Err(ApiError::Internal(_))), "{failed:?}");
+        assert_eq!(users.sessions(&users.octocat).await?, 2);
+        assert_eq!(
+            user_access_token(&users.state, &users.octocat).await?,
+            "octocat-token"
+        );
+        assert!(users.accepts(&token).await);
+
+        sqlx::query("DROP TRIGGER test_refuses_the_audit_event")
+            .execute(database)
+            .await?;
+        sign_out_revoked_user(database, 7, now_millis()).await?;
+        assert!(!users.accepts(&token).await);
+        users.assert_only_octocat_is_signed_out().await
     }
 
     /// `SQLite` steps are counted, not time, so the bound does not depend on
@@ -1455,7 +1548,7 @@ mod tests {
         }
         drop(connections);
 
-        sign_out_revoked_user(database, 7).await?;
+        sign_out_revoked_user(database, 7, now_millis()).await?;
 
         let steps = steps.load(Ordering::Relaxed);
         assert!(steps <= MAX_STEPS, "{steps} SQLite steps");
