@@ -1550,8 +1550,8 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
 
 /// Has the GitHub registration of a deleted runner looked for once more, by the
 /// runner's name (#412), if the runner is `ephemeral` or persistent as asked. The
-/// deletion looked for it too, and notes the one it removed on the runner's row;
-/// if it found none, one may have been made since.
+/// deletion looked for it too. If the row names one, the deletion has removed it
+/// or noted it for a retry; if it found none, one may have been made since.
 async fn remove_late_registration(
     app: &Reconciler,
     runner_id: &str,

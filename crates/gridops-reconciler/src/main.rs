@@ -2530,8 +2530,12 @@ async fn retry_github_runner_cleanup(app: &Reconciler) -> Result<()> {
             // The container first, as in `undo_start`. If it stays and there is no
             // registration, the runner may register yet: that is not the end of it.
             let container = remove_leftover_container(app, &cleanup.id).await;
-            if remove_from_github(app, &registration).await?.is_none() {
-                container.context("the runner's container may still register it")?;
+            let removed = remove_from_github(app, &registration).await?;
+            if let Err(error) = container {
+                if removed.is_none() {
+                    return Err(error.context("the runner's container may still register it"));
+                }
+                tracing::warn!(runner_id = %cleanup.id, error = ?error, "could not remove the container of a deleted runner; it is removed once it has exited");
             }
             Result::<()>::Ok(())
         }
@@ -2552,7 +2556,7 @@ async fn retry_github_runner_cleanup(app: &Reconciler) -> Result<()> {
                 .await?;
             }
             Err(error) => {
-                let message = error.to_string().chars().take(2_000).collect::<String>();
+                let message = format!("{error:#}").chars().take(2_000).collect::<String>();
                 let attempts = cleanup.attempts.saturating_add(1);
                 let next_attempt_at = now.saturating_add(github_cleanup_backoff_ms(attempts));
                 sqlx::query(
@@ -4396,23 +4400,28 @@ async fn delete_runner(
     }
     if let Some(container_id) = &runner.container_id {
         remove_manager_container(app, container_id).await?;
-        // A persistent runner registers itself, some seconds after its container
-        // started: if none was found above, maybe since. Now it can't any more, so
-        // it is looked for once more, on the next pass (#412).
-        if runner.ci_platform == "github" && removed.is_none() {
-            let registration = UnwantedRegistration {
-                runner_id: &runner.id,
-                runner_name: &runner.name,
-                installation_id: runner.installation_id,
-                owner: runner
-                    .repository_owner
-                    .as_deref()
-                    .unwrap_or(&pool.account_login),
-                repository: runner.repository_name.as_deref(),
-                github_runner_id: runner.github_runner_id,
-            };
-            remove_registration(&app.database, &registration).await?;
-        }
+    }
+    // One whose id is known was not removed above: the next pass tries again. A
+    // persistent runner registers itself, some seconds after its container
+    // started: if none was found above, maybe since. Now it can't any more, so it
+    // is looked for once more (#412). On a machine its container may still run;
+    // `fleet::finish` does this once that is gone.
+    if runner.ci_platform == "github"
+        && removed.is_none()
+        && (runner.github_runner_id.is_some() || runner.container_id.is_some())
+    {
+        let registration = UnwantedRegistration {
+            runner_id: &runner.id,
+            runner_name: &runner.name,
+            installation_id: runner.installation_id,
+            owner: runner
+                .repository_owner
+                .as_deref()
+                .unwrap_or(&pool.account_login),
+            repository: runner.repository_name.as_deref(),
+            github_runner_id: runner.github_runner_id,
+        };
+        remove_registration(&app.database, &registration).await?;
     }
     let now = now_millis();
     let mut tx = app.database.begin_with("BEGIN IMMEDIATE").await?;
@@ -4673,15 +4682,19 @@ async fn remove_from_github(
 
 /// Removes what the manager still has for a runner whose registration is looked
 /// for by name, unless the runner is in service: as long as its container runs,
-/// it may still register itself (#412).
+/// it may still register itself (#412). The container of a runner that had a
+/// placement is its machine's, and the manager knows nothing of it.
 async fn remove_leftover_container(app: &Reconciler, runner_id: &str) -> Result<()> {
-    let row: Option<(String, bool)> =
-        sqlx::query_as("SELECT provider,deleted_at IS NULL FROM runners WHERE id=?")
-            .bind(runner_id)
-            .fetch_optional(&app.database)
-            .await?;
-    // Of a runner whose pool is gone too, the provider is not known: if that can't
-    // be asked now, its container counts as gone.
+    let row: Option<(String, bool)> = sqlx::query_as(
+        "SELECT provider,deleted_at IS NULL
+                OR EXISTS (SELECT 1 FROM workload_placements WHERE workload_id=runners.id)
+           FROM runners WHERE id=?",
+    )
+    .bind(runner_id)
+    .fetch_optional(&app.database)
+    .await?;
+    // Of a runner whose pool is gone too, neither is known: the manager is asked,
+    // and if it can't ask one of its providers now, the container counts as gone.
     let provider = match row {
         Some((_, true)) => return Ok(()),
         Some((provider, false)) => provider,

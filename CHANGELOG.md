@@ -290,10 +290,12 @@ Known problems in the current release are in the README's
   and no agent change.
 - **Deleting a pool or a runner while a runner starts no longer leaves its
   container or its CI registration behind (#412).** The start notices that its
-  runner is gone and removes both again. A GitHub registration that can't be
-  removed at once is tried again until it is gone. A runner that GridOps starts
-  from the web app or the API is also no longer left half started when the request
-  takes longer than 30 seconds. No migration and no agent change.
+  runner is gone and removes both again. A GitHub registration GridOps knows of
+  and can't remove at once is noted and tried again until it is gone; only if the
+  database can't be written to either does it stay, with an error in the log. A
+  runner that GridOps starts from the web app or the API is also no longer left
+  half started when the request takes longer than 30 seconds. No migration and no
+  agent change.
 - A runner that took a job is no longer cleaned up while the job runs. When a
   runner's start was never confirmed (the machine went silent just then), its
   placement went uncertain and its row failed; if the runner had really started
