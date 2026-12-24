@@ -1025,6 +1025,7 @@ async fn the_eviction_reads_live_placements_and_walks_no_pools_history() -> Resu
         CLAIM_IDLE_FLEET_RUNNER,
         IDLE_OTHER_FLEET_RUNNER,
         REQUESTS_WITH_A_PLACE_COMING,
+        PLACES_COMING_BACK,
     ] {
         let steps: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {statement}"

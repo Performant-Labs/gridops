@@ -147,6 +147,8 @@ enum Read {
     /// a full pool, and for work that waits for a full machine.
     ClaimForAPlace,
     ClaimForWaitingWork,
+    /// [`jobs_need_runner`], the part of a claim that reads the jobs.
+    ClaimedRunnersJobs,
 }
 
 impl Read {
@@ -180,6 +182,10 @@ impl Read {
                 let claim =
                     per_run::claim_for_a_place(connection, "pool-gh", runner, Some(&run), &shown);
                 format!("{:?}", claim.await?)
+            }
+            Self::ClaimedRunnersJobs => {
+                let needed = jobs_need_runner(connection, "pool-gh", runner, grace, &shown);
+                needed.await?.to_string()
             }
             Self::ClaimForWaitingWork => {
                 let claim = claim_for_waiting_work(connection, "pool-gh", runner, &shown, false);
@@ -271,8 +277,9 @@ async fn the_open_jobs_are_not_read_again_for_every_runner() -> Result<()> {
     Ok(())
 }
 
-/// A claim of a runner that no waiting job fits doesn't read the pool's other
-/// runners.
+/// A claim of a runner that no waiting job fits doesn't look at what the pool's
+/// other runners could take. The whole claim only walks over their placements, to
+/// see whether a place is on its way back.
 #[tokio::test]
 async fn a_claim_looks_at_the_other_runners_only_for_a_runner_with_jobs() -> Result<()> {
     let mut costs = Vec::new();
@@ -280,14 +287,19 @@ async fn a_claim_looks_at_the_other_runners_only_for_a_runner_with_jobs() -> Res
         let fleet = idle_runners(runners).await?;
         let database = &fleet.setup.app.database;
         open_jobs(database, 0, 100, 0).await?;
-        let (cost, answer) = instructions(database, Read::ClaimForWaitingWork).await?;
-        assert_eq!(answer, "Taken", "the setup");
-        costs.push(cost);
+        let (jobs, needed) = instructions(database, Read::ClaimedRunnersJobs).await?;
+        let (claim, answer) = instructions(database, Read::ClaimForWaitingWork).await?;
+        assert_eq!(
+            (needed.as_str(), answer.as_str()),
+            ("false", "Taken"),
+            "the setup"
+        );
+        costs.push((jobs, claim));
         fleet.finish().await?;
     }
     assert!(
-        costs[1] < costs[0] + 50 * 100,
-        "instructions with 10 and with 60 runners: {costs:?}"
+        costs[1].0 < costs[0].0 + 50 * 30 && costs[1].1 < costs[0].1 + 50 * 150,
+        "instructions (for the jobs, for the claim) with 10 and with 60 runners: {costs:?}"
     );
     Ok(())
 }

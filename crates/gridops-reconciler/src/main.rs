@@ -2006,6 +2006,14 @@ const REQUESTS_WITH_A_PLACE_COMING: &str = concat!(
     ">0))"
 );
 
+/// How many places of pool `?1` are on their way back, as
+/// [`PoolPlaces::coming_back`](gridops_core::PoolPlaces) counts them. Asked first:
+/// it reads no runner in service, and most of the time there is none.
+const PLACES_COMING_BACK: &str = concat!(
+    "SELECT ",
+    gridops_core::unsettled_without_row!("?1", concat!("NOT ", gridops_core::not_coming_back!()))
+);
+
 /// Those requests, as a JSON array, for which no idle runner is given up now: one
 /// place costs one runner, for a plain request as for a run's (#409). Only while
 /// a run waits for the pool. Otherwise there are none, and a runner may go in each
@@ -2018,11 +2026,15 @@ async fn requests_with_a_place_coming(
     if !a_run_waits {
         return Ok("[]".to_owned());
     }
-    // As admission counts, for a plain runner too.
-    let places = gridops_core::pool_places(&mut *connection, pool_id).await?;
-    if places.coming_back == 0 {
+    let coming_back: i64 = sqlx::query_scalar(PLACES_COMING_BACK)
+        .bind(pool_id)
+        .fetch_one(&mut *connection)
+        .await?;
+    if coming_back == 0 {
         return Ok("[]".to_owned());
     }
+    // As admission counts, for a plain runner too.
+    let places = gridops_core::pool_places(&mut *connection, pool_id).await?;
     let (cutoff, now) = gridops_core::platform_eligibility();
     let requests: Vec<String> = sqlx::query_scalar(REQUESTS_WITH_A_PLACE_COMING)
         .bind(pool_id)
