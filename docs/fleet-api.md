@@ -988,6 +988,14 @@ Autoscaling section, change that:
 - **Choose last** (`chooseLast`): the pool takes only the overflow, the jobs
   no other compatible pool has room for.
 
+A pool has room up to its maximum. A pool pinned to certain machines has no more
+room than those machines have now, at its CPU, memory and disk per runner: when
+they are full, or some are offline, its next job goes to the next pool, even below
+the pool's maximum. A pool with several platforms counts, for each job, the machines
+of the platforms that run it. Pools that share a machine each count its free room
+until one of their runners is placed there. Fleet health names a pinned pool whose maximum is more than its
+machines can hold.
+
 Both default to off, and a pool with both off behaves as before. A pool
 can't be both; several pools may share either one.
 

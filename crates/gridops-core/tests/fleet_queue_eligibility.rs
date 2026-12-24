@@ -11,10 +11,13 @@
 //! host always is. Every view of the queue (the scaler's demand, the
 //! ownership the Overview shows, GitHub's and GitLab's) changes together.
 
+use std::fmt::Write as _;
+
 use anyhow::{Context as _, Result};
 use gridops_core::{
-    assigned_queued_jobs, autoscaling::waiting_gitlab_jobs, connect_database_path, now_millis,
-    queued_job_ownership, waiting_job_ownership,
+    assigned_queued_jobs, autoscaling::waiting_gitlab_jobs, connect_database_path,
+    fleet::targets::pools_over_their_machines, now_millis, queued_job_ownership,
+    waiting_job_ownership,
 };
 use sqlx::SqlitePool;
 
@@ -354,5 +357,399 @@ async fn a_pool_keeps_the_jobs_of_its_eligible_platform_and_passes_on_the_others
     assert_eq!(queue.scaler_owners().await?, owners);
     assert_eq!(queue.shown_owners().await?, owners);
     assert_eq!(queue.demand().await?, (1, 1));
+    queue.close().await
+}
+
+/// A pool's machine budgets as its room (#400): `linux-host-i` ("Choose first") is
+/// pinned, `linux` ("Choose last") runs anywhere, with the same labels. A machine's
+/// budget is 16 CPUs; `linux-host-i` reserves 4 each, so a machine holds four of its
+/// runners, below its maximum of 20.
+fn overflow_pools() -> String {
+    format!(
+        "{}
+         UPDATE runner_pools SET choose_first=1,max_count=20 WHERE id='linux-host-i';
+         UPDATE runner_pools SET choose_last=1,max_count=20 WHERE id='linux';
+         UPDATE pool_execution_profiles SET cpu_millis=4000 WHERE id='{PINNED_PROFILE}';",
+        github_pools()
+    )
+}
+
+impl Queue {
+    /// Runner `number` of `linux-host-i`, placed on `host` with its room held, on a
+    /// job or not, for run `run` or plain.
+    async fn placed(&self, number: u8, host: &str, busy: bool, run: Option<i64>) -> Result<()> {
+        let id = format!("40000000-0000-4000-8000-0000000000{number:02x}");
+        let (status, run) = (
+            if busy { "busy" } else { "online" },
+            run.map_or("NULL".to_owned(), |run| run.to_string()),
+        );
+        self.sql(&format!(
+            "INSERT INTO runners (id,pool_id,target_repository_id,name,status,busy,target_run_id,created_at,updated_at)
+               VALUES ('{id}','linux-host-i',10,'{id}','{status}',{busy},{run},1,1);
+             INSERT INTO fleet_operations (id,kind,principal_kind,principal_scope,idempotency_key,request_hash,status,created_at,updated_at)
+               VALUES ('{id}','submit_workload','autoscaler','autoscaler:test','{id}','test','succeeded',1,1);
+             INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,target_id,expected_profile_revision,status,created_at,updated_at)
+               VALUES ('{id}','{id}',1,'ci_runner','linux-host-i','{PINNED_PROFILE}','target-gh',1,'admitted',1,1);
+             INSERT INTO workload_placements (id,intent_id,workload_id,generation,host_id,backend_id,host_epoch,profile_revision,target_id,config_snapshot_json,cpu_millis,memory_mib,disk_bytes,state,created_at,updated_at)
+               VALUES ('{id}','{id}','{id}',1,'{host}','{host}-backend',1,1,'target-gh','{{}}',4000,1024,0,'running',1,1);
+             INSERT INTO capacity_allocations (id,placement_id,host_id,backend_id,host_epoch,domain_id,policy_revision,cpu_millis,memory_mib,disk_bytes,state,created_at,updated_at)
+               VALUES ('{id}','{id}','{host}','{host}-backend',1,'{host}-root',1,4000,1024,0,'committed',1,1);",
+        ))
+        .await
+    }
+
+    /// A start request of `linux-host-i` that still waits for a machine.
+    async fn waiting_start(&self, number: u8) -> Result<()> {
+        let id = format!("40000000-0000-4000-8000-0000000000{number:02x}");
+        self.sql(&format!(
+            "INSERT INTO runners (id,pool_id,target_repository_id,name,status,created_at,updated_at)
+               VALUES ('{id}','linux-host-i',10,'{id}','starting',1,1);
+             INSERT INTO fleet_operations (id,kind,principal_kind,principal_scope,idempotency_key,request_hash,status,created_at,updated_at)
+               VALUES ('{id}','submit_workload','autoscaler','autoscaler:test','{id}','test','queued',1,1);
+             INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,target_id,expected_profile_revision,status,created_at,updated_at)
+               VALUES ('{id}','{id}',1,'ci_runner','linux-host-i','{PINNED_PROFILE}','target-gh',1,'queued',1,1);"
+        ))
+        .await
+    }
+
+    async fn sql(&self, sql: &str) -> Result<()> {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&self.db)
+            .await?;
+        Ok(())
+    }
+
+    /// `count` queued Linux jobs, oldest first, from id 100.
+    async fn linux_jobs(&self, count: i64) -> Result<()> {
+        let start = now_millis() - 60_000;
+        for index in 0..count {
+            self.github_job(100 + index, r#"["self-hosted","linux"]"#, start + index)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+/// #400, the acceptance test: with as many busy runners as its machine's budget
+/// holds, a pinned pool below its maximum has no room, and the next job is the
+/// "Choose last" pool's.
+#[tokio::test]
+async fn a_pinned_pool_whose_machine_is_full_passes_its_next_job_on() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    for number in 0..3 {
+        queue.placed(number, HOST_I, true, None).await?;
+    }
+    queue.linux_jobs(2).await?;
+    // Room for a fourth runner: the older job only.
+    assert_eq!(queue.demand().await?, (1, 1));
+    let shared = vec![(100, "linux-host-i".to_owned()), (101, "linux".to_owned())];
+    assert_eq!(queue.scaler_owners().await?, shared);
+    assert_eq!(queue.shown_owners().await?, shared);
+
+    queue.placed(3, HOST_I, true, None).await?;
+    assert_eq!(queue.demand().await?, (0, 2));
+    queue.close().await
+}
+
+/// A runner that is placed for a job, or waits for a machine for it, keeps that job in
+/// its pool and is no further room.
+#[tokio::test]
+async fn a_runner_on_its_way_is_room_for_one_job_only() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    for number in 0..3 {
+        queue.placed(number, HOST_I, true, None).await?;
+    }
+    queue.linux_jobs(3).await?;
+    assert_eq!(queue.demand().await?, (1, 2));
+    queue.waiting_start(4).await?;
+    assert_eq!(queue.demand().await?, (1, 2), "its request waits");
+    queue.sql("DELETE FROM workload_intents WHERE status='queued'; DELETE FROM runners WHERE status='starting';").await?;
+    queue.placed(3, HOST_I, false, None).await?;
+    assert_eq!(queue.demand().await?, (1, 2), "its runner is placed");
+    queue.close().await
+}
+
+/// One of a pool's two machines drops out, offline or draining: only the other's room
+/// is left, and the runners without a job on a machine nobody hears from take none.
+#[tokio::test]
+async fn a_machine_that_drops_out_takes_its_room_with_it() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    queue
+        .sql(&format!(
+            "INSERT INTO profile_host_selectors (profile_id,kind,host_id) VALUES ('{PINNED_PROFILE}','host','{HOST_E}');"
+        ))
+        .await?;
+    queue.linux_jobs(10).await?;
+    assert_eq!(
+        queue.demand().await?,
+        (8, 2),
+        "four runners on each of two machines"
+    );
+
+    queue.placed(0, HOST_I, false, None).await?;
+    queue
+        .sql(&format!(
+            "UPDATE fleet_hosts SET lifecycle_state='draining' WHERE id='{HOST_I}';"
+        ))
+        .await?;
+    assert_eq!(
+        queue.demand().await?,
+        (5, 5),
+        "host-e, and the runner that waits on the draining host-i"
+    );
+
+    queue
+        .sql(&format!(
+            "UPDATE fleet_hosts SET lifecycle_state='active',last_heartbeat_at=last_heartbeat_at-600000 WHERE id='{HOST_I}';"
+        ))
+        .await?;
+    assert_eq!(queue.demand().await?, (4, 6), "host-e only");
+
+    queue
+        .sql(&format!(
+            "UPDATE fleet_hosts SET last_heartbeat_at=last_heartbeat_at+600000 WHERE id='{HOST_I}';"
+        ))
+        .await?;
+    assert_eq!(queue.demand().await?, (8, 2), "host-i is back");
+    queue.close().await
+}
+
+/// Other pools' runners on the machine take its room too, and memory limits it as CPU
+/// does.
+#[tokio::test]
+async fn the_scarcest_budget_and_other_pools_runners_limit_the_room() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    queue.linux_jobs(6).await?;
+    assert_eq!(queue.demand().await?, (4, 2));
+    // 32 GiB hold two runners of 16.
+    queue
+        .sql(&format!(
+            "UPDATE pool_execution_profiles SET memory_mib=16384 WHERE id='{PINNED_PROFILE}';"
+        ))
+        .await?;
+    assert_eq!(queue.demand().await?, (2, 4));
+    queue.placed(0, HOST_I, true, None).await?;
+    queue.sql("UPDATE runners SET pool_id='linux';").await?;
+    assert_eq!(queue.demand().await?, (1, 5));
+    queue.close().await
+}
+
+/// Two platforms on one machine share its budget: their room is not added up.
+#[tokio::test]
+async fn platforms_that_share_a_machine_share_its_room() -> Result<()> {
+    let mut sql = overflow_pools();
+    sql.push_str(&platform(
+        "31600000-0000-4000-8000-0000000000a2",
+        "linux-host-i",
+        "native_process",
+        "linux",
+        "x64",
+        "target-gh",
+    ));
+    write!(
+        sql,
+        "UPDATE pool_execution_profiles SET cpu_millis=4000 WHERE pool_id='linux-host-i';
+         INSERT INTO profile_host_selectors (profile_id,kind,host_id) VALUES ('31600000-0000-4000-8000-0000000000a2','host','{HOST_I}');
+         INSERT INTO host_backends (id,host_id,domain_id,runtime_kind,execution_os,architecture,readiness,enabled,created_at,updated_at)
+           VALUES ('{HOST_I}-native','{HOST_I}','{HOST_I}-root','native_process','linux','x64','ready',1,1,1);
+         UPDATE host_target_grants SET allow_native=1;"
+    )?;
+    let queue = Queue::new(&sql).await?;
+    queue.linux_jobs(6).await?;
+    assert_eq!(queue.demand().await?, (4, 2));
+    queue.close().await
+}
+
+/// A pool that is not pinned, or may use the built-in host, has the room it had: its
+/// maximum less its busy runners.
+#[tokio::test]
+async fn only_a_pinned_pool_on_machines_only_is_limited() -> Result<()> {
+    for change in [
+        "DELETE FROM profile_host_selectors;",
+        "UPDATE pool_execution_profiles SET placement='machines_first' WHERE pool_id='linux-host-i';",
+        "UPDATE pool_execution_profiles SET placement='host_first' WHERE pool_id='linux-host-i';",
+        "UPDATE pool_execution_profiles SET enabled=0 WHERE pool_id='linux-host-i';",
+    ] {
+        let queue = Queue::new(&overflow_pools()).await?;
+        queue.sql(change).await?;
+        queue.linux_jobs(10).await?;
+        assert_eq!(queue.demand().await?, (10, 0), "{change}");
+        queue.close().await?;
+    }
+    Ok(())
+}
+
+/// A tag pins a pool as a machine does.
+#[tokio::test]
+async fn a_pool_pinned_by_a_tag_is_limited_to_the_machines_with_it() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    queue
+        .sql(&format!(
+            "DELETE FROM profile_host_selectors;
+             INSERT INTO profile_host_selectors (profile_id,kind,tag_key,tag_value) VALUES ('{PINNED_PROFILE}','tag','size','big');
+             UPDATE fleet_hosts SET tags_json='{{\"size\":\"big\"}}' WHERE id='{HOST_E}';"
+        ))
+        .await?;
+    queue.linux_jobs(6).await?;
+    assert_eq!(queue.demand().await?, (4, 2));
+    queue.close().await
+}
+
+/// Jobs that ask for a runner of their own run (#409) overflow in the same way. A plain
+/// runner without a job makes way for one on a machine that takes new work.
+#[tokio::test]
+async fn jobs_of_a_run_overflow_when_the_pinned_machine_is_full() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    queue
+        .sql("UPDATE runner_pools SET labels='[\"shared\"]',per_run_runners=1;")
+        .await?;
+    for number in 0..3 {
+        queue.placed(number, HOST_I, true, None).await?;
+    }
+    queue.placed(3, HOST_I, false, None).await?;
+    let start = now_millis() - 60_000;
+    for index in 0..3 {
+        queue
+            .github_job(100 + index, r#"["shared--run-20"]"#, start + index)
+            .await?;
+    }
+    let first = vec![
+        (100, "linux-host-i".to_owned()),
+        (101, "linux".to_owned()),
+        (102, "linux".to_owned()),
+    ];
+    assert_eq!(
+        queue.scaler_owners().await?,
+        first,
+        "the idle one makes way"
+    );
+
+    queue
+        .sql("UPDATE runners SET target_run_id=20 WHERE busy=0;")
+        .await?;
+    assert_eq!(queue.scaler_owners().await?, first, "it is the run's own");
+
+    queue
+        .sql("UPDATE runners SET busy=1,status='busy';")
+        .await?;
+    assert!(
+        queue
+            .scaler_owners()
+            .await?
+            .iter()
+            .all(|(_, pool)| pool == "linux")
+    );
+    queue.close().await
+}
+
+/// With no room in any pool the jobs stay with the first one, as before.
+#[tokio::test]
+async fn with_every_pool_full_the_pinned_pool_keeps_the_jobs() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    for number in 0..4 {
+        queue.placed(number, HOST_I, true, None).await?;
+    }
+    queue
+        .sql("UPDATE runner_pools SET max_count=0 WHERE id='linux';")
+        .await?;
+    queue.linux_jobs(2).await?;
+    assert_eq!(queue.demand().await?, (2, 0));
+    assert!(
+        queued_job_ownership(&queue.db)
+            .await?
+            .iter()
+            .all(|owner| owner.over_capacity)
+    );
+    queue.close().await
+}
+
+/// The mismatch between a pinned pool's maximum and its machines' budgets is a matter
+/// of settings (#400): runners, and a machine that is offline, change nothing.
+#[tokio::test]
+async fn a_maximum_above_what_the_pinned_machines_hold_is_named() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    queue.placed(0, HOST_I, true, None).await?;
+    queue
+        .sql("UPDATE fleet_hosts SET last_heartbeat_at=1;")
+        .await?;
+    let over = pools_over_their_machines(&queue.db).await?;
+    let [pool] = over.as_slice() else {
+        anyhow::bail!("only the pinned pool: {over:?}");
+    };
+    assert_eq!(
+        (pool.pool_id.as_str(), pool.max_count, pool.fits),
+        ("linux-host-i", 20, 4)
+    );
+    queue
+        .sql("UPDATE runner_pools SET max_count=4 WHERE id='linux-host-i';")
+        .await?;
+    assert_eq!(pools_over_their_machines(&queue.db).await?, []);
+    queue.close().await
+}
+
+/// A pool with two platforms on two machines has, for a job, the room of the platforms
+/// that run it: a free Mac is none for a Linux job, and the other way round.
+#[tokio::test]
+async fn a_free_mac_is_no_room_for_a_linux_job() -> Result<()> {
+    let mut sql = overflow_pools();
+    let on_mac = "31600000-0000-4000-8000-0000000000a2";
+    sql.push_str(&platform(
+        on_mac,
+        "linux-host-i",
+        "tart_vm",
+        "macos",
+        "arm64",
+        "target-gh",
+    ));
+    write!(
+        sql,
+        "UPDATE pool_execution_profiles SET cpu_millis=4000 WHERE id='{on_mac}';
+         INSERT INTO profile_host_selectors (profile_id,kind,host_id) VALUES ('{on_mac}','host','{MAC}');"
+    )?;
+    let queue = Queue::new(&sql).await?;
+    for number in 0..3 {
+        queue.placed(number, HOST_I, true, None).await?;
+    }
+    queue.linux_jobs(3).await?;
+    assert_eq!(queue.demand().await?, (1, 2), "one place on host-i");
+
+    // The macOS jobs still have the Mac's four places; the fifth has none.
+    let now = now_millis();
+    for id in 200..205 {
+        queue
+            .github_job(id, r#"["self-hosted","macos"]"#, now + id)
+            .await?;
+    }
+    assert_eq!(queue.demand().await?, (6, 2), "only this pool runs macOS");
+    let without_room = queued_job_ownership(&queue.db)
+        .await?
+        .into_iter()
+        .filter(|owner| owner.over_capacity)
+        .map(|owner| owner.job_id)
+        .collect::<Vec<_>>();
+    assert_eq!(without_room, [204]);
+
+    // With host-i full every Linux job goes on; the macOS jobs stay.
+    queue.placed(3, HOST_I, true, None).await?;
+    assert_eq!(queue.demand().await?, (5, 3));
+    queue.close().await
+}
+
+/// A pinned machine without a grant for the pool's repository can't hold its runners.
+#[tokio::test]
+async fn a_pinned_machine_without_a_grant_holds_none() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    queue
+        .sql(&format!(
+            "INSERT INTO profile_host_selectors (profile_id,kind,host_id) VALUES ('{PINNED_PROFILE}','host','{HOST_E}');"
+        ))
+        .await?;
+    assert_eq!(pools_over_their_machines(&queue.db).await?[0].fits, 8);
+    queue
+        .sql(&format!(
+            "UPDATE host_target_grants SET revoked_at=1 WHERE host_id='{HOST_E}';"
+        ))
+        .await?;
+    assert_eq!(pools_over_their_machines(&queue.db).await?[0].fits, 4);
     queue.close().await
 }
