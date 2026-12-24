@@ -2293,6 +2293,37 @@ mod tests {
         QueuedJobKey::Github(id)
     }
 
+    /// A runner on the built-in host has that host's architecture, though its row,
+    /// when it was started from the web app, only has the column's default (#405).
+    #[tokio::test]
+    async fn a_built_in_runner_has_its_hosts_architecture() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = connect_database_path(&directory.path().join("db.sqlite")).await?;
+        sqlx::raw_sql(
+            "INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
+               VALUES (1,1,'acme','Organization','Organization','all',1,1);
+             INSERT INTO runner_pools (id,installation_id,name,scope,image,created_at,updated_at)
+               VALUES ('pool',1,'pool','organization','runner:latest',1,1);
+             INSERT INTO runners (id,pool_id,name,provider,os,status,created_at,updated_at)
+               VALUES ('mac','pool','mac','tart','macos','online',1,1),
+                      ('linux','pool','linux','docker','linux','online',2,2);",
+        )
+        .execute(&database)
+        .await?;
+        let runners = idle_plain_runners(&database, "pool").await?;
+        let architectures: Vec<_> = runners
+            .iter()
+            .map(|runner| (runner.id.as_str(), runner.architecture.as_str()))
+            .collect();
+        assert_eq!(
+            architectures,
+            [("linux", runner_arch_label()), ("mac", "arm64")]
+        );
+        database.close().await;
+        directory.close()?;
+        Ok(())
+    }
+
     /// A runner takes no job that asks for another architecture than its own,
     /// whichever one this server has (#405).
     #[test]

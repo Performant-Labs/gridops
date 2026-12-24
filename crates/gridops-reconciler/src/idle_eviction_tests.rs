@@ -574,8 +574,9 @@ async fn a_connecting_runner_does_not_hide_an_idle_one_behind_it() -> Result<()>
     full.finish().await
 }
 
-/// GitHub is asked about few runners: at most eight in one pass, the longest
-/// unchanged first, and none after the one whose place is taken.
+/// GitHub is asked about few runners: at most eight in one pass, those asked
+/// about longest ago first (of those never asked about, the longest unchanged),
+/// and none after the one whose place is taken.
 #[tokio::test]
 async fn a_pass_asks_github_about_eight_runners_at_most_and_stops_at_an_idle_one() -> Result<()> {
     let full = Full::new(9).await?;
