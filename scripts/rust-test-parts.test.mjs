@@ -133,7 +133,9 @@ describe("the CI workflow", () => {
   it("runs the tests of a deletion during a start with the real API too, in the part that has built them", () => {
     const step = /      - name: Test deletions during a start with the real API\n((?:        .*\n)+)/.exec(job("rust-tests"))?.[1] ?? "";
     const part = /^        if: matrix\.part == (\d)$/m.exec(step)?.[1];
-    assert.match(step, /^          cargo build --workspace --locked --bin gridops-api\n          export GRIDOPS_TEST_API_BIN="\$PWD\/target\/debug\/gridops-api"$/m);
+    // With a test beside the program, cargo builds with the features of the tests; it must be one that exists.
+    const beside = /^          cargo build --workspace --locked --bin gridops-api --test (\w+)\n          export GRIDOPS_TEST_API_BIN="\$PWD\/target\/debug\/gridops-api"$/m.exec(step)?.[1];
+    assert.ok(programs.some((p) => p.name === `test ${beside}`), `test ${beside}`);
     const [, bin, filter] = /check-temp-leaks\.sh cargo test --workspace --locked --bin (\S+) -- (\S+) --include-ignored/.exec(step) ?? [];
     // The slice that takes them, by their names: none of the other slices' words is in the filter, nor in a name of theirs.
     const source = readFileSync(join(root, `crates/${bin}/src/${filter.replace("::", ".rs")}`), "utf8");

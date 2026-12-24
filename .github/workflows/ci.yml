@@ -273,11 +273,13 @@ jobs:
 
       # #412: above, the tests of a deletion during a start delete with the reconciler's own code. Here
       # they run once more with the real API deleting, and with them the one that can't do without it.
-      # Part 1 has built and run them already, so only the API is left to compile.
+      # Part 1 has built and run them already, so only the API is left to compile. Naming a test beside it
+      # makes cargo choose the features of a test build: without one it leaves out those that only tests
+      # ask for (tokio/test-util), and compiles tokio and all that uses it a second time.
       - name: Test deletions during a start with the real API
         if: matrix.part == 1
         run: |
-          cargo build --workspace --locked --bin gridops-api
+          cargo build --workspace --locked --bin gridops-api --test cleanup_withheld_plan
           export GRIDOPS_TEST_API_BIN="$PWD/target/debug/gridops-api"
           sh scripts/check-temp-leaks.sh cargo test --workspace --locked --bin gridops-reconciler -- delete_during_start_tests:: --include-ignored --test-threads=2
 
