@@ -15,7 +15,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use gridops_core::{
-    PoolDemand, PoolPlaces, RepositoryCapacity, RunTarget, RunnerPurpose,
+    JobWithoutRunner, PoolDemand, PoolPlaces, RepositoryCapacity, RunTarget, RunnerPurpose,
     fleet::{FleetService, targets},
     idle_runner::{LastShown, jobs_need_runner},
     now_millis,
@@ -107,12 +107,15 @@ impl KeptPlaces {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A run that keeps a place already has no more time: another reconciler, which
+    /// knows of no kept place, may have filled it.
     fn keep(&self, pool: &Pool, run: &RunTarget) {
         let mut pools = self.pools();
         let kept = pools.entry(pool.id.clone()).or_default();
+        let before = kept.run.take().filter(|kept| kept.run == *run);
         kept.run = Some(Kept {
             run: run.clone(),
-            since: now_millis(),
+            since: before.map_or_else(now_millis, |kept| kept.since),
             started: false,
         });
         kept.once_admitted = false;
@@ -215,6 +218,7 @@ pub(super) async fn kept_place(
     else {
         return Ok(None);
     };
+    let waits = demand.wanted.contains(&RunnerPurpose::Run(run.clone()));
     if started {
         // The run's newest runner in the pool is that start's.
         let newest: Option<(String, bool)> = sqlx::query_as(
@@ -237,10 +241,17 @@ pub(super) async fn kept_place(
                 app.kept_places.let_go(pool);
                 return Ok(None);
             }
-            _ => app.kept_places.started(pool, false),
+            _ => {
+                app.kept_places.started(pool, false);
+                // The start may have failed since the demand was read, with the run's
+                // job covered by it. The next pass knows whether it still waits.
+                if !waits {
+                    return Ok(Some(run));
+                }
+            }
         }
     }
-    if pool.paused || !demand.wanted.contains(&RunnerPurpose::Run(run.clone())) {
+    if pool.paused || !waits {
         app.kept_places.let_go(pool);
         return Ok(None);
     }
@@ -255,25 +266,6 @@ pub(super) async fn kept_place(
         return Ok(None);
     }
     Ok(Some(run))
-}
-
-/// Whether the plain start being made is for a job of the built-in host, while a run
-/// waits behind it: no machine platform lacks a runner (`behind`), and the start is
-/// for a waiting job, not for the pool's desired count. A runner on a machine could
-/// not take the job, and each try would cost a warm runner (#432).
-pub(super) fn is_for_the_host(
-    starting: &Starting<'_>,
-    run: Option<&RunTarget>,
-    behind: bool,
-) -> bool {
-    run.is_none()
-        && !behind
-        && starting
-            .demand
-            .wanted
-            .iter()
-            .skip(starting.at)
-            .any(|purpose| matches!(purpose, RunnerPurpose::Run(_)))
 }
 
 /// Notes that a start for `purpose` was made: the place kept for that run is in use.
@@ -310,13 +302,17 @@ pub(super) fn host_refused(
 }
 
 /// Keeps the place that a warm runner on a machine has just left for `run`, whose
-/// turn it is ([`KeptPlaces`]).
+/// turn it is ([`KeptPlaces`]). The pool keeps one place: one that another run keeps
+/// stays that run's.
 async fn keep_for(
     app: &Reconciler,
     pool: &Pool,
     run: &RunTarget,
     starting: &mut Starting<'_>,
 ) -> Result<()> {
+    if starting.kept_place.is_some() && !starting.keeps_place_for(run) {
+        return Ok(());
+    }
     starting.kept_place = Some(run.clone());
     starting.kept_turn = Some(starting.at);
     app.kept_places.keep(pool, run);
@@ -404,8 +400,10 @@ async fn requests_before(
 /// What a pass knows while it starts a pool's runners.
 pub(super) struct Starting<'a> {
     pub(super) demand: &'a PoolDemand,
-    /// The turn of the start being made: its place among [`starts`], which is
-    /// that in [`PoolDemand::wanted`] for every plain start of a waiting job.
+    /// The pool also starts runners on the built-in host. In one that runs on machines
+    /// only nothing changes for the turn of a plain job (#432).
+    pub(super) mixed: bool,
+    /// The turn of the start being made, as [`starts`] gives it.
     pub(super) at: usize,
     /// The platforms a run waits for a machine of, each with the first turn after
     /// that run's. No start from that turn on asks for one there.
@@ -428,8 +426,12 @@ pub(super) struct Starting<'a> {
     kept: i64,
     /// The run that keeps a place while the built-in host is busy ([`KeptPlaces`]).
     pub(super) kept_place: Option<RunTarget>,
-    /// Its place among [`starts`].
+    /// Its turn. None while its job doesn't wait as far as this pass knows: then the
+    /// place is withheld from every start.
     pub(super) kept_turn: Option<usize>,
+    /// How many of the pool's places are not for the start being made: the kept one,
+    /// if that run had its turn, and those for the requests between the two.
+    pub(super) withheld: i64,
     /// The pool asked the Mac in this pass only to keep its turn.
     asked_for_a_turn: bool,
     /// Why the Mac then had no slot for it.
@@ -439,9 +441,10 @@ pub(super) struct Starting<'a> {
 }
 
 impl<'a> Starting<'a> {
-    pub(super) fn new(demand: &'a PoolDemand) -> Self {
+    pub(super) fn new(demand: &'a PoolDemand, mixed: bool) -> Self {
         Self {
             demand,
+            mixed,
             at: 0,
             waited_for: HashMap::new(),
             refused: HashSet::new(),
@@ -452,6 +455,7 @@ impl<'a> Starting<'a> {
             kept: 0,
             kept_place: None,
             kept_turn: None,
+            withheld: 0,
             asked_for_a_turn: false,
             host_waits: None,
             lookups: Lookups::new(),
@@ -477,7 +481,38 @@ impl<'a> Starting<'a> {
     /// Whether the start being made comes after the run that keeps a place, which
     /// has had its turn in this pass then.
     fn behind_the_kept_place(&self) -> bool {
-        self.kept_place.is_some() && self.kept_turn.is_some_and(|turn| turn < self.at)
+        self.kept_place.is_some() && self.kept_turn.is_none_or(|turn| turn < self.at)
+    }
+
+    /// The job that the plain start being made is for, while a run waits in a mixed
+    /// pool. A warm runner may go for it, so the new one has to be of use to that very
+    /// job: any other would leave the job waiting, and the next one go (#432). None for
+    /// a job's further runners and those of the desired count.
+    fn job(&self) -> Option<&'a JobWithoutRunner> {
+        let demand = self.demand;
+        let a_run_waits = || {
+            demand
+                .wanted
+                .iter()
+                .any(|purpose| matches!(purpose, RunnerPurpose::Run(_)))
+        };
+        demand
+            .without_a_runner
+            .iter()
+            .find(|job| self.mixed && job.at == self.at && a_run_waits())
+    }
+
+    /// The repository and the labels that the start being made is for: those of its
+    /// `run`, or of the one job a plain start is for. None for a plain runner that the
+    /// pool chooses by what it lacks most.
+    pub(super) fn asked_for<'r>(&self, run: Option<&'r RunTarget>) -> Option<(i64, &'r [String])>
+    where
+        'a: 'r,
+    {
+        match run {
+            Some(run) => Some((run.repository_id, &run.labels)),
+            None => self.job().map(|job| (job.repository_id, &*job.labels)),
+        }
     }
 
     /// Whether a run with an earlier turn than `turn` waits for `platform`.
@@ -512,32 +547,51 @@ impl<'a> Starting<'a> {
 
 /// What the pool's next runners are for, in order: the jobs that wait, as the
 /// pool serves them, then the plain runners its desired count asks for
-/// besides. `plain_missing` bounds the plain ones.
+/// besides. `plain_missing` bounds the plain ones. Each with its turn: its place among
+/// them, and in a `mixed` pool its place in [`PoolDemand::wanted`], or behind all of
+/// those.
 ///
-/// In a `full` pool a job that no idle runner can take also counts while a run
-/// waits behind it, one for each warm runner that may go: those fill the desired
-/// count, and without the job in the list the run would get their place (#432).
-pub(super) fn starts(demand: &PoolDemand, plain_missing: usize, full: bool) -> Vec<RunnerPurpose> {
+/// In a mixed pool ([`Starting::mixed`]) only the first runner of a job goes ahead of a
+/// run, and any further one for the same job comes after the runs. If the pool is
+/// `full` such a job counts beyond `plain_missing` too, one for each warm runner that
+/// may go: those fill the desired count, and without the job in the list the run would
+/// get their place (#432).
+pub(super) fn starts(
+    demand: &PoolDemand,
+    plain_missing: usize,
+    mixed: bool,
+    full: bool,
+) -> Vec<(usize, RunnerPurpose)> {
+    let is_a_run = |purpose: &RunnerPurpose| matches!(purpose, RunnerPurpose::Run(_));
     let mut plain_left = plain_missing;
     let mut in_exchange = if full { demand.spare_plain.len() } else { 0 };
-    let last_run = demand
-        .wanted
-        .iter()
-        .rposition(|purpose| matches!(purpose, RunnerPurpose::Run(_)));
+    let last_run = demand.wanted.iter().rposition(is_a_run);
     let mut starts = Vec::new();
     for (at, purpose) in demand.wanted.iter().enumerate() {
         if *purpose == RunnerPurpose::Plain {
+            let ahead = mixed && last_run.is_some_and(|run| at < run);
+            if ahead && !demand.without_a_runner.iter().any(|job| job.at == at) {
+                continue;
+            }
             if plain_left > 0 {
                 plain_left -= 1;
-            } else if in_exchange > 0 && last_run.is_some_and(|run| at < run) {
+            } else if ahead && in_exchange > 0 {
                 in_exchange -= 1;
             } else {
                 continue;
             }
         }
-        starts.push(purpose.clone());
+        let turn = if mixed { at } else { starts.len() };
+        starts.push((turn, purpose.clone()));
     }
-    starts.extend(std::iter::repeat_n(RunnerPurpose::Plain, plain_left));
+    for _ in 0..plain_left {
+        let turn = if mixed {
+            demand.wanted.len()
+        } else {
+            starts.len()
+        };
+        starts.push((turn, RunnerPurpose::Plain));
+    }
     starts
 }
 
@@ -557,14 +611,15 @@ pub(super) async fn not_recorded(app: &Reconciler, pool_id: &str) -> Result<Prov
     })
 }
 
-/// The repository a run's runner is registered in, for a pool of repositories.
-pub(super) async fn repository(app: &Reconciler, run: &RunTarget) -> Result<RepositoryCapacity> {
+/// The repository of a run or a job, in which its runner is registered in a pool of
+/// repositories.
+pub(super) async fn repository(app: &Reconciler, id: i64) -> Result<RepositoryCapacity> {
     let (repository_id, installation_id, owner, name) =
         sqlx::query_as("SELECT id,installation_id,owner,name FROM repositories WHERE id=?")
-            .bind(run.repository_id)
+            .bind(id)
             .fetch_optional(&app.database)
             .await?
-            .context("the run's repository is missing")?;
+            .context("the repository of the waiting job is missing")?;
     Ok(RepositoryCapacity {
         repository_id,
         installation_id,
@@ -1044,6 +1099,10 @@ pub(super) enum Room<'a> {
 /// is left besides ([`PoolPlaces::left_behind_runs`](gridops_core::PoolPlaces)):
 /// a plain start counts no plain runner that is not proven gone, so by its own
 /// count alone it would take the place the run waits for.
+///
+/// A place that a run keeps ([`KeptPlaces`]) is none for the starts behind it: they see
+/// a pool that is smaller by that place ([`PoolPlaces::without`]). So one more warm
+/// runner may go for them (#432).
 pub(super) async fn has_place(
     app: &Reconciler,
     view: &ManagerView,
@@ -1059,6 +1118,12 @@ pub(super) async fn has_place(
         RunnerPurpose::Plain => None,
         RunnerPurpose::Run(run) => Some(run),
     };
+    let its_own = run.is_some_and(|run| starting.keeps_place_for(run));
+    starting.withheld = if starting.behind_the_kept_place() && !its_own {
+        1 + requests_before(app, pool, run, starting).await?
+    } else {
+        0
+    };
     // Once a run waits for a place, the runs after it find none either.
     if let (Some(run), Some(coming_back)) = (run, starting.coming_back) {
         if starting.kept < coming_back {
@@ -1067,7 +1132,9 @@ pub(super) async fn has_place(
         return Ok(false);
     }
     starting.makes_way = false;
-    let mut places = pool_places(&app.database, &pool.id).await?;
+    let mut places = pool_places(&app.database, &pool.id)
+        .await?
+        .without(starting.withheld);
     if places.cost_a_warm_runner(run.is_some()) && starting.coming_back.is_none() {
         match make_place(app, view, pool, builtin_enabled, starts, starting).await? {
             Made::Place => starting.made_places += 1,
@@ -1081,36 +1148,22 @@ pub(super) async fn has_place(
         }
         // Also when it made none: a place may have come free, or be on its way
         // back, since GitHub was asked.
-        places = pool_places(&app.database, &pool.id).await?;
+        places = pool_places(&app.database, &pool.id)
+            .await?
+            .without(starting.withheld);
     }
     if starting.done.contains(purpose) {
         return Ok(false);
     }
     let Some(run) = run else {
-        let behind_kept = starting.behind_the_kept_place();
-        let kept = if behind_kept {
-            let before = requests_before(app, pool, None, starting).await?;
-            starting.kept.max(1 + before)
-        } else {
-            starting.kept
-        };
         let free = places.plain > 0
-            && (places.left_behind_runs(kept) > 0
-                || !behind_kept && !an_earlier_run_waits(app, pool, starting).await?);
+            && (places.left_behind_runs(starting.kept) > 0
+                || starting.withheld == 0 && !a_run_waits(app, pool, starting).await?);
         if !free {
             starting.done.push(RunnerPurpose::Plain);
         }
         return Ok(free);
     };
-    // The only free place is another run's, whose turn was earlier.
-    if places.for_a_run > 0
-        && !starting.keeps_place_for(run)
-        && starting.behind_the_kept_place()
-        && places.for_a_run <= 1 + requests_before(app, pool, Some(run), starting).await?
-    {
-        starting.done.push(purpose.clone());
-        return Ok(false);
-    }
     if places.for_a_run > 0 {
         return Ok(true);
     }
@@ -1227,10 +1280,16 @@ async fn keep_place(
     coming_back: i64,
     starting: &mut Starting<'_>,
 ) -> Result<()> {
-    starting.coming_back = Some(coming_back);
-    starting.kept = coming_back.min(starting.kept + 1);
+    // The place that the run keeps is withheld from all starts behind it, so it is
+    // none of those that come back for them.
+    let its_own = i64::from(starting.keeps_place_for(run));
+    starting.coming_back = Some(coming_back - its_own);
+    if its_own == 0 {
+        starting.kept = coming_back.min(starting.kept + 1);
+    }
     let left = pool_places(&app.database, &pool.id)
         .await?
+        .without(starting.withheld + its_own)
         .left_behind_runs(starting.kept);
     let too_many = usize::try_from(-left).unwrap_or_default();
     if too_many == 0 {
@@ -1273,6 +1332,9 @@ enum Made {
 /// slot, only shows when it is asked, so there the runner goes after that. The
 /// runs that can't start are what this pass starts no more of.
 ///
+/// A plain job behind a run that keeps a place gets one too: without the kept place it
+/// would have found one.
+///
 /// Where one can and no runner went, GitHub is asked about those that stay for
 /// queued jobs ([`Lookups::look_at`]): one that is offline doesn't.
 async fn make_place(
@@ -1286,6 +1348,13 @@ async fn make_place(
     if starting.demand.spare_plain.is_empty() && starting.demand.kept_for_older_jobs.is_empty() {
         return Ok(Made::Nothing);
     }
+    if starts[0] == RunnerPurpose::Plain
+        && starting.withheld > 0
+        && starting.job().is_some()
+        && !settled_spares(app, starting.demand).await?.is_empty()
+    {
+        return Ok(Made::OnceAdmitted);
+    }
     let mut one_can_start = false;
     for (at, purpose) in starts.iter().enumerate() {
         let RunnerPurpose::Run(run) = purpose else {
@@ -1295,8 +1364,8 @@ async fn make_place(
             continue;
         }
         let start = run_start(app, view, pool, builtin_enabled, run, starting).await?;
+        let first = Some((&starts[0], starting.withheld));
         let (demand, lookups) = (starting.demand, &mut starting.lookups);
-        let first = Some(&starts[0]);
         let freed = match &start {
             RunStart::Impossible => {
                 starting.done.push(purpose.clone());
@@ -1399,19 +1468,24 @@ pub(super) async fn make_way(
             places.plain > 0
         }
     };
-    let mut places = pool_places(&app.database, &pool.id).await?;
+    let withheld = starting.withheld;
+    let mut places = pool_places(&app.database, &pool.id)
+        .await?
+        .without(withheld);
     if free(&places) {
         return Ok(true);
     }
     let (demand, lookups) = (starting.demand, &mut starting.lookups);
     let purpose = run.map_or(RunnerPurpose::Plain, |run| RunnerPurpose::Run(run.clone()));
-    let for_place = Some(&purpose);
+    let for_place = Some((&purpose, withheld));
     let gave_one_up = places.coming_back == 0
         && make_room(app, view, pool, demand, room, for_place, lookups).await? == Freed::One;
     if gave_one_up {
         starting.made_places += 1;
     }
-    places = pool_places(&app.database, &pool.id).await?;
+    places = pool_places(&app.database, &pool.id)
+        .await?
+        .without(withheld);
     if free(&places) {
         return Ok(true);
     }
@@ -1491,8 +1565,8 @@ pub(super) enum Freed {
 
 /// Removes one idle plain runner that no waiting job needs, so that a run's
 /// runner can have its place, and answers whether it did. `for_place` is the
-/// start that has no place in the pool; none when only the host has no room for
-/// it. Only a run's own
+/// start that has no place in the pool, with how many places are not for it
+/// ([`Starting::withheld`]); none when only the host has no room for it. Only a run's own
 /// runner can take its jobs, so without this a pool full of idle plain runners
 /// would leave them waiting. A runner on a machine out of reach is not one of
 /// them ([`SETTLED_RUNNERS`]). One on a machine goes only by GitHub's word that
@@ -1504,7 +1578,7 @@ pub(super) async fn make_room(
     pool: &Pool,
     demand: &PoolDemand,
     room: Room<'_>,
-    for_place: Option<&RunnerPurpose>,
+    for_place: Option<(&RunnerPurpose, i64)>,
     lookups: &mut Lookups,
 ) -> Result<Freed> {
     let settled = settled_spares(app, demand).await?;
@@ -1585,7 +1659,7 @@ async fn claim(
     app: &Reconciler,
     pool: &Pool,
     runner: &Runner,
-    for_place: Option<&RunnerPurpose>,
+    for_place: Option<(&RunnerPurpose, i64)>,
 ) -> Result<Claim> {
     let shown = app.sightings.last_shown();
     let mut transaction = app.database.begin_with("BEGIN IMMEDIATE").await?;
@@ -1619,7 +1693,7 @@ pub(super) async fn claim_for_a_place(
     connection: &mut SqliteConnection,
     pool_id: &str,
     runner: &str,
-    for_place: Option<&RunnerPurpose>,
+    for_place: Option<(&RunnerPurpose, i64)>,
     shown: &LastShown,
 ) -> Result<Claim> {
     let now = now_millis();
@@ -1627,8 +1701,10 @@ pub(super) async fn claim_for_a_place(
     if another_runner_is_claimed(connection, pool_id, runner, grace).await? {
         return Ok(Claim::Refused);
     }
-    if let Some(purpose) = for_place {
-        let places = pool_places(&mut *connection, pool_id).await?;
+    if let Some((purpose, withheld)) = for_place {
+        let places = pool_places(&mut *connection, pool_id)
+            .await?
+            .without(withheld);
         if !places.cost_a_warm_runner(*purpose != RunnerPurpose::Plain) {
             return Ok(Claim::Refused);
         }

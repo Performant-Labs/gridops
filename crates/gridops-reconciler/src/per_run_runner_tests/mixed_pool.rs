@@ -1131,6 +1131,15 @@ async fn no_place_is_kept_for_a_run_behind_an_older_job() -> Result<()> {
     fleet.finish().await
 }
 
+/// The job of the plain runner at `at` of those a pool wants.
+fn without_a_runner(at: usize) -> gridops_core::JobWithoutRunner {
+    gridops_core::JobWithoutRunner {
+        at,
+        repository_id: 1,
+        labels: Vec::new(),
+    }
+}
+
 /// In a full pool a plain job that no idle runner can take is listed ahead of a run,
 /// one for each warm runner that may go. Behind the last run, and in a pool with
 /// room, the desired count alone decides.
@@ -1146,15 +1155,57 @@ fn a_plain_job_beyond_the_desired_count_is_listed_only_ahead_of_a_run_in_a_full_
     let plain = RunnerPurpose::Plain;
     let demand = |wanted: &[&RunnerPurpose]| PoolDemand {
         wanted: wanted.iter().map(|purpose| (*purpose).clone()).collect(),
+        without_a_runner: (0..wanted.len())
+            .filter(|at| *wanted[*at] == plain)
+            .map(without_a_runner)
+            .collect(),
         spare_plain: vec!["warm".to_owned()],
         ..PoolDemand::default()
     };
-    let starts = crate::per_run::starts;
-    let mixed = demand(&[&plain, &plain, &run, &plain]);
-    assert_eq!(starts(&mixed, 0, true), [plain.clone(), run.clone()]);
-    assert_eq!(starts(&mixed, 0, false), std::slice::from_ref(&run));
-    assert_eq!(starts(&demand(&[&run, &plain]), 0, true), [run]);
-    assert!(starts(&demand(&[&plain]), 0, true).is_empty());
+    let starts = |demand: &PoolDemand, missing, full| {
+        let starts = crate::per_run::starts(demand, missing, true, full);
+        starts.into_iter().map(|(_, purpose)| purpose).collect()
+    };
+    let jobs = demand(&[&plain, &plain, &run, &plain]);
+    let listed: Vec<RunnerPurpose> = starts(&jobs, 0, true);
+    assert_eq!(listed, [plain.clone(), run.clone()]);
+    let listed: Vec<RunnerPurpose> = starts(&jobs, 0, false);
+    assert_eq!(listed, std::slice::from_ref(&run));
+    let listed: Vec<RunnerPurpose> = starts(&demand(&[&run, &plain]), 0, true);
+    assert_eq!(listed, std::slice::from_ref(&run));
+    let listed: Vec<RunnerPurpose> = starts(&demand(&[&plain]), 0, true);
+    assert!(listed.is_empty());
+}
+
+/// Of the plain runners listed ahead of a run only those that are the first of their
+/// job go ahead of it, in exchange or because runners are missing. The others come
+/// last. In a pool that runs on machines only the list is as it was before #432.
+#[test]
+fn a_jobs_further_runners_come_after_the_runs() {
+    use gridops_core::{PoolDemand, RunTarget, RunnerPurpose};
+    let run = RunnerPurpose::Run(RunTarget {
+        run_id: 100,
+        label: "label--run-100".to_owned(),
+        repository_id: 1,
+        labels: Vec::new(),
+    });
+    let plain = RunnerPurpose::Plain;
+    // A further runner of a job that has one, a job that has none, and the run.
+    let demand = PoolDemand {
+        wanted: vec![plain.clone(), plain.clone(), run.clone()],
+        without_a_runner: vec![without_a_runner(1)],
+        spare_plain: vec!["warm".to_owned()],
+        ..PoolDemand::default()
+    };
+    let starts = |missing, mixed| crate::per_run::starts(&demand, missing, mixed, true);
+    assert_eq!(starts(0, true), [(1, plain.clone()), (2, run.clone())]);
+    assert_eq!(starts(1, true), [(1, plain.clone()), (2, run.clone())]);
+    assert_eq!(
+        starts(2, true),
+        [(1, plain.clone()), (2, run.clone()), (3, plain.clone())]
+    );
+    assert_eq!(starts(0, false), [(0, run.clone())]);
+    assert_eq!(starts(1, false), [(0, plain), (1, run)]);
 }
 
 /// An older plain macOS job is ahead of a macOS run, and the Mac has a slot whenever
@@ -1749,49 +1800,64 @@ async fn a_jobs_second_runner_costs_the_run_no_place() -> Result<()> {
 
 /// `queue_scale_factor` 2 with an older plain macOS job among the Linux ones. The idle
 /// Linux runner too many makes way for it, and the new runner is for that job, not
-/// one more for the Linux jobs.
+/// one more for the Linux jobs. In a pool of repositories it is one of that job's
+/// repository, which is another one here.
 #[tokio::test]
 async fn a_warm_runner_makes_way_for_the_kind_of_runner_the_older_job_needs() -> Result<()> {
-    let (fleet, _) = mixed_with(3, 3).await?;
-    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
-    linux_off_the_built_in_host(database).await?;
-    let older = (0..2)
-        .map(|index| job(2000 + index, 200, 30, &format!("{LABEL}\",\"x64")))
-        .collect::<String>();
-    sql(
-        database,
-        &format!(
-            "UPDATE runner_pools SET queue_scale_factor=2,idle_timeout_minutes=100000000 WHERE id='pool-gh';
-             {}{older}{}{}{}",
-            run(200, "pull_request", "topic"),
-            job(2900, 200, 20, &format!("{LABEL}\",\"macos")),
-            run(100, "pull_request", "topic"),
-            job_on(1000, 100, 5, "macos")
-        ),
-    )
-    .await?;
-    seen_listening(setup).await?;
-    mac(setup, 2);
-    for _ in 0..10 {
-        round(&fleet).await?;
+    for repositories in [false, true] {
+        let (fleet, _) = mixed_with(3, 3).await?;
+        let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+        linux_off_the_built_in_host(database).await?;
+        let older = (0..2)
+            .map(|index| job(2000 + index, 200, 30, &format!("{LABEL}\",\"x64")))
+            .collect::<String>();
+        sql(
+            database,
+            &format!(
+                "UPDATE runner_pools SET queue_scale_factor=2,idle_timeout_minutes=100000000 WHERE id='pool-gh';
+                 {}{older}{}{}{}{}",
+                run(200, "pull_request", "topic"),
+                run(290, "pull_request", "topic"),
+                job(2900, 290, 20, &format!("{LABEL}\",\"macos")),
+                run(100, "pull_request", "topic"),
+                job_on(1000, 100, 5, "macos")
+            ),
+        )
+        .await?;
+        if repositories {
+            sql(
+                database,
+                "UPDATE runner_pools SET scope='repository',repository_id=10 WHERE id='pool-gh';
+                 INSERT INTO runner_pool_repositories (pool_id,repository_id,created_at) VALUES ('pool-gh',10,1),('pool-gh',11,2);
+                 UPDATE runners SET target_repository_id=10 WHERE pool_id='pool-gh';
+                 UPDATE workflow_runs SET repository_id=11 WHERE id=290;",
+            )
+            .await?;
+        }
+        seen_listening(setup).await?;
+        mac(setup, 2);
+        for _ in 0..10 {
+            round(&fleet).await?;
+        }
+        let on_the_mac: Vec<Option<i64>> = sqlx::query_scalar(
+            "SELECT target_repository_id FROM runners
+              WHERE pool_id='pool-gh' AND provider='tart' AND target_run_id IS NULL",
+        )
+        .fetch_all(database)
+        .await?;
+        let linux = number(
+            database,
+            "SELECT COUNT(*) FROM runners WHERE pool_id='pool-gh' AND provider!='tart'",
+        )
+        .await?;
+        assert_eq!(
+            (on_the_mac, linux),
+            (vec![repositories.then_some(11)], 3),
+            "a pool of repositories: {repositories}: (the repositories of the plain runners on the Mac so far, Linux runners so far)"
+        );
+        fleet.finish().await?;
     }
-    assert_eq!(
-        (
-            number(
-                database,
-                "SELECT COUNT(*) FROM runners WHERE pool_id='pool-gh' AND provider='tart' AND target_run_id IS NULL",
-            )
-            .await?,
-            number(
-                database,
-                "SELECT COUNT(*) FROM runners WHERE pool_id='pool-gh' AND provider!='tart'",
-            )
-            .await?,
-        ),
-        (1, 3),
-        "(plain runners on the Mac so far, Linux runners so far)"
-    );
-    fleet.finish().await
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1937,7 +2003,7 @@ async fn a_start_that_fails_within_a_pass_leaves_the_run_its_place() -> Result<(
     let pool = load_pool(database, "pool-gh").await?.context("the pool")?;
     let kept = crate::per_run::kept_place(app, &view, &pool, true, &demand).await?;
     assert_eq!(kept.as_ref().map(|run| run.run_id), Some(100));
-    let mut starting = crate::per_run::Starting::new(&demand);
+    let mut starting = crate::per_run::Starting::new(&demand, true);
     starting.kept_place = kept;
     let plain = [gridops_core::RunnerPurpose::Plain];
     assert!(
@@ -1947,5 +2013,49 @@ async fn a_start_that_fails_within_a_pass_leaves_the_run_its_place() -> Result<(
     let demand = read_demand().await?;
     let kept = crate::per_run::kept_place(app, &view, &pool, true, &demand).await?;
     assert_eq!(kept.map(|run| run.run_id), Some(100), "in the next pass");
+    cancel(database, 1000).await?;
+    let demand = read_demand().await?;
+    let kept = crate::per_run::kept_place(app, &view, &pool, true, &demand).await?;
+    assert_eq!(kept, None, "once the run is cancelled");
     fleet.finish().await
+}
+
+/// A place that comes back beside the kept one is not the run's. The pool's minimum
+/// lacks two runners then, and one of them is asked for at once. So it is with the Mac
+/// full, and with a slot there, for which the run only waits for its place.
+#[tokio::test]
+async fn a_place_that_comes_back_beside_the_kept_one_is_the_pools() -> Result<()> {
+    for slots in [0, 1] {
+        let (fleet, runners) = mixed_with(2, 2).await?;
+        let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+        sql(
+            database,
+            &format!(
+                "UPDATE runner_pools SET idle_timeout_minutes=100000000 WHERE id='pool-gh'; {}{}",
+                run(100, "pull_request", "topic"),
+                job_on(1000, 100, 20, "macos")
+            ),
+        )
+        .await?;
+        seen_listening(setup).await?;
+        mac(setup, slots);
+        fleet.pass().await?;
+        assert_eq!(setup.app.kept_places.run("pool-gh"), Some(100), "the setup");
+        // The other one leaves too, and no machine has proved either gone.
+        sql(
+            database,
+            "UPDATE runners SET status='deleted',deleted_at=unixepoch()*1000,updated_at=unixepoch()*1000 WHERE pool_id='pool-gh' AND deleted_at IS NULL",
+        )
+        .await?;
+        let places = gridops_core::pool_places(database, "pool-gh").await?;
+        assert_eq!(places.coming_back, 2, "the setup");
+        fleet.pass().await?;
+        assert_eq!(
+            plain_ever(database).await?,
+            i64::try_from(runners.len())? + 1,
+            "{slots} slots free on the Mac: plain runners so far"
+        );
+        fleet.finish().await?;
+    }
+    Ok(())
 }
