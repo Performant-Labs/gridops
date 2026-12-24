@@ -569,8 +569,8 @@ async fn a_run_that_needs_a_warm_runners_place_still_holds_it() -> Result<()> {
     fleet.finish().await
 }
 
-/// Two pools with one label (#439): the run's request waits in the second one, and a
-/// place comes free in the first. The round gives the run that place, and the
+/// Two pools with one label (#439): the run's request waits in the second one, since the
+/// first was paused, and a place comes free in the first. The round gives the run that place, and the
 /// other request goes.
 #[tokio::test]
 async fn a_run_that_waits_in_another_pool_gets_the_first_place_that_comes_free() -> Result<()> {
@@ -584,7 +584,7 @@ async fn a_run_that_waits_in_another_pool_gets_the_first_place_that_comes_free()
     sql(
         database(&fleet),
         &format!(
-            "UPDATE runner_pools SET min_count=0 WHERE id='pool-gh';
+            "UPDATE runner_pools SET min_count=0,paused=1 WHERE id='pool-gh';
              UPDATE runners SET status='busy',busy=1; {}",
             job(1000, 100, 1, &per_run(100))
         ),
@@ -599,6 +599,7 @@ async fn a_run_that_waits_in_another_pool_gets_the_first_place_that_comes_free()
         ((1, 0), (0, 1)),
         "the setup: (placed, waiting) in each pool"
     );
+    sql(database(&fleet), "UPDATE runner_pools SET paused=0").await?;
     ends(&fleet, &runner, 1).await?;
     round(&fleet).await?;
     assert_eq!(placed(&fleet).await?, [None, Some(100)]);
@@ -826,31 +827,51 @@ async fn a_place_wakes_the_round_although_the_waiting_requests_could_not_be_plac
 }
 
 /// A round withdraws a younger plain request that waits in front of a machine an
-/// older run needs, as a pass does; the runner that is up stays, and the pass after
-/// it does not bring the request back.
+/// older run needs, just as a pass does, and the runner that is up stays. The pass
+/// after either asks for the plain one again, behind the run, and there it stays.
 #[tokio::test]
 async fn a_round_withdraws_only_the_request_behind_an_older_run() -> Result<()> {
-    let (fleet, runners) = fleet_with(1, 2).await?;
-    room(&fleet, 1).await?;
-    plain_job(&fleet, 200, 1, LABEL).await?;
-    sql(
-        database(&fleet),
-        "UPDATE runners SET status='busy',busy=1;
-         UPDATE runner_pools SET desired_count=2 WHERE id='pool-gh'",
-    )
-    .await?;
-    fleet.pass().await?;
-    assert_eq!(requests(&fleet, "pool-gh").await?, (1, 1), "the setup");
-    waiting_run(&fleet, 100, 6).await?;
-    let waiting = "SELECT COALESCE(MAX(r.target_run_id),0) FROM workload_intents i JOIN runners r ON r.id=i.workload_id WHERE i.status='queued'";
-    round(&fleet).await?;
-    for after in ["the round", "the pass"] {
-        assert_eq!(requests(&fleet, "pool-gh").await?, (1, 1), "after {after}");
-        assert_eq!(number(&fleet, waiting).await?, 100, "after {after}");
-        assert!(!removed(&fleet, &runners[0].0).await?, "after {after}");
+    for early in [true, false] {
+        let (fleet, runners) = fleet_with(1, 2).await?;
+        room(&fleet, 1).await?;
+        plain_job(&fleet, 200, 1, LABEL).await?;
+        sql(
+            database(&fleet),
+            "UPDATE runners SET status='busy',busy=1;
+             UPDATE runner_pools SET desired_count=2 WHERE id='pool-gh'",
+        )
+        .await?;
         fleet.pass().await?;
+        assert_eq!(requests(&fleet, "pool-gh").await?, (1, 1), "the setup");
+        waiting_run(&fleet, 100, 6).await?;
+        if early {
+            round(&fleet).await?;
+        } else {
+            fleet.pass().await?;
+        }
+        assert_eq!(in_line(&fleet).await?, [Some(100)], "early: {early}");
+        for _ in 0..2 {
+            fleet.pass().await?;
+            assert_eq!(in_line(&fleet).await?, [Some(100), None], "early: {early}");
+            round(&fleet).await?;
+            assert_eq!(in_line(&fleet).await?, [Some(100), None], "early: {early}");
+        }
+        assert_eq!(requests(&fleet, "pool-gh").await?.0, 1, "early: {early}");
+        assert!(!removed(&fleet, &runners[0].0).await?, "early: {early}");
+        fleet.finish().await?;
     }
-    fleet.finish().await
+    Ok(())
+}
+
+/// The start requests that wait for a machine, the oldest first: the run each is for,
+/// none for a plain one.
+async fn in_line(fleet: &Fleet) -> Result<Vec<Option<i64>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT asking.target_run_id FROM workload_intents request JOIN runners asking ON asking.id=request.workload_id
+          WHERE request.status='queued' ORDER BY request.created_at,request.id",
+    )
+    .fetch_all(database(fleet))
+    .await?)
 }
 
 // ---------------------------------------------------------------------------
