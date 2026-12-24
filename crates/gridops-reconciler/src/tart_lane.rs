@@ -236,6 +236,23 @@ impl SlotView {
     }
 }
 
+/// Whether a pool that can't use a slot yet has a turn to keep or to win by asking
+/// for one: it stands in the line of the manager's `vmSlots` report, or would have
+/// to wait in it. Elsewhere the slot is free for whoever can use it. A manager that
+/// does not report its line has none, as far as is known.
+pub(crate) fn asking_keeps_a_turn(report: &Value, pool_id: &str) -> bool {
+    let Some(free) = report.get("free").and_then(Value::as_u64) else {
+        return false;
+    };
+    let line = report.get("queue").and_then(Value::as_array);
+    let waiting = line.map_or(0, Vec::len) as u64;
+    waiting >= free
+        || line.is_some_and(|line| {
+            line.iter()
+                .any(|waiter| waiter.get("poolId").and_then(Value::as_str) == Some(pool_id))
+        })
+}
+
 /// Whether a slot freed between two looks: fewer in use (a VM stopped,
 /// `GridOps`'s or other software's, or a start gave its lease back), or more
 /// free (the limit was raised). A view that only stays free does not count:
@@ -321,6 +338,27 @@ mod tests {
         assert!(lane.take_finished("pool-a").is_none());
         assert!(lane.take_finished("pool-b").is_some());
         Ok(())
+    }
+
+    #[test]
+    fn asking_keeps_a_turn_in_the_line_and_wins_one_only_where_there_is_one() {
+        let report = |free: u64, line: &[&str]| {
+            let line = line
+                .iter()
+                .map(|pool| json!({ "poolId": pool }))
+                .collect::<Vec<_>>();
+            json!({ "inUse": 0, "free": free, "queue": line })
+        };
+        assert!(asking_keeps_a_turn(&report(0, &[]), "a"));
+        assert!(asking_keeps_a_turn(&report(1, &["b"]), "a"));
+        assert!(asking_keeps_a_turn(&report(2, &["a"]), "a"));
+        assert!(!asking_keeps_a_turn(&report(1, &[]), "a"));
+        assert!(!asking_keeps_a_turn(&report(2, &["b"]), "a"));
+        assert!(
+            asking_keeps_a_turn(&json!({ "free": 0 }), "a"),
+            "no line reported"
+        );
+        assert!(!asking_keeps_a_turn(&Value::Null, "a"));
     }
 
     #[test]

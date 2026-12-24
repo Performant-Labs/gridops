@@ -77,6 +77,8 @@ pub(crate) struct ManagerLog {
 /// the pool that has waited longest.
 pub(crate) struct MacLine {
     free: usize,
+    /// `GridOps`'s own budget on the Mac has no room, whatever slots are free.
+    pub(crate) budget_full: bool,
     round: u64,
     last_pass: Option<i64>,
     waiters: Vec<(String, u64)>,
@@ -89,6 +91,7 @@ impl MacLine {
     pub(crate) fn new(free: usize) -> Self {
         Self {
             free,
+            budget_full: false,
             round: 0,
             last_pass: None,
             waiters: Vec::new(),
@@ -129,7 +132,7 @@ impl MacLine {
                 self.waiters.len() - 1
             });
         self.waiters[at].1 = round;
-        if at >= self.free {
+        if self.budget_full || at >= self.free {
             return None;
         }
         self.waiters.remove(at);
@@ -502,9 +505,18 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .as_ref()
-                        .map(|line| line.free.min(2) as u64);
-                    let (in_use, free) = if let Some(free) = line {
-                        (2 - free, free)
+                        .map(|line| {
+                            let queue = line
+                                .pools()
+                                .iter()
+                                .map(|pool| json!({ "poolId": pool }))
+                                .collect::<Vec<_>>();
+                            (line.free.min(2) as u64, queue)
+                        });
+                    let (in_use, free) = if let Some((free, queue)) = line {
+                        return Json(json!({
+                            "vmSlots": { "limit": 2, "inUse": 2 - free, "free": free, "queue": queue }
+                        }));
                     } else if log.every_slot_taken() {
                         (2, 0)
                     } else {
