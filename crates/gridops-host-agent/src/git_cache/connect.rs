@@ -16,9 +16,13 @@
 //!   makes the connection itself, so its trust roots and the host's proxy
 //!   variables apply as they are, and TLS stays between git and GitHub. The
 //!   trace has headers (git redacts `Authorization`) and no data; it is read
-//!   in memory, line by line, and never kept or logged.
+//!   in memory, line by line, and never kept or logged. A git whose trace
+//!   cannot be read is not bounded, which is a warning, once (#404).
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncRead, BufReader},
@@ -62,12 +66,17 @@ where
     }
 }
 
+/// Whether the agent has warned that it cannot read its git's trace: it is
+/// the same git at every fetch, so once is enough.
+static WARNED: AtomicBool = AtomicBool::new(false);
+
 /// A connection of git's was not set up within the bound.
 pub(super) struct Hung;
 
 /// How far a `git` started with [`TRACE`] is with its connection.
 enum Stage {
-    /// It has traced nothing yet. A git that never does is never cut.
+    /// It has traced nothing the cache can read yet. A git that never does is
+    /// never cut.
     Silent,
     /// It has been setting one up since then.
     SettingUp(Instant),
@@ -111,8 +120,20 @@ impl SetUp {
             let text = String::from_utf8_lossy(&line);
             match traced(&text) {
                 Some(event) => self.traced(event),
+                None if timed(&text) => self.unreadable(),
                 None => said.push_str(&text),
             }
+        }
+    }
+
+    /// Warns, once for the agent, that git's trace cannot be read. The
+    /// warning quotes nothing of it: it has headers.
+    fn unreadable(&self) {
+        if matches!(self.stage, Stage::Silent) && !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "Git cache: cannot read the HTTP trace of this machine's `git`, so a connection of its fetches into the mirrors that hangs while it is set up is not given up after {:?}; another build of git may fix it",
+                self.bound
+            );
         }
     }
 
@@ -149,6 +170,20 @@ fn traced(line: &str) -> Option<&str> {
     )
 }
 
+/// Whether `line` starts with a time as every line of git's trace does
+/// (`15:12:01.123456 `), whatever follows it.
+fn timed(line: &str) -> bool {
+    const FORM: &str = "00:00:00.";
+    line.len() > FORM.len()
+        && FORM.bytes().zip(line.bytes()).all(|(form, byte)| {
+            if form == b'0' {
+                byte.is_ascii_digit()
+            } else {
+                byte == form
+            }
+        })
+}
+
 /// Whether `event` is the request line of a request sent to GitHub, which
 /// takes a connection that is set up. A `CONNECT` is not one: it asks the
 /// host's proxy for the tunnel the TLS handshake then goes through.
@@ -159,4 +194,95 @@ fn sends_request(event: &str) -> bool {
     let words: Vec<&str> = header.split_whitespace().collect();
     matches!(words.as_slice(), [method, _, version]
         if *method != "CONNECT" && version.starts_with("HTTP/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use anyhow::{Result, ensure};
+
+    use super::SetUp;
+    use crate::logged::Logged;
+
+    const BOUND: Duration = Duration::from_secs(10);
+
+    /// What `git` said on `stderr`, its trace left out.
+    async fn said(stderr: &str) -> Result<String> {
+        SetUp::new(BOUND)
+            .follow(stderr.as_bytes())
+            .await
+            .map_err(|_| anyhow::anyhow!("a connection was found hung"))
+    }
+
+    /// #404: a git whose trace does not name its source as `http.c` (one
+    /// built from another directory names `../http.c`, one built without
+    /// source lines names none) is not bounded. That is a warning, once for
+    /// the agent and not at every fetch, and its trace is in neither the
+    /// warning nor what git is taken to have said, which a failed fetch logs.
+    /// The only test that may set the warning off: it is once per process.
+    #[tokio::test]
+    async fn a_trace_that_cannot_be_read_is_one_warning_and_never_quoted() -> Result<()> {
+        let logged = Logged::default();
+        let _logging = logged.start();
+        for place in ["../http.c:914           ", ""] {
+            let stderr = format!(
+                "15:12:01.123456 {place}== Info:   Trying 192.0.2.7:443...\n\
+                 15:12:01.223456 {place}=> Send header: GET /acme/widgets/info/refs HTTP/2\n\
+                 15:12:01.223456 {place}=> Send header: authorization: Basic <redacted>\n\
+                 15:12:01.323456 {place}<= Recv header: x-trace-marker: 1\n\
+                 fatal: unable to access the repository\n"
+            );
+            let said = said(&stderr).await?;
+            ensure!(
+                said == "fatal: unable to access the repository\n",
+                "git's trace is taken for what git said: {said}"
+            );
+        }
+        let log = logged.text();
+        let warnings = log.lines().filter(|line| line.contains(" WARN ")).count();
+        ensure!(
+            warnings == 1,
+            "expected one warning for the two fetches, got {warnings}; the log:\n{log}"
+        );
+        for traced in [
+            "15:12:01",
+            "192.0.2.7",
+            "header",
+            "authorization",
+            "x-trace-marker",
+            "acme",
+        ] {
+            ensure!(
+                !log.contains(traced),
+                "the log has {traced:?} of git's trace:\n{log}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A trace the cache reads is no warning, and what git says beside it is
+    /// kept, a line that starts with a number included.
+    #[tokio::test]
+    async fn a_trace_that_is_read_is_no_warning_and_gits_own_lines_are_kept() -> Result<()> {
+        let logged = Logged::default();
+        let _logging = logged.start();
+        let said = said(
+            "15:12:01.123456 http.c:914              == Info:   Trying 192.0.2.7:443...\n\
+             15:12:01.223456 http.c:861              => Send header: GET /a/b HTTP/2\n\
+             404 is what the server answered\n\
+             15:12 is no trace's time\n\
+             fatal: unable to access the repository\n",
+        )
+        .await?;
+        ensure!(
+            said == "404 is what the server answered\n\
+                     15:12 is no trace's time\n\
+                     fatal: unable to access the repository\n",
+            "not git's own lines: {said}"
+        );
+        let log = logged.text();
+        ensure!(!log.contains(" WARN "), "a warning was logged:\n{log}");
+        Ok(())
+    }
 }

@@ -2251,13 +2251,7 @@ async fn kill_group(child: &mut Child) {
     // Not reaped yet, so the id is still its own.
     #[cfg(unix)]
     if let Some(id) = child.id() {
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{id}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        crate::native::signal_group(u64::from(id), true).await;
     }
     let _ = child.kill().await;
 }
