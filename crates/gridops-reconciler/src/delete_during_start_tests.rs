@@ -114,6 +114,9 @@ const ONE_OF_EACH: Left = Left {
     registrations: 1,
 };
 
+/// Why the stand-in manager can't remove a container while its `removal_fails`.
+const REMOVAL_REFUSED: &str = "Docker could not remove the runner container";
+
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -135,8 +138,10 @@ struct World {
     /// itself just before that.
     registers_at_the_last_moment: AtomicBool,
     /// While set, a persistent runner in the built-in host's container has not
-    /// registered itself yet.
+    /// registered itself yet, and one a machine starts never does.
     registers_late: AtomicBool,
+    /// While set, GitHub answers every removal of a registration with `502`.
+    github_removals_fail: AtomicBool,
     /// GitHub registers a runner, and its answer does not arrive.
     loses_the_answer: AtomicBool,
     api: Option<Api>,
@@ -514,6 +519,12 @@ async fn pass_on(
         {
             world.container_goes(container);
         }
+        if method == Verb::DELETE
+            && path.contains("/actions/runners/")
+            && world.github_removals_fail.load(Ordering::SeqCst)
+        {
+            bail!("GitHub is out of order");
+        }
         if method == Verb::GET && path.ends_with("/actions/runners") {
             world.github_lists_its_runners().await;
             let runners = world
@@ -761,8 +772,9 @@ impl Scene {
     ) -> Result<()> {
         // A persistent runner registers itself some seconds after its container
         // started, if that is still there.
+        let late = self.world.registers_late.load(Ordering::SeqCst);
         for (runner, name) in std::mem::take(&mut *lock(&self.world.connecting)) {
-            if lock(containers).contains(&runner) {
+            if lock(containers).contains(&runner) && !late {
                 lock(&self.world.self_registered).push(name);
             }
         }
@@ -972,6 +984,7 @@ async fn arm_with(
         connecting: Mutex::default(),
         registers_at_the_last_moment: AtomicBool::default(),
         registers_late: AtomicBool::default(),
+        github_removals_fail: AtomicBool::default(),
         loses_the_answer: AtomicBool::default(),
         api: if with_the_api {
             Api::from_env(&setup.app).await?
@@ -1243,11 +1256,69 @@ async fn a_container_that_stays_is_not_forgotten_before_its_runner_has_registere
         later(&scene.app().database, 5).await?;
         scene.pass().await?;
     }
+    let noted: String = sqlx::query_scalar("SELECT last_error FROM github_runner_cleanup")
+        .fetch_one(&scene.app().database)
+        .await?;
+    assert!(noted.contains(REMOVAL_REFUSED), "{noted}");
     world.registers_late.store(false, Ordering::SeqCst);
     scene.pass().await?;
     assert_eq!(scene.left(&start), ONE_OF_EACH, "the set-up");
     world.manager.removal_fails.store(false, Ordering::SeqCst);
     assert_clean(&[after_the_deletion(scene, &start).await?]);
+    Ok(())
+}
+
+/// Its registration is found and removed, which ends the retries: why the
+/// container stayed is in the log.
+#[tokio::test]
+async fn a_container_that_stays_when_its_registration_goes_is_logged() -> Result<()> {
+    let scene = Scene::with_a_persistent_runner(What::Runner, During::ContainerStart).await?;
+    let manager = Arc::clone(&scene.world.manager);
+    manager.removal_fails.store(true, Ordering::SeqCst);
+    let start = scene.start().await?;
+    assert_eq!(scene.left(&start), ONE_OF_EACH, "the set-up");
+    let (logs, capturing) = gitlab_lifecycle_tests::Logs::capture();
+    scene.pass().await?;
+    drop(capturing);
+    assert_eq!(
+        scene.left(&start),
+        Left {
+            containers: 1,
+            registrations: 0
+        }
+    );
+    assert!(logs.text().contains(REMOVAL_REFUSED), "{}", logs.text());
+    manager.removal_fails.store(false, Ordering::SeqCst);
+    assert_clean(&[after_the_deletion(scene, &start).await?]);
+    Ok(())
+}
+
+/// GitHub can't remove the registration of a persistent runner whose job has
+/// told its id: the removal is tried again, also for a runner on a machine, whose
+/// row has no container.
+#[tokio::test]
+async fn a_known_registration_github_could_not_remove_is_tried_again() -> Result<()> {
+    for scene in [
+        Scene::with_a_persistent_runner(What::Nothing, During::ContainerStart).await?,
+        Scene::with_a_persistent_runner_on_a_machine(What::Nothing, During::ContainerStart).await?,
+    ] {
+        let world = Arc::clone(&scene.world);
+        let mut start = scene.start().await?;
+        scene.pass().await?;
+        let [(id, _)] = world.registered()[..] else {
+            bail!("{}: expected one registration", world.pool);
+        };
+        idle_eviction_tests::sql(
+            &scene.app().database,
+            &format!("UPDATE runners SET github_runner_id={id}"),
+        )
+        .await?;
+        world.github_removals_fail.store(true, Ordering::SeqCst);
+        scene.delete_after(&mut start).await?;
+        assert_eq!(scene.left(&start).registrations, 1, "the set-up");
+        world.github_removals_fail.store(false, Ordering::SeqCst);
+        assert_clean(&[after_the_deletion(scene, &start).await?]);
+    }
     Ok(())
 }
 
@@ -1524,6 +1595,33 @@ async fn a_persistent_runner_deleted_before_it_registers_leaves_nothing_on_a_mac
     scene.delete_after(&mut start).await?;
     assert_clean(&[after_the_deletion(scene, &start).await?]);
     Ok(())
+}
+
+/// Such a runner on a Mac never registers. Its container was the machine's, so
+/// the look for its registration ends without the built-in host's manager, whose
+/// own Tart agent is away.
+#[tokio::test]
+async fn a_look_for_a_machines_runner_does_not_wait_for_the_manager() -> Result<()> {
+    let scene =
+        Scene::with_a_persistent_runner_on_a_machine(What::Nothing, During::ContainerStart).await?;
+    let database = &scene.app().database;
+    scene.world.registers_late.store(true, Ordering::SeqCst);
+    let mut start = scene.start().await?;
+    scene.delete_after(&mut start).await?;
+    idle_eviction_tests::sql(database, "UPDATE runners SET provider='tart'").await?;
+    scene.world.manager.tart_down.store(true, Ordering::SeqCst);
+    for _ in 0..4 {
+        scene.pass().await?;
+    }
+    assert_eq!(scene.left(&start), NOTHING);
+    let looks: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM github_runner_cleanup),
+                (SELECT COUNT(*) FROM audit_events WHERE action='runner.github_cleanup_completed')",
+    )
+    .fetch_one(database)
+    .await?;
+    assert_eq!(looks, (0, 1), "looks to come, and done");
+    scene.finish().await
 }
 
 /// The registration made after the deletion is not forgotten when the database
