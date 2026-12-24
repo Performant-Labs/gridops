@@ -447,10 +447,27 @@ macro_rules! run_runner_on_the_way {
 /// With `but_for $requests`, a JSON array, those start requests don't count while
 /// they wait for a machine: they wait in other pools, for a job this one counts
 /// ([`waiting_elsewhere`](crate::PoolDemand::waiting_elsewhere)).
+///
+/// With `placed` no runner counts that still waits for a machine: whether the run
+/// has a job left for the next one that a machine takes. With `in_pool $pool` none
+/// counts that waits for a machine in another pool than `$pool`.
 #[macro_export]
 macro_rules! run_needs_runner {
     ($run:literal, $label:literal) => {
         $crate::run_needs_runner!(@counting $run, $label, "")
+    };
+    ($run:literal, $label:literal, placed) => {
+        $crate::run_needs_runner!(@counting $run, $label,
+            " AND NOT EXISTS (SELECT 1 FROM workload_intents waits
+                WHERE waits.workload_id=coming.id AND waits.status='queued')")
+    };
+    ($run:literal, $label:literal, in_pool $pool:literal) => {
+        $crate::run_needs_runner!(@counting $run, $label, concat!(
+            " AND NOT EXISTS (SELECT 1 FROM workload_intents waits
+                WHERE waits.workload_id=coming.id AND waits.status='queued' AND waits.pool_id!=",
+            $pool,
+            ")"
+        ))
     };
     ($run:literal, $label:literal, but_for $requests:literal) => {
         $crate::run_needs_runner!(@counting $run, $label, concat!(
@@ -516,36 +533,24 @@ pub const RUN_NEEDS_RUNNER: &str = concat!(
     " FROM (SELECT ?1 AS run_id,?2 AS label) wanted"
 );
 
-/// The start requests that still wait for a machine for the run of runner `?1`,
-/// which a machine has just taken, the newest first and those of other pools
-/// before the runner's own. With each, how many runners the run has on the way,
-/// how many of them no longer wait, and how many jobs wait for them.
-pub const REQUESTS_BESIDE: &str = concat!(
-    "SELECT request.id,
-            (SELECT COUNT(*) FROM runners coming WHERE coming.target_run_id=placed.target_run_id
-               AND lower(coming.target_run_label)=lower(placed.target_run_label) AND ",
-    crate::run_runner_on_the_way!("coming"),
-    "),
-            (SELECT COUNT(*) FROM runners coming WHERE coming.target_run_id=placed.target_run_id
-               AND lower(coming.target_run_label)=lower(placed.target_run_label) AND ",
-    crate::run_runner_on_the_way!("coming"),
-    " AND NOT EXISTS (SELECT 1 FROM workload_intents waits
-                        WHERE waits.workload_id=coming.id AND waits.status='queued')),
-            (SELECT COUNT(*) FROM workflow_jobs waiting_job
-               JOIN workflow_runs waiting_run ON waiting_run.id=waiting_job.run_id
-              WHERE waiting_job.run_id=placed.target_run_id AND waiting_job.status='queued'
-                AND waiting_run.status!='completed' AND ",
-    crate::asks_only_for!("waiting_job", "placed.target_run_label"),
-    "),
-            request.pool_id!=placed.pool_id
-       FROM runners placed
+/// Whether the run of runner `?1` has more jobs waiting for the runner's label than
+/// runners that a machine or the built-in host has taken
+/// ([`run_needs_runner!`](crate::run_needs_runner)). No row for a runner that is for
+/// any job.
+pub const RUN_NEEDS_A_PLACED_RUNNER: &str = concat!(
+    "SELECT ",
+    crate::run_needs_runner!("asking.target_run_id", "asking.target_run_label", placed),
+    " FROM runners asking WHERE asking.id=?1 AND asking.target_run_id IS NOT NULL"
+);
+
+/// The other start requests that still wait for a machine for the run and label of
+/// runner `?1`, in whichever pool.
+pub const REQUESTS_BESIDE: &str = "SELECT request.id FROM runners placed
        JOIN runners other ON other.target_run_id=placed.target_run_id AND other.id!=placed.id
         AND lower(other.target_run_label)=lower(placed.target_run_label)
         AND other.status='starting' AND other.deleted_at IS NULL
        JOIN workload_intents request ON request.workload_id=other.id AND request.status='queued'
-      WHERE placed.id=?1
-      ORDER BY 5 DESC,request.created_at DESC,request.id DESC"
-);
+      WHERE placed.id=?1";
 
 /// The runners on the way for the runs in the JSON array `?1`, by run, label
 /// (lower case) and pool.

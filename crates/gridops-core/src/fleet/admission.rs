@@ -359,8 +359,21 @@ async fn evaluate(
         if pass == Pass::Probe {
             return Ok(None);
         }
+        let needed = run_needs_a_placed_runner(tx, &intent.workload_id).await?;
+        if needed == Some(false) {
+            service::withdraw_queued_in(
+                tx,
+                &intent.id,
+                "run_needs_no_runner",
+                "The workflow run this runner was for has a runner for each waiting job.",
+            )
+            .await?;
+            return Ok(Some(AdmissionOutcome::Noop));
+        }
         insert_admission(tx, &intent, &candidate, now).await?;
-        withdraw_beside(tx, &intent.workload_id).await?;
+        if needed.is_some() {
+            withdraw_beside(tx, &intent.workload_id).await?;
+        }
         return Ok(Some(AdmissionOutcome::Admitted));
     }
     // A machine with room that only prepares too many runners takes it soon,
@@ -375,27 +388,35 @@ async fn evaluate(
     reject(tx, pass, &recorded, &intent.id, reason, now).await
 }
 
-/// Withdraws the start requests that the placement of `runner` leaves its workflow
-/// run no job for. A run whose request waits in one pool gets another in the pool
-/// that counts its job by now, and the machine that has room first decides (#439).
-/// One request too many goes for each runner placed, one of another pool if there
-/// is one, and all of them once every job has a placed runner. So a run never has
-/// more placed runners than jobs, and keeps every chance it has until then.
-async fn withdraw_beside(tx: &mut Transaction<'_, Sqlite>, runner: &str) -> Result<(), FleetError> {
-    let beside: Vec<(String, i64, i64, i64, bool)> =
-        sqlx::query_as(crate::per_run::REQUESTS_BESIDE)
+/// Whether the workflow run of `runner` has a job left for one more placed runner;
+/// `None` for a runner that is for any job. A job may have been cancelled since the
+/// runner was asked for.
+async fn run_needs_a_placed_runner(
+    tx: &mut Transaction<'_, Sqlite>,
+    runner: &str,
+) -> Result<Option<bool>, FleetError> {
+    Ok(
+        sqlx::query_scalar(crate::per_run::RUN_NEEDS_A_PLACED_RUNNER)
             .bind(runner)
-            .fetch_all(&mut **tx)
-            .await?;
-    let Some((_, coming, placed, jobs, _)) = beside.first() else {
+            .fetch_optional(&mut **tx)
+            .await?,
+    )
+}
+
+/// Withdraws the start requests that wait beside `runner`, just placed, for its
+/// workflow run, once every job of the run has a placed runner. A run whose request
+/// waits in one pool gets another in the pool that counts its job by now, and the
+/// machine that has room first decides (#439). Until every job is served no request
+/// is one too many: whichever goes might be the one a machine takes next.
+async fn withdraw_beside(tx: &mut Transaction<'_, Sqlite>, runner: &str) -> Result<(), FleetError> {
+    if run_needs_a_placed_runner(tx, runner).await? == Some(true) {
         return Ok(());
-    };
-    let too_many = if placed >= jobs {
-        beside.len()
-    } else {
-        usize::from(coming > jobs)
-    };
-    for (request, ..) in beside.iter().take(too_many) {
+    }
+    let beside: Vec<String> = sqlx::query_scalar(crate::per_run::REQUESTS_BESIDE)
+        .bind(runner)
+        .fetch_all(&mut **tx)
+        .await?;
+    for request in &beside {
         service::withdraw_queued_in(
             tx,
             request,
