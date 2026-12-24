@@ -179,8 +179,13 @@ impl Read {
                     repository_id: 10,
                     labels: Vec::new(),
                 });
-                let claim =
-                    per_run::claim_for_a_place(connection, "pool-gh", runner, Some(&run), &shown);
+                let claim = per_run::claim_for_a_place(
+                    connection,
+                    "pool-gh",
+                    runner,
+                    Some((&run, 0)),
+                    &shown,
+                );
                 format!("{:?}", claim.await?)
             }
             Self::ClaimedRunnersJobs => {

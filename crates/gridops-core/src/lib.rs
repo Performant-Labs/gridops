@@ -23,9 +23,9 @@ pub mod runner_jobs;
 pub mod tart_host;
 
 pub use autoscaling::{
-    LINUX_RUNNER_LABEL, MACOS_RUNNER_LABEL, PoolDemand, PoolPlaces, PoolStanding, ProviderCapacity,
-    QueuedJob, QueuedJobOwner, QueuedStart, RepositoryCapacity, RequestElsewhere, RunTarget,
-    RunnerPurpose, WaitingJobOwner, WaitingJobPools, assigned_queued_jobs,
+    JobWithoutRunner, LINUX_RUNNER_LABEL, MACOS_RUNNER_LABEL, PoolDemand, PoolPlaces, PoolStanding,
+    ProviderCapacity, QueuedJob, QueuedJobOwner, QueuedStart, RepositoryCapacity, RequestElsewhere,
+    RunTarget, RunnerPurpose, WaitingJobOwner, WaitingJobPools, assigned_queued_jobs,
     compatible_runner_provider, effective_runner_labels, is_catch_all_label,
     is_runner_system_label, next_runner_provider, next_runner_repository, plain_queued_jobs,
     platform_eligibility, pool_demand, pool_places, pool_platform_labels, pool_room_for_runs,

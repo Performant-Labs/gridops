@@ -193,7 +193,7 @@ number of runners. Those have the plain label, so they can't take a per-run job.
 ## Known limits
 
 [The check before you switch it on](#switch-it-on) excludes all of these but the
-last group (#432).
+last two groups (#432).
 They don't depend on a pool's own `perRunRunners` setting: it is enough that a
 job asks for its run's label and the pool carries that label.
 
@@ -209,16 +209,21 @@ platforms.
   its machine has proved it gone, and the host may be full by then. The run keeps
   the place for half an hour the first time, or until the host refuses it for another
   reason than a lack of room. No job behind the run gets the place meanwhile, and a
-  start request behind it that would take the place on a machine is withdrawn.
-  After that a further idle runner goes only once the host has admitted a run, and
-  the run keeps that place twice as long as the last one, up to 32 hours. On
-  the built-in Docker host, which has no line, that is so from the start. A
-  reconciler that restarts forgets the kept place, so the run can cost one more
-  runner.
+  start request behind it that would take the place on a machine is withdrawn. If
+  another idle runner is left that no job needs, it makes way for the next of those
+  jobs instead. A pool keeps one place at a time.
+  After that a further idle runner goes for this run only once the host has admitted
+  one, and the run keeps that place twice as long as the last one, up to 32 hours. On
+  the built-in Docker host, which has no line, that is so from the start. The
+  reconciler has the kept place in memory only: after a restart, or when a second
+  reconciler has filled the place, the run can cost one more runner. In the second
+  case its time goes on and does not start again.
 - **The next plain runner may not be for the oldest plain job.** A pool with two
   platforms starts it on the platform that lacks the most runners, not on the one
   of the oldest job. Only prioritised jobs, and those that have waited longer
-  than the pool's priority window, go by age there.
+  than the pool's priority window, go by age there. While a run waits in a pool that
+  also uses the built-in host, a job that no idle runner can take gets a runner of
+  its own platform and repository instead.
 
 **Two pools with the same label that share a machine** have no common start
 order. Each serves its own waiting jobs in order, but when both want the
@@ -234,6 +239,12 @@ of the other.
   its repository is prioritised or has an older job waiting. Such a pool can also
   hold back its plain jobs behind a run whose repository no machine is allowed to
   serve.
+
+**A pool on fleet machines only whose `queueScaleFactor` is above 1.** While older
+plain jobs stay queued that nobody takes, a full pool can swap its idle runners for
+new ones of the same kind, and a younger run waits as long: a job's second runner
+goes before the run. The check doesn't look for it. In a pool that also uses the
+built-in host a job's further runners come after the runs.
 
 **These can happen in every pool.** They change no order between waiting jobs for
 longer than a moment, so the check doesn't look for them:

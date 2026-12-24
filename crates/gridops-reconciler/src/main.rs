@@ -1169,6 +1169,8 @@ async fn reconcile_pool(
             .filter(|runner| !per_run::is_for_a_run(runner) && active_status(&runner.status))
             .count()
     };
+    let mixed = starts_on_the_host(app, pool, builtin_enabled).await?;
+    let mut turns = Vec::new();
     let mut starts = Vec::new();
     if !provisioning_blocked && !pool.paused {
         let missing = usize::try_from(desired)?.saturating_sub(plain_active(&refreshed));
@@ -1176,7 +1178,9 @@ async fn reconcile_pool(
             .await?
             .plain
             <= 0;
-        starts = per_run::starts(&demand, missing, full);
+        (turns, starts) = per_run::starts(&demand, missing, mixed, full)
+            .into_iter()
+            .unzip();
     }
     let runs_wait = starts
         .iter()
@@ -1185,11 +1189,12 @@ async fn reconcile_pool(
     let mut removed = cleaned_up;
     let mut capacity_deferred = false;
     let mut held_back = false;
-    let mut starting = per_run::Starting::new(&demand);
+    let mut starting = per_run::Starting::new(&demand, mixed);
     starting.kept_place = per_run::kept_place(app, view, pool, builtin_enabled, &demand).await?;
-    starting.kept_turn = starts.iter().position(|purpose| {
+    let kept = starts.iter().position(|purpose| {
         matches!(purpose, RunnerPurpose::Run(run) if starting.kept_place.as_ref() == Some(run))
     });
+    starting.kept_turn = kept.map(|at| turns[at]);
     if !provisioning_blocked && !pool.paused {
         per_run::hold_platforms_without_machines(app, pool, builtin_enabled, &mut starting).await?;
         per_run::free_the_kept_place(app, pool, &starting).await?;
@@ -1237,7 +1242,7 @@ async fn reconcile_pool(
         if starting.done.contains(purpose) {
             continue;
         }
-        starting.at = at;
+        starting.at = turns[at];
         let attempt = start_next(
             app,
             view,
@@ -3443,7 +3448,7 @@ async fn start_next(
         } else {
             let room = per_run::Room::Provider(provider);
             // Only the host is full, unless the pool has no place either.
-            let for_place = starting.makes_way.then_some(purpose);
+            let for_place = starting.makes_way.then_some((purpose, starting.withheld));
             let lookups = &mut starting.lookups;
             per_run::make_room(app, view, pool, starting.demand, room, for_place, lookups).await?
                 == per_run::Freed::One
@@ -3487,8 +3492,18 @@ async fn provision(
     }
     let all_profiles = fleet::profiles(app, &pool.id).await?;
     let mut profiles = all_profiles.as_slice();
+    // A plain start for one job goes to a platform that runs the job, or to the
+    // built-in host if none does, whatever the pool lacks most (#432).
+    let for_a_job = run.is_none().then(|| starting.asked_for(None)).flatten();
+    let serving;
+    if let Some((_, labels)) = for_a_job {
+        serving = fleet::profiles_for(pool, profiles, labels);
+        profiles = &serving;
+    }
     let mut chosen = match run {
-        None => fleet::choose_profile(app, pool, profiles).await?,
+        None => fleet::choose_profile(app, pool, profiles)
+            .await?
+            .map(|(profile, behind)| (profile, behind || for_a_job.is_some())),
         Some(run) => fleet::run_profile(app, pool, profiles, run)
             .await?
             .map(|profile| (profile, true)),
@@ -3514,6 +3529,7 @@ async fn provision(
             profiles = &others;
             chosen = fleet::choose_profile(app, pool, profiles)
                 .await?
+                .map(|(profile, behind)| (profile, behind || for_a_job.is_some()))
                 .filter(|(_, behind)| *behind);
             if chosen.is_none() {
                 return Ok(ProvisionAttempt::NoDemand);
@@ -3523,7 +3539,7 @@ async fn provision(
     let Some((profile, behind)) = chosen else {
         // A run's jobs that no machine's platform runs are for the built-in
         // host, unless the pool runs on machines only.
-        if machines_only(profiles) {
+        if machines_only(&all_profiles) {
             return Ok(ProvisionAttempt::NoDemand);
         }
         return provision_on_host(app, view, pool, builtin_enabled, run, starting).await;
@@ -3557,11 +3573,9 @@ async fn provision(
             Ok(ProvisionAttempt::NoDemand)
         };
     }
-    let for_the_host = per_run::is_for_the_host(starting, run, behind);
     match placement {
         Placement::Machines | Placement::MachinesFirst => {
-            if !for_the_host
-                && fleet::machine_ready(app, pool, profile, run).await?
+            if fleet::machine_ready(app, pool, profile, run).await?
                 && per_run::make_way_on_machines(app, view, pool, profile, run, starting).await?
             {
                 on_machine(starting).await
@@ -3575,8 +3589,8 @@ async fn provision(
             if (matches!(
                 attempt,
                 ProvisionAttempt::Deferred { .. } | ProvisionAttempt::Refused
-            ) || (run.is_some() && matches!(attempt, ProvisionAttempt::NoDemand)))
-                && !for_the_host
+            ) || ((run.is_some() || for_a_job.is_some())
+                && matches!(attempt, ProvisionAttempt::NoDemand)))
                 && fleet::machine_ready(app, pool, profile, run).await?
                 && per_run::make_way_on_machines(app, view, pool, profile, run, starting).await?
             {
@@ -3715,6 +3729,20 @@ fn platform_placement(
     )
 }
 
+/// Whether the built-in host is one of those the pool starts runners on.
+async fn starts_on_the_host(app: &Reconciler, pool: &Pool, builtin_enabled: bool) -> Result<bool> {
+    use gridops_core::fleet::targets::Placement;
+    if builtin_host::host_providers(builtin_enabled, pool_providers(pool)).is_empty() {
+        return Ok(false);
+    }
+    let profiles = fleet::profiles(app, &pool.id).await?;
+    Ok(!machines_only(&profiles)
+        || profiles.iter().any(|profile| {
+            let (placement, host) = platform_placement(pool, builtin_enabled, profile);
+            host && placement != Placement::Machines
+        }))
+}
+
 /// Whether the pool runs on machines only, so that the built-in host takes none
 /// of the jobs no machine's platform runs.
 fn machines_only(profiles: &[gridops_core::fleet::targets::Profile]) -> bool {
@@ -3767,9 +3795,11 @@ async fn provision_on_host(
     let runner_id = uuid::Uuid::new_v4().to_string();
     let suffix = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
     let runner_name = format!("{}-{suffix}", pool.name);
+    // What the one run or job that the start is for needs (#409, #432).
+    let asked_for = starting.asked_for(run);
     let target_repository = if pool.scope == "repository" {
-        Some(match run {
-            Some(run) => per_run::repository(app, run).await?,
+        Some(match asked_for {
+            Some((repository, _)) => per_run::repository(app, repository).await?,
             None => next_runner_repository(&app.database, &pool.id, pool.queue_scale_factor)
                 .await?
                 .context("runner pool has no available repositories")?,
@@ -3783,7 +3813,7 @@ async fn provision_on_host(
         // pool waits, and a host-first pool falls back to a ready fleet
         // machine. It is not "nothing to do". For a run it is only that run's
         // jobs that wait: the pool may have others for its machines (#409).
-        if run.is_none()
+        if asked_for.is_none()
             && let Some(provider) = unavailable
         {
             return Ok(ProvisionAttempt::Deferred {
@@ -3799,22 +3829,22 @@ async fn provision_on_host(
     }
     let labels = serde_json::from_str::<Vec<String>>(&pool.labels).unwrap_or_default();
     // A pool with a GitLab connection runs GitLab runners (#139). A run is
-    // always GitHub's (#409).
-    let gitlab_connection = if run.is_some() {
+    // always GitHub's (#409), and so is a job that a start is for.
+    let gitlab_connection = if asked_for.is_some() {
         None
     } else {
         gitlab_lifecycle::next_connection(app, &pool.id).await?
     };
-    let pending_bitbucket_connection = if gitlab_connection.is_some() || run.is_some() {
+    let pending_bitbucket_connection = if gitlab_connection.is_some() || asked_for.is_some() {
         None
     } else {
         next_bitbucket_connection(app, &pool.id).await?
     };
-    let provider = if let Some(run) = run {
+    let provider = if let Some((_, asked)) = asked_for {
         // `None` when the one that runs the job is out of reach: the
         // pool's other jobs go on.
         let Some(provider) =
-            compatible_runner_provider(&providers, &run.labels, &labels, pool.exclusive_labels)
+            compatible_runner_provider(&providers, asked, &labels, pool.exclusive_labels)
         else {
             return Ok(ProvisionAttempt::NoDemand);
         };
