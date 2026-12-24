@@ -333,18 +333,21 @@ pub async fn user_access_token(state: &AppState, user_id: &str) -> ApiResult<Str
 }
 
 /// Stores the tokens GitHub gave for the refresh token the row held, sealed,
-/// as `sealed_refresh`.
+/// as `sealed_refresh`. When the row no longer holds that one, the
+/// authorization was revoked meanwhile (#408) or the tokens were replaced:
+/// nothing is stored and the answer is `Unauthorized`.
 async fn save_refreshed_tokens(
     state: &AppState,
     user_id: &str,
-    _sealed_refresh: &str,
+    sealed_refresh: &str,
     access_token: &str,
     refreshed: &TokenResponse,
 ) -> ApiResult<()> {
     let now = now_millis();
-    sqlx::query(
+    let saved = sqlx::query(
         r#"UPDATE users SET access_token=?,access_token_expires_at=?,refresh_token=?,
-           refresh_token_expires_at=COALESCE(?,refresh_token_expires_at),updated_at=? WHERE id=?"#,
+           refresh_token_expires_at=COALESCE(?,refresh_token_expires_at),updated_at=?
+           WHERE id=? AND refresh_token=?"#,
     )
     .bind(state.vault.seal(access_token).map_err(ApiError::Internal)?)
     .bind(refreshed.expires_in.map(|seconds| now + seconds * 1_000))
@@ -363,8 +366,12 @@ async fn save_refreshed_tokens(
     )
     .bind(now)
     .bind(user_id)
+    .bind(sealed_refresh)
     .execute(&state.database)
     .await?;
+    if saved.rows_affected() == 0 {
+        return Err(ApiError::Unauthorized);
+    }
     Ok(())
 }
 
@@ -811,6 +818,10 @@ const FORGET_GITHUB_TOKENS: &str = "UPDATE users SET access_token = '', \
 /// tokens. The user row stays, since the fleet history names it and deleting
 /// it would read that history under the write lock; signing in again fills it
 /// with new tokens. An unknown account is no error.
+///
+/// Nothing else changes: the user keeps their role, their access to
+/// installations and their `GridOps` API tokens, which stay valid until they
+/// expire or are revoked.
 #[cfg_attr(
     not(test),
     expect(
