@@ -1116,9 +1116,12 @@ async fn reconcile_pool(
     // finish their job first. Nothing replaces them there.
     let mut retired = 0;
     if is_pass && !builtin_enabled {
-        for runner in runners(app, &pool.id).await?.iter().filter(|runner| {
+        let mut on_it = runners(app, &pool.id).await?;
+        on_it.retain(|runner| {
             !per_run::is_for_a_run(runner) && builtin_host::retire_when_off(builtin_enabled, runner)
-        }) {
+        });
+        on_it.sort_by_key(|runner| app.sightings.removals.failed_at(&runner.id));
+        for runner in &on_it {
             if delete_runner(app, view, pool, runner).await? {
                 retired += 1;
             }
@@ -4514,6 +4517,8 @@ async fn retire_runner(
     }
     // The GitHub registration that was found and removed.
     let mut removed = deregistered;
+    // What the operator is told once it is gone.
+    let mut word = None;
     if runner.ci_platform == "bitbucket" {
         // A runner whose registration failed never reached Bitbucket, so there
         // is nothing to deregister. Requiring a UUID here used to fail every
@@ -4533,9 +4538,12 @@ async fn retire_runner(
                 .context("GitHub App credentials are unavailable")?;
             deregister_idle(&app.github, &token, &registration).await
         };
-        match app.sightings.removals.ask(deregistered).await {
-            Ok(Deregistered::Gone(id)) => removed = id,
-            Ok(Deregistered::HasAJob) if runner.status != "failed" => {
+        let removals = &app.sightings.removals;
+        let passes = app.sightings.both_passes();
+        match removals.ask(&runner.id, passes, deregistered).await {
+            Some(Ok(Deregistered::Gone(id))) => removed = id,
+            Some(Ok(Deregistered::HasAJob)) if runner.status != "failed" => {
+                removals.forget(&runner.id);
                 tracing::info!(runner_id = %runner.id, "GitHub says the runner is running a job; keeping it");
                 let now = now_millis();
                 sqlx::query(
@@ -4547,10 +4555,13 @@ async fn retire_runner(
                 .await?;
                 return Ok(false);
             }
-            Ok(Deregistered::HasAJob) => {}
-            Err(error) => {
-                if removals::stays(app, pool, runner, &error).await? {
-                    return Ok(false);
+            Some(Ok(Deregistered::HasAJob)) => {}
+            unconfirmed => {
+                let error = unconfirmed.and_then(Result::err);
+                match removals::fate(app, pool, runner, error.as_ref()).await? {
+                    removals::Fate::Stays => return Ok(false),
+                    removals::Fate::Goes => {}
+                    removals::Fate::GoesUnconfirmed(message) => word = Some(message),
                 }
                 tracing::warn!(runner_id = %runner.id, error = ?error, "could not remove GitHub runner registration");
             }
@@ -4617,6 +4628,10 @@ async fn retire_runner(
         json!({ "poolId": pool.id }),
     )
     .await?;
+    app.sightings.removals.forget(&runner.id);
+    if let Some(message) = word {
+        removals::tell(app, pool, runner, "runner.removed_unconfirmed", &message).await?;
+    }
     Ok(true)
 }
 

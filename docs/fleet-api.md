@@ -927,19 +927,20 @@ GridOps can learn of a job after GitHub gave it to a runner. So an idle GitHub
 runner that a pool can do without goes only once GitHub proves that it has no job:
 GitHub removes its registration, which it refuses while a job runs, or no longer
 lists the runner. If GitHub says that it is running a job, it stays and is shown
-busy. After any other answer, or none within 10 seconds, it stays, and the next
-pass asks again, about other runners first (#452).
+busy. After any other answer, or none in time, it stays, and the next pass asks again,
+about other runners first (#452).
 
 | Why it is to go | How long GitHub's errors keep it |
 | --- | --- |
-| The pool shrinks or has changed, its runners move to another repository, or the runner's own run is over | Until GitHub answers; for a registration it never removes, see #448 |
-| The pool is paused, or the built-in runner host is off | 10 minutes at most, then it goes with the event `runner.removed_unconfirmed`, unless an open job names it. A restart or a resumed pool begins the time again |
-| Somebody deletes or rebuilds the runner, or deletes the pool | Not at all |
+| The pool shrinks or has changed, its runners move to another repository, or the runner's own run is over | Until GitHub answers. After 10 minutes the event `runner.removal_unconfirmed` names it. If the app has lost access, or GitHub never removes the registration (#448), delete the runner by hand |
+| The pool is paused, or the built-in runner host is off | 10 minutes, then it goes with the event `runner.removed_unconfirmed`, unless an open job names it. GitHub has been asked about it by then, so with many runners and a GitHub that hangs it can take a few minutes more. A restart or a resumed pool begins the time again |
+| Somebody deletes or rebuilds the runner, or deletes its pool | Not at all. A pool with runners on machines can only be deleted once they have stopped: pause it, and they stop within the time above |
 | It failed, or has neither a container nor a place on a machine | Not at all |
 
-A pass waits at most 20 seconds in all for such removals, and at most about 20 more
-to try again those of runners that are gone already. The API's pool actions wait 5
-seconds for each and leave the rest to the reconciler.
+GitHub has 10 seconds for one runner, 3 once it has not answered in time, and 20 for
+all of a pass; trying again the registrations of runners that are gone takes at most
+about 20 more. The API's pool actions wait 5 seconds, and leave the other GitHub
+runners to the reconciler after the first one without an answer.
 
 ## Exclusive pools
 

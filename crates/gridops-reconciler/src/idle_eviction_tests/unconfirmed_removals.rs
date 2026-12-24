@@ -156,16 +156,14 @@ async fn a_registration_counts_as_gone_only_if_githubs_list_lacks_it_too() -> Re
         removal_answers(&setup, gone, 404, "Not Found");
         if let Some(listed) = list {
             let id: i64 = gone.path.rsplit('/').next().context("its id")?.parse()?;
-            let runners = if listed {
-                json!([{ "id": id, "name": gone.name, "os": "Linux", "status": "online", "busy": false, "labels": [] }])
+            let (id, name) = if listed {
+                (id, gone.name.as_str())
             } else {
-                json!([])
+                (id + 1_000, "another-runner")
             };
-            let count = usize::from(listed);
-            locked(&setup.github_registrations.pages).insert(
-                "/orgs/octo-org/actions/runners?per_page=100&page=1".to_owned(),
-                json!({ "total_count": count, "runners": runners }),
-            );
+            *locked(&setup.github_registrations.listed_runners) = vec![
+                json!({ "id": id, "name": name, "os": "Linux", "status": "online", "busy": false, "labels": [] }),
+            ];
         }
         sql(&setup.app.database, SURPLUS[0].1).await?;
         minutes(&setup, 2).await?;
@@ -272,6 +270,111 @@ async fn a_runner_with_a_job_stays_past_the_limit() -> Result<()> {
         setup.finish().await?;
     }
     Ok(())
+}
+
+/// GitHub hangs on two runners in every pass, so there may be no time to ask about a
+/// third. That it was not asked is no reason to remove it: it has a job. The two go
+/// after the limit.
+#[tokio::test]
+async fn no_runner_goes_unless_github_was_asked_about_it() -> Result<()> {
+    for (why, change) in SWITCHED_OFF {
+        for with_job in 0..3 {
+            let (setup, started) = idle(3).await?;
+            for runner in &started {
+                removal_answers(&setup, runner, 0, "");
+            }
+            removal_answers(
+                &setup,
+                &started[with_job],
+                422,
+                "Runner is currently running a job and cannot be deleted.",
+            );
+            sql(&setup.app.database, change).await?;
+            for _ in 0..7 {
+                wait(&setup.app.database, 3).await?;
+                pass(&setup).await?;
+            }
+            for (index, runner) in started.iter().enumerate() {
+                assert_eq!(
+                    in_service(&setup, runner).await?,
+                    index == with_job,
+                    "{why}, {index} of {with_job}"
+                );
+            }
+            setup.finish().await?;
+        }
+    }
+    Ok(())
+}
+
+/// The first pool's runner, which GitHub hangs on, does not keep a later pool from
+/// shrinking.
+#[tokio::test]
+async fn a_hanging_runner_does_not_keep_another_pool_from_shrinking() -> Result<()> {
+    let (setup, started) = idle(3).await?;
+    let database = &setup.app.database;
+    let (last, first) = started.split_last().context("three runners")?;
+    // A pool that comes later in every pass gets the third runner.
+    sql(
+        database,
+        &format!(
+            r#"INSERT INTO runner_pools (id,installation_id,name,scope,image,provider,providers,labels,docker_image,tart_image,desired_count,min_count,max_count,autoscaling_enabled,created_at,updated_at)
+                 VALUES ('later',1,'later','organization','runner:latest','docker','["docker"]','["later"]','runner:latest','',0,0,5,1,99,99);
+               UPDATE runners SET pool_id='later' WHERE id='{}';
+               {}"#,
+            last.id, SURPLUS[0].1
+        ),
+    )
+    .await?;
+    for runner in first {
+        removal_answers(&setup, runner, 0, "");
+    }
+    minutes(&setup, 4).await?;
+    assert!(!in_service(&setup, last).await?);
+    for runner in first {
+        assert!(in_service(&setup, runner).await?);
+    }
+    setup.finish().await
+}
+
+/// A runner that can't go because GitHub never confirms it is named to the operator,
+/// once.
+#[tokio::test]
+async fn the_operator_is_told_of_a_runner_that_cannot_go() -> Result<()> {
+    let (setup, started) = idle(1).await?;
+    removal_answers(&setup, &started[0], 403, "Resource not accessible");
+    sql(&setup.app.database, SURPLUS[0].1).await?;
+    let told = async || -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COUNT(*) FROM runner_events WHERE event='runner.removal_unconfirmed'",
+        )
+        .fetch_one(&setup.app.database)
+        .await?)
+    };
+    minutes(&setup, 9).await?;
+    assert_eq!(told().await?, 0);
+    minutes(&setup, 10).await?;
+    assert_eq!(told().await?, 1);
+    assert!(in_service(&setup, &started[0]).await?);
+    setup.finish().await
+}
+
+/// Past the limit the manager can't remove the container: the runner stays, and
+/// nobody is told that it went before it has.
+#[tokio::test]
+async fn a_removal_past_the_limit_is_told_once_it_is_done() -> Result<()> {
+    let (setup, started) = idle(1).await?;
+    removal_answers(&setup, &started[0], 500, "It broke");
+    sql(&setup.app.database, SWITCHED_OFF[0].1).await?;
+    setup.manager.removal_fails.store(true, Ordering::SeqCst);
+    minutes(&setup, 15).await?;
+    assert!(in_service(&setup, &started[0]).await?);
+    assert_eq!(told(&setup, &started[0]).await?, Vec::<String>::new());
+    setup.manager.removal_fails.store(false, Ordering::SeqCst);
+    minutes(&setup, 2).await?;
+    assert!(!in_service(&setup, &started[0]).await?);
+    assert_eq!(told(&setup, &started[0]).await?, ["warning"]);
+    setup.finish().await
 }
 
 /// Time in which nobody wanted the runner gone does not count.

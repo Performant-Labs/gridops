@@ -300,9 +300,10 @@ impl World {
 /// this crate's [`delete_runner`], the reconciler's version of the API's
 /// `delete_runner_resources`: both remove the registration by the id on the row
 /// or else by name, then the container if the row has one, then mark the row
-/// deleted. They differ where the reconciler waits and the API does not: this
-/// one refuses a runner that GitHub says runs a job, or whose Tart start is under
-/// way in the same process. So the deletion is another process's, as during a
+/// deleted. They differ where the reconciler waits and the API, told to delete the
+/// runner, does not: this one keeps a runner that has not failed when GitHub says
+/// that it runs a job, or nothing (#452), so it is given one that has; and it
+/// refuses one whose Tart start is under way in the same process. So the deletion is another process's, as during a
 /// deploy, which knows of no such start. A fix in one of the two does not fix the
 /// other.
 async fn delete(app: &Reconciler, what: What, pool_id: &str, runner_id: &str) -> Result<Deletion> {
@@ -330,8 +331,12 @@ async fn delete(app: &Reconciler, what: What, pool_id: &str, runner_id: &str) ->
         if what == What::Runner && runner.id != runner_id {
             continue;
         }
-        if !delete_runner(app, &view, &pool, &runner).await? {
-            bail!("the runner was not deleted: {runner:?}");
+        let ordered = Runner {
+            status: "failed".into(),
+            ..runner
+        };
+        if !delete_runner(app, &view, &pool, &ordered).await? {
+            bail!("the runner was not deleted: {ordered:?}");
         }
     }
     if what == What::Pool && !targets::delete_pool(&app.database, pool_id).await? {

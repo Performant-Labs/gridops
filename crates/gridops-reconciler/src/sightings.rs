@@ -130,6 +130,11 @@ impl Sightings {
         self.passes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// When the pass before this one began, and this one.
+    pub(super) fn both_passes(&self) -> (Option<Instant>, Option<Instant>) {
+        *self.passes()
+    }
+
     /// When the pass before this one began.
     pub(super) fn previous_pass(&self) -> Option<Instant> {
         self.passes().0

@@ -4733,7 +4733,11 @@ async fn set_pool_paused(
     }
     if paused {
         let runners = runners_for_pool(state, pool_id).await?;
-        remove_idle(state, user, runners.iter().filter(|runner| !runner.busy)).await?;
+        let idle = runners
+            .iter()
+            .filter(|runner| !runner.busy)
+            .collect::<Vec<_>>();
+        remove_idle(state, user, &idle).await?;
     } else {
         reconcile_pool(state, user, pool_id).await?;
     }
@@ -4837,7 +4841,11 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
         .into_iter()
         .filter(|runner| runner.runner_status == "failed" && !out_of_sight(runner))
         .collect::<Vec<_>>();
+    let began = tokio::time::Instant::now();
     for runner in &failed {
+        if began.elapsed() >= FAILED_REMOVALS_LIMIT {
+            break;
+        }
         delete_runner_resources(state, user, runner, Removal::Upkeep).await?;
     }
     let mut rotated = 0;
@@ -4852,7 +4860,7 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
                 && !out_of_sight(runner)
         })
     {
-        rotated = remove_idle(state, user, [&stale]).await?;
+        rotated = remove_idle(state, user, &[&stale]).await?;
     }
     if pool.paused {
         let idle = runners_for_pool(state, pool_id)
@@ -4865,7 +4873,7 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
                     && !out_of_sight(runner)
             })
             .collect::<Vec<_>>();
-        let removed = remove_idle(state, user, &idle).await?;
+        let removed = remove_idle(state, user, &idle.iter().collect::<Vec<_>>()).await?;
         let active = runners_for_pool(state, pool_id)
             .await?
             .into_iter()
@@ -4926,8 +4934,9 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
             .filter(|runner| {
                 runner.ci_platform != "bitbucket" && !runner.busy && !out_of_sight(runner)
             })
-            .take(count);
-        removed = remove_idle(state, user, surplus).await?;
+            .take(count)
+            .collect::<Vec<_>>();
+        removed = remove_idle(state, user, &surplus).await?;
     }
     let final_runners = runners_for_pool(state, pool_id).await?;
     let final_active = final_runners
@@ -4985,22 +4994,31 @@ enum Ended {
 }
 
 /// Removes idle runners for upkeep; how many went. GitHub may take long to fail, so
-/// the first one it says nothing about ends this: the reconciler does the rest.
-async fn remove_idle<'a>(
+/// after the first one it says nothing about it is asked about no other: the
+/// reconciler does the rest of them. Other platforms' runners it does not hold up.
+async fn remove_idle(
     state: &AppState,
     user: &AuthUser,
-    runners: impl IntoIterator<Item = &'a RunnerAccess>,
+    runners: &[&RunnerAccess],
 ) -> ApiResult<usize> {
     let mut removed = 0;
+    let mut github_answers = true;
     for runner in runners {
+        if runner.ci_platform == "github" && !github_answers {
+            continue;
+        }
         match delete_runner_resources(state, user, runner, Removal::Upkeep).await? {
             Ended::Removed => removed += 1,
             Ended::HasAJob => {}
-            Ended::Unconfirmed => break,
+            Ended::Unconfirmed => github_answers = false,
         }
     }
     Ok(removed)
 }
+
+/// How long a pool action spends on removing failed runners. The request may last
+/// 30 seconds, and the reconciler removes the rest.
+const FAILED_REMOVALS_LIMIT: Duration = Duration::from_secs(10);
 
 /// How long GitHub may take to remove a registration.
 const DEREGISTRATION_LIMIT: Duration = Duration::from_secs(5);
@@ -5044,10 +5062,12 @@ async fn delete_runner_resources(
                         .bind(&runner.runner_id)
                         .execute(&state.database)
                         .await?;
+                        keep_registration(state, &runner.runner_id).await?;
                         return Ok(Ended::HasAJob);
                     }
                     Err(error) => {
                         tracing::warn!(runner_id = %runner.runner_id, error = ?error, "GitHub did not confirm that a runner has no job; keeping it");
+                        keep_registration(state, &runner.runner_id).await?;
                         return Ok(Ended::Unconfirmed);
                     }
                 }
@@ -5234,6 +5254,16 @@ async fn deregister_from_github(
             .map_err(ApiError::Internal)
     })
     .await
+}
+
+/// An earlier try to remove the runner may have left word to remove its
+/// registration. It stays in service, so that is not to be done.
+async fn keep_registration(state: &AppState, runner_id: &str) -> ApiResult<()> {
+    sqlx::query("DELETE FROM github_runner_cleanup WHERE id=?")
+        .bind(runner_id)
+        .execute(&state.database)
+        .await?;
+    Ok(())
 }
 
 /// What GitHub answers within [`DEREGISTRATION_LIMIT`].

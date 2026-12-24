@@ -169,6 +169,19 @@ async fn an_idle_runner_stays_when_github_answers_with_an_error() -> Result<()> 
     Ok(())
 }
 
+/// The reconciler leaves Bitbucket's runners of a paused pool to this request, so
+/// GitHub's silence must not keep them.
+#[tokio::test]
+async fn a_bitbucket_runner_goes_though_github_fails_about_another() -> Result<()> {
+    let world = World::new(500, "It broke").await?;
+    sqlx::query("UPDATE runners SET ci_platform='bitbucket',github_runner_id=NULL WHERE id='one'")
+        .execute(&world.f.database)
+        .await?;
+    world.act(POOL, json!({ "action": "pause" })).await?;
+    assert_eq!(world.left().await?, [("two".to_owned(), false)]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_runner_github_says_has_a_job_stays_and_is_busy() -> Result<()> {
     for (what, before, action) in actions() {
