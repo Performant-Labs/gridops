@@ -286,14 +286,15 @@ One thing changes for a pool that serves no per-run label too:
   runner checks it, so two reconcilers, or a pass and an action in the web app,
   can't both take the last place. An action that comes too late answers `409`.
 
-Everything else is as it was. In particular an idle runner on a machine gives way
+Everything else is as it was. In particular an idle GitHub runner that is online gives way on a machine
 when a request waits there for a job that the runner can't take, of its own pool or
 another, and the runner's own pool has a request waiting too: a pool that has all the
 runners it wants makes no room for others.
 
 A waiting job doesn't cost another idle runner while there is room for it on the way
 back (#437). That room counts for the requests in the order in which they get it, so a
-job behind an older request, with a job or without, costs a runner of its own. So does
+job behind an older request, with a job or without, costs a runner of its own, also when
+that request could go to another machine. So does
 one when something else took the room, or when the machine hasn't proved the first
 runner gone within five minutes. A job whose runner needs the room of several costs at
 least that many. It can cost more when several machines could take it, since one can go

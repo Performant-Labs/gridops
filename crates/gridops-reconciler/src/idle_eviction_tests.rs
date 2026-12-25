@@ -15,7 +15,7 @@ mod unconfirmed_removals;
 
 use super::*;
 use gitlab_lifecycle_tests::Fleet;
-use gridops_core::fleet::PlacementId;
+use gridops_core::fleet::{CiTarget, ExternalId, PlacementId, targets, warm_runner};
 use start_tests::{GitHubRegistrations, PASS_LIMIT, Setup};
 use std::sync::{MutexGuard, PoisonError};
 
@@ -1427,6 +1427,53 @@ async fn only_the_requests_a_runners_machine_could_take_count() -> Result<()> {
     )
     .await?;
     assert_eq!(elsewhere, [], "a machine none of them could run on");
+
+    // The platforms also serve another target, the only one the machine is granted now.
+    let other = targets::ensure_target(
+        database,
+        &CiTarget::GithubRepository {
+            installation_id: ExternalId::new(1)?,
+            repository_id: ExternalId::new(10)?,
+        },
+    )
+    .await?;
+    sql(
+        database,
+        &format!(
+            "INSERT INTO profile_ci_targets (profile_id,target_id,enabled) SELECT id,'{other}',1 FROM pool_execution_profiles;
+             INSERT INTO host_target_grants (host_id,target_id,allow_schedule,allow_docker_socket,revision) VALUES ('{machine}','{other}',1,1,1);
+             UPDATE host_target_grants SET revoked_at=1 WHERE target_id!='{other}';"
+        ),
+    )
+    .await?;
+    assert_eq!(
+        warm_runner::queued_requests_on(database, &machine).await?,
+        [],
+        "a machine that may not serve their target"
+    );
+    sql(database, "UPDATE host_target_grants SET revoked_at=NULL").await?;
+    assert_eq!(
+        warm_runner::queued_requests_on(database, &machine).await?,
+        here,
+        "the setup: only the grant was missing"
+    );
+
+    for failure in 0..3 {
+        sql(
+            database,
+            &format!(
+                "INSERT INTO fleet_events (id,host_id,kind,detail_json,created_at)
+                   VALUES ('failure-{failure}','{machine}','placement_failed','{{\"reason\":\"start_deadline_expired\"}}',{})",
+                now_millis() - 1000
+            ),
+        )
+        .await?;
+    }
+    assert_eq!(
+        warm_runner::queued_requests_on(database, &machine).await?,
+        [],
+        "a machine whose starts keep failing"
+    );
     full.finish().await
 }
 

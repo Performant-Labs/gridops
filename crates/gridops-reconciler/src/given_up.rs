@@ -21,6 +21,7 @@ use std::{
 };
 
 use gridops_core::fleet::warm_runner::QueuedRequest;
+use sqlx::SqliteConnection;
 use tokio::time::Instant;
 
 use super::{Reconciler, Result};
@@ -59,6 +60,15 @@ impl GivenUpRunners {
             .runners
             .retain(|given_up| given_up.since.elapsed() < HOLD);
         (noted.runners.clone(), noted.count)
+    }
+
+    /// The machines a runner was given up on.
+    pub(super) fn machines(&self) -> Vec<String> {
+        let (all, _) = self.all();
+        let mut machines: Vec<_> = all.into_iter().map(|given_up| given_up.machine).collect();
+        machines.sort_unstable();
+        machines.dedup();
+        machines
     }
 
     /// Notes that `runner` of `pool` on `machine` goes for a job that has no place
@@ -145,8 +155,11 @@ pub(super) struct Coming {
 }
 
 impl Coming {
-    pub(super) async fn load(app: &Reconciler) -> Result<Self> {
-        let (all, count) = app.sightings.given_up.all();
+    pub(super) async fn load(
+        given_up: &GivenUpRunners,
+        connection: &mut SqliteConnection,
+    ) -> Result<Self> {
+        let (all, count) = given_up.all();
         let mut coming = Self {
             count,
             ..Self::default()
@@ -166,7 +179,7 @@ impl Coming {
             let left: Vec<(i64, i64, i64)> = sqlx::query_as(LEFT_ON_THE_MACHINE)
                 .bind(serde_json::to_string(&runners)?)
                 .bind(&machine)
-                .fetch_all(&app.database)
+                .fetch_all(&mut *connection)
                 .await?;
             let left = left
                 .into_iter()
@@ -177,21 +190,15 @@ impl Coming {
         Ok(coming)
     }
 
-    /// The machines a runner was given up on.
-    pub(super) fn machines(&self) -> Vec<String> {
-        self.machines
-            .iter()
-            .map(|(machine, _)| machine.clone())
-            .collect()
-    }
-
     /// Which of the start requests with a job behind them have no place that is free or on
     /// its way on one of `machines`, whose requests these are. `order` is that of admission
     /// ([`warm_runner::admission_order`]).
     ///
     /// One counts as served only if the room holds it as well as every request admission
-    /// tries before it, with a job or without. When in doubt it is not: then its job costs
-    /// a warm runner more, but never waits for room that goes to another.
+    /// tries before it, with a job or without, whichever of the machines those take. In
+    /// doubt it is not, and then its job costs a warm runner more. One before it whose own
+    /// pool is full and gets no place is taken to need no room: it can still take some
+    /// when a runner of its pool elsewhere finishes, and then the job costs another.
     pub(super) fn without_a_place(
         &self,
         order: &[(String, String)],
@@ -215,7 +222,6 @@ impl Coming {
             }
             *ahead += 1;
         }
-        let with_a_job = first_with_a_job(waiting.iter().map(|(it, ..)| *it));
         // One of a full pool needs the place of a runner of that pool as well as room.
         let may_go = |(it, _, ahead): &(&Waiting, Vec<usize>, usize)| {
             !it.request.waits_for_its_pool()
@@ -223,10 +229,10 @@ impl Coming {
         };
         let mut unserved = HashSet::new();
         for (at, asked) in waiting.iter().enumerate() {
-            if !with_a_job.contains(asked.0.request.id.as_str()) {
+            if !asked.0.for_a_job {
                 continue;
             }
-            let mut left: Vec<(usize, Vec<Amount>)> = asked
+            let left: Vec<(usize, Vec<Amount>)> = asked
                 .1
                 .iter()
                 .filter_map(|index| {
@@ -237,14 +243,19 @@ impl Coming {
                     (!left.is_empty()).then(|| (*index, left.clone()))
                 })
                 .collect();
-            // Those with the fewest machines first: the others then take what is left,
-            // which is the worst for the one asked about.
-            let mut ahead: Vec<_> = waiting[..at].iter().filter(|other| may_go(other)).collect();
-            ahead.sort_by_key(|(_, on, _)| on.len());
-            for (it, on, _) in ahead {
-                take(&mut left, on, needs(&it.request));
-            }
-            if !may_go(asked) || !take(&mut left, &asked.1, needs(&asked.0.request)) {
+            let ahead: Vec<_> = waiting[..at].iter().filter(|other| may_go(other)).collect();
+            let fits_behind = |ahead: &[&(&Waiting, Vec<usize>, usize)]| {
+                let mut left = left.clone();
+                for (it, on, _) in ahead {
+                    take(&mut left, on, needs(&it.request));
+                }
+                take(&mut left, &asked.1, needs(&asked.0.request))
+            };
+            // In their order, and those with the fewest machines first: the others then
+            // take what is left, mostly the worst for the one asked about.
+            let mut fewest_first = ahead.clone();
+            fewest_first.sort_by_key(|(_, on, _)| on.len());
+            if !may_go(asked) || !fits_behind(&ahead) || !fits_behind(&fewest_first) {
                 unserved.insert(asked.0.request.id.clone());
             }
         }
@@ -259,32 +270,38 @@ pub(super) struct Waiting {
     pub(super) for_a_job: bool,
 }
 
-/// The jobs of a pool go to the first runners of their kind that start, whichever of the
-/// requests they were counted for: as many of the first requests of a kind as have a job.
-/// `waiting` is in the order of admission.
-fn first_with_a_job<'a>(waiting: impl Iterator<Item = &'a Waiting> + Clone) -> HashSet<&'a str> {
-    let kind = |request: &'a QueuedRequest| {
+/// `queued`, the oldest of each pool first, with those that have a job. `with_a_job` are
+/// the runners the pools count their jobs for. The jobs go to the first runners of their
+/// kind that start, whichever they were counted for, so as many of the first requests of
+/// that kind have one.
+pub(super) fn waiting(queued: Vec<QueuedRequest>, with_a_job: &HashSet<String>) -> Vec<Waiting> {
+    let kind = |request: &QueuedRequest| {
         (
-            request.pool_id.as_str(),
-            request.profile_id.as_str(),
-            request.target_id.as_str(),
-            request.for_a_run.then_some(request.id.as_str()),
+            request.pool_id.clone(),
+            request.profile_id.clone(),
+            request.target_id.clone(),
+            request.for_a_run.then(|| request.id.clone()),
         )
     };
     let mut jobs = HashMap::<_, usize>::new();
-    for it in waiting.clone().filter(|it| it.for_a_job) {
-        *jobs.entry(kind(&it.request)).or_default() += 1;
-    }
-    let mut first = HashSet::new();
-    for it in waiting {
-        if let Some(jobs) = jobs.get_mut(&kind(&it.request))
-            && *jobs > 0
-        {
-            *jobs -= 1;
-            first.insert(it.request.id.as_str());
+    for request in &queued {
+        if with_a_job.contains(&request.runner) {
+            *jobs.entry(kind(request)).or_default() += 1;
         }
     }
-    first
+    queued
+        .into_iter()
+        .map(|request| {
+            let mut for_a_job = false;
+            if let Some(jobs) = jobs.get_mut(&kind(&request))
+                && *jobs > 0
+            {
+                *jobs -= 1;
+                for_a_job = true;
+            }
+            Waiting { request, for_a_job }
+        })
+        .collect()
 }
 
 const fn needs(request: &QueuedRequest) -> Amount {
@@ -320,7 +337,7 @@ mod tests {
             id: id.to_owned(),
             runner: format!("runner-{id}"),
             pool_id: pool.to_owned(),
-            profile_id: "platform".to_owned(),
+            profile_id: if cpu_millis == 1000 { "platform" } else { id }.to_owned(),
             target_id: "target".to_owned(),
             for_a_run: false,
             queue_scale_factor: 1,
@@ -366,17 +383,16 @@ mod tests {
             .iter()
             .map(|(request, ..)| (request.id.clone(), request.pool_id.clone()))
             .collect();
+        let with_a_job = cases
+            .iter()
+            .filter(|(_, for_a_job, _)| *for_a_job)
+            .map(|(request, ..)| request.runner.clone())
+            .collect();
         let machines: Vec<_> = ["m1", "m2"]
             .map(|machine| {
-                let on_it = cases
-                    .iter()
-                    .filter(|(_, _, on)| on.contains(&machine))
-                    .map(|(request, for_a_job, _)| Waiting {
-                        request: request.clone(),
-                        for_a_job: *for_a_job,
-                    })
-                    .collect();
-                (machine.to_owned(), on_it)
+                let on_it = cases.iter().filter(|(_, _, on)| on.contains(&machine));
+                let queued = on_it.map(|(request, ..)| request.clone()).collect();
+                (machine.to_owned(), waiting(queued, &with_a_job))
             })
             .into();
         let mut unserved: Vec<_> = coming
@@ -460,6 +476,18 @@ mod tests {
                 1,
                 vec![(b("1"), false, M1), (b("2"), true, M1)],
                 none.clone(),
+            ),
+            (
+                "one that can use both takes all of the first",
+                &[("m1", 2000), ("m2", 2000)],
+                2,
+                vec![
+                    (large("1"), true, &["m2"]),
+                    (large("2"), false, BOTH),
+                    (a("3"), false, M1),
+                    (b("4"), true, M1),
+                ],
+                vec!["4"],
             ),
             (
                 "it needs more",

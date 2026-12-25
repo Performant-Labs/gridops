@@ -1919,7 +1919,7 @@ async fn evict_idle_fleet_runner(
     } else {
         runners(app, &pool.id).await?
     };
-    let mut requests = JobsRequests::default();
+    let mut requests = JobsRequests::new();
     for (id, running_since) in &candidates {
         let Some(runner) = current.iter().find(|runner| runner.id == *id) else {
             continue;
@@ -2063,14 +2063,9 @@ async fn a_run_start_waits(connection: &mut SqliteConnection, pool_id: &str) -> 
         .is_some())
 }
 
-/// The queued start requests, read once per eviction of a pool.
-#[derive(Default)]
-struct JobsRequests {
-    /// Those that a machine could take, by machine.
-    on: std::collections::HashMap<String, Vec<given_up::Waiting>>,
-    /// All, in the order of admission. Read only once a runner was given up.
-    order: Option<Vec<(String, String)>>,
-}
+/// The queued start requests that a machine could take, by machine. Read once per
+/// eviction of a pool.
+type JobsRequests = std::collections::HashMap<String, Vec<given_up::Waiting>>;
 
 /// The machine of the idle runner `runner_id` of `pool_id`, if a job waits there that
 /// would be served on its place: one behind a start request of any pool that the
@@ -2090,31 +2085,26 @@ async fn wanted_place(
     let Some(machine) = warm_runner::machine_of(&app.database, runner_id).await? else {
         return Ok(None);
     };
-    let coming = given_up::Coming::load(app).await?;
     let on_it = waiting_on(app, &machine, requests).await?.to_vec();
-    let mut unserved: Vec<String> = if coming.machines().is_empty() {
-        on_it
-            .iter()
-            .filter(|it| it.for_a_job)
-            .map(|it| it.request.id.clone())
-            .collect()
-    } else {
-        let mut machines = vec![(machine.clone(), on_it.clone())];
-        for other in coming.machines() {
-            if other != machine {
-                let on_other = waiting_on(app, &other, requests).await?.to_vec();
-                machines.push((other, on_other));
-            }
+    if !on_it.iter().any(|it| it.for_a_job) {
+        return Ok(None);
+    }
+    let mut machines = vec![(machine.clone(), on_it.clone())];
+    for other in app.sightings.given_up.machines() {
+        if other != machine {
+            let on_other = waiting_on(app, &other, requests).await?.to_vec();
+            machines.push((other, on_other));
         }
-        if requests.order.is_none() {
-            requests.order = Some(warm_runner::admission_order(&app.database).await?);
-        }
-        let order = requests.order.as_deref().unwrap_or_default();
-        coming
-            .without_a_place(order, &machines)
-            .into_iter()
-            .collect()
-    };
+    }
+    // By name, so that the answer is the same whichever runner is asked about.
+    machines.sort_by(|(a, _), (b, _)| a.cmp(b));
+    // The room and who waits for it as of one moment: a request that a machine took
+    // since `requests` was read is in the one no more, nor its room in the other.
+    let mut read = app.database.begin().await?;
+    let coming = given_up::Coming::load(&app.sightings.given_up, &mut read).await?;
+    let order = warm_runner::admission_order(&mut read).await?;
+    drop(read);
+    let mut unserved = coming.without_a_place(&order, &machines);
     unserved.retain(|id| {
         on_it.iter().any(|it| {
             it.request.id == *id
@@ -2151,7 +2141,7 @@ async fn waiting_on<'a>(
     machine: &str,
     requests: &'a mut JobsRequests,
 ) -> Result<&'a [given_up::Waiting]> {
-    if !requests.on.contains_key(machine) {
+    if !requests.contains_key(machine) {
         let queued = warm_runner::queued_requests_on(&app.database, machine).await?;
         let mut asked = HashSet::new();
         let mut with_a_job = HashSet::new();
@@ -2176,16 +2166,9 @@ async fn waiting_on<'a>(
                     .map(|start| start.runner.clone()),
             );
         }
-        let waiting = queued
-            .into_iter()
-            .map(|request| given_up::Waiting {
-                for_a_job: with_a_job.contains(&request.runner),
-                request,
-            })
-            .collect();
-        requests.on.insert(machine.to_owned(), waiting);
+        requests.insert(machine.to_owned(), given_up::waiting(queued, &with_a_job));
     }
-    Ok(&requests.on[machine])
+    Ok(&requests[machine])
 }
 
 /// Whether GitHub's word lets waiting work take the place of `runner`, running

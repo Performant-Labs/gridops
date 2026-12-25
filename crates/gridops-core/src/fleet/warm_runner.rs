@@ -7,7 +7,7 @@
 //! demand ([`crate::pool_demand`]), which the reconciler reads once per pool and
 //! pass.
 
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqlitePool};
 
 use super::FleetError;
 
@@ -46,11 +46,13 @@ impl QueuedRequest {
 ///
 /// # Errors
 /// The read failed.
-pub async fn admission_order(pool: &SqlitePool) -> Result<Vec<(String, String)>, FleetError> {
+pub async fn admission_order(
+    connection: &mut SqliteConnection,
+) -> Result<Vec<(String, String)>, FleetError> {
     Ok(sqlx::query(super::admission::QUEUED_SCAN)
         .bind(crate::now_millis())
         .bind(-1_i64)
-        .fetch_all(pool)
+        .fetch_all(connection)
         .await?
         .iter()
         .map(|row| (row.get("id"), row.get("pool_id")))
@@ -72,9 +74,10 @@ pub async fn machine_of(pool: &SqlitePool, runner_id: &str) -> Result<Option<Str
 
 /// The start requests, of any pool, that a machine `host_id` could take once it
 /// has room: queued, for a CI runner, whose platform selects it and which it
-/// authorizes. Left out are those that another runner's place would not help: one
-/// too large for the whole machine, one
-/// that waits only because a machine with room already prepares as many runners
+/// authorizes for the request's own target. None while the machine takes no new
+/// runners because its starts keep failing ([`super::start_health`]). Left out are
+/// those that another runner's place would not help: one too large for the whole
+/// machine, one that waits only because a machine with room already prepares as many runners
 /// as it may, or because every machine that could take it keeps failing starts.
 ///
 /// # Errors
@@ -84,6 +87,13 @@ pub async fn queued_requests_on(
     host_id: &str,
 ) -> Result<Vec<QueuedRequest>, FleetError> {
     let now = crate::now_millis();
+    let mut tx = pool.begin().await?;
+    if super::start_health::start_gate(&mut tx, host_id, now)
+        .await?
+        .is_some()
+    {
+        return Ok(Vec::new());
+    }
     Ok(sqlx::query_as(concat!(
         "SELECT i.id,i.workload_id AS runner,i.pool_id,i.profile_id,i.target_id,
                 EXISTS (SELECT 1 FROM runners own WHERE own.id=i.workload_id AND own.target_run_id IS NOT NULL) AS for_a_run,
@@ -96,14 +106,17 @@ pub async fn queued_requests_on(
         crate::fleet_authorized_backends!("i.profile_id"),
         " AND ",
         crate::fleet_profile_selects_host!("p", "b"),
-        " AND b.host_id=? AND EXISTS (SELECT 1 FROM host_resource_domains whole
+        " AND b.host_id=? AND pt.target_id=i.target_id
+            AND (p.requires_interactive=0 OR g.allow_interactive=1)
+            AND (p.requires_docker_socket=0 OR g.allow_docker_socket=1)
+            AND EXISTS (SELECT 1 FROM host_resource_domains whole
                     WHERE whole.id=b.domain_id AND whole.host_id=b.host_id AND whole.cpu_millis>=p.cpu_millis
                       AND whole.memory_mib>=p.memory_mib AND whole.disk_bytes>=p.disk_bytes))
-          ORDER BY i.pool_id,i.created_at"
+          ORDER BY i.pool_id,i.created_at,i.id"
     ))
     .bind(now - 45_000)
     .bind(now)
     .bind(host_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?)
 }

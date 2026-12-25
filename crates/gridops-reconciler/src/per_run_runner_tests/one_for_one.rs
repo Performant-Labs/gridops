@@ -193,8 +193,8 @@ async fn a_place_that_came_free_costs_no_second_runner_unless_it_is_taken() -> R
 }
 
 /// The machines that runners were given up on whose places still count.
-async fn noted(app: &Reconciler) -> Result<Vec<String>> {
-    Ok(crate::given_up::Coming::load(app).await?.machines())
+fn noted(app: &Reconciler) -> Vec<String> {
+    app.sightings.given_up.machines()
 }
 
 /// A machine that is too small for the job's runner loses none for it.
@@ -276,12 +276,12 @@ async fn a_place_that_comes_free_in_the_middle_of_a_pass_is_the_jobs() -> Result
         )
         .await?;
         assert_eq!(wanted.is_some(), taken, "the room is taken: {taken}");
-        assert_eq!(noted(app).await?.len(), 1, "before admission");
+        assert_eq!(noted(app).len(), 1, "before admission");
         // GitHub is asked about the same runner once a minute at most.
         the_clock_moves(2).await;
         fleet.pass().await?;
         // A place that was given out counts no longer; that of a second runner does.
-        assert_eq!(noted(app).await?.len(), usize::from(taken));
+        assert_eq!(noted(app).len(), usize::from(taken));
         fleet.finish().await?;
     }
     Ok(())
