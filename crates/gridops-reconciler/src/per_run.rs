@@ -1079,8 +1079,8 @@ pub(super) async fn requests_behind(
 /// Whether a start request for `platform` may be made while others with an earlier turn wait
 /// there: in a pool that is first on shared machines (#461), as long as it has fewer open
 /// than free places. With one at a time, the places that came free before the next pass went
-/// to other pools (#472). Not while a plain job with an earlier turn has no request: the
-/// run's would all be in line before it. A pool that also uses the built-in host keeps to
+/// to other pools (#472). Not while a plain job of the pool has an earlier turn: that one
+/// waits behind no more than one of the run's requests. A pool that also uses the built-in host keeps to
 /// one: what it does about a place kept for a run counts on that. So does one with several
 /// platforms, since a request ties its job to one of them.
 async fn may_ask_beside(
@@ -1091,22 +1091,22 @@ async fn may_ask_beside(
     starting: &Starting<'_>,
 ) -> Result<bool> {
     let demand = starting.demand;
-    let plain_first = demand
+    let without_a_request = demand
         .without_a_runner
         .iter()
         .any(|job| turn.is_none_or(|turn| job.at < turn));
-    if plain_first || !asks_for_every_job(app, pool, platform, starting).await? {
+    if without_a_request || !asks_for_every_job(app, pool, platform, starting).await? {
         return Ok(false);
     }
-    let open = waiting_requests(app, pool)
-        .await?
-        .iter()
-        .filter(|(_, runner, _)| {
-            !matches!((after(demand, runner), turn), (Some(after), Some(turn)) if after > turn)
-        })
-        .count();
+    let mut open = waiting_requests(app, pool).await?;
+    open.retain(|(_, runner, _)| {
+        !matches!((after(demand, runner), turn), (Some(after), Some(turn)) if after > turn)
+    });
+    if open.iter().any(|(_, _, for_a_run)| !for_a_run) {
+        return Ok(false);
+    }
     let places = pool_places(&app.database, &pool.id).await?.for_a_run;
-    Ok(i64::try_from(open).unwrap_or(i64::MAX) < places)
+    Ok(i64::try_from(open.len()).unwrap_or(i64::MAX) < places)
 }
 
 /// Whether the pool may have a request open for each job of its runs (#472): it is first on
@@ -1377,8 +1377,8 @@ struct InLine {
 /// has one open for each job of its runs, and has them made again in their turn. The turns
 /// change when a run's oldest job starts and its next ones are newer than another run's, or
 /// when a plain job has waited long. With one request at a time the next start asks in its
-/// turn; here those behind it asked already (#472). As there, the run that is first in line
-/// keeps one request before a plain job.
+/// turn; here those behind it asked already (#472). As there, a run keeps one
+/// request before a plain job if it is the first in line.
 pub(super) async fn keep_the_order(
     app: &Reconciler,
     pool: &Pool,
@@ -1422,10 +1422,9 @@ pub(super) async fn keep_the_order(
             })
         })
         .collect();
-    let first_of_a_run = line.iter().position(|asking| asking.run.is_some());
     let next_plain = demand.without_a_runner.iter().map(|job| job.at).min();
     let too_early = |(at, asking): &(usize, &InLine)| {
-        let lets_plain_jobs_by = asking.run.is_some() && Some(*at) != first_of_a_run;
+        let lets_plain_jobs_by = asking.run.is_some() && *at > 0;
         (lets_plain_jobs_by && next_plain.is_some_and(|plain| plain < asking.after))
             || line[at + 1..].iter().any(|behind| {
                 behind.turn < asking.turn

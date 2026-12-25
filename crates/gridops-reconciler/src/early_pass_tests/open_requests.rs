@@ -445,23 +445,81 @@ async fn a_plain_job_that_waited_long_goes_behind_one_request() -> Result<()> {
         merge_run(&fleet, 301, 3, 2).await?;
         fleet.pass().await?;
         plain_job(&fleet, 400, 11, "first").await?;
+        fleet.pass().await?;
+        assert_eq!(line(&fleet).await?, [Some(301), None], "first: {first}");
         let made = "SELECT COUNT(*) FROM workload_intents WHERE pool_id='pool-first'";
-        let mut before = 0;
-        for go in 0..3 {
-            fleet.pass().await?;
+        let before: i64 = sqlx::query_scalar(made).fetch_one(database(&fleet)).await?;
+        for _ in 0..2 {
             round(&fleet).await?;
-            let all = [Some(301), None, Some(301), Some(301)];
-            let expected = if first { &all[..] } else { &all[..2] };
-            assert_eq!(line(&fleet).await?, expected, "first: {first}, {go}");
-            let now: i64 = sqlx::query_scalar(made).fetch_one(database(&fleet)).await?;
-            assert!(go == 0 || now == before, "none is made again");
-            before = now;
+            fleet.pass().await?;
         }
+        assert_eq!(line(&fleet).await?, [Some(301), None], "first: {first}");
+        let after: i64 = sqlx::query_scalar(made).fetch_one(database(&fleet)).await?;
+        assert_eq!(after, before, "none is made again");
         for (runner, job) in runners.iter().zip(1..).take(2) {
             ends(&fleet, runner, job).await?;
-            fleet.pass().await?;
         }
         assert_eq!(placed(&fleet).await?, [Some(301), None], "first: {first}");
+        fleet.pass().await?;
+        let open = if first { 2 } else { 1 };
+        assert_eq!(both(&fleet).await?[1], (2, open), "first: {first}");
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
+/// One plain job has waited over ten minutes and has its request. The younger run behind it
+/// has none, so a second plain job that passes ten minutes goes before the run too.
+#[tokio::test]
+async fn a_plain_job_that_passes_ten_minutes_goes_before_a_younger_run() -> Result<()> {
+    for first in [false, true] {
+        let (fleet, runners) = full_machine(first, 0, 5).await?;
+        plain_job(&fleet, 400, 11, "first").await?;
+        plain_job(&fleet, 401, 9, "first").await?;
+        merge_run(&fleet, 301, 2, 2).await?;
+        fleet.pass().await?;
+        round(&fleet).await?;
+        assert_eq!(line(&fleet).await?, [None], "first: {first}");
+        sql(
+            database(&fleet),
+            "UPDATE workflow_jobs SET created_at=created_at-120000 WHERE id=4010",
+        )
+        .await?;
+        for (runner, job) in runners.iter().zip(1..).take(2) {
+            fleet.pass().await?;
+            ends(&fleet, runner, job).await?;
+        }
+        assert_eq!(placed(&fleet).await?, [None, None], "first: {first}");
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
+/// A plain job of one repository, and behind it a run of another that goes first in the pool.
+/// A machine would take all requests of that run before the plain one, so none is made.
+#[tokio::test]
+async fn a_run_of_a_priority_repository_waits_behind_an_older_plain_job() -> Result<()> {
+    for first in [false, true] {
+        let (fleet, runners) = full_machine(first, 0, 5).await?;
+        of_two_repositories(&fleet).await?;
+        plain_job(&fleet, 400, 5, "first").await?;
+        let label = "first--run-301";
+        let jobs = run(301, "pull_request", "topic")
+            + &job(3010, 301, 2, label)
+            + &job(3011, 301, 2, label);
+        sql(database(&fleet), &jobs).await?;
+        sql(
+            database(&fleet),
+            "UPDATE workflow_runs SET repository_id=11 WHERE id=301;
+             INSERT INTO runner_pool_priority_repositories (pool_id,repository_id,created_at)
+               VALUES ('pool-first',11,1)",
+        )
+        .await?;
+        fleet.pass().await?;
+        round(&fleet).await?;
+        assert_eq!(line(&fleet).await?, [None], "first: {first}");
+        ends(&fleet, &runners[0], 1).await?;
+        assert_eq!(placed(&fleet).await?, [None], "first: {first}");
         fleet.finish().await?;
     }
     Ok(())
