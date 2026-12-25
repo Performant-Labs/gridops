@@ -21,10 +21,7 @@ use std::{
 use gridops_core::provisioning::may_have_a_job;
 use tokio::time::Instant;
 
-use super::{
-    Pool, RUNNERS_WITH_AN_OPEN_JOB, Reconciler, Result, Runner, builtin_host, json, load_pool,
-    runner_event,
-};
+use super::{Pool, Reconciler, Result, Runner, builtin_host, json, load_pool, runner_event};
 
 /// How long GitHub's failures hold up an operator's order, and how long they last
 /// before the operator is told of them.
@@ -32,14 +29,14 @@ const LIMIT: Duration = Duration::from_mins(10);
 
 /// How long GitHub may take over one removal.
 pub(super) const ONE_REMOVAL: Duration =
-    Duration::from_millis(if cfg!(test) { 1_000 } else { 10_000 });
+    Duration::from_millis(if cfg!(test) { 1_500 } else { 10_000 });
 
 /// The same, once it has given no answer in time about a runner of this pass, or
 /// about this one before. It answers within a second when it works.
-const ONE_MORE: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 3_000 });
+const ONE_MORE: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 3_000 });
 
 /// How long a pass waits for removals in all, however many runners it ends.
-const ALL_REMOVALS: Duration = Duration::from_millis(if cfg!(test) { 2_000 } else { 20_000 });
+const ALL_REMOVALS: Duration = Duration::from_millis(if cfg!(test) { 3_000 } else { 20_000 });
 
 /// Wishes this close together are one, as are those of successive passes.
 const CONTINUOUS: Duration = Duration::from_mins(2);
@@ -49,10 +46,11 @@ const LIFETIME: Duration = Duration::from_hours(2);
 
 #[derive(Debug)]
 struct Unconfirmed {
-    /// Since when, without a break, it has been wanted gone, and until when.
+    /// Since when it has been wanted gone, without a break of [`LIMIT`], and until
+    /// when.
     since: Instant,
     wanted: Instant,
-    /// Since when an operator has.
+    /// Since when an operator has, without any break.
     ordered: Option<Instant>,
     /// When GitHub, asked about it, last failed; `None` if it was never asked.
     failed: Option<Instant>,
@@ -120,7 +118,8 @@ impl Removals {
 
     /// How long GitHub may take over this runner now; `None` when it is not to be
     /// asked: it has failed about it in this pass, the pass has no time left, or it
-    /// hung on it and others it hung on have waited longer for their turn.
+    /// hung on it and others wait for their turn: any it was never asked about, and
+    /// those it hung on longer ago.
     fn time_for(&self, runner_id: &str, (previous, this): Passes) -> Option<Duration> {
         let now = Instant::now();
         let unconfirmed = self.unconfirmed();
@@ -130,11 +129,11 @@ impl Removals {
             return None;
         }
         let hung = known.is_some_and(|runner| runner.hung);
-        if hung
-            && unconfirmed
-                .values()
-                .any(|other| other.hung && other.failed < failed && other.goes_on(now, previous))
-        {
+        let waits_longer = |other: &Unconfirmed| {
+            (other.failed.is_none() || other.hung && other.failed < failed)
+                && other.goes_on(now, previous)
+        };
+        if hung && unconfirmed.values().any(waits_longer) {
             return None;
         }
         let waited = self.waited();
@@ -187,9 +186,13 @@ impl Removals {
             .entry(runner_id.to_owned())
             .or_insert_with(|| Unconfirmed::new(now));
         if !runner.goes_on(now, previous_pass) {
-            runner.since = now;
             runner.ordered = None;
-            runner.told = false;
+            // Passes that choose one of several runners come round to each only now
+            // and then.
+            if now.duration_since(runner.wanted) >= LIMIT {
+                runner.since = now;
+                runner.told = false;
+            }
         }
         runner.wanted = now;
         runner.ordered = ordered.then(|| runner.ordered.unwrap_or(now));
@@ -259,7 +262,7 @@ pub(super) async fn fate(
     if due == Due::Removal
         && let Some(now) = load_pool(&app.database, &pool.id).await?
         && is_ordered(app, &now, runner).await
-        && !an_open_job_names(app, runner).await?
+        && !has_a_job(app, runner).await?
     {
         tracing::warn!(pool = %pool.id, runner_id = %runner.id, runner = %runner.name, last, "removing an idle runner without GitHub's word: the pool is paused, or the built-in host off, and GitHub has failed for minutes");
         return Ok(Fate::GoesUnconfirmed(format!(
@@ -281,11 +284,15 @@ pub(super) async fn fate(
         .await?;
     }
     tracing::warn!(pool = %pool.id, runner_id = %runner.id, runner = %runner.name, last, "GitHub did not confirm that a runner has no job; keeping it");
-    // An earlier try may have left word to remove the registration of what stays.
-    sqlx::query("DELETE FROM github_runner_cleanup WHERE id=?")
-        .bind(&runner.id)
-        .execute(&app.database)
-        .await?;
+    // An earlier try may have left word to remove the registration of what stays; so
+    // may another process that has ended the runner meanwhile.
+    sqlx::query(
+        "DELETE FROM github_runner_cleanup
+          WHERE id=?1 AND EXISTS (SELECT 1 FROM runners WHERE id=?1 AND deleted_at IS NULL)",
+    )
+    .bind(&runner.id)
+    .execute(&app.database)
+    .await?;
     Ok(Fate::Stays)
 }
 
@@ -298,13 +305,17 @@ async fn is_ordered(app: &Reconciler, pool: &Pool, runner: &Runner) -> bool {
         )
 }
 
-async fn an_open_job_names(app: &Reconciler, runner: &Runner) -> Result<bool> {
-    let named: Vec<String> = sqlx::query_scalar(RUNNERS_WITH_AN_OPEN_JOB)
-        .bind(serde_json::to_string(&[&runner.id])?)
-        .bind(i64::MAX)
-        .fetch_all(&app.database)
-        .await?;
-    Ok(!named.is_empty())
+/// Whether `GridOps` knows of a job of the runner: its row, read again since GitHub was
+/// asked, says that it is busy, or an open job names it.
+async fn has_a_job(app: &Reconciler, runner: &Runner) -> Result<bool> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM runners r WHERE r.id=? AND (r.busy=1 OR ",
+        gridops_core::open_job_names_runner!("", "", "r"),
+        "))"
+    ))
+    .bind(&runner.id)
+    .fetch_one(&app.database)
+    .await?)
 }
 
 /// Tells the operator about a runner.
@@ -325,4 +336,90 @@ pub(super) async fn tell(
         json!({}),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sightings::Sightings;
+
+    async fn wait(minutes: u64) {
+        tokio::time::advance(Duration::from_mins(minutes)).await;
+    }
+
+    /// A pass asks about `runners`, on all of which GitHub hangs; which it asked about.
+    async fn pass_hangs<'a>(sightings: &Sightings, runners: &[&'a str]) -> Vec<&'a str> {
+        sightings.pass_begins();
+        let mut asked = Vec::new();
+        for runner in runners {
+            let answer = sightings
+                .removals
+                .ask(
+                    runner,
+                    sightings.both_passes(),
+                    std::future::pending::<Result<()>>(),
+                )
+                .await;
+            sightings
+                .removals
+                .wanted(runner, true, sightings.previous_pass());
+            if answer.is_some() {
+                asked.push(*runner);
+            }
+        }
+        asked
+    }
+
+    /// GitHub hangs on more runners than a pass has time for. Those that come last in
+    /// every pass have their turn too.
+    #[tokio::test(start_paused = true)]
+    async fn every_runner_github_hangs_on_is_asked_about_in_turn() {
+        let sightings = Sightings::default();
+        let runners = ["a", "b", "c", "d", "e", "f", "g", "of another pool"];
+        let mut asked = std::collections::HashSet::new();
+        for _ in 0..5 {
+            wait(1).await;
+            asked.extend(pass_hangs(&sightings, &runners).await);
+        }
+        assert_eq!(asked.len(), runners.len(), "{asked:?}");
+    }
+
+    /// Choosing a runner for its removal again, for whatever work, does not begin the
+    /// time of an operator's order anew.
+    #[tokio::test(start_paused = true)]
+    async fn a_runner_chosen_again_keeps_the_time_of_its_order() {
+        let sightings = Sightings::default();
+        let mut due = Due::Nothing;
+        for _ in 0..12 {
+            wait(1).await;
+            pass_hangs(&sightings, &["a"]).await;
+            sightings.forget("a");
+            due = sightings
+                .removals
+                .wanted("a", true, sightings.previous_pass());
+        }
+        assert_eq!(due, Due::Removal);
+    }
+
+    /// Passes that choose one of several failing runners come round to each every few
+    /// minutes. The operator is told of it all the same, once.
+    #[tokio::test(start_paused = true)]
+    async fn the_operator_is_told_of_a_runner_chosen_now_and_then() {
+        let sightings = Sightings::default();
+        let mut told = 0;
+        for minute in 0..30 {
+            wait(1).await;
+            sightings.pass_begins();
+            if minute % 4 != 0 {
+                continue;
+            }
+            let failure = async { Err::<(), _>(anyhow::anyhow!("It broke")) };
+            let removals = &sightings.removals;
+            removals.ask("a", sightings.both_passes(), failure).await;
+            if removals.wanted("a", false, sightings.previous_pass()) == Due::Word {
+                told += 1;
+            }
+        }
+        assert_eq!(told, 1);
+    }
 }

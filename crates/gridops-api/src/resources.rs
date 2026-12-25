@@ -5004,7 +5004,10 @@ async fn remove_idle(
     let mut removed = 0;
     let mut github_answers = true;
     for runner in runners {
-        if runner.ci_platform == "github" && !github_answers {
+        if runner.ci_platform == "github"
+            && !github_answers
+            && may_have_a_job(&state.database, &runner.runner_id).await?
+        {
             continue;
         }
         match delete_runner_resources(state, user, runner, Removal::Upkeep).await? {
@@ -5259,10 +5262,13 @@ async fn deregister_from_github(
 /// An earlier try to remove the runner may have left word to remove its
 /// registration. It stays in service, so that is not to be done.
 async fn keep_registration(state: &AppState, runner_id: &str) -> ApiResult<()> {
-    sqlx::query("DELETE FROM github_runner_cleanup WHERE id=?")
-        .bind(runner_id)
-        .execute(&state.database)
-        .await?;
+    sqlx::query(
+        "DELETE FROM github_runner_cleanup
+          WHERE id=?1 AND EXISTS (SELECT 1 FROM runners WHERE id=?1 AND deleted_at IS NULL)",
+    )
+    .bind(runner_id)
+    .execute(&state.database)
+    .await?;
     Ok(())
 }
 

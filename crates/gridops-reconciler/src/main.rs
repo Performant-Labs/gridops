@@ -1473,6 +1473,15 @@ async fn reconcile_pool(
         .iter()
         .filter(|runner| active_status(&runner.status))
         .count();
+    let unconfirmed = final_runners
+        .iter()
+        .filter(|runner| {
+            active_status(&runner.status)
+                && !runner.busy
+                && !per_run::is_for_a_run(runner)
+                && app.sightings.removals.failed_at(&runner.id).is_some()
+        })
+        .count();
     let outdated_count = final_runners
         .iter()
         .filter(|runner| runner_needs_update(pool, runner))
@@ -1484,6 +1493,7 @@ async fn reconcile_pool(
         retry_deferred,
         held_back,
         outdated: outdated_count,
+        unconfirmed,
         active: active_count,
         desired: usize::try_from(desired).unwrap_or_default(),
         ..PassOutcome::for_pool(pool, now_millis())
@@ -1544,6 +1554,9 @@ struct PassOutcome {
     held_back: bool,
     outdated: usize,
     active: usize,
+    /// How many of those stay only because GitHub does not confirm that they have no
+    /// job (#452). It may never do so.
+    unconfirmed: usize,
     desired: usize,
 }
 
@@ -1590,7 +1603,9 @@ fn pool_state(outcome: &PassOutcome) -> &'static str {
         "backoff"
     } else if outcome.outdated > 0 {
         "updating"
-    } else if outcome.active > outcome.desired {
+    } else if outcome.active.saturating_sub(outcome.unconfirmed) > outcome.desired {
+        // Such a pool gets no machine, not even for a run, so only what goes by itself
+        // counts.
         "draining"
     } else {
         "active"

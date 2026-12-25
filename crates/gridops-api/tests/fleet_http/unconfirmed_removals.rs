@@ -199,6 +199,21 @@ async fn a_runner_of_another_platform_goes_though_github_fails_about_one() -> Re
     Ok(())
 }
 
+/// Nor does it keep one that never had a container: that has no job.
+#[tokio::test]
+async fn a_runner_without_a_container_goes_though_github_fails_about_one() -> Result<()> {
+    for (without, with) in [("one", "two"), ("two", "one")] {
+        let world = World::new(500, "It broke").await?;
+        sqlx::query("UPDATE runners SET container_id=NULL WHERE id=?")
+            .bind(without)
+            .execute(&world.f.database)
+            .await?;
+        world.act(POOL, json!({ "action": "pause" })).await?;
+        assert_eq!(world.left().await?, [(with.to_owned(), false)]);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_runner_github_says_has_a_job_stays_and_is_busy() -> Result<()> {
     for (what, before, action) in actions() {

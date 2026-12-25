@@ -276,37 +276,86 @@ async fn a_runner_with_a_job_stays_past_the_limit() -> Result<()> {
 }
 
 /// GitHub hangs on two runners in every pass, so there may be no time to ask about a
-/// third. That it was not asked is no reason to remove it: it has a job. The two go
-/// after the limit.
-#[tokio::test]
-async fn no_runner_goes_unless_github_was_asked_about_it() -> Result<()> {
-    // The last one a pass asks about, and the first. Each case takes seconds.
-    for ((why, change), with_job) in SWITCHED_OFF.into_iter().zip([2, 0]) {
-        let (setup, started) = idle(3).await?;
-        for runner in &started {
-            removal_answers(&setup, runner, 0, "");
-        }
-        removal_answers(
-            &setup,
-            &started[with_job],
-            422,
-            "Runner is currently running a job and cannot be deleted.",
-        );
-        sql(&setup.app.database, change).await?;
-        for _ in 0..7 {
-            wait(&setup.app.database, 3).await?;
-            pass(&setup).await?;
-        }
-        for (index, runner) in started.iter().enumerate() {
-            assert_eq!(
-                in_service(&setup, runner).await?,
-                index == with_job,
-                "{why}, {index} of {with_job}"
-            );
-        }
-        setup.finish().await?;
+/// third, `with_job`. That it was not asked is no reason to remove it: it has a job.
+/// The two go after the limit.
+async fn only_what_github_was_asked_about_goes(order: usize, with_job: usize) -> Result<()> {
+    let (why, change) = SWITCHED_OFF[order];
+    let (setup, started) = idle(3).await?;
+    for runner in &started {
+        removal_answers(&setup, runner, 0, "");
     }
-    Ok(())
+    removal_answers(
+        &setup,
+        &started[with_job],
+        422,
+        "Runner is currently running a job and cannot be deleted.",
+    );
+    sql(&setup.app.database, change).await?;
+    for _ in 0..5 {
+        wait(&setup.app.database, 5).await?;
+        pass(&setup).await?;
+    }
+    for (index, runner) in started.iter().enumerate() {
+        assert_eq!(
+            in_service(&setup, runner).await?,
+            index == with_job,
+            "{why}, {index} of {with_job}"
+        );
+    }
+    setup.finish().await
+}
+
+#[tokio::test]
+async fn no_runner_of_a_paused_pool_goes_unless_github_was_asked_about_it() -> Result<()> {
+    only_what_github_was_asked_about_goes(0, 2).await
+}
+
+#[tokio::test]
+async fn no_runner_of_the_built_in_host_goes_unless_github_was_asked_about_it() -> Result<()> {
+    only_what_github_was_asked_about_goes(1, 0).await
+}
+
+/// A job starts on the runner while GitHub hangs, in the very pass in which the limit
+/// is reached: the runner stays.
+#[tokio::test]
+async fn a_runner_that_gets_a_job_while_github_hangs_stays_past_the_limit() -> Result<()> {
+    let (setup, started) = idle(1).await?;
+    removal_answers(&setup, &started[0], 500, "It broke");
+    sql(&setup.app.database, SWITCHED_OFF[0].1).await?;
+    minutes(&setup, 9).await?;
+    removal_answers(&setup, &started[0], 0, "");
+    wait(&setup.app.database, 5).await?;
+    let job = async {
+        // The pass has read the runner by then, and still waits for GitHub.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        sql(
+            &setup.app.database,
+            "UPDATE runners SET busy=1,status='busy' WHERE pool_id='ci'",
+        )
+        .await
+    };
+    let (passed, set) = tokio::join!(pass(&setup), job);
+    passed?;
+    set?;
+    assert!(in_service(&setup, &started[0]).await?);
+    assert!(container_runs(&setup, &started[0]).await?);
+    setup.finish().await
+}
+
+/// A surplus runner that can't go does not leave the pool draining: a pool in that
+/// state gets no machine, not even for a run.
+#[tokio::test]
+async fn a_pool_does_not_drain_for_ever_because_of_a_runner_that_stays() -> Result<()> {
+    let (setup, started) = idle(1).await?;
+    removal_answers(&setup, &started[0], 403, "Resource not accessible");
+    sql(&setup.app.database, SURPLUS[0].1).await?;
+    minutes(&setup, 2).await?;
+    let state: String = sqlx::query_scalar("SELECT state FROM runner_pools WHERE id='ci'")
+        .fetch_one(&setup.app.database)
+        .await?;
+    assert!(in_service(&setup, &started[0]).await?);
+    assert_eq!(state, "active");
+    setup.finish().await
 }
 
 /// The first pool's runner, which GitHub hangs on, does not keep a later pool from

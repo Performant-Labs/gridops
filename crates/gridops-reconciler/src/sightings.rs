@@ -180,10 +180,10 @@ impl Sightings {
         self.attempts().get(runner_id).copied()
     }
 
-    /// The runner is being removed.
+    /// The runner is chosen for its removal. What GitHub has not confirmed about it
+    /// stays known until it is gone: an operator's order goes on (#452).
     pub(super) fn forget(&self, runner_id: &str) {
         self.unanswered.forget(runner_id);
-        self.removals.forget(runner_id);
         self.seen().remove(runner_id);
         self.attempts().remove(runner_id);
     }
