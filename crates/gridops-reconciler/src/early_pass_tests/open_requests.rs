@@ -239,25 +239,28 @@ async fn no_more_requests_wait_than_the_pool_has_places() -> Result<()> {
     fleet.finish().await
 }
 
-/// A younger run waits for arm64, with as many requests as the pool has places. An older
-/// run for x64 comes: it gets a request for each of its jobs all the same.
+/// A pool with two platforms has one request open on each, as without the setting: with more,
+/// a younger run for one could fill the pool before an older one for the other.
 #[tokio::test]
-async fn a_younger_run_on_another_platform_holds_no_older_one_back() -> Result<()> {
-    let (fleet, _runners) = full_machine(true, 0, 4).await?;
-    add_arm64(&fleet).await?;
-    for (id, jobs, minutes, platform) in [(301, 4, 1, "arm64"), (300, 3, 9, "x64")] {
-        let label = format!("first--run-{id}\",\"{platform}");
-        let jobs: String = (0..jobs)
-            .map(|index| job(id * 10 + index, id, minutes, &label))
-            .collect();
-        let run = run(id, "merge_group", "gh-readonly-queue/main/pr-1");
-        sql(database(&fleet), &(run + &jobs)).await?;
-        fleet.pass().await?;
+async fn a_pool_with_two_platforms_has_one_request_on_each() -> Result<()> {
+    for first in [false, true] {
+        let (fleet, _runners) = full_machine(first, 0, 4).await?;
+        add_arm64(&fleet).await?;
+        for (id, jobs, minutes, platform) in [(301, 4, 1, "arm64"), (300, 3, 9, "x64")] {
+            let label = format!("first--run-{id}\",\"{platform}");
+            let jobs: String = (0..jobs)
+                .map(|index| job(id * 10 + index, id, minutes, &label))
+                .collect();
+            let run = run(id, "merge_group", "gh-readonly-queue/main/pr-1");
+            sql(database(&fleet), &(run + &jobs)).await?;
+            fleet.pass().await?;
+        }
+        let mut open = runs(&fleet, "queued").await?;
+        open.sort_unstable();
+        assert_eq!(open, [300, 301], "first: {first}");
+        fleet.finish().await?;
     }
-    let mut open = runs(&fleet, "queued").await?;
-    open.sort_unstable();
-    assert_eq!(open, [300, 300, 300, 301, 301, 301, 301]);
-    fleet.finish().await
+    Ok(())
 }
 
 /// The younger run is in a repository that goes first in the pool. All requests wait, and
@@ -292,20 +295,21 @@ async fn a_repositorys_priority_puts_no_younger_run_first() -> Result<()> {
 
 /// Run 300 waits longest and has a request for each of its jobs, run 301 after it. Then the
 /// old job of run 300 is over and its other one is newer than that of run 301, which goes
-/// first now, as in a pool with one request at a time.
+/// first now, as in a pool with one request at a time. Run 302 stays the last.
 #[tokio::test]
 async fn a_run_whose_next_job_is_newer_goes_behind_the_other() -> Result<()> {
     for early in [false, true] {
         let (fleet, runners) = full_machine(true, 0, 5).await?;
         merge_run(&fleet, 300, 1, 9).await?;
         let label = "first--run-300";
-        let next = job(3001, 300, 1, label) + &job(3002, 300, 1, label);
+        let next = job(3001, 300, 2, label) + &job(3002, 300, 2, label);
         sql(database(&fleet), &next).await?;
         merge_run(&fleet, 301, 1, 5).await?;
+        merge_run(&fleet, 302, 1, 1).await?;
         fleet.pass().await?;
         assert_eq!(
             line(&fleet).await?,
-            [Some(300), Some(300), Some(300), Some(301)]
+            [Some(300), Some(300), Some(300), Some(301), Some(302)]
         );
         sql(
             database(&fleet),
@@ -317,7 +321,7 @@ async fn a_run_whose_next_job_is_newer_goes_behind_the_other() -> Result<()> {
         } else {
             fleet.pass().await?;
         }
-        let sorted = [Some(301), Some(300), Some(300)];
+        let sorted = [Some(301), Some(300), Some(300), Some(302)];
         assert_eq!(line(&fleet).await?, sorted, "early: {early}");
         let made = "SELECT COUNT(*) FROM workload_intents WHERE pool_id='pool-first'";
         let before: i64 = sqlx::query_scalar(made).fetch_one(database(&fleet)).await?;
@@ -347,16 +351,15 @@ async fn a_run_for_any_platform_has_one_request_at_a_time() -> Result<()> {
         }
         ends(&fleet, &runners[0], 1).await?;
         fleet.pass().await?;
-        assert_eq!(both(&fleet).await?, [(2, 0), (1, 1)], "first: {first}");
+        assert_eq!(both(&fleet).await?, [(3, 0), (1, 1)], "first: {first}");
         fleet.finish().await?;
     }
     Ok(())
 }
 
-/// A plain job behind a run with two jobs, and a younger run behind it. In a pool of an
-/// organization all are in line in their turn. In one of repositories a machine may not be
-/// allowed to serve the run, and would take the plain job's request first: that job and the
-/// younger run are asked for when no more than one request of the older run waits.
+/// A plain job behind a run with two jobs, and a younger run behind it. A machine that may
+/// not serve the run would take the plain job's request first, so that job and the younger
+/// run are asked for when no more than one request of the older run waits.
 #[tokio::test]
 async fn a_plain_job_and_the_run_behind_it_keep_their_turns() -> Result<()> {
     for repositories in [false, true] {
@@ -376,17 +379,13 @@ async fn a_plain_job_and_the_run_behind_it_keep_their_turns() -> Result<()> {
             .await?;
         }
         plain_job(&fleet, 400, 5, "first").await?;
-        let (first, all) = (
-            [Some(300), Some(300)],
-            [Some(300), Some(300), None, Some(301)],
-        );
+        let all = [Some(300), Some(300), None, Some(301)];
         for _ in 0..2 {
             fleet.pass().await?;
             round(&fleet).await?;
-            let expected = if repositories { &first[..] } else { &all[..] };
             assert_eq!(
                 line(&fleet).await?,
-                expected,
+                all[..2],
                 "repositories: {repositories}"
             );
         }
@@ -409,27 +408,88 @@ async fn a_plain_job_and_the_run_behind_it_keep_their_turns() -> Result<()> {
     Ok(())
 }
 
-/// How long a pass takes while no machine has room: `cargo test -- --ignored --nocapture
-/// pass_time`. Forty jobs of merge runs and sixty ordinary ones wait.
+/// Two plain jobs that have waited over ten minutes come before a younger run with three
+/// jobs, and after an older run. The second one has no request while the older run waits,
+/// and the younger run doesn't get in line before it.
+#[tokio::test]
+async fn a_younger_run_gets_in_line_behind_every_older_plain_job() -> Result<()> {
+    for first in [false, true] {
+        let (fleet, runners) = full_machine(first, 0, 5).await?;
+        merge_run(&fleet, 300, 1, 13).await?;
+        plain_job(&fleet, 400, 12, "first").await?;
+        plain_job(&fleet, 401, 11, "first").await?;
+        merge_run(&fleet, 301, 3, 2).await?;
+        fleet.pass().await?;
+        round(&fleet).await?;
+        assert_eq!(line(&fleet).await?, [Some(300), None], "first: {first}");
+        for (runner, job) in runners.iter().zip(1..) {
+            ends(&fleet, runner, job).await?;
+            fleet.pass().await?;
+        }
+        assert_eq!(
+            placed(&fleet).await?,
+            [Some(300), None, None],
+            "first: {first}"
+        );
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
+/// A run has a request for each of its jobs when a plain job has waited over ten minutes and
+/// comes before it. That job waits behind one of them, as with one request at a time.
+#[tokio::test]
+async fn a_plain_job_that_waited_long_goes_behind_one_request() -> Result<()> {
+    for first in [false, true] {
+        let (fleet, runners) = full_machine(first, 0, 5).await?;
+        merge_run(&fleet, 301, 3, 2).await?;
+        fleet.pass().await?;
+        plain_job(&fleet, 400, 11, "first").await?;
+        let made = "SELECT COUNT(*) FROM workload_intents WHERE pool_id='pool-first'";
+        let mut before = 0;
+        for go in 0..3 {
+            fleet.pass().await?;
+            round(&fleet).await?;
+            let all = [Some(301), None, Some(301), Some(301)];
+            let expected = if first { &all[..] } else { &all[..2] };
+            assert_eq!(line(&fleet).await?, expected, "first: {first}, {go}");
+            let now: i64 = sqlx::query_scalar(made).fetch_one(database(&fleet)).await?;
+            assert!(go == 0 || now == before, "none is made again");
+            before = now;
+        }
+        for (runner, job) in runners.iter().zip(1..).take(2) {
+            ends(&fleet, runner, job).await?;
+            fleet.pass().await?;
+        }
+        assert_eq!(placed(&fleet).await?, [Some(301), None], "first: {first}");
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
+/// How long the pass takes that asks for the jobs of merge runs, and the next one, while no
+/// machine has room and sixty ordinary jobs wait: `cargo test -- --ignored --nocapture
+/// pass_time`.
 #[tokio::test]
 #[ignore = "a measurement"]
 async fn pass_time_with_many_open_requests() -> Result<()> {
-    for first in [false, true] {
-        let (fleet, _runners) = full_machine(first, 60, 50).await?;
-        sql(
-            database(&fleet),
-            "UPDATE runner_pools SET max_count=100 WHERE id='pool-gh'",
-        )
-        .await?;
-        for id in 300..305 {
+    for (first, places) in [(false, 10), (true, 1), (true, 5), (true, 10), (true, 20)] {
+        let (fleet, _runners) = full_machine(first, 60, places).await?;
+        // In steps, or one pass would make all sixty ordinary requests.
+        for most in [23, 43, 63] {
+            let most = format!("UPDATE runner_pools SET max_count={most} WHERE id='pool-gh'");
+            sql(database(&fleet), &most).await?;
+            fleet.pass().await?;
+        }
+        for id in 300..303 {
             merge_run(&fleet, id, 8, 305 - id).await?;
         }
-        for pass in 1..=3 {
+        for pass in 1..=2 {
             fleet.fresh().await?;
             let started = std::time::Instant::now();
             fleet.pass().await?;
             println!(
-                "first: {first}, pass {pass}: {:?}, {:?}",
+                "first: {first}, {places} places, pass {pass}: {:?}, {:?}",
                 started.elapsed(),
                 both(&fleet).await?
             );

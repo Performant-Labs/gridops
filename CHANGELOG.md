@@ -111,7 +111,7 @@ Known problems in the current release are in the README's
   the middle of a round. It went to an ordinary runner before. (#461)
 - A pool that is first on shared machines asks for a machine for each waiting job
   of its runs at once, up to its free places, not for one at a time. One that also
-  uses the built-in host still asks for one at a time. (#472)
+  uses the built-in host, or has several platforms, still asks for one at a time. (#472)
 - A pool's maximum can be automatic: the sum of the places on its active
   machines, which follows when a machine joins, drains or gets another budget.
   Off by default; `GET .../capacity` also shows the places per machine. No

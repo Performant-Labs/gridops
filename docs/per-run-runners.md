@@ -124,11 +124,11 @@ runs, for the run it serves next. When a run with an earlier turn arrives, a
 request of a later run that still waits is withdrawn, and asked for again
 afterwards. A pool that is
 [first on shared machines](fleet-api.md#first-on-shared-machines) and doesn't use
-the built-in host has one request waiting for each job instead, up to its free
-places, in the order of its runs, so that places that come free between two passes
-don't go to other pools. A run that several of its platforms can serve has one at
-a time. Requests withdrawn for an earlier run are made again at once there, also when
-a run's turn comes earlier because another's oldest job has started. A request that can't be served, because the pool was paused, has no
+the built-in host has one request waiting for each job of its runs instead, up to its
+free places, if it has one platform only. So places that come free between two passes
+don't go to other pools. The requests stand in the order of the jobs: a run has one at a
+time while a plain job with an earlier turn waits for its request, and when the order
+changes, those that are too early are withdrawn and made again in their turn. A request that can't be served, because the pool was paused, has no
 room left for a run or its machines went offline, is withdrawn at once. While a
 run waits, for a place or for a machine, the pool also has at most one new plain
 start request waiting per platform. On a platform that runs on machines only, no
