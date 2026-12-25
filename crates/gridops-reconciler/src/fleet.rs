@@ -197,10 +197,15 @@ pub(super) fn profiles_for(pool: &Pool, profiles: &[Profile], labels: &[String])
     serving
 }
 
-/// The platform a runner for one run should use; see [`targets::run_platform`].
+/// The platform a runner for one run should use; see [`targets::run_platform`]. In a
+/// pool of repositories one that can start it now: a machine that takes work may serve
+/// the run's repository, or the built-in host runs the platform and needs no grant.
+/// If there is none, one that may serve it later. With more room another platform would
+/// be chosen every time, for nothing (#437).
 pub(super) async fn run_profile<'a>(
     app: &Reconciler,
     pool: &Pool,
+    builtin_enabled: bool,
     profiles: &'a [Profile],
     run: &RunTarget,
 ) -> Result<Option<&'a Profile>> {
@@ -214,15 +219,19 @@ pub(super) async fn run_profile<'a>(
             targets::run_platform(&app.database, &pool.id, &configured, profiles, run).await?,
         );
     }
-    // Only one that may serve the run's repository, or can start runners without a
-    // machine: with more room another would be chosen every time, for nothing (#437).
-    let mut serving = Vec::with_capacity(profiles.len());
+    let (mut serving, mut later) = (Vec::new(), Vec::new());
     for profile in profiles {
-        if profile.input.placement != targets::Placement::Machines
-            || per_run::may_be_served(app, pool, &profile.id, run.repository_id).await?
+        let (placement, host) = super::platform_placement(pool, builtin_enabled, profile);
+        if (host && placement != targets::Placement::Machines)
+            || targets::repository_served_now(&app.database, &profile.id, run.repository_id).await?
         {
             serving.push(profile.clone());
+        } else if per_run::may_be_served(app, pool, &profile.id, run.repository_id).await? {
+            later.push(profile.clone());
         }
+    }
+    if serving.is_empty() {
+        serving = later;
     }
     let chosen = targets::run_platform(&app.database, &pool.id, &configured, &serving, run).await?;
     Ok(chosen.and_then(|chosen| profiles.iter().find(|profile| profile.id == chosen.id)))

@@ -923,23 +923,30 @@ pub(super) async fn may_be_served(
         || targets::repository_granted(&app.database, platform, repository).await?)
 }
 
-/// [`may_be_served`] for the run that start request `request` is for.
+/// [`may_be_served`] for the run that start request `request` is for. Not if the
+/// request is for an earlier installation of the app: admission refuses it for good.
 async fn request_may_be_served(
     app: &Reconciler,
     pool: &Pool,
     request: &str,
     platform: &str,
 ) -> Result<bool> {
-    let repository: Option<i64> = sqlx::query_scalar(
-        "SELECT target.repository_id FROM workload_intents request
-           JOIN fleet_ci_targets target ON target.id=request.target_id WHERE request.id=?",
+    let target: Option<(i64, bool)> = sqlx::query_as(
+        "SELECT target.repository_id,
+                target.retired_at IS NULL AND EXISTS (SELECT 1 FROM repositories repository
+                  WHERE repository.id=target.repository_id
+                    AND repository.installation_id=target.installation_id)
+           FROM workload_intents request
+           JOIN fleet_ci_targets target ON target.id=request.target_id
+          WHERE request.id=? AND target.repository_id IS NOT NULL",
     )
     .bind(request)
     .fetch_optional(&app.database)
-    .await?
-    .flatten();
-    match repository {
-        Some(repository) => may_be_served(app, pool, platform, repository).await,
+    .await?;
+    match target {
+        Some((repository, current)) => {
+            Ok(current && may_be_served(app, pool, platform, repository).await?)
+        }
         None => Ok(true),
     }
 }
@@ -1089,7 +1096,14 @@ pub(super) async fn hold_platforms_without_machines(
             let mut starts_elsewhere = false;
             for (profile, host) in &open {
                 starts_elsewhere |= serves(profile, run)
-                    && (*host || may_be_served(app, pool, &profile.id, run.repository_id).await?);
+                    && (*host
+                        || pool.scope != "repository"
+                        || targets::repository_served_now(
+                            &app.database,
+                            &profile.id,
+                            run.repository_id,
+                        )
+                        .await?);
             }
             if !starts_elsewhere {
                 starting.hold(&platform.id, *first);

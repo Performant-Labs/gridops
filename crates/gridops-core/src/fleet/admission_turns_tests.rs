@@ -4,7 +4,7 @@
 
 use super::super::QUEUED_SCAN;
 use super::*;
-use crate::fleet::targets::repository_granted;
+use crate::fleet::targets::{repository_granted, repository_served_now};
 
 /// The scan without its look at the runs' requests, as it was before.
 fn scan_before() -> Result<String> {
@@ -246,6 +246,11 @@ async fn a_machine_that_may_serve_a_repository_counts_also_when_it_can_not_now()
             false,
         ),
         (
+            "granted for a target that is retired",
+            "UPDATE fleet_ci_targets SET retired_at=1".to_owned(),
+            false,
+        ),
+        (
             "granted no runners",
             "UPDATE host_target_grants SET allow_schedule=0".to_owned(),
             false,
@@ -266,7 +271,17 @@ async fn a_machine_that_may_serve_a_repository_counts_also_when_it_can_not_now()
             .await?;
         let granted = repository_granted(&pool, PROFILE, 10).await?;
         let another = repository_granted(&pool, PROFILE, 11).await?;
+        let now = repository_served_now(&pool, PROFILE, 10).await?;
         sqlx::raw_sql("ROLLBACK").execute(&pool).await?;
+        let away = [
+            "away, full and under pressure",
+            "silent for a day",
+            "paused",
+            "with its backend off",
+        ];
+        if now != (expected && !away.contains(&what)) {
+            wrong.push(format!("a machine {what}: takes work for it now: {now}"));
+        }
         if granted != expected || another {
             wrong.push(format!(
                 "a machine {what}: {granted}, not {expected}; another repository: {another}"

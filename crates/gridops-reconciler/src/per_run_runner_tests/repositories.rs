@@ -9,7 +9,7 @@
 
 use gridops_core::fleet::{FleetService, Principal};
 
-use super::blocked_starts::{add_platform, heard, last_heard, rows_in_service};
+use super::blocked_starts::{SECOND_HOST, add_platform, heard, last_heard, rows_in_service};
 use super::machines_route::of_two_repositories;
 use super::plain_behind_runs::{asked_for, machine, plain_jobs, taken};
 use super::*;
@@ -53,13 +53,14 @@ async fn two_repositories(queue: &str) -> Result<Fleet> {
 
 const PRIORITISED: &str = "INSERT INTO runner_pool_priority_repositories (pool_id,repository_id,created_at) VALUES ('pool-gh',11,1);";
 
-/// The machines take what they can of the requests that wait.
-async fn admit(fleet: &Fleet) -> Result<()> {
+/// The machines take what they can of the requests that wait. Answers how many were
+/// admitted and how many still wait.
+async fn admit(fleet: &Fleet) -> Result<(usize, usize)> {
     fleet.fresh().await?;
-    FleetService::new(fleet.setup.app.database.clone())
+    let report = FleetService::new(fleet.setup.app.database.clone())
         .admit_queued(&Principal::Reconciler, 100)
         .await?;
-    Ok(())
+    Ok((report.admitted, report.queued))
 }
 
 // ---------------------------------------------------------------------------
@@ -242,7 +243,7 @@ async fn room_that_comes_free_behind_a_runs_request_is_the_runs() -> Result<()> 
     fleet.pass().await?;
     assert_eq!(asked_for(database).await?, [Some(100), None], "the setup");
     room_comes_after_the_run_was_looked_at(database).await?;
-    admit(&fleet).await?;
+    assert_eq!(admit(&fleet).await?, (1, 1));
     assert_eq!(taken(database).await?, [Some(100)]);
     fleet.finish().await
 }
@@ -353,31 +354,109 @@ async fn a_run_no_machine_may_serve_holds_back_no_plain_job() -> Result<()> {
     Ok(())
 }
 
+/// The machines that took run 100's runner.
+async fn machines_of_the_run(database: &SqlitePool) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT p.host_id FROM workload_placements p JOIN runners r ON r.id=p.workload_id
+          WHERE r.target_run_id=100",
+    )
+    .fetch_all(database)
+    .await?)
+}
+
 /// Two platforms run the run's job, and only the machine of one may serve its
-/// repository. The run gets its runner there, though the other has as much room.
+/// repository. The run gets its runner there, though the other has more room, also in
+/// a pool that would use the built-in host first or after the machines, were it on.
 #[tokio::test]
 async fn a_run_goes_to_the_platform_that_may_serve_its_repository() -> Result<()> {
-    for may_serve in [HOST, super::blocked_starts::SECOND_HOST] {
-        let fleet = two_repositories("").await?;
-        let database = &fleet.setup.app.database;
-        add_platform(database, false, 8000).await?;
-        for host in [HOST, super::blocked_starts::SECOND_HOST] {
-            grant(database, host, host == may_serve).await?;
+    for placement in ["machines", "machines_first", "host_first"] {
+        for (may_serve, other) in [(HOST, SECOND_HOST), (SECOND_HOST, HOST)] {
+            let fleet = two_repositories("").await?;
+            let database = &fleet.setup.app.database;
+            add_platform(database, false, 8000).await?;
+            sql(
+                database,
+                &format!(
+                    "UPDATE settings SET value='false' WHERE key='{}';
+                     UPDATE pool_execution_profiles SET placement='{placement}';
+                     UPDATE host_resource_domains SET cpu_millis=CASE host_id WHEN '{other}' THEN 8000 ELSE 1000 END",
+                    gridops_core::builtin_host::SETTING_KEY
+                ),
+            )
+            .await?;
+            for host in [HOST, SECOND_HOST] {
+                grant(database, host, host == may_serve).await?;
+            }
+            sql(database, &in_repository_11(100, &waiting_run(100, 1, 5))).await?;
+            for _ in 0..2 {
+                fleet.pass().await?;
+            }
+            assert_eq!(
+                machines_of_the_run(database).await?,
+                [may_serve],
+                "{placement}"
+            );
+            fleet.finish().await?;
         }
-        sql(database, &in_repository_11(100, &waiting_run(100, 1, 5))).await?;
-        for _ in 0..2 {
-            fleet.pass().await?;
-        }
-        let machines: Vec<String> = sqlx::query_scalar(
-            "SELECT p.host_id FROM workload_placements p JOIN runners r ON r.id=p.workload_id
-              WHERE r.target_run_id=100",
-        )
-        .fetch_all(database)
-        .await?;
-        assert_eq!(machines, [may_serve]);
-        fleet.finish().await?;
     }
     Ok(())
+}
+
+/// The platform with the most room takes work, but not on the machine that may serve
+/// the run: that one is paused. The run goes to the other platform's machine, which may
+/// serve it and has room for one.
+#[tokio::test]
+async fn a_run_goes_where_the_machine_that_may_serve_it_takes_work() -> Result<()> {
+    let mut fleet = machine(8, "").await?;
+    let other = fleet.add_machine(1, 8000).await?.to_string();
+    let database = &fleet.setup.app.database;
+    of_two_repositories(database).await?;
+    add_platform(database, false, 1000).await?;
+    grant(database, &other, false).await?;
+    sql(
+        database,
+        &format!(
+            "UPDATE fleet_hosts SET lifecycle_state='paused',authority_expires_at=NULL WHERE id='{HOST}'"
+        ),
+    )
+    .await?;
+    sql(database, &in_repository_11(100, &waiting_run(100, 1, 5))).await?;
+    for _ in 0..2 {
+        heard(database, &other).await?;
+        heard(database, SECOND_HOST).await?;
+        pass(&fleet.setup).await?;
+    }
+    assert_eq!(machines_of_the_run(database).await?, [SECOND_HOST]);
+    fleet.finish().await
+}
+
+/// An older run that waits is not asked again for a younger plain request that finds
+/// no room either: that one only has a reason to note.
+#[tokio::test]
+async fn a_waiting_run_is_not_asked_again_while_there_is_no_room() -> Result<()> {
+    let fleet = machine(8, &waiting_run(100, 1, 8)).await?;
+    let database = &fleet.setup.app.database;
+    room(database, 0).await?;
+    fleet.pass().await?;
+    sql(database, &plain_jobs(&[3])).await?;
+    fleet.pass().await?;
+    assert_eq!(asked_for(database).await?, [Some(100), None], "the setup");
+    sql(
+        database,
+        "UPDATE workload_intents SET reason_code=NULL
+          WHERE workload_id IN (SELECT id FROM runners WHERE target_run_id IS NULL);
+         CREATE TABLE asked_again (request TEXT);
+         CREATE TRIGGER asked_again AFTER UPDATE ON workload_intents
+           WHEN NEW.workload_id=(SELECT id FROM runners WHERE target_run_id=100)
+           BEGIN INSERT INTO asked_again VALUES (NEW.id); END;",
+    )
+    .await?;
+    assert_eq!(admit(&fleet).await?, (0, 2));
+    let asked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM asked_again")
+        .fetch_one(database)
+        .await?;
+    assert_eq!(asked, 0, "writes to the run's request");
+    fleet.finish().await
 }
 
 /// The machine loses the run's repository while the run's request waits. The
