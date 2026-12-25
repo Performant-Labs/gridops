@@ -95,25 +95,35 @@ async fn the_older_run_gets_its_runners_first() -> Result<()> {
 }
 
 /// An older run comes later. Its request goes before those of the younger run, which are
-/// withdrawn for it, and an early round asks for them again: they don't wait for a pass.
+/// withdrawn for it and made again at once, in a pass as in a round.
 #[tokio::test]
-async fn requests_withdrawn_for_an_older_run_are_made_again_in_a_round() -> Result<()> {
-    let (fleet, _runners) = full_machine(true, 0, 5).await?;
-    merge_run(&fleet, 301, 2, 1).await?;
-    fleet.pass().await?;
-    assert_eq!(runs(&fleet, "queued").await?, [301, 301]);
-    woken(&fleet.setup.app);
-    fleet.pass().await?;
-    assert!(!woken(&fleet.setup.app), "nothing was withdrawn");
-
-    merge_run(&fleet, 300, 1, 9).await?;
-    fleet.pass().await?;
-    assert_eq!(runs(&fleet, "queued").await?, [300]);
-    assert!(woken(&fleet.setup.app), "a round follows");
-    round(&fleet).await?;
-    assert_eq!(runs(&fleet, "queued").await?, [300, 301, 301]);
-    assert!(!woken(&fleet.setup.app), "and no other");
-    fleet.finish().await
+async fn requests_withdrawn_for_an_older_run_are_made_again_at_once() -> Result<()> {
+    for early in [false, true] {
+        let (fleet, _runners) = full_machine(true, 0, 5).await?;
+        merge_run(&fleet, 301, 2, 1).await?;
+        fleet.pass().await?;
+        assert_eq!(runs(&fleet, "queued").await?, [301, 301]);
+        merge_run(&fleet, 300, 1, 9).await?;
+        if early {
+            round(&fleet).await?;
+        } else {
+            fleet.pass().await?;
+        }
+        assert_eq!(
+            runs(&fleet, "queued").await?,
+            [300, 301, 301],
+            "early: {early}"
+        );
+        assert_eq!(runs(&fleet, "cancelled").await?, [301, 301], "each once");
+        fleet.pass().await?;
+        assert_eq!(
+            runs(&fleet, "cancelled").await?,
+            [301, 301],
+            "and never again"
+        );
+        fleet.finish().await?;
+    }
+    Ok(())
 }
 
 /// One of three jobs is cancelled while the requests wait. The run gets two runners, the

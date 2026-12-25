@@ -252,6 +252,29 @@ struct RunWaiting {
     platform: String,
     made_at: i64,
     operation: String,
+    asks: Asks,
+}
+
+/// What an intent of [`QUEUED_SCAN`] asks for, and in whose name: platform, its version,
+/// target, kind, agent run and requester. If one finds no place, nor do the others.
+type Asks = (
+    String,
+    Option<i64>,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+);
+
+fn asks(row: &sqlx::sqlite::SqliteRow) -> Asks {
+    (
+        row.get("profile_id"),
+        row.get("expected_profile_revision"),
+        row.get("target_id"),
+        row.get("kind"),
+        row.get("agent_run_id"),
+        row.get("requested_by"),
+    )
 }
 
 pub(crate) async fn run_slice(
@@ -296,6 +319,7 @@ pub(crate) async fn run_slice(
                         platform: profile_id,
                         made_at: created_at,
                         operation: operation_id,
+                        asks: asks(&row),
                     });
                 }
                 continue;
@@ -321,14 +345,22 @@ pub(crate) async fn run_slice(
         {
             let (ahead, mut still_waiting): (Vec<_>, Vec<_>) =
                 runs_waiting.into_iter().partition(is_ahead);
+            let mut without_a_place = std::collections::HashSet::new();
             for run in ahead {
+                if without_a_place.contains(&run.asks) {
+                    still_waiting.push(run);
+                    continue;
+                }
                 match admit_operation(&mut tx, controller, &run.operation).await? {
                     AdmissionOutcome::Admitted => {
                         report.queued -= 1;
                         report.admitted += 1;
                     }
                     AdmissionOutcome::Noop => report.queued -= 1,
-                    AdmissionOutcome::Queued => still_waiting.push(run),
+                    AdmissionOutcome::Queued => {
+                        without_a_place.insert(run.asks.clone());
+                        still_waiting.push(run);
+                    }
                 }
             }
             runs_waiting = still_waiting;
@@ -347,6 +379,7 @@ pub(crate) async fn run_slice(
                         platform: profile_id,
                         made_at: created_at,
                         operation: operation_id,
+                        asks: asks(&row),
                     });
                 }
             }
@@ -376,20 +409,12 @@ async fn serve_ahead(
         .fetch_all(&mut **tx)
         .await?;
     let mut admitted = 0;
-    // One that finds no place speaks for all that ask for the same in the same name.
     let mut without_a_place = std::collections::HashSet::new();
     for row in waiting {
         if row.get::<i64, _>("rank") >= rank {
             break;
         }
-        let asks = (
-            row.get::<String, _>("profile_id"),
-            row.get::<Option<i64>, _>("expected_profile_revision"),
-            row.get::<String, _>("target_id"),
-            row.get::<String, _>("kind"),
-            row.get::<Option<String>, _>("agent_run_id"),
-            row.get::<Option<String>, _>("requested_by"),
-        );
+        let asks = asks(&row);
         if without_a_place.contains(&asks) {
             continue;
         }

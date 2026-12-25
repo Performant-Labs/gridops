@@ -812,15 +812,14 @@ async fn reconcile(app: &Reconciler) -> Result<()> {
         if pool.state == PROVIDER_UNAVAILABLE_STATE {
             end_provider_unavailable(&app.database, &mut pool).await?;
         }
-        // Boxed, since it is by far the largest part of the pass's future.
-        let pass = Box::pin(reconcile_pool(
+        let pass = early_pass::reconcile_and_ask_again(
             app,
             &pool,
             &view,
             provisioning_paused,
             builtin_enabled,
             PassKind::Normal,
-        ));
+        );
         if let Err(error) = pass.await {
             tracing::error!(pool_id = %pool.id, pool = %pool.name, error = ?error, "pool reconciliation failed");
             system_event(

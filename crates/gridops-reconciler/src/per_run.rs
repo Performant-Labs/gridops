@@ -1032,9 +1032,8 @@ fn after(demand: &PoolDemand, runner: &str) -> Option<usize> {
 /// Where no machine takes work the platform is held already
 /// ([`hold_platforms_without_machines`]).
 ///
-/// A pool that is first on shared machines (#461) doesn't wait behind its own requests: it
-/// has one for each job, up to its free places, made in the order of the runs. With one at
-/// a time, the places that came free before the next pass went to other pools (#472).
+/// A pool that is first on shared machines has a request for each job instead
+/// ([`may_ask_beside`]), made in the order of the runs.
 pub(super) async fn requests_behind(
     app: &Reconciler,
     pool: &Pool,
@@ -1058,7 +1057,7 @@ pub(super) async fn requests_behind(
     .fetch_all(&app.database)
     .await?;
     let held = turn.is_some_and(|turn| starting.waited_for_before(platform, turn));
-    let mut ahead = 0;
+    let (mut ahead, mut later) = (0, 0);
     let mut behind = Vec::with_capacity(waiting.len());
     for (request, runner, wanted) in waiting {
         let comes_later =
@@ -1066,18 +1065,40 @@ pub(super) async fn requests_behind(
         if wanted && !comes_later {
             ahead += 1;
         } else {
+            later += usize::from(wanted);
             behind.push(request);
         }
     }
-    let waits = held
-        || (ahead > 0
-            && !(targets::first_on_shared_machines(&app.database, platform).await?
-                && ahead < places_for(app, pool, Some(run), starting).await?.for_a_run));
+    let waits =
+        held || (ahead > 0 && !may_ask_beside(app, pool, platform, later, starting).await?);
     if waits {
         starting.waits_for(app, platform, run, &behind).await?;
         return Ok(None);
     }
     Ok(Some(behind))
+}
+
+/// Whether a start request for `platform` may be made while others with an earlier turn wait
+/// there: in a pool that is first on shared machines (#461), as long as it has fewer open
+/// than free places, not counting the `withdrawn` ones. With one at a time, the places that
+/// came free before the next pass went to other pools (#472). A pool that also uses the
+/// built-in host keeps to one: what it does about a place kept for a run counts on that.
+async fn may_ask_beside(
+    app: &Reconciler,
+    pool: &Pool,
+    platform: &str,
+    withdrawn: usize,
+    starting: &Starting<'_>,
+) -> Result<bool> {
+    if starting.mixed || !targets::first_on_shared_machines(&app.database, platform).await? {
+        return Ok(false);
+    }
+    let open = waiting_requests(app, pool)
+        .await?
+        .len()
+        .saturating_sub(withdrawn);
+    let places = pool_places(&app.database, &pool.id).await?.for_a_run;
+    Ok(i64::try_from(open).unwrap_or(i64::MAX) < places)
 }
 
 /// Holds each platform that runs on machines only, and has none that takes work
