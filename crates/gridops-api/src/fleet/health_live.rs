@@ -32,9 +32,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use gridops_core::cache_gate::{self, StoredFinding, Unscanned};
 use gridops_core::disk;
-use gridops_core::fleet::failure::{PLACEMENT_FAILED_EVENT, PlacementFailureReason};
+use gridops_core::fleet::failure::PLACEMENT_FAILED_EVENT;
 use gridops_core::fleet::registry::{COMMAND_UNDELIVERED_EVENT, host_live_reads};
-use gridops_core::fleet::start_health::is_start_failure;
+use gridops_core::fleet::start_health::counted_failure;
 use gridops_core::fleet::targets::{PoolOverItsMachines, pools_over_their_machines};
 use gridops_core::fleet_health::{
     Concern, ConcernSubject, FleetLiveStats, HostLiveStats, JobCategory, OldestQueued, PoolQueue,
@@ -174,7 +174,7 @@ pub(crate) async fn collect_live(
         }
 
         // Its start failures in the last hour, as the start gate and the
-        // machine rollup count them (`is_start_failure`): not every
+        // machine rollup count them (`counted_failure`): not every
         // `placement_failed` event, which `failed_placements_last_hour`
         // counts for `/fleet/hosts` (#253).
         let failures =
@@ -732,7 +732,7 @@ async fn cache_gate_concerns(db: &SqlitePool) -> anyhow::Result<Vec<Concern>> {
 }
 
 /// The times of `host_id`'s start failures in `[from, to]`: its
-/// `placement_failed` events that `start_health::is_start_failure` puts on
+/// `placement_failed` events that `start_health::counted_failure` puts on
 /// the machine, read and judged as `start_gate` and the machine rollup read
 /// them. One bounded read on `fleet_events_host_kind_time_idx`.
 async fn start_failures_since(
@@ -755,12 +755,7 @@ async fn start_failures_since(
         .into_iter()
         .filter(|(_, detail_json)| {
             let detail: Value = serde_json::from_str(detail_json).unwrap_or_default();
-            is_start_failure(
-                PlacementFailureReason::from_code(
-                    detail.get("reason").and_then(Value::as_str).unwrap_or(""),
-                ),
-                detail.get("agent_code").and_then(Value::as_str),
-            )
+            counted_failure(&detail).is_some()
         })
         .map(|(created_at, _)| created_at)
         .collect())
@@ -1295,7 +1290,7 @@ mod tests {
 
     /// #253 item 1: a machine's start failures in the last hour are the
     /// `placement_failed` events the start gate and the machine rollup count
-    /// (`start_health::is_start_failure`): an operator's release, a runner
+    /// (`start_health::counted_failure`): an operator's release, a runner
     /// removed before its start, a registration timeout or a cancelled
     /// command are not the machine's start failures.
     #[tokio::test]

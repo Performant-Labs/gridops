@@ -22,6 +22,7 @@ use crate::fleet::{
         agent::AgentCommandEnvelope,
         outcomes::{AgentCommandResult, CommandOutcome, SuccessEvidence},
     },
+    server_restart::{self, Lost, SERVER_RESTARTED},
 };
 
 /// A delivered command is offered again if no result arrived within this long.
@@ -79,7 +80,10 @@ pub(super) const UNDELIVERABLE: &str =
 
 /// Commands an earlier session was handed and never answered (see
 /// [`settle_unreceived`]). Binds the host, its epoch and the new session.
-pub(super) const UNRECEIVED: &str = "SELECT c.id,c.kind,c.state,c.placement_id,c.issued_at,c.deadline_at,c.attempt_count FROM host_commands c
+pub(super) const UNRECEIVED: &str = "SELECT c.id,c.kind,c.state,c.placement_id,c.issued_at,c.deadline_at,c.attempt_count,
+    json_extract(c.payload_json,'$.authority_session_id') AS command_session,
+    (SELECT MAX(a.recorded_at) FROM host_command_attempts a WHERE a.command_id=c.id AND a.state='delivered') AS handed_out_at
+  FROM host_commands c
   WHERE c.host_id=? AND c.host_epoch=? AND c.state IN ('delivered','uncertain')
     AND json_extract(c.payload_json,'$.authority_session_id') IS NOT ?
     AND NOT EXISTS (SELECT 1 FROM host_command_results r WHERE r.command_id=c.id)";
@@ -621,6 +625,13 @@ pub(super) async fn settle_unreceived(
                     "The agent reconnected without having received the {noun} command, which was delivered to an earlier session."
                 ),
             );
+            let lost = Lost::OnItsWay {
+                handed_out_at: row
+                    .get::<Option<i64>, _>("handed_out_at")
+                    .unwrap_or_else(|| row.get("issued_at")),
+            };
+            let session: Option<String> = row.get("command_session");
+            let cause = after_a_restart(tx, cause, session.as_deref(), lost, now).await?;
             fail_placement(
                 tx,
                 &placement_id,
@@ -656,6 +667,24 @@ pub(super) async fn settle_unreceived(
         keep_uncertain_while_unsettled(tx, &placement_id, now).await?;
     }
     Ok(())
+}
+
+/// Marks a cause that a restart of `GridOps` brought about, so that it isn't
+/// counted against the machine (#493).
+async fn after_a_restart(
+    tx: &mut Transaction<'_, Sqlite>,
+    cause: PlacementFailure,
+    session_id: Option<&str>,
+    lost: Lost,
+    now: i64,
+) -> Result<PlacementFailure, RegistryError> {
+    Ok(
+        if server_restart::caused(tx, session_id, lost, now).await? {
+            cause.with(SERVER_RESTARTED, true)
+        } else {
+            cause
+        },
+    )
 }
 
 /// Adds what is known about a command's timing to a cause: how long ago it
@@ -821,7 +850,25 @@ pub(super) async fn cancel_undeliverable(
         } else if kind == "prepare_environment" || kind == "start_runner" {
             erase_bootstrap(tx, &placement_id, now).await?;
             release(tx, &placement_id, now).await?;
-            let cause = undeliverable_cause(&kind, delivered, &row, now);
+            let mut cause = undeliverable_cause(&kind, delivered, &row, now);
+            // A prepare the machine was handed and didn't answer is left out:
+            // the agent keeps it across a restart and answers late if it can.
+            let lost = match cause.reason() {
+                PlacementFailureReason::AgentSessionLost => Some(Lost::WithItsSession),
+                PlacementFailureReason::StartDeadlineExpired
+                | PlacementFailureReason::PrepareDeadlineExpired
+                    if !delivered =>
+                {
+                    Some(Lost::PastItsDeadline {
+                        issued_at: row.get("issued_at"),
+                    })
+                }
+                _ => None,
+            };
+            if let Some(lost) = lost {
+                let session: Option<String> = row.get("command_session");
+                cause = after_a_restart(tx, cause, session.as_deref(), lost, now).await?;
+            }
             fail_placement(tx, &placement_id, None, &cause, None, now).await?;
         }
     }

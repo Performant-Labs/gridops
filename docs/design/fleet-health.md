@@ -473,9 +473,10 @@ CPU, memory and disk used from the latest sample, and that sample's I/O pressure
 the six PSI values in hundredths of a percent, or `null`) and disks (`ioDisks`, each
 `{device, awaitMicros, utilBasisPoints}` in the agent's order, or `[]`), as
 `latestRootMeasurement` reads them (#363); start failures in the last hour: the
-`placement_failed` events that `start_health::is_start_failure` puts on the machine, read on
+`placement_failed` events that `start_health::counted_failure` puts on the machine, read on
 `fleet_events_host_kind_time_idx` and judged as the start gate and the machine rollup judge them,
-so an operator's release or a runner removed before its start never counts (#253). **Fleet:** queued jobs by
+so an operator's release, a runner removed before its start (#253) or a start that a restart of
+GridOps broke off (#493) never counts. **Fleet:** queued jobs by
 category and by pool, the unmatched count and the oldest queued job with its wait; running jobs
 by category. The per-category counts add up to their totals. Every query is bounded (by state
 indexes or `observed_at` within the last hour); the whole function should take under 50 ms on

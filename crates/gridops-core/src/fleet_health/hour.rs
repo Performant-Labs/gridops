@@ -26,9 +26,7 @@ use super::{
     HISTOGRAM_BUCKETS, HOUR_MILLIS, HealthWindow, Histogram, HourlyHostRow, HourlyJobRow,
     JobCategory, ROLLUP_GRACE_MILLIS, RollupHost, UNMANAGED, histogram_bucket,
 };
-use crate::fleet::{
-    PlacementFailureReason, failure::PLACEMENT_FAILED_EVENT, start_health::is_start_failure,
-};
+use crate::fleet::{failure::PLACEMENT_FAILED_EVENT, start_health::counted_failure};
 
 const MINUTE: i64 = 60_000;
 
@@ -388,10 +386,7 @@ async fn read_host_hour(
     let mut start_failures = BTreeMap::new();
     for detail_json in details {
         let detail: Value = serde_json::from_str(&detail_json).unwrap_or_default();
-        let reason = PlacementFailureReason::from_code(
-            detail.get("reason").and_then(Value::as_str).unwrap_or(""),
-        );
-        if is_start_failure(reason, detail.get("agent_code").and_then(Value::as_str)) {
+        if let Some(reason) = counted_failure(&detail) {
             *start_failures
                 .entry(reason.as_str().to_owned())
                 .or_insert(0) += 1;

@@ -13,6 +13,7 @@ pub mod placement;
 pub mod protocol;
 pub mod registry;
 pub mod retry;
+pub mod server_restart;
 pub mod service;
 pub mod start_health;
 mod store;
