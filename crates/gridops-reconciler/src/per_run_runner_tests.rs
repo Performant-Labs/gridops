@@ -19,6 +19,7 @@ mod retried_starts;
 mod silent_machines;
 pub(super) mod two_pools;
 mod unanswered;
+mod unconfirmed_removals;
 // A warm runner is not swapped for a cold one (#405).
 mod warm_runner;
 mod who_stays;

@@ -1847,8 +1847,9 @@ impl Lookups {
 /// GitHub says whether one is ([`gives_up_its_place`]). Asking takes time, so the
 /// database is asked again in the statement that claims the runner: a job that
 /// arrived meanwhile keeps it, and of two passes or processes that chose the same
-/// runner one removes it. The claim renews `updated_at`, so a runner that is kept
-/// after all is not looked at again before another grace period.
+/// runner one removes it. The claim renews `updated_at`; for a runner that is kept
+/// after all it is taken back ([`per_run::release`]), so that another can go. The
+/// kept one must be seen listening anew before it is chosen again.
 ///
 /// A runner of another CI platform (GitLab, Bitbucket) is only known to the
 /// database, which is all that is asked, as it always was ([`idle_other_fleet_runner`]).
@@ -1922,7 +1923,11 @@ async fn evict_idle_fleet_runner(
         }
         app.sightings.forget(&runner.id);
         tracing::info!(pool = %pool.id, runner = %runner.name, "evicting an idle fleet runner for queued work");
-        return delete_runner(app, view, pool, runner).await;
+        let gone = delete_runner(app, view, pool, runner).await?;
+        if !gone {
+            per_run::release(app, runner).await?;
+        }
+        return Ok(gone);
     }
     lookups.look_at(app, pool, &kept).await?;
     Ok(false)

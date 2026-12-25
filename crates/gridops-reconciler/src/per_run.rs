@@ -1772,8 +1772,27 @@ pub(super) async fn make_room(
         if delete_runner(app, view, pool, runner).await? {
             return Ok(Freed::One);
         }
+        release(app, runner).await?;
     }
     Ok(freed)
+}
+
+/// Takes the claim of a runner back that stays after all, since GitHub did not
+/// confirm that it has no job (#452): no place is on its way, so another runner may
+/// be given up at once ([`ANOTHER_RUNNER_IS_CLAIMED`]). `runner` is as it was read
+/// before the claim. One that got a job meanwhile keeps the time of that.
+pub(super) async fn release(app: &Reconciler, runner: &Runner) -> Result<()> {
+    sqlx::query(
+        "UPDATE runners SET updated_at=?
+          WHERE id=? AND status=? AND busy=0 AND last_job_id IS ? AND deleted_at IS NULL",
+    )
+    .bind(runner.updated_at)
+    .bind(&runner.id)
+    .bind(&runner.status)
+    .bind(runner.last_job_id)
+    .execute(&app.database)
+    .await?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
