@@ -48,6 +48,63 @@ async fn start_gate(f: &Fixture, host: &str) -> Result<Value> {
     Ok(read["item"]["startGate"].clone())
 }
 
+/// Moves the start and last contact of open sessions ten minutes back: of all, as
+/// after a long outage, or only of `host`, which then fell silent before it.
+async fn last_heard_ten_minutes_ago(f: &Fixture, host: Option<&str>) -> Result<()> {
+    sqlx::query(
+        "UPDATE fleet_observation_sessions SET created_at=created_at-600000,last_seen_at=last_seen_at-600000
+          WHERE ended_at IS NULL AND (?1 IS NULL OR host_id=?1)",
+    )
+    .bind(host)
+    .execute(&f.database)
+    .await?;
+    Ok(())
+}
+
+async fn all_failed(f: &Fixture, placements: &[PlacementId]) -> Result<()> {
+    within("the starts to fail", || async {
+        for placement in placements {
+            if placement_state(f, *placement).await? != "failed" {
+                return Ok(None);
+            }
+        }
+        Ok(Some(()))
+    })
+    .await
+}
+
+/// A machine that had fallen silent before the API stopped, while another was
+/// still in contact, isn't excused by the restart: it is set aside.
+#[tokio::test]
+async fn a_machine_that_was_silent_before_the_restart_is_still_set_aside() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    seed_pool(&f).await?;
+    let silent = active_machine(&f, &f.origin, Arc::new(FakeDocker::default())).await?;
+    let host = silent.host.to_string();
+    let runners = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    let mut placements = Vec::new();
+    for runner in runners {
+        placements.push(prepared_placement(&f, &silent, runner).await?);
+    }
+    let _other = active_machine(&f, &f.origin, Arc::new(FakeDocker::default())).await?;
+
+    f.stop()?;
+    for (placement, runner) in placements.iter().zip(runners) {
+        issue_start(&f, *placement, runner, 30_000).await?;
+    }
+    last_heard_ten_minutes_ago(&f, Some(&host)).await?;
+    f.start_again().await?;
+
+    all_failed(&f, &placements).await?;
+    for placement in placements {
+        let failure = failure(&f, placement).await?;
+        assert_eq!(failure["reason"], "agent_session_lost", "{failure}");
+        assert_eq!(failure["server_restarted"], Value::Null, "{failure}");
+    }
+    assert_eq!(start_gate(&f, &host).await?["failures"], 3);
+    Ok(())
+}
+
 /// A prepare and a start that were never delivered, and a start whose
 /// delivery the stop cut off, all fail when the API is back. The machine
 /// keeps taking runners, and each start is retried there. Three starts the
@@ -90,18 +147,11 @@ async fn starts_broken_off_by_a_restart_leave_the_machine_in_use_and_its_own_fai
     .execute(&f.database)
     .await?;
     let unprepared = admitted_placement(&f, &machine, runners[2]).await?;
+    last_heard_ten_minutes_ago(&f, None).await?;
     f.start_again().await?;
 
     let broken = [queued, cut_off, unprepared];
-    within("the three starts to fail", || async {
-        for placement in broken {
-            if placement_state(&f, placement).await? != "failed" {
-                return Ok(None);
-            }
-        }
-        Ok(Some(()))
-    })
-    .await?;
+    all_failed(&f, &broken).await?;
     let after = agent_session(&f, &host).await?.context("agent session")?;
     assert_ne!(before, after, "the restart gave the machine a new session");
     for placement in broken {

@@ -1885,7 +1885,7 @@ fn event_kind(value: &str) -> HostEventKindV1 {
 /// How many of the host's placements failed in the last hour: every
 /// `placement_failed` event, whatever its reason (an operator's release
 /// included), as `/fleet/hosts` shows it. Not the machine's start failures:
-/// fleet health counts those itself with `start_health::is_start_failure`
+/// fleet health counts those itself with `start_health::counted_failure`
 /// (#253). A count on `fleet_events_host_kind_time_idx`.
 async fn failed_placements_last_hour(
     tx: &mut Transaction<'_, Sqlite>,

@@ -631,7 +631,11 @@ pub(super) async fn settle_unreceived(
                     .unwrap_or_else(|| row.get("issued_at")),
             };
             let session: Option<String> = row.get("command_session");
-            let cause = after_a_restart(tx, cause, session.as_deref(), lost, now).await?;
+            let cause = if server_restart::caused(tx, session.as_deref(), lost, now).await? {
+                cause.with(SERVER_RESTARTED, true)
+            } else {
+                cause
+            };
             fail_placement(
                 tx,
                 &placement_id,
@@ -669,22 +673,27 @@ pub(super) async fn settle_unreceived(
     Ok(())
 }
 
-/// Marks a cause that a restart of `GridOps` brought about, so that it isn't
-/// counted against the machine (#493).
-async fn after_a_restart(
+/// Whether a restart of `GridOps` kept this pending command from its machine
+/// (#493), by a row of [`UNDELIVERABLE`]. One of an earlier epoch was lost by
+/// the machine's recovery.
+async fn lost_by_a_restart(
     tx: &mut Transaction<'_, Sqlite>,
-    cause: PlacementFailure,
-    session_id: Option<&str>,
-    lost: Lost,
+    row: &sqlx::sqlite::SqliteRow,
     now: i64,
-) -> Result<PlacementFailure, RegistryError> {
-    Ok(
-        if server_restart::caused(tx, session_id, lost, now).await? {
-            cause.with(SERVER_RESTARTED, true)
-        } else {
-            cause
-        },
-    )
+) -> Result<bool, RegistryError> {
+    let current: Option<String> = row.get("current_session");
+    let session: Option<String> = row.get("command_session");
+    let lost = if current.is_none() || current != session {
+        Lost::WithItsSession
+    } else if row.get::<i64, _>("command_epoch") == row.get::<i64, _>("host_epoch") {
+        Lost::PastItsDeadline {
+            issued_at: row.get("issued_at"),
+            deadline_at: row.get("deadline_at"),
+        }
+    } else {
+        return Ok(false);
+    };
+    Ok(server_restart::caused(tx, session.as_deref(), lost, now).await?)
 }
 
 /// Adds what is known about a command's timing to a cause: how long ago it
@@ -832,8 +841,11 @@ pub(super) async fn cancel_undeliverable(
             .execute(&mut **tx)
             .await?;
         let kind: String = row.get("kind");
+        // A prepare the machine was handed and didn't answer counts: the agent
+        // keeps it across a restart, and answers late if it can.
+        let restarted = !delivered && lost_by_a_restart(tx, &row, now).await?;
         if !delivered && row.get::<i64, _>("deadline_at") <= now + DELIVERY_MARGIN_MILLIS {
-            record_undelivered(tx, host_id, &id, &kind, &row, now).await?;
+            record_undelivered(tx, host_id, &id, &kind, &row, restarted, now).await?;
         }
         let Some(placement_id) = row.get::<Option<String>, _>("placement_id") else {
             continue;
@@ -851,23 +863,8 @@ pub(super) async fn cancel_undeliverable(
             erase_bootstrap(tx, &placement_id, now).await?;
             release(tx, &placement_id, now).await?;
             let mut cause = undeliverable_cause(&kind, delivered, &row, now);
-            // A prepare the machine was handed and didn't answer is left out:
-            // the agent keeps it across a restart and answers late if it can.
-            let lost = match cause.reason() {
-                PlacementFailureReason::AgentSessionLost => Some(Lost::WithItsSession),
-                PlacementFailureReason::StartDeadlineExpired
-                | PlacementFailureReason::PrepareDeadlineExpired
-                    if !delivered =>
-                {
-                    Some(Lost::PastItsDeadline {
-                        issued_at: row.get("issued_at"),
-                    })
-                }
-                _ => None,
-            };
-            if let Some(lost) = lost {
-                let session: Option<String> = row.get("command_session");
-                cause = after_a_restart(tx, cause, session.as_deref(), lost, now).await?;
+            if restarted {
+                cause = cause.with(SERVER_RESTARTED, true);
             }
             fail_placement(tx, &placement_id, None, &cause, None, now).await?;
         }
@@ -883,6 +880,7 @@ async fn record_undelivered(
     command_id: &str,
     kind: &str,
     row: &sqlx::sqlite::SqliteRow,
+    restarted: bool,
     now: i64,
 ) -> Result<(), RegistryError> {
     let (issued_at, deadline_at): (i64, i64) = (row.get("issued_at"), row.get("deadline_at"));
@@ -894,6 +892,7 @@ async fn record_undelivered(
         placement = placement_id.as_deref().unwrap_or(""),
         allowed_ms = deadline_at - issued_at,
         elapsed_ms = now - issued_at,
+        restarted,
         "a command expired on its machine's queue before it could be delivered"
     );
     audit_and_event(
@@ -909,6 +908,7 @@ async fn record_undelivered(
             "allowed_ms": deadline_at - issued_at,
             "elapsed_ms": now - issued_at,
             "delivery_margin_ms": DELIVERY_MARGIN_MILLIS,
+            SERVER_RESTARTED: restarted,
         }),
         now,
     )

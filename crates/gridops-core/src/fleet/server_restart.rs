@@ -8,7 +8,7 @@
 //! The API therefore records when it starts, and when it last heard from any
 //! machine before that: about when it stopped. A start counts as broken off by
 //! the restart only if its machine was still in contact when the API stopped
-//! and the restart came between the start's issue or session and its failure.
+//! and the restart ended its session or ran out its deadline.
 //! The failure keeps its reason and is retried as before; it only carries
 //! [`SERVER_RESTARTED`], which takes it out of the machine's count.
 
@@ -28,9 +28,9 @@ pub const SERVER_RESTARTED: &str = "server_restarted";
 /// or two lost ones on a poor connection don't make it look silent.
 const IN_CONTACT_MILLIS: i64 = 45_000;
 
-/// How far back starts of the API are read. No prepare or start is allowed
-/// more than 20 minutes.
-const LOOK_BACK_MILLIS: i64 = 30 * 60_000;
+/// How long after the API's start a command may still be held up by it: the
+/// machines come back one by one, a poll left hanging takes 40 s to give up.
+const CATCH_UP_MILLIS: i64 = 45_000;
 
 /// Records that the API starts now. Call it before the API answers any
 /// machine: the sessions still open are those from before the restart.
@@ -64,30 +64,27 @@ struct ServerStart {
 /// The session a command was sealed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CommandSession {
-    created_at: i64,
     last_seen_at: i64,
+    ended_at: Option<i64>,
 }
 
 impl ServerStart {
-    /// Whether this restart ended the session: it was in contact when the API
-    /// stopped and was never heard from again. A session that outlived the
-    /// restart was lost later, by the machine.
-    fn ended(self, session: CommandSession) -> bool {
-        session.created_at < self.at
-            && session.last_seen_at < self.at
-            && session.last_seen_at >= self.last_contact_at - IN_CONTACT_MILLIS
+    /// Whether the machine was still in contact when the API stopped.
+    fn in_contact(self, session: CommandSession) -> bool {
+        session.last_seen_at >= self.last_contact_at - IN_CONTACT_MILLIS
     }
 
-    /// Whether the machine, in contact when the API stopped, could not fetch a
-    /// command of this session for part of its time because of this restart.
-    fn held_up(self, session: CommandSession, issued_at: i64) -> bool {
-        session.created_at < self.at
-            && session.last_seen_at >= self.last_contact_at - IN_CONTACT_MILLIS
-            && issued_at < self.at
+    /// Whether this restart ended the session: it was open and in contact when
+    /// the API stopped, and was never heard from again. A session that outlived
+    /// the restart was lost later, by the machine.
+    fn ended(self, session: CommandSession) -> bool {
+        self.in_contact(session)
+            && session.last_seen_at < self.at
+            && session.ended_at.is_none_or(|ended_at| ended_at >= self.at)
     }
 }
 
-/// How a prepare or start was lost before the machine had it.
+/// How a command was lost before the machine had it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Lost {
     /// Its session ended or was replaced before it was handed out.
@@ -95,7 +92,7 @@ pub(super) enum Lost {
     /// It was handed out, last at this time, and the reply never arrived.
     OnItsWay { handed_out_at: i64 },
     /// Its deadline came first.
-    PastItsDeadline { issued_at: i64 },
+    PastItsDeadline { issued_at: i64, deadline_at: i64 },
 }
 
 fn broken_off(starts: &[ServerStart], session: CommandSession, lost: Lost) -> bool {
@@ -105,8 +102,15 @@ fn broken_off(starts: &[ServerStart], session: CommandSession, lost: Lost) -> bo
         Lost::OnItsWay { handed_out_at } => {
             start.ended(session) && handed_out_at >= start.last_contact_at - IN_CONTACT_MILLIS
         }
-        Lost::PastItsDeadline { issued_at } => {
-            start.ended(session) || start.held_up(session, issued_at)
+        // Only a deadline that fell while the API was away, or the machines were
+        // still coming back to it.
+        Lost::PastItsDeadline {
+            issued_at,
+            deadline_at,
+        } => {
+            start.in_contact(session)
+                && issued_at < start.at
+                && (start.last_contact_at..=start.at + CATCH_UP_MILLIS).contains(&deadline_at)
         }
     })
 }
@@ -119,13 +123,23 @@ pub(super) async fn caused(
     lost: Lost,
     now: i64,
 ) -> Result<bool, sqlx::Error> {
-    // By `fleet_events_host_kind_time_idx`.
+    let Some(session) = sqlx::query(
+        "SELECT created_at,last_seen_at,ended_at FROM fleet_observation_sessions WHERE session_id=?",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    else {
+        return Ok(false);
+    };
+    // A restart before the session began did nothing to it. By
+    // `fleet_events_host_kind_time_idx`.
     let starts: Vec<ServerStart> = sqlx::query_as::<_, (i64, Option<i64>)>(
         "SELECT created_at,json_extract(detail_json,'$.last_contact_at') FROM fleet_events
-          WHERE host_id IS NULL AND kind=? AND created_at BETWEEN ? AND ?",
+          WHERE host_id IS NULL AND kind=? AND created_at>? AND created_at<=?",
     )
     .bind(SERVER_STARTED_EVENT)
-    .bind(now - LOOK_BACK_MILLIS)
+    .bind(session.get::<i64, _>("created_at"))
     .bind(now)
     .fetch_all(&mut **tx)
     .await?
@@ -137,22 +151,11 @@ pub(super) async fn caused(
         })
     })
     .collect();
-    if starts.is_empty() {
-        return Ok(false);
-    }
-    let session = sqlx::query(
-        "SELECT created_at,last_seen_at FROM fleet_observation_sessions WHERE session_id=?",
-    )
-    .bind(session_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-    Ok(session.is_some_and(|row| {
-        let session = CommandSession {
-            created_at: row.get("created_at"),
-            last_seen_at: row.get("last_seen_at"),
-        };
-        broken_off(&starts, session, lost)
-    }))
+    let session = CommandSession {
+        last_seen_at: session.get("last_seen_at"),
+        ended_at: session.get("ended_at"),
+    };
+    Ok(broken_off(&starts, session, lost))
 }
 
 #[cfg(test)]
@@ -161,97 +164,117 @@ mod tests {
 
     const SECOND: i64 = 1_000;
     const STOPPED: i64 = 10_000 * SECOND;
-    const STARTED: i64 = STOPPED + 20 * SECOND;
+    /// A long outage: contact is measured against the stop, not the start.
+    const STARTED: i64 = STOPPED + 600 * SECOND;
     const RESTART: [ServerStart; 1] = [ServerStart {
         at: STARTED,
         last_contact_at: STOPPED,
     }];
 
-    fn session(created_at: i64, last_seen_at: i64) -> CommandSession {
+    fn session(last_seen_at: i64, ended_at: Option<i64>) -> CommandSession {
         CommandSession {
-            created_at,
             last_seen_at,
+            ended_at,
+        }
+    }
+
+    fn deadline(issued_at: i64, deadline_at: i64) -> Lost {
+        Lost::PastItsDeadline {
+            issued_at,
+            deadline_at,
         }
     }
 
     #[test]
     fn a_session_the_restart_ended_excuses_what_was_lost_with_it() {
-        let ended = session(STOPPED - 3_600 * SECOND, STOPPED - 11 * SECOND);
-        assert!(broken_off(&RESTART, ended, Lost::WithItsSession));
-        let handed_out_at = STOPPED - SECOND;
-        assert!(broken_off(
-            &RESTART,
-            ended,
-            Lost::OnItsWay { handed_out_at }
-        ));
-        let issued_at = STOPPED - SECOND;
-        assert!(broken_off(
-            &RESTART,
-            ended,
-            Lost::PastItsDeadline { issued_at }
-        ));
-        // Issued to the old session after the API was back, before the machine was.
-        let issued_at = STARTED + SECOND;
-        assert!(broken_off(
-            &RESTART,
-            ended,
-            Lost::PastItsDeadline { issued_at }
-        ));
-        assert!(!broken_off(&[], ended, Lost::WithItsSession));
+        for ended_at in [None, Some(STARTED + SECOND)] {
+            let ended = session(STOPPED - 11 * SECOND, ended_at);
+            assert!(broken_off(&RESTART, ended, Lost::WithItsSession));
+            let handed_out_at = STOPPED - SECOND;
+            assert!(broken_off(
+                &RESTART,
+                ended,
+                Lost::OnItsWay { handed_out_at }
+            ));
+            assert!(!broken_off(&[], ended, Lost::WithItsSession));
+        }
+    }
+
+    #[test]
+    fn one_restart_after_another_still_excuses_a_machine_that_was_away_between_them() {
+        let twice = [
+            RESTART[0],
+            ServerStart {
+                at: STARTED + 300 * SECOND,
+                last_contact_at: STARTED + 290 * SECOND,
+            },
+        ];
+        let ended = session(STOPPED, Some(STARTED + 301 * SECOND));
+        assert!(broken_off(&twice, ended, Lost::WithItsSession));
     }
 
     #[test]
     fn a_machine_that_was_silent_before_the_stop_is_not_excused() {
-        let silent = session(STOPPED - 3_600 * SECOND, STOPPED - 46 * SECOND);
-        let issued_at = STOPPED - SECOND;
+        let silent = session(STOPPED - 46 * SECOND, Some(STARTED + SECOND));
         for lost in [
             Lost::WithItsSession,
             Lost::OnItsWay {
                 handed_out_at: STOPPED,
             },
-            Lost::PastItsDeadline { issued_at },
+            deadline(STOPPED - SECOND, STOPPED + 29 * SECOND),
         ] {
             assert!(!broken_off(&RESTART, silent, lost), "{lost:?}");
         }
     }
 
     #[test]
-    fn a_session_lost_after_the_restart_is_the_machines_failure() {
-        // One from after the restart, and one that outlived it.
-        for session in [
-            session(STARTED + SECOND, STARTED + 60 * SECOND),
-            session(STOPPED - 3_600 * SECOND, STARTED + SECOND),
+    fn a_session_the_machine_lost_itself_is_its_own_failure() {
+        for (last_seen_at, ended_at) in [
+            // It outlived the restart, and was lost later.
+            (STARTED + SECOND, Some(STARTED + 60 * SECOND)),
+            // The agent had already replaced it when the API stopped.
+            (STOPPED - 5 * SECOND, Some(STOPPED - 2 * SECOND)),
         ] {
-            assert!(!broken_off(&RESTART, session, Lost::WithItsSession));
+            let lost = session(last_seen_at, ended_at);
+            assert!(!broken_off(&RESTART, lost, Lost::WithItsSession));
             let handed_out_at = STARTED + SECOND;
             assert!(!broken_off(
                 &RESTART,
-                session,
+                lost,
                 Lost::OnItsWay { handed_out_at }
-            ));
-            let issued_at = STARTED + SECOND;
-            assert!(!broken_off(
-                &RESTART,
-                session,
-                Lost::PastItsDeadline { issued_at }
             ));
         }
     }
 
     #[test]
-    fn a_deadline_that_ran_out_across_the_restart_is_excused_in_a_session_that_outlived_it() {
-        let outlived = session(STOPPED - 3_600 * SECOND, STARTED + 30 * SECOND);
+    fn a_deadline_is_excused_only_when_it_fell_in_the_outage() {
+        let outlived = session(STARTED + 1_200 * SECOND, None);
         let issued_at = STOPPED - 5 * SECOND;
-        assert!(broken_off(
+        for (deadline_at, excused) in [
+            (STOPPED - SECOND, false),
+            (STOPPED + 25 * SECOND, true),
+            (STARTED + 45 * SECOND, true),
+            // A prepare that waited behind a slow one long after the restart.
+            (STARTED + 46 * SECOND, false),
+        ] {
+            assert_eq!(
+                broken_off(&RESTART, outlived, deadline(issued_at, deadline_at)),
+                excused,
+                "{deadline_at}"
+            );
+        }
+        let issued_at = STARTED + SECOND;
+        let deadline_at = STARTED + 31 * SECOND;
+        assert!(!broken_off(
             &RESTART,
             outlived,
-            Lost::PastItsDeadline { issued_at }
+            deadline(issued_at, deadline_at)
         ));
     }
 
     #[test]
     fn a_reply_lost_long_before_the_stop_is_not_excused() {
-        let ended = session(STOPPED - 3_600 * SECOND, STOPPED);
+        let ended = session(STOPPED, None);
         let handed_out_at = STOPPED - 46 * SECOND;
         assert!(!broken_off(
             &RESTART,
