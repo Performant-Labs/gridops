@@ -1250,6 +1250,7 @@ async fn reconcile_pool(
     let mut capacity_deferred = false;
     let mut held_back = false;
     let mut starting = per_run::Starting::new(&demand, kind, mixed, missing, below_minimum);
+    starting.for_each_job = usize::try_from(pool.queue_scale_factor).unwrap_or(1);
     starting.kept_place = per_run::kept_place(app, view, pool, builtin_enabled, &demand).await?;
     starting.in_use = app.kept_places.in_use(pool);
     let kept = starts.iter().position(|purpose| {
@@ -1478,6 +1479,7 @@ async fn reconcile_pool(
     }
     if may_give_one_up && !gave_one_up && unanswered::let_one_go(app, view, pool).await? {
         removed += 1;
+        per_run::keep_for_the_first_run(app, view, pool, builtin_enabled, &mut starting).await?;
     }
     let final_runners = runners(app, &pool.id).await?;
     let desired = desired.saturating_add(per_run::active_for_runs(&final_runners));

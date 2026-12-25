@@ -282,8 +282,9 @@ pub(super) async fn kept_place(
     Ok(Some(run))
 }
 
-/// The status of the run's newest runner in the pool, which is that of its last start,
-/// and whether it has registered.
+/// The status of the run's newest runner in the pool that no machine was asked for, which
+/// is that of its last start on the built-in host, and whether it has registered. Only
+/// such a start has a kept place; the run may have another runner on a machine (#453).
 async fn newest_runner(
     app: &Reconciler,
     pool: &Pool,
@@ -292,6 +293,7 @@ async fn newest_runner(
     Ok(sqlx::query_as(
         "SELECT status,registered_at IS NOT NULL FROM runners
           WHERE pool_id=? AND target_run_id=? AND lower(target_run_label)=lower(?)
+            AND NOT EXISTS (SELECT 1 FROM workload_intents asked WHERE asked.workload_id=runners.id)
           ORDER BY created_at DESC,id LIMIT 1",
     )
     .bind(&pool.id)
@@ -382,6 +384,37 @@ async fn keep_for(
     starting.kept_turn = Some(starting.at);
     app.kept_places.keep(pool, run);
     free_the_kept_place(app, pool, starting).await
+}
+
+/// Keeps the place that a runner has just left, for no start in particular, for the run
+/// that is first in line, if only the built-in host runs its jobs: a machine's request
+/// would hold its own place in line. Otherwise the pool's minimum fills it, with a runner
+/// that the run costs again (#453).
+pub(super) async fn keep_for_the_first_run(
+    app: &Reconciler,
+    view: &ManagerView,
+    pool: &Pool,
+    builtin_enabled: bool,
+    starting: &mut Starting<'_>,
+) -> Result<()> {
+    let Some(RunnerPurpose::Run(run)) = starting.demand.wanted.first() else {
+        return Ok(());
+    };
+    if starting.kept_place.is_some() || starting.in_use.is_some() {
+        return Ok(());
+    }
+    let labels = serde_json::from_str::<Vec<String>>(&pool.labels).unwrap_or_default();
+    let (providers, _) = reachable_providers(view, pool, builtin_enabled);
+    let profiles = fleet::profiles(app, &pool.id).await?;
+    if compatible_runner_provider(&providers, &run.labels, &labels, pool.exclusive_labels).is_none()
+        || fleet::run_profile(app, pool, &profiles, run)
+            .await?
+            .is_some()
+    {
+        return Ok(());
+    }
+    starting.at = 0;
+    keep_for(app, pool, run, starting).await
 }
 
 /// Withdraws the start requests behind the run that keeps a place, plain or for a
@@ -490,6 +523,11 @@ pub(super) struct Starting<'a> {
     /// their own.
     plain_made: usize,
     jobs_made: usize,
+    /// The run that keeps a place waits for it, so `kept` has that one too.
+    kept_has_its_own: bool,
+    /// How many runners the desired count holds for each job that waits: the pool's
+    /// `queue_scale_factor`.
+    pub(super) for_each_job: usize,
     /// How many warm runners it has given up for a run.
     pub(super) made_places: i64,
     /// The start being made has no place yet: a warm runner gives way for it once
@@ -541,6 +579,8 @@ impl<'a> Starting<'a> {
             below_minimum,
             plain_made: 0,
             jobs_made: 0,
+            for_each_job: 1,
+            kept_has_its_own: false,
             made_places: 0,
             makes_way: false,
             coming_back: None,
@@ -612,12 +652,14 @@ impl<'a> Starting<'a> {
     /// allows for the start being made. A job may use all it lacks. A job's share is that
     /// job's: if it got no runner, one of another kind would not serve it, so a runner
     /// for the count itself takes the share only to refill the pool's minimum.
-    fn has_all_its_plain_runners(&self) -> bool {
+    pub(super) fn has_all_its_plain_runners(&self) -> bool {
         let bound = if self.job().is_some() {
             self.plain_missing
         } else {
             let without = jobs(self.demand, self.mixed).len() - self.jobs_made;
-            let left = self.plain_missing.saturating_sub(without);
+            let left = self
+                .plain_missing
+                .saturating_sub(without * self.for_each_job);
             left.max(self.below_minimum)
         };
         self.plain_made >= bound
@@ -1417,9 +1459,14 @@ async fn keep_place(
 ) -> Result<()> {
     starting.coming_back = Some(coming_back);
     starting.kept = coming_back.min(starting.kept + 1);
+    let its_own = starting.keeps_place_for(run);
+    starting.kept_has_its_own |= its_own;
+    // The place kept for an earlier run is withheld from this one. While it is still on
+    // its way back that run waits for it too, and it is one place all the same (#453).
+    let twice = starting.kept_has_its_own && !its_own && starting.behind_the_kept_place();
     let left = pool_places(&app.database, &pool.id)
         .await?
-        .without(starting.withheld)
+        .without(starting.withheld - i64::from(twice))
         .left_behind_runs(starting.kept);
     let too_many = usize::try_from(-left).unwrap_or_default();
     if too_many == 0 {

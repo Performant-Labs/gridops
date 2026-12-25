@@ -1,7 +1,7 @@
 //! A run doesn't wait without a limit for the place of an idle runner GitHub gives
 //! no answer about (#434).
 
-use super::blocked_starts::rows_in_service;
+use super::blocked_starts::{job_on, rows_in_service};
 use super::queued_jobs::{Full, full, left};
 use super::silent_machines::another_run;
 use super::two_pools::{pass_with, two_pools};
@@ -106,6 +106,51 @@ async fn a_run_goes_to_another_pool_once_the_limit_is_reached() -> Result<()> {
     assert!(
         served_after.is_some_and(|minute| (9..=14).contains(&minute)),
         "the other pool took the run after {served_after:?} minutes"
+    );
+    fleet.finish().await
+}
+
+/// A pool of one: its idle runner on a machine is one GitHub gives no answer about, and
+/// a run waits for the Mac, which has no slot. Once GitHub removes that registration, the
+/// place it leaves is the run's: the pool's minimum doesn't fill it with a runner that the
+/// run would cost too (#453).
+#[tokio::test]
+async fn the_place_of_an_unanswered_runner_is_kept_for_the_run_on_the_mac() -> Result<()> {
+    let (fleet, warm) = super::mixed_pool::mixed(1).await?;
+    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+    super::mixed_pool::linux_off_the_built_in_host(database).await?;
+    sql(
+        database,
+        &format!(
+            "UPDATE runner_pools SET idle_timeout_minutes=100000000 WHERE id='pool-gh'; {}{}",
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 20, "macos")
+        ),
+    )
+    .await?;
+    super::mixed_pool::mac(setup, 0);
+    let at = path(database, &warm).await?;
+    locked(&setup.github_registrations.runner_answers)
+        .insert(at, (500, json!({ "message": "It broke" })));
+    let mut minutes = 0;
+    while !super::blocked_starts::removed(database, &warm).await? {
+        minutes += 1;
+        assert!(minutes <= 20, "the setup: the runner never goes");
+        later(database, 1).await?;
+        the_clock_moves(1).await;
+        fleet.pass().await?;
+    }
+    assert!(minutes > 5, "the setup: it went after {minutes} minutes");
+    for _ in 0..4 {
+        super::mixed_pool::round(&fleet).await?;
+    }
+    assert_eq!(
+        (
+            setup.app.kept_places.run("pool-gh"),
+            super::mixed_pool::plain_ever(database).await?
+        ),
+        (Some(100), 1),
+        "(the run that keeps the place, plain runners so far)"
     );
     fleet.finish().await
 }
