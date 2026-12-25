@@ -662,14 +662,17 @@ hyperthread sibling, a lower clock); where there is no `schedstat` (macOS) the t
 wall-clock time, as before.
 
 That slower CPU still failed the 50 ms limit in CI (#487: 52 to 68 ms on two machines, all three
-attempts, for what takes about 20 ms on others). So before a write transaction over 50 ms fails a
-check, the check times a fixed piece of the same kind of work there and then: a transaction of
-1,000 small inserts on a database in memory, and 200 patterns compiled on a few threads, none of it
-the product's code. If that takes longer than on an ordinary machine, the limit is stretched in
-proportion, to 100 ms at most; a line in the log says so (`speed_check: allowed:`). A faster
-machine keeps the 50 ms. The synthetic week's 20 s stretch the same way
-(`speed_check::on_this_machine`); the limit of a statement does not. `compiling_the_rules_for_every_job_inside_the_transaction_fails_the_check` builds the
-fault in: a classifier compiled again for every job fails on a machine of any speed.
+attempts, for what takes about 20 ms on others). A CI container may use 1.5 processors, which Rust
+rounds down to one, so the classifier's rules compile there on one thread and the same transaction
+takes about 37 ms on a machine of ordinary speed (#458). So before a write transaction over 50 ms
+fails a check, the check times a fixed piece of the same kind of work there and then: a
+transaction of 1,000 small inserts on a database in memory, and 200 patterns compiled on a few
+threads, none of it the product's code. If that takes longer than on an ordinary machine, the
+limit is stretched in proportion, to 100 ms at most; a line in the log says so (`speed_check:
+allowed:`). A faster machine keeps the 50 ms. The synthetic week's 20 s stretch the same way
+(`speed_check::on_this_machine`); the limit of a statement does not.
+`compiling_the_rules_for_every_job_inside_the_transaction_fails_the_check` builds the fault in: a
+classifier compiled again for every job fails on a machine of any speed.
 
 Two more ways the check went wrong under load or by test order (#247): it waited a fixed 25 ms
 for the last statement's log line, which sqlx writes after the caller has its row, so a slow

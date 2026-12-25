@@ -11,7 +11,7 @@ const [MASTER, HEAD, MERGE] = ["a", "b", "c"].map((c) => c.repeat(40));
 const job = (name, conclusion = "success") => ({ name, status: "completed", conclusion, labels: ["self-hosted-linux"] });
 const JOBS = [
   job("Web build, lint, and tests"), job("Fleet health guard"), job("Rust format and lint"),
-  ...[1, 2, 3, 4, 5].map((n) => job(`Rust tests (part ${n} of 5)`)), job("Rust format, lint, and tests"),
+  ...[1, 2, 3, 4].map((n) => job(`Rust tests (part ${n} of 4)`)), job("Rust format, lint, and tests"),
 ];
 
 /** GitHub's answers for a pull request that was up to date with master when it was merged and passed. */
@@ -64,7 +64,7 @@ const doubts = {
   "a run from after the merge, of another pull request with the same commit": [(_, run) => { run.created_at = "2026-12-24T12:00:00Z"; }],
   "a run without a time": [(_, run) => { delete run.created_at; }],
   "a merge without a time": [(w) => { delete w[`/repos/${REPO}/git/commits/${MERGE}`].committer; }],
-  "a run on GitHub's own runners": [(w) => { w[RUN_JOBS].jobs.find((j) => j.name === "Rust tests (part 2 of 5)").labels = ["ubuntu-latest"]; }],
+  "a run on GitHub's own runners": [(w) => { w[RUN_JOBS].jobs.find((j) => j.name === "Rust tests (part 2 of 4)").labels = ["ubuntu-latest"]; }],
   "a merge of three": [(w) => { w[`/repos/${REPO}/git/commits/${MERGE}`].parents.push({ sha: "d".repeat(40) }); }],
   "another tree": [(w) => { w[`/repos/${REPO}/git/commits/${HEAD}`].tree.sha = "other"; }],
   "a tree that is missing on both sides": [(w) => { delete w[`/repos/${REPO}/git/commits/${HEAD}`].tree.sha; delete w[`/repos/${REPO}/git/commits/${MERGE}`].tree.sha; }],
@@ -72,7 +72,7 @@ const doubts = {
   "a change of the workflow": [(w) => { w[COMPARE].files.push({ filename: ".github/workflows/ci.yml" }); }],
   "a file moved out of .github": [(w) => { w[COMPARE].files.push({ filename: "x.yml", previous_filename: ".github/workflows/ci.yml" }); }],
   "a change of this decision": [(w) => { w[COMPARE].files.push({ filename: "scripts/reuse-pr-run.mjs" }); }],
-  "a run with one Rust part missing": [(w) => { w[RUN_JOBS].jobs = w[RUN_JOBS].jobs.filter((j) => !j.name.includes("(part 5")); w[RUN_JOBS].total_count -= 1; }],
+  "a run with one Rust part missing": [(w) => { w[RUN_JOBS].jobs = w[RUN_JOBS].jobs.filter((j) => !j.name.includes("(part 4")); w[RUN_JOBS].total_count -= 1; }],
   "a list of files that GitHub cut short": [(w) => { w[COMPARE].files = Array.from({ length: 300 }, (_, i) => ({ filename: `f${i}` })); }],
   "no list of files": [(w) => { delete w[COMPARE].files; }],
   "no run": [(w) => { w[RUNS].workflow_runs = []; }],
@@ -82,9 +82,9 @@ const doubts = {
   "a run of another event": [(_, run) => { run.event = "push"; }],
   "a run of another workflow": [(_, run) => { run.path = ".github/workflows/other.yml"; }],
   "a run from a fork": [(_, run) => { run.head_repository.full_name = "fork/r"; }],
-  "a passed run whose Rust jobs were skipped": [(w) => { w[RUN_JOBS].jobs.find((j) => j.name === "Rust tests (part 3 of 5)").conclusion = "skipped"; }],
+  "a passed run whose Rust jobs were skipped": [(w) => { w[RUN_JOBS].jobs.find((j) => j.name === "Rust tests (part 3 of 4)").conclusion = "skipped"; }],
   "a run without the web job": [(w) => { w[RUN_JOBS].jobs = w[RUN_JOBS].jobs.filter((j) => !j.name.startsWith("Web")); w[RUN_JOBS].total_count -= 1; }],
-  "a run without any Rust part": [(w) => { w[RUN_JOBS].jobs = w[RUN_JOBS].jobs.filter((j) => !j.name.includes("(part")); w[RUN_JOBS].total_count -= 5; }],
+  "a run without any Rust part": [(w) => { w[RUN_JOBS].jobs = w[RUN_JOBS].jobs.filter((j) => !j.name.includes("(part")); w[RUN_JOBS].total_count -= 4; }],
   "a job that failed in a passed run": [(w) => { w[RUN_JOBS].jobs.push(job("New job", "failure")); w[RUN_JOBS].total_count += 1; }],
   "a list of jobs that is not whole": [(w) => { w[RUN_JOBS].total_count += 1; }],
   "GitHub not answering": [(w) => { delete w[RUNS]; }],
@@ -114,5 +114,5 @@ test("the workflow: only a push asks, only skip=true skips, and a failed decisio
   assert.match(block("rust"), /^    needs: \[reuse, rust-checks, rust-tests\]$/m);
   assert.match(block("rust"), /^    if: \$\{\{ always\(\) && needs\.reuse\.outputs\.skip != 'true' \}\}$/m);
   // The names the decision asks for are the names of the jobs.
-  for (const name of ["Web build, lint, and tests", "Rust format and lint", "Rust format, lint, and tests", "Rust tests (part ${{ matrix.part }} of 5)"]) assert.ok(workflow.includes(`    name: ${name}\n`), name);
+  for (const name of ["Web build, lint, and tests", "Rust format and lint", "Rust format, lint, and tests", "Rust tests (part ${{ matrix.part }} of 4)"]) assert.ok(workflow.includes(`    name: ${name}\n`), name);
 });

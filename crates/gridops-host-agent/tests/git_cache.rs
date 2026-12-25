@@ -1313,13 +1313,18 @@ fn unauthorized() -> Result<Response<Full<Bytes>>> {
         .body(Full::from("Unauthorized"))?)
 }
 
-/// #327: a fresh RSA key, 2048 bits and PKCS #1 PEM, as GitHub gives an
-/// App's.
+/// #327: an RSA key, 2048 bits and PKCS #1 PEM, as GitHub gives an App's. The
+/// same for every test of the program: making one takes a test build a while.
 fn app_key() -> Result<(rsa::RsaPrivateKey, String)> {
     use rsa::pkcs1::EncodeRsaPrivateKey as _;
-    let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)?;
-    let pem = key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)?.to_string();
-    Ok((key, pem))
+    static KEY: Mutex<Option<(rsa::RsaPrivateKey, String)>> = Mutex::new(None);
+    let mut made = KEY.lock().unwrap_or_else(PoisonError::into_inner);
+    if made.is_none() {
+        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)?;
+        let pem = key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)?.to_string();
+        *made = Some((key, pem));
+    }
+    made.clone().context("the key was just made")
 }
 
 /// A TLS acceptor for `127.0.0.1`, and the PEM of the CA that signed it.
