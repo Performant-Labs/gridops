@@ -222,9 +222,10 @@ jobs:
       matrix:
         part: [1, 2, 3, 4, 5]
     runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.TRUSTED_CI_AUTHORS || '[]'), github.event.pull_request.user.login))) && 'self-hosted-linux-fast' || 'ubuntu-latest' }}
-    # A part takes about 25 minutes, 11 of them to compile. A busy runner host pushed the
-    # single job past 45 minutes, 1.5 times its usual time (PR #403, 2026-12-22).
-    timeout-minutes: 50
+    # Parts 2 to 5 take about 25 minutes, part 1 takes 39 to 47: it has the reconciler's
+    # slowest tests, and its last step runs some of them once more. On a slow runner host it was
+    # cut off at 50 minutes with every test passed (PR #462, 2026-12-24).
+    timeout-minutes: 75
     # A fresh checkout builds everything once, so incremental compilation only
     # adds writes it never reuses, and full debug info is most of what lands in
     # target/. Line tables keep test backtraces' file and line. Together they
