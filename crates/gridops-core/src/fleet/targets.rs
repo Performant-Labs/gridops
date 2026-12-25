@@ -1913,7 +1913,9 @@ impl Room {
 pub(crate) struct PinnedRoom {
     /// All its jobs together.
     pub(crate) all: i64,
-    /// Jobs that ask for a runner of their own run.
+    /// Jobs that ask for a runner of their own run. A runner started for one run is
+    /// counted here too, though only that run's jobs can use it
+    /// ([`PinnedMachines::started`]).
     pub(crate) for_runs: i64,
     /// The other jobs, which can't take the place of a runner started for a run.
     pub(crate) plain: i64,
@@ -1941,8 +1943,19 @@ struct Jobless {
     architecture: String,
     /// It takes a job of a run, or makes way for a runner that does.
     for_a_run: bool,
-    /// It takes a job that asks for no runner of its own run: it wasn't started for one.
-    plain: bool,
+    /// The run it was started for, whose jobs are the only ones it takes.
+    started_for: Option<RunKey>,
+}
+
+/// A run and the label its jobs ask for, in lower case.
+pub(crate) type RunKey = (i64, String);
+
+/// A runner without a job that was started for a run: room for that run's jobs only.
+#[derive(Clone, Debug)]
+pub(crate) struct StartedFor {
+    pub(crate) run: RunKey,
+    /// Which of the pool's platforms it is one of.
+    pub(crate) platforms: Vec<bool>,
 }
 
 /// What the machines of a pinned pool can serve now; see [`pinned_rooms`].
@@ -1951,6 +1964,25 @@ pub(crate) struct PinnedMachines {
     platforms: Vec<PinnedPlatform>,
     room: Room,
     jobless: Vec<Jobless>,
+}
+
+/// Pool, runner, machine, the run it was started for and its label, whether GitHub
+/// answers about it, system and architecture.
+type JoblessRow = (
+    String,
+    String,
+    String,
+    Option<i64>,
+    String,
+    bool,
+    String,
+    String,
+);
+
+impl Jobless {
+    fn is_one_of(&self, platform: &PinnedPlatform) -> bool {
+        platform.os == self.os && platform.architecture == self.architecture
+    }
 }
 
 impl PinnedMachines {
@@ -1973,6 +2005,23 @@ impl PinnedMachines {
         (platforms.contains(&true) && platforms.contains(&false)).then_some(platforms)
     }
 
+    /// The pool's runners without a job that were started for a run.
+    pub(crate) fn started(&self) -> std::sync::Arc<[StartedFor]> {
+        self.jobless
+            .iter()
+            .filter_map(|runner| {
+                Some(StartedFor {
+                    run: runner.started_for.clone()?,
+                    platforms: self
+                        .platforms
+                        .iter()
+                        .map(|platform| runner.is_one_of(platform))
+                        .collect(),
+                })
+            })
+            .collect()
+    }
+
     /// The room for jobs that only `platforms` run, or for all the pool's.
     pub(crate) fn room(&self, platforms: Option<&[bool]>) -> PinnedRoom {
         let chosen = |index: usize| platforms.is_none_or(|platforms| platforms[index]);
@@ -1990,14 +2039,14 @@ impl PinnedMachines {
         };
         for runner in &self.jobless {
             let there = platforms.is_none()
-                || self.platforms.iter().enumerate().any(|(index, platform)| {
-                    chosen(index)
-                        && platform.os == runner.os
-                        && platform.architecture == runner.architecture
-                });
+                || self
+                    .platforms
+                    .iter()
+                    .enumerate()
+                    .any(|(index, platform)| chosen(index) && runner.is_one_of(platform));
             jobs.all += i64::from(there);
             jobs.for_runs += i64::from(there && runner.for_a_run);
-            jobs.plain += i64::from(there && runner.plain);
+            jobs.plain += i64::from(there && runner.started_for.is_none());
         }
         jobs
     }
@@ -2058,6 +2107,9 @@ async fn pinned_pools(pool: &SqlitePool) -> Result<Vec<PinnedPool>, sqlx::Error>
 /// start request that still waits for a machine adds nothing: it takes room that is
 /// counted as free.
 ///
+/// A runner that was started for a run is room for that run's jobs only. It is in the
+/// room for runs, and [`PinnedMachines::started`] says whose it is.
+///
 /// A job of a run is also served by the place of a plain runner without a job, which
 /// makes way for it (#409), if the machine may take a new one and GitHub answers about
 /// the runner ([`github_gives_no_answer!`](crate::github_gives_no_answer), #434).
@@ -2079,8 +2131,9 @@ pub(crate) async fn pinned_rooms(
     let now = crate::now_millis();
     let (free, parents) = load_domains(pool, true).await?;
     // Each runner without a job that holds its room on a machine that is heard from.
-    let jobless: Vec<(String, String, String, bool, bool, String, String)> = sqlx::query_as(concat!(
-        "SELECT DISTINCT runner.pool_id,runner.id,placed.host_id,runner.target_run_id IS NOT NULL,NOT ",
+    let jobless: Vec<JoblessRow> = sqlx::query_as(concat!(
+        "SELECT DISTINCT runner.pool_id,runner.id,placed.host_id,runner.target_run_id,
+                COALESCE(lower(runner.target_run_label),''),NOT ",
         crate::github_gives_no_answer!("runner"),
         ",served.execution_os,served.architecture
            FROM capacity_allocations held INDEXED BY capacity_allocations_held_idx
@@ -2140,11 +2193,11 @@ pub(crate) async fn pinned_rooms(
             .iter()
             .filter(|(owner, runner, ..)| *owner == pinned.id && seen.insert(runner))
             .map(
-                |(_, _, machine, for_a_run, answered, os, architecture)| Jobless {
+                |(_, _, machine, run, label, answered, os, architecture)| Jobless {
                     os: os.clone(),
                     architecture: architecture.clone(),
-                    plain: !*for_a_run,
-                    for_a_run: *for_a_run
+                    started_for: run.map(|run| (run, label.clone())),
+                    for_a_run: run.is_some()
                         || (*answered
                             && room
                                 .backends

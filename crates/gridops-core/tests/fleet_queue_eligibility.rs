@@ -379,12 +379,12 @@ impl Queue {
     /// job or not, for run `run` or plain.
     async fn placed(&self, number: u8, host: &str, busy: bool, run: Option<i64>) -> Result<()> {
         let id = format!("40000000-0000-4000-8000-0000000000{number:02x}");
-        let (status, run) = (
-            if busy { "busy" } else { "online" },
-            run.map_or("NULL".to_owned(), |run| run.to_string()),
-        );
+        let status = if busy { "busy" } else { "online" };
+        let run = run.map_or("NULL,NULL".to_owned(), |run| {
+            format!("{run},'shared--run-{run}'")
+        });
         self.sql(&format!(
-            "INSERT INTO runners (id,pool_id,target_repository_id,name,status,busy,target_run_id,created_at,updated_at)
+            "INSERT INTO runners (id,pool_id,target_repository_id,name,status,busy,target_run_id,target_run_label,created_at,updated_at)
                VALUES ('{id}','linux-host-i',10,'{id}','{status}',{busy},{run},1,1);
              INSERT INTO fleet_operations (id,kind,principal_kind,principal_scope,idempotency_key,request_hash,status,created_at,updated_at)
                VALUES ('{id}','submit_workload','autoscaler','autoscaler:test','{id}','test','succeeded',1,1);
@@ -664,7 +664,7 @@ async fn jobs_of_a_run_overflow_when_the_pinned_machine_is_full() -> Result<()> 
         .await?;
 
     queue
-        .sql("UPDATE runners SET target_run_id=20 WHERE busy=0;")
+        .sql("UPDATE runners SET target_run_id=20,target_run_label='shared--run-20' WHERE busy=0;")
         .await?;
     assert_eq!(queue.scaler_owners().await?, first, "it is the run's own");
 
@@ -947,7 +947,8 @@ async fn a_runner_for_a_run_is_room_for_that_run_only() -> Result<()> {
 
     // With a free place besides, that one goes to the oldest job.
     queue
-        .sql("UPDATE capacity_allocations SET state='released',released_at=2 WHERE placement_id LIKE '%00';
+        .sql("UPDATE workload_placements SET state='cleaned',local_absence_proven_at=2,delayed_starts_excluded_at=2 WHERE id LIKE '%00';
+              UPDATE capacity_allocations SET state='released',released_at=2 WHERE placement_id LIKE '%00';
               UPDATE runners SET status='offline',deleted_at=1 WHERE id LIKE '%00';")
         .await?;
     assert_eq!(
@@ -967,9 +968,6 @@ async fn a_runner_whose_run_has_no_job_is_room_for_nobody() -> Result<()> {
         queue.placed(number, HOST_I, true, None).await?;
     }
     queue.placed(3, HOST_I, false, Some(20)).await?;
-    queue
-        .sql("UPDATE runners SET target_run_label='shared--run-20' WHERE target_run_id=20;")
-        .await?;
     queue.job_of(100, Some(21)).await?;
     queue.job_of(101, None).await?;
     assert_eq!(
