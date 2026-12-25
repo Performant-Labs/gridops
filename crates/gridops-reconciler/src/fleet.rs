@@ -361,6 +361,13 @@ pub(super) async fn provision(
             return Ok(ProvisionAttempt::NoDemand);
         };
         per_run::give_way(app, &behind).await?;
+        // The jobs of those requests had one each, so this pass asks for none of them again
+        // (#472). In any other pool they wait for this run anyway.
+        if !behind.is_empty()
+            && targets::first_on_shared_machines(&app.database, &profile.id).await?
+        {
+            app.early.wake();
+        }
     }
     let asked_for = starting.asked_for(run);
     // A GitLab pool's runner is placed for its selected connection's own

@@ -1031,6 +1031,10 @@ fn after(demand: &PoolDemand, runner: &str) -> Option<usize> {
 /// rest of the pass, also when a machine takes the earlier request meanwhile.
 /// Where no machine takes work the platform is held already
 /// ([`hold_platforms_without_machines`]).
+///
+/// A pool that is first on shared machines (#461) doesn't wait behind its own requests: it
+/// has one for each job, up to its free places, made in the order of the runs. With one at
+/// a time, the places that came free before the next pass went to other pools (#472).
 pub(super) async fn requests_behind(
     app: &Reconciler,
     pool: &Pool,
@@ -1053,17 +1057,22 @@ pub(super) async fn requests_behind(
     .bind(platform)
     .fetch_all(&app.database)
     .await?;
-    let mut waits = turn.is_some_and(|turn| starting.waited_for_before(platform, turn));
+    let held = turn.is_some_and(|turn| starting.waited_for_before(platform, turn));
+    let mut ahead = 0;
     let mut behind = Vec::with_capacity(waiting.len());
     for (request, runner, wanted) in waiting {
         let comes_later =
             matches!((after(demand, &runner), turn), (Some(after), Some(turn)) if after > turn);
         if wanted && !comes_later {
-            waits = true;
+            ahead += 1;
         } else {
             behind.push(request);
         }
     }
+    let waits = held
+        || (ahead > 0
+            && !(targets::first_on_shared_machines(&app.database, platform).await?
+                && ahead < places_for(app, pool, Some(run), starting).await?.for_a_run));
     if waits {
         starting.waits_for(app, platform, run, &behind).await?;
         return Ok(None);
