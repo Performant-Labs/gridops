@@ -2809,7 +2809,7 @@ async fn on_a_machine_too(database: &SqlitePool) -> Result<()> {
 /// The start on the Mac fails after the pass has read the pool's demand, which lacks
 /// the run then: its runner was still starting. The run keeps its place, and nothing
 /// takes it in that pass. The next one reads the run's job as waiting. So it is when the
-/// run has a newer runner on a machine, for another job (#453).
+/// run has a newer runner on a machine that takes another of its jobs (#453).
 #[tokio::test]
 async fn a_start_that_fails_within_a_pass_leaves_the_run_its_place() -> Result<()> {
     for another_on_a_machine in [false, true] {
@@ -2856,6 +2856,15 @@ async fn a_start_that_fails_within_a_pass_leaves_the_run_its_place() -> Result<(
             !crate::per_run::has_place(app, &view, &pool, true, &plain, &mut starting).await?,
             "a runner for the pool's minimum gets the place"
         );
+        if another_on_a_machine {
+            // Until it does, that runner counts for the run's first job, the Mac's.
+            sql(
+                database,
+                "UPDATE workflow_jobs SET status='in_progress',runner_name='machines',started_at=updated_at WHERE id=1001;
+                 UPDATE runners SET busy=1,status='busy',current_job_id=1001 WHERE id='machines'",
+            )
+            .await?;
+        }
         let demand = read_demand().await?;
         let kept = crate::per_run::kept_place(app, &view, &pool, true, &demand).await?;
         assert_eq!(kept.map(|run| run.run_id), Some(100), "in the next pass");

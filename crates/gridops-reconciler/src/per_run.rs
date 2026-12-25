@@ -407,7 +407,7 @@ pub(super) async fn keep_for_the_first_run(
     let (providers, _) = reachable_providers(view, pool, builtin_enabled);
     let profiles = fleet::profiles(app, &pool.id).await?;
     if compatible_runner_provider(&providers, &run.labels, &labels, pool.exclusive_labels).is_none()
-        || fleet::run_profile(app, pool, &profiles, run)
+        || fleet::run_profile(app, pool, builtin_enabled, &profiles, run)
             .await?
             .is_some()
     {
