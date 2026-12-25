@@ -175,7 +175,8 @@ pub async fn empty_places(
 
 /// The pool's runners that have no job yet: being started, or just ready for one. Not one that
 /// still waits for a machine: that is what the empty places are for. Nor a single-use runner
-/// that has had its job and is about to go.
+/// that has had its job and is about to go, or one nobody knows the state of. A placement has
+/// its runner's id only from the start on, but its workload is the runner from the beginning.
 async fn runners_on_their_way(
     tx: &mut sqlx::SqliteConnection,
     pool_id: &str,
@@ -189,8 +190,8 @@ async fn runners_on_their_way(
                   WHERE r.pool_id=?1 AND r.deleted_at IS NULL AND r.status IN ('starting','online','idle')
                     AND NOT (r.ephemeral=1 AND r.last_job_id IS NOT NULL)
                     AND NOT EXISTS (SELECT 1 FROM workload_intents i WHERE i.workload_id=r.id AND i.status='queued')
-                    AND NOT EXISTS (SELECT 1 FROM workload_placements w WHERE w.runner_id=r.id
-                                     AND w.state IN ('reserved','preparing','registering','starting')))",
+                    AND NOT EXISTS (SELECT 1 FROM workload_placements w WHERE w.workload_id=r.id
+                                     AND w.state IN ('reserved','preparing','registering','starting','uncertain')))",
     )
     .bind(pool_id)
     .fetch_one(tx)

@@ -19,6 +19,18 @@ struct Waiting {
 }
 
 impl Waiting {
+    /// The start request of runner `r1`.
+    async fn requested(&self, status: &str) -> Result<()> {
+        self.run(&format!(
+            "INSERT INTO fleet_operations (id,kind,principal_kind,principal_scope,idempotency_key,request_hash,status,created_at,updated_at)
+               VALUES ('i1','submit_workload','autoscaler','autoscaler:test','i1','test','succeeded',1,1);
+             INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,target_id,expected_profile_revision,status,created_at,updated_at)
+               SELECT 'i1','r1',1,'ci_runner',pool_id,id,'{}',1,'{status}',1,1 FROM pool_execution_profiles WHERE pool_id='{}' LIMIT 1",
+            self.seeded.target_id, self.seeded.pool_id
+        ))
+        .await
+    }
+
     /// Two machines with ten places each, a limit of 16 with as many runners, and a job that
     /// has waited `waited` minutes.
     async fn new(waited: i64) -> Result<Self> {
@@ -207,14 +219,7 @@ async fn a_job_with_a_runner_on_its_way_needs_no_place() -> Result<()> {
         "its runner is being started"
     );
     // Recorded as starting too, but no machine has taken it: the places are empty for it.
-    f.run(&format!(
-        "INSERT INTO fleet_operations (id,kind,principal_kind,principal_scope,idempotency_key,request_hash,status,created_at,updated_at)
-           VALUES ('i1','submit_workload','autoscaler','autoscaler:test','i1','test','succeeded',1,1);
-         INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,target_id,expected_profile_revision,status,created_at,updated_at)
-           SELECT 'i1','r1',1,'ci_runner',pool_id,id,'{}',1,'queued',1,1 FROM pool_execution_profiles WHERE pool_id='{}' LIMIT 1",
-        f.seeded.target_id, f.seeded.pool_id
-    ))
-    .await?;
+    f.requested("queued").await?;
     assert!(f.warning_at(NOW).await?.is_some(), "it waits for a machine");
     f.run(
         "UPDATE workload_intents SET status='cancelled';
@@ -229,6 +234,42 @@ async fn a_job_with_a_runner_on_its_way_needs_no_place() -> Result<()> {
     testdata::insert_jobs(&f.db, &f.seeded, &[second]).await?;
     let warning = f.warning_at(NOW).await?.context("the second has none")?;
     assert_eq!(warning.since, Some(NOW - 3 * MINUTE));
+    f.close().await
+}
+
+/// While a machine prepares a runner, its placement and its row both say so: it covers one
+/// job, not two. Once nobody knows what became of it, it covers none.
+#[tokio::test]
+async fn a_runner_being_prepared_covers_one_job() -> Result<()> {
+    let f = Waiting::new(5).await?;
+    f.run(
+        "UPDATE runner_pools SET max_count=40; UPDATE runners SET status='starting' WHERE id='r1'",
+    )
+    .await?;
+    f.requested("admitted").await?;
+    let since = NOW - 5 * MINUTE;
+    f.run(&format!(
+        "INSERT INTO workload_placements (id,intent_id,workload_id,generation,host_id,backend_id,host_epoch,profile_revision,target_id,config_snapshot_json,cpu_millis,memory_mib,disk_bytes,state,created_at,updated_at)
+           SELECT 'p1','i1','r1',1,host_id,id,1,1,'{}','{{}}',1000,1024,0,'preparing',{since},{since} FROM host_backends WHERE host_id='{}' LIMIT 1",
+        f.seeded.target_id,
+        f.seeded.host("host-e")?.id
+    ))
+    .await?;
+    for state in ["preparing", "registering"] {
+        f.run(&format!("UPDATE workload_placements SET state='{state}'"))
+            .await?;
+        assert_eq!(f.warning_at(NOW).await?, None, "{state}: its own job");
+    }
+    let second = JobSeed::queued(2, "lint", NOW - 3 * MINUTE);
+    testdata::insert_jobs(&f.db, &f.seeded, &[second]).await?;
+    let warning = f.warning_at(NOW).await?.context("the second has none")?;
+    assert_eq!(warning.since, Some(NOW - 3 * MINUTE));
+    f.run(
+        "UPDATE workflow_jobs SET status='completed' WHERE id=2;
+         UPDATE workload_placements SET state='uncertain'",
+    )
+    .await?;
+    assert!(f.warning_at(NOW).await?.is_some(), "nobody knows of it");
     f.close().await
 }
 
