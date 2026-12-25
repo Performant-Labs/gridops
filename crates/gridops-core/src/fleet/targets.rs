@@ -1745,7 +1745,10 @@ const LEAVING: &str = concat!(
 );
 
 /// The resource domains, less what is allocated of them if `in_use`.
-async fn load_domains(pool: &SqlitePool, in_use: bool) -> Result<Domains, sqlx::Error> {
+async fn load_domains(
+    connection: &mut SqliteConnection,
+    in_use: bool,
+) -> Result<Domains, sqlx::Error> {
     let mut free = std::collections::HashMap::new();
     let mut parents = std::collections::HashMap::new();
     for (host, domain, parent, cpu, memory, disk) in
@@ -1753,7 +1756,7 @@ async fn load_domains(pool: &SqlitePool, in_use: bool) -> Result<Domains, sqlx::
             "SELECT host_id,id,parent_domain_id,cpu_millis,memory_mib,disk_bytes
                FROM host_resource_domains",
         )
-        .fetch_all(pool)
+        .fetch_all(&mut *connection)
         .await?
     {
         let key = (host, domain);
@@ -1763,7 +1766,7 @@ async fn load_domains(pool: &SqlitePool, in_use: bool) -> Result<Domains, sqlx::
     if in_use {
         for (host, domain, cpu, memory, disk) in
             sqlx::query_as::<_, (String, String, i64, i64, i64)>(HELD_BY_DOMAIN)
-                .fetch_all(pool)
+                .fetch_all(&mut *connection)
                 .await?
         {
             if let Some(free) = free.get_mut(&(host, domain)) {
@@ -1806,7 +1809,9 @@ impl Room {
             .await?;
             backends.push(rows);
         }
-        let (free, parents) = load_domains(pool, true).await?;
+        let mut connection = pool.acquire().await?;
+        let (free, parents) = load_domains(&mut connection, true).await?;
+        drop(connection);
         let request = profiles
             .iter()
             .map(|profile| {
@@ -1892,12 +1897,16 @@ impl Room {
         }
     }
 
-    /// Takes room for up to `limit` runners, of whichever platform still fits, and
+    /// Takes room for up to `limit` runners, of the platform with the most places, and
     /// says for how many there was: platforms that share a machine share its room.
     fn fill(&mut self, limit: i64) -> i64 {
         let mut placed = 0;
         while placed < limit {
-            let Some(index) = (0..self.backends.len()).find(|index| self.slots(*index) > 0) else {
+            let roomiest = (0..self.backends.len())
+                .map(|index| (self.slots(index), index))
+                .max()
+                .filter(|(slots, _)| *slots > 0);
+            let Some((_, index)) = roomiest else {
                 break;
             };
             self.take(index);
@@ -1943,7 +1952,8 @@ struct Jobless {
     architecture: String,
     /// It takes a job of a run, or makes way for a runner that does.
     for_a_run: bool,
-    /// The run it was started for, whose jobs are the only ones it takes.
+    /// The run it was started for, whose jobs are the only ones it takes. `None` once it
+    /// has had its job.
     started_for: Option<RunKey>,
 }
 
@@ -1967,13 +1977,14 @@ pub(crate) struct PinnedMachines {
 }
 
 /// Pool, runner, machine, the run it was started for and its label, whether GitHub
-/// answers about it, system and architecture.
+/// answers about it, whether it has had its only job, system and architecture.
 type JoblessRow = (
     String,
     String,
     String,
     Option<i64>,
     String,
+    bool,
     bool,
     String,
     String,
@@ -2052,10 +2063,19 @@ impl PinnedMachines {
     }
 }
 
+/// SQL: the grant `g` allows what the platform `p` needs besides a place, as placement
+/// asks. Binds nothing.
+macro_rules! special_grants {
+    () => {
+        " AND (p.requires_docker_socket=0 OR g.allow_docker_socket=1)
+          AND (p.requires_interactive=0 OR g.allow_interactive=1)"
+    };
+}
+
 /// Every pool that runs on machines only, each of its platforms pinned by a host
 /// or a tag. A pool that can use the built-in host, or any approved machine, is
 /// not one.
-async fn pinned_pools(pool: &SqlitePool) -> Result<Vec<PinnedPool>, sqlx::Error> {
+async fn pinned_pools(connection: &mut SqliteConnection) -> Result<Vec<PinnedPool>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT pool.id AS pool_id,pool.name,pool.max_count,p.id,p.execution_os,p.architecture,
                 p.cpu_millis,p.memory_mib,p.disk_bytes
@@ -2067,7 +2087,7 @@ async fn pinned_pools(pool: &SqlitePool) -> Result<Vec<PinnedPool>, sqlx::Error>
                      SELECT 1 FROM profile_host_selectors pin WHERE pin.profile_id=free.id)))
           ORDER BY pool.id,p.created_at,p.rowid",
     )
-    .fetch_all(pool)
+    .fetch_all(connection)
     .await?;
     let mut pools = Vec::<PinnedPool>::new();
     for row in rows {
@@ -2108,7 +2128,10 @@ async fn pinned_pools(pool: &SqlitePool) -> Result<Vec<PinnedPool>, sqlx::Error>
 /// counted as free.
 ///
 /// A runner that was started for a run is room for that run's jobs only. It is in the
-/// room for runs, and [`PinnedMachines::started`] says whose it is.
+/// room for runs, and [`PinnedMachines::started`] says whose it is. One from before its
+/// machine started anew is none, as in the pool's room under its maximum. Once a runner
+/// has had its only job, its place is coming back and is anybody's, if the machine may
+/// take a new runner.
 ///
 /// A job of a run is also served by the place of a plain runner without a job, which
 /// makes way for it (#409), if the machine may take a new one and GitHub answers about
@@ -2120,22 +2143,25 @@ async fn pinned_pools(pool: &SqlitePool) -> Result<Vec<PinnedPool>, sqlx::Error>
 /// to another pool as soon as a plain runner had made way for it.
 ///
 /// Pools that share a machine each count all its free room, until a runner of one of
-/// them is placed there.
+/// them is placed there. A machine counts for every repository of the pool, also when it
+/// has a grant for some of them only.
 pub(crate) async fn pinned_rooms(
     pool: &SqlitePool,
 ) -> Result<std::collections::HashMap<String, PinnedMachines>, sqlx::Error> {
-    let pinned = pinned_pools(pool).await?;
+    // One moment for all of it: a runner placed between two reads would count twice.
+    let mut read = pool.begin().await?;
+    let pinned = pinned_pools(&mut read).await?;
     if pinned.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
     let now = crate::now_millis();
-    let (free, parents) = load_domains(pool, true).await?;
+    let (free, parents) = load_domains(&mut read, true).await?;
     // Each runner without a job that holds its room on a machine that is heard from.
     let jobless: Vec<JoblessRow> = sqlx::query_as(concat!(
         "SELECT DISTINCT runner.pool_id,runner.id,placed.host_id,runner.target_run_id,
                 COALESCE(lower(runner.target_run_label),''),NOT ",
         crate::github_gives_no_answer!("runner"),
-        ",served.execution_os,served.architecture
+        ",runner.ephemeral=1 AND runner.last_job_id IS NOT NULL,served.execution_os,served.architecture
            FROM capacity_allocations held INDEXED BY capacity_allocations_held_idx
           CROSS JOIN workload_placements placed ON placed.id=held.placement_id
           CROSS JOIN runners runner ON runner.id=placed.workload_id
@@ -2144,14 +2170,18 @@ pub(crate) async fn pinned_rooms(
           WHERE held.state!='released' AND runner.busy=0
             AND placed.state IN ('reserved','preparing','registering','starting','running')
             AND machine.last_heartbeat_at>? AND ",
-        crate::runner_in_service!("runner")
+        crate::runner_in_service!("runner"),
+        " AND (runner.target_run_id IS NULL OR NOT ",
+        crate::runner_out_of_sight!("runner"),
+        ") AND NOT EXISTS (SELECT 1 FROM workflow_jobs its_job WHERE its_job.run_id=runner.target_run_id
+                             AND its_job.runner_name=runner.name AND its_job.status='in_progress')"
     ))
     .bind(now - 45_000)
-    .fetch_all(pool)
+    .fetch_all(&mut *read)
     .await?;
     // What each runner that has left service still holds, if that is on its way back.
     let leaving: Vec<(String, String, String, i64, i64, i64)> =
-        sqlx::query_as(LEAVING).fetch_all(pool).await?;
+        sqlx::query_as(LEAVING).fetch_all(&mut *read).await?;
     let mut rooms = std::collections::HashMap::with_capacity(pinned.len());
     for pinned in pinned {
         let mut backends = Vec::with_capacity(pinned.platforms.len());
@@ -2160,6 +2190,7 @@ pub(crate) async fn pinned_rooms(
                 sqlx::query_as(concat!(
                     "SELECT DISTINCT * FROM (",
                     authorized_backends!(),
+                    special_grants!(),
                     " AND ",
                     crate::fleet_profile_selects_host!("p", "b"),
                     ")"
@@ -2167,7 +2198,7 @@ pub(crate) async fn pinned_rooms(
                 .bind(profile)
                 .bind(now - 45_000)
                 .bind(now)
-                .fetch_all(pool)
+                .fetch_all(&mut *read)
                 .await?,
             );
         }
@@ -2189,21 +2220,27 @@ pub(crate) async fn pinned_rooms(
             request: pinned.platforms.iter().map(|one| one.request).collect(),
         };
         let mut seen = std::collections::HashSet::new();
+        let takes_new_work = |machine: &String| {
+            room.backends
+                .iter()
+                .flatten()
+                .any(|(host, _)| host == machine)
+        };
         let jobless = jobless
             .iter()
             .filter(|(owner, runner, ..)| *owner == pinned.id && seen.insert(runner))
+            .filter(|(_, _, machine, _, _, _, spent, ..)| !spent || takes_new_work(machine))
             .map(
-                |(_, _, machine, run, label, answered, os, architecture)| Jobless {
-                    os: os.clone(),
-                    architecture: architecture.clone(),
-                    started_for: run.map(|run| (run, label.clone())),
-                    for_a_run: run.is_some()
-                        || (*answered
-                            && room
-                                .backends
-                                .iter()
-                                .flatten()
-                                .any(|(host, _)| host == machine)),
+                |(_, _, machine, run, label, answered, spent, os, architecture)| {
+                    let started_for = run.filter(|_| !spent).map(|run| (run, label.clone()));
+                    Jobless {
+                        os: os.clone(),
+                        architecture: architecture.clone(),
+                        for_a_run: started_for.is_some()
+                            || *spent
+                            || (*answered && takes_new_work(machine)),
+                        started_for,
+                    }
                 },
             )
             .collect();
@@ -2240,11 +2277,12 @@ pub struct PoolOverItsMachines {
 pub async fn pools_over_their_machines(
     pool: &SqlitePool,
 ) -> Result<Vec<PoolOverItsMachines>, sqlx::Error> {
-    let pinned = pinned_pools(pool).await?;
+    let mut read = pool.begin().await?;
+    let pinned = pinned_pools(&mut read).await?;
     if pinned.is_empty() {
         return Ok(Vec::new());
     }
-    let (free, parents) = load_domains(pool, false).await?;
+    let (free, parents) = load_domains(&mut read, false).await?;
     let mut over = Vec::new();
     for pinned in pinned {
         let mut backends = Vec::with_capacity(pinned.platforms.len());
@@ -2261,11 +2299,13 @@ pub async fn pools_over_their_machines(
                                                 AND g.allow_schedule=1 AND g.revoked_at IS NULL
                       WHERE p.id=? AND (p.runtime_kind!='native_process' OR g.allow_native=1)
                         AND h.enrollment_state='approved' AND h.lifecycle_state!='retired'
-                        AND h.deleted_at IS NULL AND ",
+                        AND h.deleted_at IS NULL",
+                    special_grants!(),
+                    " AND ",
                     crate::fleet_profile_selects_host!("p", "b")
                 ))
                 .bind(profile)
-                .fetch_all(pool)
+                .fetch_all(&mut *read)
                 .await?,
             );
         }

@@ -508,7 +508,7 @@ machine twice; a refused save changes nothing. `GET` (and the `PUT` response)
 returns the pins as `hostIds`, sorted, empty when the pool is not pinned.
 
 Pinning splits capacity: a pinned pool waits for its machines even when
-others are idle. The usual use is keeping one machine for jobs it suits, for
+others are idle, unless another pool can take the job. The usual use is keeping one machine for jobs it suits, for
 example a slow machine that runs only a pool of short jobs, while the pool
 for everything else is pinned to the other machines.
 

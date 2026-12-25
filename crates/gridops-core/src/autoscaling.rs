@@ -1590,7 +1590,9 @@ fn offers<'a>(candidates: impl Iterator<Item = &'a QueuedJobCandidate> + Clone) 
 /// It keeps no more jobs than it has room for, and of those that ask for a
 /// runner of their own run no more than it has room for runs ([`PoolRoom`]). Of the jobs
 /// that only some platforms of a pinned pool run, it keeps no more than fit on
-/// those platforms' machines (#400).
+/// those platforms' machines (#400). Jobs for different platforms are not added up below
+/// the whole pool: two platforms that share a machine beside a third one elsewhere can
+/// keep a job too many, which waits.
 ///
 /// A runner without a job that a pinned pool started for a run is room for that run
 /// only. Each run uses its own first; the jobs beyond those, and the plain ones, share

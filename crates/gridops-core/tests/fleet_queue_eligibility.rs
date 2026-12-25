@@ -976,3 +976,127 @@ async fn a_runner_whose_run_has_no_job_is_room_for_nobody() -> Result<()> {
     );
     queue.close().await
 }
+
+/// A run's runner that has had its job takes no other: until its machine has cleaned up,
+/// its place is on its way back and is anybody's. One that GitHub has just given a job,
+/// while it isn't marked busy yet, is room for nobody.
+#[tokio::test]
+async fn a_runner_that_had_its_job_is_no_longer_its_runs() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    queue.two_runs().await?;
+    for number in 0..3 {
+        queue.placed(number, HOST_I, true, None).await?;
+    }
+    queue.placed(3, HOST_I, false, Some(20)).await?;
+    queue.job_of(99, Some(20)).await?;
+    queue
+        .sql("UPDATE runners SET ephemeral=1,last_job_id=99 WHERE busy=0;
+              UPDATE workflow_jobs SET status='completed',runner_name=(SELECT name FROM runners WHERE busy=0) WHERE id=99;")
+        .await?;
+    queue.job_of(100, Some(21)).await?;
+    queue.job_of(101, Some(20)).await?;
+    assert_eq!(
+        queue.scaler_owners().await?,
+        [(100, "linux-host-i".to_owned()), (101, "linux".to_owned())],
+        "the older run gets the place that comes back"
+    );
+
+    // Its machine takes no new work: nothing can use the place.
+    queue
+        .sql(&format!(
+            "UPDATE fleet_hosts SET lifecycle_state='draining' WHERE id='{HOST_I}';"
+        ))
+        .await?;
+    let elsewhere = [(100, "linux".to_owned()), (101, "linux".to_owned())];
+    assert_eq!(queue.scaler_owners().await?, elsewhere, "draining");
+
+    queue
+        .sql(&format!(
+            "UPDATE fleet_hosts SET lifecycle_state='active' WHERE id='{HOST_I}';
+             UPDATE workflow_jobs SET status='in_progress' WHERE id=99;"
+        ))
+        .await?;
+    assert_eq!(queue.scaler_owners().await?, elsewhere, "it has its job");
+    queue.close().await
+}
+
+/// A run's runner from before its machine started anew holds a place under the pool's
+/// maximum. It is taken off once, and is no runner for its run.
+#[tokio::test]
+async fn a_runner_its_machine_forgot_is_taken_off_once() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    queue.two_runs().await?;
+    for number in 0..3 {
+        queue.placed(number, HOST_I, false, Some(20)).await?;
+    }
+    queue
+        .sql(&format!(
+            "UPDATE runner_pools SET max_count=4 WHERE id='linux-host-i';
+             UPDATE fleet_hosts SET epoch=epoch+1 WHERE id='{HOST_I}';"
+        ))
+        .await?;
+    queue.job_of(100, None).await?;
+    assert_eq!(queue.demand().await?, (1, 0), "one place is free");
+    queue.job_of(101, Some(20)).await?;
+    assert_eq!(queue.demand().await?, (1, 1), "and only one");
+    queue.close().await
+}
+
+/// Two platforms of different size on one machine: the room is that of the one with the
+/// most places, as in the pool's automatic maximum, whichever was made first.
+#[tokio::test]
+async fn the_smaller_platform_on_a_shared_machine_decides_the_room() -> Result<()> {
+    let small = "31600000-0000-4000-8000-0000000000a2";
+    let mut sql = overflow_pools();
+    sql.push_str(&platform(
+        small,
+        "linux-host-i",
+        "native_process",
+        "linux",
+        "x64",
+        "target-gh",
+    ));
+    write!(
+        sql,
+        "UPDATE pool_execution_profiles SET cpu_millis=16000 WHERE id='{PINNED_PROFILE}';
+         UPDATE pool_execution_profiles SET cpu_millis=4000 WHERE id='{small}';
+         UPDATE runner_pools SET max_count=4 WHERE id='linux-host-i';
+         INSERT INTO profile_host_selectors (profile_id,kind,host_id) VALUES ('{small}','host','{HOST_I}');
+         INSERT INTO host_backends (id,host_id,domain_id,runtime_kind,execution_os,architecture,readiness,enabled,created_at,updated_at)
+           VALUES ('{HOST_I}-native','{HOST_I}','{HOST_I}-root','native_process','linux','x64','ready',1,1,1);
+         UPDATE host_target_grants SET allow_native=1;"
+    )?;
+    let queue = Queue::new(&sql).await?;
+    queue.linux_jobs(6).await?;
+    assert_eq!(queue.demand().await?, (4, 2));
+    assert_eq!(pools_over_their_machines(&queue.db).await?, []);
+    queue.close().await
+}
+
+/// A machine has no room for a platform that needs the Docker socket, or a desktop
+/// session, without that grant: placement would refuse it.
+#[tokio::test]
+async fn a_pinned_machine_without_the_special_grant_has_no_room() -> Result<()> {
+    for (needs, grant) in [
+        ("requires_docker_socket", "allow_docker_socket"),
+        ("requires_interactive", "allow_interactive"),
+    ] {
+        let queue = Queue::new(&overflow_pools()).await?;
+        queue
+            .sql(&format!(
+                "UPDATE pool_execution_profiles SET {needs}=1 WHERE id='{PINNED_PROFILE}';
+                 UPDATE host_target_grants SET {grant}=0;"
+            ))
+            .await?;
+        queue.linux_jobs(2).await?;
+        assert_eq!(queue.demand().await?, (0, 2), "{grant}: no");
+        assert_eq!(pools_over_their_machines(&queue.db).await?[0].fits, 0);
+        queue
+            .sql(&format!("UPDATE host_target_grants SET {grant}=1;"))
+            .await?;
+        assert_eq!(queue.demand().await?, (2, 0), "{grant}: yes");
+        assert_eq!(pools_over_their_machines(&queue.db).await?[0].fits, 4);
+        queue.close().await?;
+    }
+    Ok(())
+}

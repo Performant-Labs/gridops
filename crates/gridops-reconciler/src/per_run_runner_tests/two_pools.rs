@@ -483,6 +483,31 @@ pub(super) async fn same_request_in(
     Ok(())
 }
 
+/// The run waits in two pools whose machines are full. Once a third pool has room it gets
+/// the run (#400), and the requests in the full ones go.
+#[tokio::test]
+async fn a_run_that_waits_for_full_machines_goes_to_a_pool_with_room() -> Result<()> {
+    let fleet = two_pools(1).await?;
+    let database = &fleet.setup.app.database;
+    room(database, HOST, 0).await?;
+    moved_there_and_back(&fleet, 0).await?;
+    sql(database, &pool("pool-three", 5, 30)).await?;
+    switch(database, true).await?;
+    for _ in 0..2 {
+        pass_with(&fleet, 0).await?;
+    }
+    assert_eq!(
+        (
+            rows_in_service(database, "pool-gh", Some(100)).await?,
+            rows_in_service(database, "pool-two", Some(100)).await?,
+            rows_in_service(database, "pool-three", Some(100)).await?
+        ),
+        (0, 0, 1),
+        "(in the first pool, in the second, in the third)"
+    );
+    fleet.finish().await
+}
+
 /// The run's request waits in two other pools, though it has one job. The first
 /// pool that serves the job starts the run's runner all the same, and both go.
 #[tokio::test]
