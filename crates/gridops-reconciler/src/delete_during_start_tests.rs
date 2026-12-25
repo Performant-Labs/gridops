@@ -151,8 +151,13 @@ struct World {
     start: Mutex<Option<Result<Start, String>>>,
     /// The start does not wait for the deletion: it goes on once the deletion
     /// has read the runner's row and asks GitHub for its registration, and
-    /// GitHub answers that only once the start has saved the container.
+    /// GitHub answers that only once the start has saved the container. Once the
+    /// deletion has ended, GitHub answers at once again: a deleted pool leaves no
+    /// row to wait for.
     overlaps: AtomicBool,
+    /// The start has saved its container while the deletion still waited for
+    /// GitHub.
+    overtaken: AtomicBool,
     /// GitHub was asked for its runners.
     asked: tokio::sync::Notify,
     database: SqlitePool,
@@ -182,7 +187,7 @@ impl World {
 
     /// GitHub is asked for its runners: see [`World::overlaps`].
     async fn github_lists_its_runners(&self) {
-        if !self.overlaps.load(Ordering::SeqCst) {
+        if !self.overlaps.load(Ordering::SeqCst) || lock(&self.start).is_some() {
             return;
         }
         self.asked.notify_one();
@@ -192,12 +197,14 @@ impl World {
             )
             .fetch_one(&self.database)
             .await
-            .unwrap_or(true)
+            .unwrap_or(false)
             {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
-        let _ = tokio::time::timeout(PASS_LIMIT / 2, saved).await;
+        if tokio::time::timeout(PASS_LIMIT / 2, saved).await.is_ok() {
+            self.overtaken.store(true, Ordering::SeqCst);
+        }
     }
 
     /// The manager is asked to remove `container`: see
@@ -999,6 +1006,7 @@ async fn arm_with(
         armed: Mutex::new(Some(setup.app.clone())),
         start: Mutex::default(),
         overlaps: AtomicBool::default(),
+        overtaken: AtomicBool::default(),
         asked: tokio::sync::Notify::new(),
         database: setup.app.database.clone(),
     });
@@ -1215,18 +1223,47 @@ async fn an_ephemeral_runner_deleted_while_its_container_is_made_leaves_nothing(
     Ok(())
 }
 
+/// A deletion of `what` that the start has overtaken: see [`World::overlaps`].
+/// With `at_the_last_moment` the runner registers itself just before its
+/// container goes, and not before. On a slow machine the deletion may stop
+/// waiting for GitHub before the start is that far: then once more.
+async fn overtaken_deletion(what: What, at_the_last_moment: bool) -> Result<(Scene, Start)> {
+    for _ in 0..5 {
+        let scene = Scene::with_a_persistent_runner(what, During::ContainerStart).await?;
+        let world = Arc::clone(&scene.world);
+        world.overlaps.store(true, Ordering::SeqCst);
+        world
+            .registers_at_the_last_moment
+            .store(at_the_last_moment, Ordering::SeqCst);
+        world
+            .registers_late
+            .store(at_the_last_moment, Ordering::SeqCst);
+        let start = scene.start().await?;
+        world.registers_late.store(false, Ordering::SeqCst);
+        if world.overtaken.load(Ordering::SeqCst) {
+            if at_the_last_moment {
+                assert_eq!(world.ever_registered().len(), 1, "the set-up: {what:?}");
+            }
+            return Ok((scene, start));
+        }
+        scene.finish().await?;
+    }
+    bail!("the start never overtook the deletion")
+}
+
 /// The deletion reads the runner's row before the start saves its container, and
 /// marks the row deleted after. The start finds its row still there, and what
 /// the deletion read says there is no container: the deletion has to look at the
-/// row again.
+/// row again. Or the runner registers itself after that second look too, just
+/// before its container goes: a pass has to find the registration.
 #[tokio::test]
 async fn a_deletion_that_a_start_overtakes_leaves_nothing() -> Result<()> {
     let mut cases = Vec::new();
-    for what in [What::Pool, What::Runner] {
-        let scene = Scene::with_a_persistent_runner(what, During::ContainerStart).await?;
-        scene.world.overlaps.store(true, Ordering::SeqCst);
-        let start = scene.start().await?;
-        cases.push(after_the_deletion(scene, &start).await?);
+    for at_the_last_moment in [false, true] {
+        for what in [What::Pool, What::Runner] {
+            let (scene, start) = overtaken_deletion(what, at_the_last_moment).await?;
+            cases.push(after_the_deletion(scene, &start).await?);
+        }
     }
     assert_clean(&cases);
     Ok(())
