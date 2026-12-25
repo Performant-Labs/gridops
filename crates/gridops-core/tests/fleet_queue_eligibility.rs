@@ -419,6 +419,32 @@ impl Queue {
         Ok(())
     }
 
+    /// Pools that start runners for one run, and a second run (21) besides run 20.
+    async fn two_runs(&self) -> Result<()> {
+        self.sql(
+            "UPDATE runner_pools SET labels='[\"shared\"]',per_run_runners=1;
+             INSERT INTO workflow_runs (id,repository_id,workflow_name,run_number,event,status,head_sha,html_url,github_created_at,github_updated_at,created_at,updated_at)
+               SELECT 21,repository_id,workflow_name,run_number+1,event,status,head_sha,html_url,github_created_at,github_updated_at,created_at,updated_at
+                 FROM workflow_runs WHERE id=20;",
+        )
+        .await
+    }
+
+    /// Queued job `id`, younger the higher its id, that asks for a runner of `run`, or for
+    /// a plain one.
+    async fn job_of(&self, id: i64, run: Option<i64>) -> Result<()> {
+        let labels = run.map_or(r#"["shared"]"#.to_owned(), |run| {
+            format!(r#"["shared--run-{run}"]"#)
+        });
+        self.github_job(id, &labels, now_millis() - 60_000 + id)
+            .await?;
+        self.sql(&format!(
+            "UPDATE workflow_jobs SET run_id={} WHERE id={id};",
+            run.unwrap_or(20)
+        ))
+        .await
+    }
+
     /// `count` queued Linux jobs, oldest first, from id 100.
     async fn linux_jobs(&self, count: i64) -> Result<()> {
         let start = now_millis() - 60_000;
@@ -887,5 +913,68 @@ async fn a_runner_for_a_run_is_no_room_for_a_plain_job() -> Result<()> {
     queue.placed(3, HOST_I, false, Some(20)).await?;
     queue.linux_jobs(1).await?;
     assert_eq!(queue.demand().await?, (0, 1));
+    queue.close().await
+}
+
+/// A runner that was started for a run takes only the jobs that ask for that run's label,
+/// so its place is no room for another run's job, however old. The run's own jobs still
+/// count it, once.
+#[tokio::test]
+async fn a_runner_for_a_run_is_room_for_that_run_only() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    queue.two_runs().await?;
+    for number in 0..3 {
+        queue.placed(number, HOST_I, true, None).await?;
+    }
+    queue.placed(3, HOST_I, false, Some(20)).await?;
+    queue
+        .sql("UPDATE runners SET target_run_label='Shared--run-20' WHERE target_run_id=20;")
+        .await?;
+    queue.job_of(100, Some(21)).await?;
+    queue.job_of(101, Some(20)).await?;
+    queue.job_of(102, Some(20)).await?;
+    let pools = |first: [&str; 3]| {
+        first
+            .into_iter()
+            .zip(100..)
+            .map(|(pool, job)| (job, pool.to_owned()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        queue.scaler_owners().await?,
+        pools(["linux", "linux-host-i", "linux"])
+    );
+
+    // With a free place besides, that one goes to the oldest job.
+    queue
+        .sql("UPDATE capacity_allocations SET state='released',released_at=2 WHERE placement_id LIKE '%00';
+              UPDATE runners SET status='offline',deleted_at=1 WHERE id LIKE '%00';")
+        .await?;
+    assert_eq!(
+        queue.scaler_owners().await?,
+        pools(["linux-host-i", "linux-host-i", "linux"])
+    );
+    queue.close().await
+}
+
+/// A waiting runner whose run has no queued job is room for nobody: a job of another run
+/// and a plain job share what is left.
+#[tokio::test]
+async fn a_runner_whose_run_has_no_job_is_room_for_nobody() -> Result<()> {
+    let queue = Queue::new(&overflow_pools()).await?;
+    queue.two_runs().await?;
+    for number in 0..2 {
+        queue.placed(number, HOST_I, true, None).await?;
+    }
+    queue.placed(3, HOST_I, false, Some(20)).await?;
+    queue
+        .sql("UPDATE runners SET target_run_label='shared--run-20' WHERE target_run_id=20;")
+        .await?;
+    queue.job_of(100, Some(21)).await?;
+    queue.job_of(101, None).await?;
+    assert_eq!(
+        queue.scaler_owners().await?,
+        [(100, "linux-host-i".to_owned()), (101, "linux".to_owned())]
+    );
     queue.close().await
 }
