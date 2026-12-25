@@ -4,7 +4,7 @@
 
 use axum::{Json, extract::State};
 use gridops_core::fleet::{
-    FleetError, Principal,
+    FleetError, Principal, limits,
     protocol::browser::ErrorCode,
     targets::{self, FleetSettings, FleetSettingsInput, TargetSummary},
     workload::{self, FleetWorkload},
@@ -128,6 +128,7 @@ pub(super) async fn save_profile(
                 ),
             error => fleet_error(context, &error),
         })?;
+    limits::refresh_after_a_change(&state.database).await;
     record_profile_saved(&state, context, user.principal(), &path.pool_id, &body).await?;
     Ok(Json(ProfileResponse { item: Some(item) }))
 }
@@ -141,10 +142,11 @@ pub(super) struct Capacity {
     desired: i64,
     #[serde(rename = "maxCount")]
     max: i64,
+    /// Whether `GridOps` sets the maximum itself, from the places of `machines` (#461).
+    automatic: bool,
+    /// The active machines the pool may use, with the places each has for it.
+    machines: Vec<limits::MachinePlaces>,
 }
-
-/// The most runners one pool can be set to run at once.
-const MAX_POOL_RUNNERS: i64 = 256;
 
 pub(super) async fn capacity(
     State(state): State<AppState>,
@@ -166,11 +168,15 @@ pub(super) struct CapacityInput {
     min: i64,
     #[serde(rename = "desiredCount")]
     desired: i64,
+    /// A fixed maximum. Left out when `automatic` is on.
     #[serde(rename = "maxCount")]
-    max: i64,
+    max: Option<i64>,
+    /// `true`: `GridOps` sets the maximum itself (#461).
+    #[serde(default)]
+    automatic: bool,
 }
 
-/// Set a pool's runner counts. Runners above the new count are not stopped:
+/// Set a pool's runner counts, with a fixed maximum or an automatic one. Runners above the new count are not stopped:
 /// ephemeral runners finish their job and are not replaced, so the pool
 /// drains down to the new count on its own.
 pub(super) async fn save_capacity(
@@ -184,8 +190,9 @@ pub(super) async fn save_capacity(
     let database_down = |_| context.error(ErrorCode::DependencyUnavailable);
     if !(0 <= body.min
         && body.min <= body.desired
-        && body.desired <= body.max
-        && body.max <= MAX_POOL_RUNNERS)
+        && body.desired <= body.max.unwrap_or(limits::MAX_POOL_RUNNERS)
+        && body.max.unwrap_or(0) <= limits::MAX_POOL_RUNNERS
+        && body.automatic == body.max.is_none())
     {
         return Err(context.error(ErrorCode::InvalidRequest));
     }
@@ -205,39 +212,61 @@ pub(super) async fn save_capacity(
         .fetch_one(&state.database)
         .await
         .map_err(database_down)?;
-    if scope == "repository" && repositories > body.max {
+    if scope == "repository" && body.max.is_some_and(|max| repositories > max) {
         return Err(context.error(ErrorCode::InvalidRequest));
     }
+    let now = gridops_core::now_millis();
+    let mut tx = state
+        .database
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(database_down)?;
+    let fleet_down = |error: FleetError| fleet_error(context, &error);
+    let on_machines = limits::set_automatic(&mut tx, &path.pool_id, body.automatic, now)
+        .await
+        .map_err(fleet_down)?;
+    if body.automatic && !on_machines {
+        return Err(context.error(ErrorCode::InvalidRequest));
+    }
+    let max = match body.max {
+        Some(max) => max,
+        None => limits::automatic_limit(
+            &limits::machine_places(&mut tx, &path.pool_id)
+                .await
+                .map_err(fleet_down)?,
+            body.min,
+        ),
+    };
     let saved = sqlx::query(
         "UPDATE runner_pools SET min_count=?,desired_count=?,max_count=?,updated_at=?
           WHERE id=? AND state!='deleting'",
     )
     .bind(body.min)
     .bind(body.desired)
-    .bind(body.max)
-    .bind(gridops_core::now_millis())
+    .bind(max)
+    .bind(now)
     .bind(&path.pool_id)
-    .execute(&state.database)
+    .execute(&mut *tx)
     .await
     .map_err(database_down)?;
     // The pool was there a moment ago: it is being deleted, or just was.
     if saved.rows_affected() == 0 {
         return Err(context.error(ErrorCode::RevisionConflict));
     }
+    tx.commit().await.map_err(database_down)?;
+    let after = read_capacity(&state, &context, &path.pool_id)
+        .await?
+        .ok_or_else(|| context.error(ErrorCode::NotFound))?;
     record_capacity_saved(
         &state,
         context,
         user.principal(),
         &path.pool_id,
         &before,
-        &body,
+        &after,
     )
     .await?;
-    Ok(Json(Capacity {
-        min: body.min,
-        desired: body.desired,
-        max: body.max,
-    }))
+    Ok(Json(after))
 }
 
 async fn read_capacity(
@@ -251,7 +280,26 @@ async fn read_capacity(
             .fetch_optional(&state.database)
             .await
             .map_err(|_| context.error(ErrorCode::DependencyUnavailable))?;
-    Ok(row.map(|(min, desired, max)| Capacity { min, desired, max }))
+    let Some((min, desired, max)) = row else {
+        return Ok(None);
+    };
+    let mut connection = state
+        .database
+        .acquire()
+        .await
+        .map_err(|_| context.error(ErrorCode::DependencyUnavailable))?;
+    let fleet_down = |error: FleetError| fleet_error(*context, &error);
+    Ok(Some(Capacity {
+        min,
+        desired,
+        max,
+        automatic: limits::is_automatic(&mut *connection, pool_id)
+            .await
+            .map_err(fleet_down)?,
+        machines: limits::machine_places(&mut connection, pool_id)
+            .await
+            .map_err(fleet_down)?,
+    }))
 }
 
 async fn record_capacity_saved(
@@ -260,7 +308,7 @@ async fn record_capacity_saved(
     principal: &Principal,
     pool_id: &str,
     before: &Capacity,
-    body: &CapacityInput,
+    after: &Capacity,
 ) -> Result<(), FleetApiError> {
     let Some(user_id) = principal.user_id() else {
         return Ok(());
@@ -280,8 +328,8 @@ async fn record_capacity_saved(
     .bind(pool_id)
     .bind(
         serde_json::json!({
-            "from": {"min": before.min, "desired": before.desired, "max": before.max},
-            "to": {"min": body.min, "desired": body.desired, "max": body.max},
+            "from": {"min": before.min, "desired": before.desired, "max": before.max, "automatic": before.automatic},
+            "to": {"min": after.min, "desired": after.desired, "max": after.max, "automatic": after.automatic},
         })
         .to_string(),
     )

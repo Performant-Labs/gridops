@@ -1,9 +1,10 @@
 /** Verifies fleet administration paths, bodies and response parsing. */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  deleteHost, getPoolProfile, listHostGrants, listTargets, savePoolProfile, setBackendEnabled, setHostGrant, setHostLifecycle,
+  deleteHost, getPoolCapacity, getPoolProfile, listHostGrants, listTargets, savePoolProfile, setBackendEnabled, setHostGrant, setHostLifecycle,
 } from "../src/features/fleet/admin-api";
 import type { ProfileInput } from "../src/features/fleet/admin-contracts";
+import { runnerLimitText } from "../src/features/fleet/runner-limit";
 
 const hostId = "00000001-0000-4000-8000-000000000001";
 const backendId = "00000002-0000-4000-8000-000000000001";
@@ -16,6 +17,24 @@ const profileInput: ProfileInput = {
 const calls = (fetcher: ReturnType<typeof vi.fn>) => fetcher.mock.calls as Array<[string, RequestInit]>;
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe("a pool's limit", () => {
+  const read = async (body: unknown) => {
+    const fetcher = vi.fn().mockResolvedValue(Response.json(body));
+    vi.stubGlobal("fetch", fetcher);
+    const text = runnerLimitText(await getPoolCapacity("pool-1"));
+    expect(calls(fetcher)[0]?.[0]).toBe("/api/v1/fleet/pools/pool-1/capacity");
+    return text;
+  };
+
+  it("says who sets it and what places each machine has", async () => {
+    const counts = { minCount: 0, desiredCount: 1 };
+    const machines = [{ hostId, name: "one", places: 10 }, { hostId: backendId, name: "two", places: 10 }];
+    expect(await read({ ...counts, maxCount: 20, automatic: true, machines })).toBe("At most 20 runners, set by its machines. Places: one 10, two 10.");
+    expect(await read({ ...counts, maxCount: 16, automatic: false, machines })).toBe("At most 16 runners, a fixed limit. Places: one 10, two 10.");
+    expect(await read({ ...counts, maxCount: 1, automatic: true, machines: [] })).toBe("At most 1 runner, set by its machines. No active machine has places for it.");
+  });
+});
 
 describe("fleet admin browser transport", () => {
   it("sends empty-response mutations as same-origin JSON without retrying", async () => {

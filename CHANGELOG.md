@@ -12,6 +12,17 @@ Known problems in the current release are in the README's
 
 ### Upgrading
 
+- Migration `0069` adds two partial indexes, over the runners that are not
+  deleted and over the log streams still open. It reads the whole `runners`
+  and `log_streams` tables once and holds the database's write lock while it
+  does, so the API's start takes that much longer on a large database.
+  Nothing is rewritten or deleted. An older version refuses to start on a
+  database that has it: to roll back, stop the API and the reconciler and run
+  `DELETE FROM _sqlx_migrations WHERE version=69;`. The indexes stay and the
+  older version works with them.
+- The `api` and `reconciler` services may now use 2 CPUs each instead of 1.
+  Docker refuses to start them on a host with a single CPU: set
+  `GRIDOPS_CONTROL_PLANE_CPUS=1` in `.env` there.
 - The API's start raises the fleet control plane's protocol maximum to 3
   (#381, #394); it never lowers it, so an API rolled back to an older build still
   negotiates version 1. No migration.
@@ -96,6 +107,11 @@ Known problems in the current release are in the README's
   no place for an hour gets the next one. No migration and no agent change. Switch it off before a
   rollback. See
   [First on shared machines](docs/fleet-api.md#first-on-shared-machines). (#461)
+- A pool's maximum can be automatic: the sum of the places on its active
+  machines, which follows when a machine joins, drains or gets another budget.
+  Off by default; `GET .../capacity` also shows the places per machine. No
+  migration. Give such a pool a fixed maximum before a rollback. See
+  [Automatic limit](docs/fleet-api.md#automatic-limit). (#461)
 - **A machine can be renamed.** `PUT /api/v1/fleet/hosts/{host_id}/name`
   (`fleet:operate`) changes the name shown for a machine without a new
   enrollment, and nothing else about it: its jobs go on, its agent needs no
