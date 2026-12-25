@@ -918,6 +918,25 @@ async fn insert_placeholder_run(
     Ok(())
 }
 
+/// The autoscaling pools that could take a repository's queued job, in the
+/// order they are tried. Binds the repository.
+pub(crate) const QUEUE_CANDIDATE_POOLS: &str = concat!(
+    r#"SELECT p.id,p.providers,p.labels,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.desired_count,p.max_count,p.queue_scale_factor,
+          COUNT(CASE WHEN r.busy=1 AND r.target_run_id IS NULL
+            AND r.status IN ('online','idle','busy') THEN 1 END) AS busy_count
+        FROM runner_pools p JOIN repositories event_repo ON event_repo.id=?
+        LEFT JOIN runners r ON r.pool_id=p.id AND r.deleted_at IS NULL
+        WHERE p.autoscaling_enabled=1 AND p.paused=0 AND (
+          EXISTS (SELECT 1 FROM runner_pool_repositories membership
+            WHERE membership.pool_id=p.id AND membership.repository_id=event_repo.id) OR
+          p.repository_id=event_repo.id OR
+          (p.scope='organization' AND p.installation_id=event_repo.installation_id)
+        ) GROUP BY p.id
+        ORDER BY "#,
+    gridops_core::pool_choice_tier!("p"),
+    r#",CASE WHEN p.scope='repository' THEN 0 ELSE 1 END,p.created_at,p.id"#,
+);
+
 async fn scale_for_queued_job(
     database: &SqlitePool,
     payload: &Map<String, Value>,
@@ -939,25 +958,10 @@ async fn scale_for_queued_job(
     );
     // Choose-first pools, then unmarked, then choose-last (#310); within a
     // tier, repository pools before organization pools, then age.
-    let candidates = sqlx::query(concat!(
-        r#"SELECT p.id,p.providers,p.labels,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.desired_count,p.max_count,p.queue_scale_factor,
-          COUNT(CASE WHEN r.deleted_at IS NULL AND r.busy=1 AND r.target_run_id IS NULL
-            AND r.status IN ('online','idle','busy') THEN 1 END) AS busy_count
-        FROM runner_pools p JOIN repositories event_repo ON event_repo.id=?
-        LEFT JOIN runners r ON r.pool_id=p.id
-        WHERE p.autoscaling_enabled=1 AND p.paused=0 AND (
-          EXISTS (SELECT 1 FROM runner_pool_repositories membership
-            WHERE membership.pool_id=p.id AND membership.repository_id=event_repo.id) OR
-          p.repository_id=event_repo.id OR
-          (p.scope='organization' AND p.installation_id=event_repo.installation_id)
-        ) GROUP BY p.id
-        ORDER BY "#,
-        gridops_core::pool_choice_tier!("p"),
-        r#",CASE WHEN p.scope='repository' THEN 0 ELSE 1 END,p.created_at,p.id"#,
-    ))
-    .bind(repository_id)
-    .fetch_all(database)
-    .await?;
+    let candidates = sqlx::query(QUEUE_CANDIDATE_POOLS)
+        .bind(repository_id)
+        .fetch_all(database)
+        .await?;
     for candidate in candidates {
         let providers: Vec<String> =
             serde_json::from_str(candidate.get::<&str, _>("providers")).unwrap_or_default();

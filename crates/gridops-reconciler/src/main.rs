@@ -4882,16 +4882,18 @@ async fn remove_bitbucket_runner(
         .await
 }
 
+/// Every runner that is not deleted.
+const LIVE_RUNNER_IDS: &str = "SELECT id FROM runners WHERE deleted_at IS NULL";
+
 async fn cleanup_orphaned_manager_containers(
     app: &Reconciler,
     managed: &[ManagedRunner],
 ) -> Result<()> {
-    let live_runner_ids =
-        sqlx::query_scalar::<_, String>("SELECT id FROM runners WHERE deleted_at IS NULL")
-            .fetch_all(&app.database)
-            .await?
-            .into_iter()
-            .collect::<HashSet<_>>();
+    let live_runner_ids = sqlx::query_scalar::<_, String>(LIVE_RUNNER_IDS)
+        .fetch_all(&app.database)
+        .await?
+        .into_iter()
+        .collect::<HashSet<_>>();
     for runner in orphaned_manager_containers(managed, &live_runner_ids) {
         let Some(runner_id) = runner.labels.get("io.gridops.runner-id") else {
             continue;
@@ -4938,9 +4940,8 @@ fn orphaned_manager_containers<'a>(
         .collect()
 }
 
-async fn runners(app: &Reconciler, pool_id: &str) -> Result<Vec<Runner>> {
-    Ok(sqlx::query_as::<_, Runner>(
-        r#"SELECT runner.id,COALESCE(repo.installation_id,pool.installation_id) AS installation_id,
+/// The pool's runners that are not deleted, newest first. Binds the pool.
+const POOL_RUNNERS: &str = r#"SELECT runner.id,COALESCE(repo.installation_id,pool.installation_id) AS installation_id,
            runner.name,runner.container_id,runner.github_runner_id,runner.ci_platform,
            runner.bitbucket_connection_id,runner.bitbucket_runner_uuid,
            runner.gitlab_connection_id,runner.gitlab_runner_id,
@@ -4949,11 +4950,13 @@ async fn runners(app: &Reconciler, pool_id: &str) -> Result<Vec<Runner>> {
            EXISTS(SELECT 1 FROM workload_intents intent WHERE intent.workload_id=runner.id) AS fleet
            FROM runners runner JOIN runner_pools pool ON pool.id=runner.pool_id
            LEFT JOIN repositories repo ON repo.id=runner.target_repository_id
-           WHERE runner.pool_id=? AND runner.deleted_at IS NULL ORDER BY runner.created_at DESC"#,
-    )
-    .bind(pool_id)
-    .fetch_all(&app.database)
-    .await?)
+           WHERE runner.pool_id=? AND runner.deleted_at IS NULL ORDER BY runner.created_at DESC"#;
+
+async fn runners(app: &Reconciler, pool_id: &str) -> Result<Vec<Runner>> {
+    Ok(sqlx::query_as::<_, Runner>(POOL_RUNNERS)
+        .bind(pool_id)
+        .fetch_all(&app.database)
+        .await?)
 }
 
 /// How long the fleet health rollups and snapshots are kept (#197).
@@ -4962,6 +4965,18 @@ const FLEET_HEALTH_RETENTION_DAYS: i64 = 90;
 /// default of `webhookRetentionDays`, which now governs only its payload. A
 /// delivery that is not processed is never deleted.
 const WEBHOOK_ROW_RETENTION_DAYS: i64 = 90;
+
+/// Fleet output whose runner ended without the agent closing its stream (it
+/// restarted, or lost the session) still counts against the budget. It runs on
+/// every pass under the write lock, so it starts from the few open streams, not
+/// from the placement history. Binds the time before which a stream was last
+/// written.
+const CLOSE_ABANDONED_OUTPUT: &str =
+    "UPDATE log_streams INDEXED BY log_streams_incomplete_idx SET complete=1
+      WHERE complete=0 AND updated_at < ?
+        AND EXISTS (SELECT 1 FROM fleet_output_streams o
+          CROSS JOIN workload_placements p ON p.id=o.placement_id
+          WHERE o.log_stream_id=log_streams.id AND p.state IN ('stopped','cleaned','failed'))";
 
 async fn cleanup_retention(app: &Reconciler) -> Result<()> {
     let now = now_millis();
@@ -4991,17 +5006,10 @@ async fn cleanup_retention(app: &Reconciler) -> Result<()> {
         .bind(now)
         .execute(&app.database)
         .await?;
-    // Fleet output whose runner ended without the agent closing its stream
-    // (it restarted, or lost the session) still counts against the budget.
-    sqlx::query(
-        "UPDATE log_streams SET complete=1 WHERE complete=0 AND updated_at < ?
-           AND id IN (SELECT o.log_stream_id FROM fleet_output_streams o
-             JOIN workload_placements p ON p.id=o.placement_id
-             WHERE p.state IN ('stopped','cleaned','failed'))",
-    )
-    .bind(now - 3_600_000)
-    .execute(&app.database)
-    .await?;
+    sqlx::query(CLOSE_ABANDONED_OUTPUT)
+        .bind(now - 3_600_000)
+        .execute(&app.database)
+        .await?;
     enforce_log_storage_budget(app).await?;
     for table in RetentionTable::ALL {
         let cutoff = match table {
