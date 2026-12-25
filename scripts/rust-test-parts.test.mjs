@@ -137,12 +137,14 @@ describe("the CI workflow", () => {
     const beside = /^          cargo build --workspace --locked --bin gridops-api --test (\w+)\n          export GRIDOPS_TEST_API_BIN="\$PWD\/target\/debug\/gridops-api"$/m.exec(step)?.[1];
     assert.ok(programs.some((p) => p.name === `test ${beside}`), `test ${beside}`);
     const [, bin, filter] = /check-temp-leaks\.sh cargo test --workspace --locked --bin (\S+) -- (\S+) --include-ignored/.exec(step) ?? [];
-    // The slice that takes them, by their names: none of the other slices' words is in the filter, nor in a name of theirs.
+    // The slice that takes each of them: the first with a word in its name, else the rest. It is one slice for all, and in the step's part.
     const source = readFileSync(join(root, `crates/${bin}/src/${filter.replace("::", ".rs")}`), "utf8");
     const names = [...source.matchAll(/^async fn (\w+)\(/gm)].map((found) => `${filter}${found[1]}`);
-    const words = slices[`bin ${bin}`].flat();
-    assert.deepEqual(names.filter((name) => words.some((word) => name.includes(word))), []);
-    assert.ok(parts[part].includes(`bin ${bin} rest`));
+    const taking = partNames(`bin ${bin}`);
+    const at = names.map((name) => slices[`bin ${bin}`].findIndex((words) => words.some((word) => name.includes(word))));
+    const [slice, ...others] = new Set(at.map((index) => taking.at(index)));
+    assert.deepEqual(others, [], "the tests are in one slice");
+    assert.ok(parts[part].includes(slice), `part ${part} runs ${slice}`);
     // A filter that matches nothing passes: the tests are there, and so is the one that needs the API.
     assert.equal(source.match(/^#\[ignore = "needs GRIDOPS_TEST_API_BIN/gm)?.length, 1);
   });

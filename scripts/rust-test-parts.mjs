@@ -41,8 +41,8 @@ const SLICE_THREADS = 2;
  * and grouped by crate, so that a part compiles as little as it can.
  */
 export const parts = {
-  // The reconciler takes parts 1, 4 and 5, cut so that each takes about as long (from the run of 2026-12-24 on e4e28c56). Part 1 counts the
-  // step after it, in which CI runs the delete_during_start_tests of part 5 once more with the real API (#412).
+  // The reconciler takes parts 1, 4 and 5, cut so that each takes about as long (from the run of 2026-12-24 on e4e28c56). After part 5,
+  // CI runs its delete_during_start_tests once more with the real API (#412).
   1: ["bin gridops-reconciler rest"],
   // about 660 s: gridops-api, and the test files of gridops-core
   2: [
