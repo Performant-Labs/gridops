@@ -59,7 +59,7 @@ function RunnerPoolEditor({ pool }: { pool: RunnerPoolDetail }) {
   const [priorityKeys, setPriorityKeys] = useState(() => initialPriorityKeys(platforms, pool));
   // Each platform's Platform options values, started from the pool and read by its update partial.
   const [platformOptions, setPlatformOptions] = useState(() => initialPlatformOptionValues(platforms, pool));
-  const [maxCount, setMaxCount] = useState(pool.maxCount);
+  const [maxCount, setMaxCount] = useState(Math.max(pool.maxCount, pool.desiredCount)); // An automatic limit can fall below the target (#461).
   const [desiredCount, setDesiredCount] = useState(pool.desiredCount);
   const [cpuLimit, setCpuLimit] = useState(pool.cpuLimit);
   const [memoryLimitMb, setMemoryLimitMb] = useState(pool.memoryLimitMb);

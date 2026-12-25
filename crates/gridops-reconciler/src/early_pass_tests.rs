@@ -802,6 +802,36 @@ async fn the_pool_that_is_first_also_asks_first() -> Result<()> {
     Ok(())
 }
 
+/// A pool with an automatic limit (#461): a pass and an early round first bring it up to date
+/// with the machine's budget, whatever number was there.
+#[tokio::test]
+async fn a_pass_and_a_round_bring_an_automatic_limit_up_to_date() -> Result<()> {
+    let (fleet, _runners) = fleet_with(1, 5).await?;
+    for (automatic, early, places, expected) in [
+        (false, false, 3, 5),
+        (true, false, 3, 3),
+        (true, true, 4, 4),
+    ] {
+        sql(
+            database(&fleet),
+            &format!("UPDATE pool_execution_profiles SET config_json=json_set(config_json,'$.automatic_limit',json('{automatic}')) WHERE pool_id='pool-gh'"),
+        )
+        .await?;
+        room(&fleet, places).await?;
+        if early {
+            round(&fleet).await?;
+        } else {
+            fleet.pass().await?;
+        }
+        let limit: i64 =
+            sqlx::query_scalar("SELECT max_count FROM runner_pools WHERE id='pool-gh'")
+                .fetch_one(database(&fleet))
+                .await?;
+        assert_eq!(limit, expected, "automatic: {automatic}, early: {early}");
+    }
+    fleet.finish().await
+}
+
 /// Merges wait all the time, and the ordinary pool got no place for an hour. Its
 /// requests are given up after ten minutes and made anew, and still the next place is
 /// its own; the one after that is the merges' again.

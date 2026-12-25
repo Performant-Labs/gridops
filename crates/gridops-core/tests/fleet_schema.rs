@@ -281,7 +281,7 @@ fn without_0050_columns(name: &str, definition: &str) -> String {
 /// Every index on `runners` after 0047: name, unique, columns. The first eight
 /// are the ones the table has after 0046; 0013's `runners_github_id_unique`
 /// must not come back.
-const RUNNERS_INDEXES: [(&str, bool, &str); 11] = [
+const RUNNERS_INDEXES: [(&str, bool, &str); 12] = [
     ("runners_container_id_unique", true, "container_id"),
     ("runners_pool_status_idx", false, "pool_id,status"),
     ("runners_last_job_idx", false, "last_job_id"),
@@ -310,6 +310,8 @@ const RUNNERS_INDEXES: [(&str, bool, &str); 11] = [
     ("runners_gitlab_runner_id_idx", false, "gitlab_runner_id"),
     // #409: a run's runners on the way, counted under the write lock.
     ("runners_target_run_idx", false, "target_run_id,status"),
+    // 0069: partial, over the runners that are not deleted.
+    ("runners_live_pool_idx", false, "pool_id"),
 ];
 
 /// Outbound foreign keys of `runners` after 0047: (from, table, to, on delete).

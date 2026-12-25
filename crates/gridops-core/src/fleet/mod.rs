@@ -7,6 +7,7 @@ pub mod cursor;
 pub mod domain;
 pub mod failure;
 pub mod ids;
+pub mod limits;
 pub mod placement;
 pub mod protocol;
 pub mod registry;

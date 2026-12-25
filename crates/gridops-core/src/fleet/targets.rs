@@ -757,6 +757,8 @@ pub async fn save_pool_fleet(
         Some(first) => first,
         None => pool_is_first(&mut *tx, pool_id).await?,
     };
+    // Set with the pool's counts; a platform this save adds takes it over.
+    let automatic = super::limits::is_automatic(&mut *tx, pool_id).await?;
     let mode = serde_value(&input.mode)?;
     let disk = i64::try_from(input.disk_bytes).map_err(|_| FleetError::InvalidRequest("disk"))?;
     let mut kept = Vec::new();
@@ -896,6 +898,7 @@ pub async fn save_pool_fleet(
     .bind(pool_id)
     .execute(&mut *tx)
     .await?;
+    super::limits::set_automatic(&mut tx, pool_id, automatic, now).await?;
     match input.exclusive_labels {
         Some(true) => {
             sqlx::query("INSERT OR IGNORE INTO runner_pool_exclusive_labels (pool_id) VALUES (?)")

@@ -29,7 +29,7 @@ services:
     volumes:
       - gridops-data:/app/data
     read_only: true
-    cpus: 1.0
+    cpus: ${GRIDOPS_CONTROL_PLANE_CPUS:-2}
     mem_limit: 768m
     pids_limit: 256
     oom_score_adj: -500
@@ -134,7 +134,7 @@ services:
     volumes:
       - gridops-data:/app/data
     read_only: true
-    cpus: 1.0
+    cpus: ${GRIDOPS_CONTROL_PLANE_CPUS:-2}
     mem_limit: 512m
     pids_limit: 256
     oom_score_adj: -500
