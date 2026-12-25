@@ -161,3 +161,42 @@ async fn no_more_requests_wait_than_the_pool_has_places() -> Result<()> {
     assert_eq!(both(&fleet).await?, [(4, 0), (2, 0)]);
     fleet.finish().await
 }
+
+/// A younger run waits for arm64, with as many requests as the pool has places. An older
+/// run for x64 comes: it gets a request for each of its jobs all the same.
+#[tokio::test]
+async fn a_younger_run_on_another_platform_holds_no_older_one_back() -> Result<()> {
+    let (fleet, _runners) = full_machine(true, 0, 4).await?;
+    sql(
+        database(&fleet),
+        &format!(
+            "INSERT INTO pool_execution_profiles (id,pool_id,name,revision,enabled,runtime_kind,execution_os,architecture,mode,
+                 requires_docker_socket,all_authorized_hosts,image,labels_json,cpu_millis,memory_mib,disk_bytes,placement,config_json,created_at,updated_at)
+               SELECT 'c1000000-0000-4000-8000-000000000004',pool_id,'arm64',revision,enabled,runtime_kind,execution_os,'arm64',mode,
+                 requires_docker_socket,all_authorized_hosts,image,labels_json,cpu_millis,memory_mib,disk_bytes,placement,config_json,3,3
+                 FROM pool_execution_profiles WHERE pool_id='pool-first';
+             INSERT INTO profile_ci_targets (profile_id,target_id,enabled)
+               SELECT 'c1000000-0000-4000-8000-000000000004',target_id,1 FROM profile_ci_targets LIMIT 1;
+             INSERT INTO host_backends (id,host_id,domain_id,runtime_kind,execution_os,architecture,readiness,enabled,
+                 capabilities_json,last_probed_at,probe_epoch,probe_session_id,probe_boot_id,probe_incarnation,created_at,updated_at)
+               SELECT 'b3000000-0000-4000-8000-000000000004',host_id,domain_id,runtime_kind,execution_os,'arm64',readiness,enabled,
+                 json_set(capabilities_json,'$.architecture','arm64'),last_probed_at,probe_epoch,probe_session_id,
+                 probe_boot_id,probe_incarnation,created_at,updated_at
+                 FROM host_backends WHERE host_id='{HOST}'"
+        ),
+    )
+    .await?;
+    for (id, jobs, minutes, platform) in [(301, 4, 1, "arm64"), (300, 3, 9, "x64")] {
+        let label = format!("first--run-{id}\",\"{platform}");
+        let jobs: String = (0..jobs)
+            .map(|index| job(id * 10 + index, id, minutes, &label))
+            .collect();
+        let run = run(id, "merge_group", "gh-readonly-queue/main/pr-1");
+        sql(database(&fleet), &(run + &jobs)).await?;
+        fleet.pass().await?;
+    }
+    let mut open = runs(&fleet, "queued").await?;
+    open.sort_unstable();
+    assert_eq!(open, [300, 300, 300, 301, 301, 301, 301]);
+    fleet.finish().await
+}

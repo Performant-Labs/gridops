@@ -198,7 +198,8 @@ async fn visit(
 /// [`reconcile_pool`], and if it withdrew the requests of later runs for an earlier one in a
 /// pool that is first on shared machines, once more by the rules of a round: it read what
 /// the pool needs before that, and the places that come free until the next pass would go
-/// to other pools (#472). Under the gate, so one pool at a time.
+/// to other pools (#472). Under the gate, so one pool at a time. If the first go fails, the
+/// next pass or round makes them.
 pub(super) async fn reconcile_and_ask_again(
     app: &Reconciler,
     pool: &Pool,

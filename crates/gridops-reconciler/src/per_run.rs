@@ -1057,20 +1057,18 @@ pub(super) async fn requests_behind(
     .fetch_all(&app.database)
     .await?;
     let held = turn.is_some_and(|turn| starting.waited_for_before(platform, turn));
-    let (mut ahead, mut later) = (0, 0);
+    let mut ahead = false;
     let mut behind = Vec::with_capacity(waiting.len());
     for (request, runner, wanted) in waiting {
         let comes_later =
             matches!((after(demand, &runner), turn), (Some(after), Some(turn)) if after > turn);
         if wanted && !comes_later {
-            ahead += 1;
+            ahead = true;
         } else {
-            later += usize::from(wanted);
             behind.push(request);
         }
     }
-    let waits =
-        held || (ahead > 0 && !may_ask_beside(app, pool, platform, later, starting).await?);
+    let waits = held || (ahead && !may_ask_beside(app, pool, platform, turn, starting).await?);
     if waits {
         starting.waits_for(app, platform, run, &behind).await?;
         return Ok(None);
@@ -1080,14 +1078,15 @@ pub(super) async fn requests_behind(
 
 /// Whether a start request for `platform` may be made while others with an earlier turn wait
 /// there: in a pool that is first on shared machines (#461), as long as it has fewer open
-/// than free places, not counting the `withdrawn` ones. With one at a time, the places that
+/// than free places, on any platform. Those that come after `turn` don't count: a later run
+/// that waits for another platform doesn't keep this one to one at a time. With one at a time, the places that
 /// came free before the next pass went to other pools (#472). A pool that also uses the
 /// built-in host keeps to one: what it does about a place kept for a run counts on that.
 async fn may_ask_beside(
     app: &Reconciler,
     pool: &Pool,
     platform: &str,
-    withdrawn: usize,
+    turn: Option<usize>,
     starting: &Starting<'_>,
 ) -> Result<bool> {
     if starting.mixed || !targets::first_on_shared_machines(&app.database, platform).await? {
@@ -1095,8 +1094,11 @@ async fn may_ask_beside(
     }
     let open = waiting_requests(app, pool)
         .await?
-        .len()
-        .saturating_sub(withdrawn);
+        .iter()
+        .filter(|(_, runner, _)| {
+            !matches!((after(starting.demand, runner), turn), (Some(after), Some(turn)) if after > turn)
+        })
+        .count();
     let places = pool_places(&app.database, &pool.id).await?.for_a_run;
     Ok(i64::try_from(open).unwrap_or(i64::MAX) < places)
 }

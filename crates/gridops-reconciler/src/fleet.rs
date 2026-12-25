@@ -365,6 +365,7 @@ pub(super) async fn provision(
         // This pass took the jobs of those requests for served, so it asks for none of them
         // again (#472). In any other pool they wait for this run anyway.
         if !behind.is_empty()
+            && !starting.mixed
             && targets::first_on_shared_machines(&app.database, &profile.id).await?
         {
             app.early.ask_again();
