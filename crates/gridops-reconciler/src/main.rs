@@ -1906,23 +1906,10 @@ async fn evict_idle_fleet_runner(
     };
     // Those asked about longest ago first, so that each has its turn: a warm
     // runner no job wants the place of stays, however often it is asked about.
-    // Behind them those GitHub did not remove when they had been chosen (#452). Before
-    // the others those on a machine that a runner was given up on already: a job that
-    // needs the room of several gets it on one machine (#437).
-    let coming = given_up::Coming::load(app).await?;
-    let mut elsewhere = HashSet::new();
-    if !coming.machines().is_empty() {
-        for (id, _) in &candidates {
-            let machine = warm_runner::machine_of(&app.database, id).await?;
-            if !machine.is_some_and(|machine| coming.is_on(&machine)) {
-                elsewhere.insert(id.clone());
-            }
-        }
-    }
+    // Behind them those GitHub did not remove when they had been chosen (#452).
     candidates.sort_by_key(|(id, _)| {
         (
             app.sightings.removals.failed_at(id),
-            elsewhere.contains(id),
             app.sightings.last_asked(id),
         )
     });
@@ -1931,7 +1918,7 @@ async fn evict_idle_fleet_runner(
     } else {
         runners(app, &pool.id).await?
     };
-    let mut requests = std::collections::HashMap::new();
+    let mut requests = JobsRequests::default();
     for (id, running_since) in &candidates {
         let Some(runner) = current.iter().find(|runner| runner.id == *id) else {
             continue;
@@ -2075,9 +2062,14 @@ async fn a_run_start_waits(connection: &mut SqliteConnection, pool_id: &str) -> 
         .is_some())
 }
 
-/// The queued start requests with a job behind them that a machine could take, by
-/// machine. Read once per eviction of a pool.
-type JobsRequests = std::collections::HashMap<String, Vec<warm_runner::QueuedRequest>>;
+/// The queued start requests, read once per eviction of a pool.
+#[derive(Default)]
+struct JobsRequests {
+    /// Those that a machine could take, by machine.
+    on: std::collections::HashMap<String, Vec<given_up::Waiting>>,
+    /// All, in the order of admission. Read only once a runner was given up.
+    order: Option<Vec<(String, String)>>,
+}
 
 /// The machine of the idle runner `runner_id` of `pool_id`, if a job waits there that
 /// would be served on its place: one behind a start request of any pool that the
@@ -2097,19 +2089,37 @@ async fn wanted_place(
     let Some(machine) = warm_runner::machine_of(&app.database, runner_id).await? else {
         return Ok(None);
     };
-    let mut coming = given_up::Coming::load(app).await?;
-    let mut served = HashSet::new();
-    for other in coming.machines() {
-        let on_it = with_a_job_on(app, &other, requests).await?;
-        coming.holds(&other, on_it.iter(), &mut served);
-    }
-    let mut unserved = Vec::new();
-    for request in with_a_job_on(app, &machine, requests).await? {
-        let this_pool_helps = request.pool_id == pool_id || !request.waits_for_its_pool();
-        if this_pool_helps && !served.contains(&request.id) {
-            unserved.push(request.id.clone());
+    let coming = given_up::Coming::load(app).await?;
+    let on_it = waiting_on(app, &machine, requests).await?.to_vec();
+    let mut unserved: Vec<String> = if coming.machines().is_empty() {
+        on_it
+            .iter()
+            .filter(|it| it.for_a_job)
+            .map(|it| it.request.id.clone())
+            .collect()
+    } else {
+        let mut machines = vec![(machine.clone(), on_it.clone())];
+        for other in coming.machines() {
+            if other != machine {
+                let on_other = waiting_on(app, &other, requests).await?.to_vec();
+                machines.push((other, on_other));
+            }
         }
-    }
+        if requests.order.is_none() {
+            requests.order = Some(warm_runner::admission_order(&app.database).await?);
+        }
+        let order = requests.order.as_deref().unwrap_or_default();
+        coming
+            .without_a_place(order, &machines)
+            .into_iter()
+            .collect()
+    };
+    unserved.retain(|id| {
+        on_it.iter().any(|it| {
+            it.request.id == *id
+                && (it.request.pool_id == pool_id || !it.request.waits_for_its_pool())
+        })
+    });
     if unserved.is_empty() {
         return Ok(None);
     }
@@ -2133,15 +2143,15 @@ async fn wanted_place(
     Ok(still_waits.then_some((machine, coming.count)))
 }
 
-/// The start requests with a job behind them that `machine` could take. Each pool's
-/// demand is read once per pass of the reconciler ([`demands::PassDemands`]).
-async fn with_a_job_on<'a>(
+/// The start requests that `machine` could take, and whether a job waits behind each.
+/// Each pool's demand is read once per pass of the reconciler ([`demands::PassDemands`]).
+async fn waiting_on<'a>(
     app: &Reconciler,
     machine: &str,
     requests: &'a mut JobsRequests,
-) -> Result<&'a [warm_runner::QueuedRequest]> {
-    if !requests.contains_key(machine) {
-        let mut queued = warm_runner::queued_requests_on(&app.database, machine).await?;
+) -> Result<&'a [given_up::Waiting]> {
+    if !requests.on.contains_key(machine) {
+        let queued = warm_runner::queued_requests_on(&app.database, machine).await?;
         let mut asked = HashSet::new();
         let mut with_a_job = HashSet::new();
         for request in &queued {
@@ -2165,10 +2175,16 @@ async fn with_a_job_on<'a>(
                     .map(|start| start.runner.clone()),
             );
         }
-        queued.retain(|request| with_a_job.contains(&request.runner));
-        requests.insert(machine.to_owned(), queued);
+        let waiting = queued
+            .into_iter()
+            .map(|request| given_up::Waiting {
+                for_a_job: with_a_job.contains(&request.runner),
+                request,
+            })
+            .collect();
+        requests.on.insert(machine.to_owned(), waiting);
     }
-    Ok(&requests[machine])
+    Ok(&requests.on[machine])
 }
 
 /// Whether GitHub's word lets waiting work take the place of `runner`, running

@@ -291,12 +291,13 @@ when a request waits there for a job that the runner can't take, of its own pool
 another, and the runner's own pool has a request waiting too: a pool that has all the
 runners it wants makes no room for others.
 
-A waiting job costs as many idle runners as its own runner needs room for, mostly one
-(#437). No other goes for it while that room is on its way back, and until the
-machines had a chance to give it out, unless something else takes the room, or the
-machine hasn't proved the first runner gone within five minutes. The room is not reserved: another request that fits can take it
-first, so a job that needs the room of several runners may wait longer on a machine
-where smaller requests wait too.
+A waiting job doesn't cost another idle runner while there is room for it on the way
+back (#437). That room counts for the requests in the order in which they get it, so a
+job behind an older request, with a job or without, costs a runner of its own. So does
+one when something else took the room, or when the machine hasn't proved the first
+runner gone within five minutes. A job whose runner needs the room of several costs at
+least that many. It can cost more when several machines could take it, since one can go
+on each, or when its pool is full and the room is on another machine.
 
 ## Runners on machines that say nothing
 

@@ -132,7 +132,7 @@ pub(super) const LEFT_ON_THE_MACHINE: &str =
 /// CPU, memory and disk.
 type Amount = [i64; 3];
 
-/// What the runners that were given up leave behind, as [`Coming::holds`] gives it out.
+/// What the runners that were given up leave behind, as [`Coming::without_a_place`] counts it.
 #[derive(Debug, Default)]
 pub(super) struct Coming {
     /// Of each machine a runner was given up on, for each of its resource domains
@@ -177,11 +177,6 @@ impl Coming {
         Ok(coming)
     }
 
-    /// Whether a runner was given up on `machine`.
-    pub(super) fn is_on(&self, machine: &str) -> bool {
-        self.machines.iter().any(|(id, _)| id == machine)
-    }
-
     /// The machines a runner was given up on.
     pub(super) fn machines(&self) -> Vec<String> {
         self.machines
@@ -190,45 +185,130 @@ impl Coming {
             .collect()
     }
 
-    /// Which of `requests`, those with a job behind them that `machine` could take,
-    /// get a place that is free or on its way there, besides those in `served`. One
-    /// that waits since its own pool is full needs the place of a runner of that pool as
-    /// well as the room. A request has to fit into every domain the runners were in: a
-    /// machine reports only one today.
-    pub(super) fn holds<'a>(
-        &mut self,
-        machine: &str,
-        requests: impl Iterator<Item = &'a QueuedRequest>,
-        served: &mut HashSet<String>,
-    ) {
-        let Some((_, left)) = self.machines.iter_mut().find(|(id, _)| id == machine) else {
-            return;
+    /// Which of the start requests with a job behind them have no place that is free or on
+    /// its way on one of `machines`, whose requests these are. `order` is that of admission
+    /// ([`warm_runner::admission_order`]).
+    ///
+    /// One counts as served only if the room holds it as well as every request admission
+    /// tries before it, with a job or without. When in doubt it is not: then its job costs
+    /// a warm runner more, but never waits for room that goes to another.
+    pub(super) fn without_a_place(
+        &self,
+        order: &[(String, String)],
+        machines: &[(String, Vec<Waiting>)],
+    ) -> HashSet<String> {
+        // How many of its own pool come before a request.
+        let mut of_pool = HashMap::<&str, usize>::new();
+        let mut waiting = Vec::<(&Waiting, Vec<usize>, usize)>::new();
+        for (id, pool) in order {
+            let mut on = Vec::new();
+            let mut found = None;
+            for (index, (_, requests)) in machines.iter().enumerate() {
+                if let Some(it) = requests.iter().find(|it| it.request.id == *id) {
+                    on.push(index);
+                    found = Some(it);
+                }
+            }
+            let ahead = of_pool.entry(pool).or_default();
+            if let Some(it) = found {
+                waiting.push((it, on, *ahead));
+            }
+            *ahead += 1;
+        }
+        let with_a_job = first_with_a_job(waiting.iter().map(|(it, ..)| *it));
+        // One of a full pool needs the place of a runner of that pool as well as room.
+        let may_go = |(it, _, ahead): &(&Waiting, Vec<usize>, usize)| {
+            !it.request.waits_for_its_pool()
+                || self.places.get(&it.request.pool_id).copied().unwrap_or(0) > *ahead
         };
-        for request in requests {
-            if served.contains(&request.id) {
+        let mut unserved = HashSet::new();
+        for (at, asked) in waiting.iter().enumerate() {
+            if !with_a_job.contains(asked.0.request.id.as_str()) {
                 continue;
             }
-            let needs = [request.cpu_millis, request.memory_mib, request.disk_bytes];
-            let mut gets_it = !left.is_empty()
-                && left
-                    .iter()
-                    .all(|domain| domain.iter().zip(needs).all(|(left, needs)| *left >= needs));
-            if gets_it && request.waits_for_its_pool() {
-                match self.places.get_mut(&request.pool_id) {
-                    Some(places) if *places > 0 => *places -= 1,
-                    _ => gets_it = false,
-                }
+            let mut left: Vec<(usize, Vec<Amount>)> = asked
+                .1
+                .iter()
+                .filter_map(|index| {
+                    let (_, left) = self
+                        .machines
+                        .iter()
+                        .find(|(id, _)| *id == machines[*index].0)?;
+                    (!left.is_empty()).then(|| (*index, left.clone()))
+                })
+                .collect();
+            // Those with the fewest machines first: the others then take what is left,
+            // which is the worst for the one asked about.
+            let mut ahead: Vec<_> = waiting[..at].iter().filter(|other| may_go(other)).collect();
+            ahead.sort_by_key(|(_, on, _)| on.len());
+            for (it, on, _) in ahead {
+                take(&mut left, on, needs(&it.request));
             }
-            if gets_it {
-                served.insert(request.id.clone());
-                for domain in &mut *left {
-                    for (left, needs) in domain.iter_mut().zip(needs) {
-                        *left -= needs;
-                    }
-                }
+            if !may_go(asked) || !take(&mut left, &asked.1, needs(&asked.0.request)) {
+                unserved.insert(asked.0.request.id.clone());
             }
         }
+        unserved
     }
+}
+
+/// A start request, and whether a job waits behind it.
+#[derive(Clone, Debug)]
+pub(super) struct Waiting {
+    pub(super) request: QueuedRequest,
+    pub(super) for_a_job: bool,
+}
+
+/// The jobs of a pool go to the first runners of their kind that start, whichever of the
+/// requests they were counted for: as many of the first requests of a kind as have a job.
+/// `waiting` is in the order of admission.
+fn first_with_a_job<'a>(waiting: impl Iterator<Item = &'a Waiting> + Clone) -> HashSet<&'a str> {
+    let kind = |request: &'a QueuedRequest| {
+        (
+            request.pool_id.as_str(),
+            request.profile_id.as_str(),
+            request.target_id.as_str(),
+            request.for_a_run.then_some(request.id.as_str()),
+        )
+    };
+    let mut jobs = HashMap::<_, usize>::new();
+    for it in waiting.clone().filter(|it| it.for_a_job) {
+        *jobs.entry(kind(&it.request)).or_default() += 1;
+    }
+    let mut first = HashSet::new();
+    for it in waiting {
+        if let Some(jobs) = jobs.get_mut(&kind(&it.request))
+            && *jobs > 0
+        {
+            *jobs -= 1;
+            first.insert(it.request.id.as_str());
+        }
+    }
+    first
+}
+
+const fn needs(request: &QueuedRequest) -> Amount {
+    [request.cpu_millis, request.memory_mib, request.disk_bytes]
+}
+
+/// Takes the room for one request from the first machine of `on` that has it. It has to
+/// fit into every domain the runners were in: a machine reports only one today.
+fn take(left: &mut [(usize, Vec<Amount>)], on: &[usize], needs: Amount) -> bool {
+    for (_, domains) in left.iter_mut().filter(|(index, _)| on.contains(index)) {
+        if domains
+            .iter()
+            .all(|domain| domain.iter().zip(needs).all(|(left, needs)| *left >= needs))
+        {
+            for (left, needs) in domains
+                .iter_mut()
+                .flat_map(|domain| domain.iter_mut().zip(needs))
+            {
+                *left -= needs;
+            }
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -240,6 +320,9 @@ mod tests {
             id: id.to_owned(),
             runner: format!("runner-{id}"),
             pool_id: pool.to_owned(),
+            profile_id: "platform".to_owned(),
+            target_id: "target".to_owned(),
+            for_a_run: false,
             queue_scale_factor: 1,
             reason: pool_is_full.then(|| "pool_capacity_exhausted".to_owned()),
             cpu_millis,
@@ -265,42 +348,167 @@ mod tests {
         assert!(!given_up.note("fourth", "pool", "machine", count));
     }
 
-    /// Which requests get the room of `cpu` that runners of the pools in `places` leave.
+    /// A request, whether it has a job, and the machines that could take it.
+    type Case = (QueuedRequest, bool, &'static [&'static str]);
+
+    /// Which of `cases`, in the order of admission, have no place, when each of `left`
+    /// has that much CPU and `places` runners of pool `a` went.
+    fn unserved(left: &[(&str, i64)], places: usize, cases: &[Case]) -> Vec<String> {
+        let coming = Coming {
+            machines: left
+                .iter()
+                .map(|(machine, cpu)| ((*machine).to_owned(), vec![[*cpu, 100, 0]]))
+                .collect(),
+            places: HashMap::from([("a".to_owned(), places)]),
+            count: 0,
+        };
+        let order: Vec<_> = cases
+            .iter()
+            .map(|(request, ..)| (request.id.clone(), request.pool_id.clone()))
+            .collect();
+        let machines: Vec<_> = ["m1", "m2"]
+            .map(|machine| {
+                let on_it = cases
+                    .iter()
+                    .filter(|(_, _, on)| on.contains(&machine))
+                    .map(|(request, for_a_job, _)| Waiting {
+                        request: request.clone(),
+                        for_a_job: *for_a_job,
+                    })
+                    .collect();
+                (machine.to_owned(), on_it)
+            })
+            .into();
+        let mut unserved: Vec<_> = coming
+            .without_a_place(&order, &machines)
+            .into_iter()
+            .collect();
+        unserved.sort_unstable();
+        unserved
+    }
+
     #[test]
-    fn a_request_of_a_full_pool_needs_a_place_and_room() {
+    fn a_job_has_a_place_only_behind_all_that_admission_tries_before_it() {
+        const M1: &[&str] = &["m1"];
+        const BOTH: &[&str] = &["m1", "m2"];
+        let a = |id| request(id, "a", 1000, false);
         let full = |id| request(id, "a", 1000, true);
-        let other = || request("other", "b", 1000, false);
-        for (what, cpu, places, requests, expected) in [
-            ("one of its pool went", 1000, 1, vec![full("1")], vec!["1"]),
-            ("none of its pool went", 1000, 0, vec![full("1")], vec![]),
-            ("its room was taken", 0, 1, vec![full("1")], vec![]),
+        let b = |id| request(id, "b", 1000, false);
+        let large = |id| request(id, "b", 2000, false);
+        let one: &[(&str, i64)] = &[("m1", 1000)];
+        let none: Vec<&str> = vec![];
+        for (what, left, places, cases, expected) in [
             (
-                "the room is not for another pool's too",
-                1000,
+                "the only job",
+                one,
                 1,
-                vec![full("1"), other()],
+                vec![(b("1"), true, M1)],
+                none.clone(),
+            ),
+            (
+                "the room was taken",
+                &[("m1", 0)],
+                1,
+                vec![(b("1"), true, M1)],
                 vec!["1"],
             ),
             (
-                "one place for two of its pool",
-                2000,
+                "no runner went there",
+                &[("m2", 1000)],
                 1,
-                vec![full("1"), full("2"), other()],
-                vec!["1", "other"],
+                vec![(b("1"), true, M1)],
+                vec!["1"],
+            ),
+            (
+                "a request without a job is first",
+                one,
+                1,
+                vec![(a("1"), false, M1), (b("2"), true, M1)],
+                vec!["2"],
+            ),
+            (
+                "a request without a job is later",
+                one,
+                1,
+                vec![(b("1"), true, M1), (a("2"), false, M1)],
+                none.clone(),
+            ),
+            (
+                "an older job on the only machine with room",
+                one,
+                1,
+                vec![(b("1"), true, M1), (a("2"), true, BOTH)],
+                vec!["2"],
+            ),
+            (
+                "a place on each",
+                &[("m1", 1000), ("m2", 1000)],
+                2,
+                vec![(a("1"), true, BOTH), (b("2"), true, BOTH)],
+                none.clone(),
+            ),
+            (
+                "the first may take the only place of the second",
+                &[("m1", 1000), ("m2", 1000)],
+                2,
+                vec![(a("1"), true, BOTH), (b("2"), true, M1)],
+                vec!["2"],
+            ),
+            (
+                "the job counts for the newer request of its pool",
+                one,
+                1,
+                vec![(b("1"), false, M1), (b("2"), true, M1)],
+                none.clone(),
+            ),
+            (
+                "it needs more",
+                one,
+                1,
+                vec![(large("1"), true, M1)],
+                vec!["1"],
+            ),
+            (
+                "the first needs more, the second not",
+                one,
+                1,
+                vec![(large("1"), true, M1), (a("2"), true, M1)],
+                vec!["1"],
+            ),
+            (
+                "a full pool, and one of it went",
+                one,
+                1,
+                vec![(full("1"), true, M1)],
+                none.clone(),
+            ),
+            (
+                "a full pool, and none of it went",
+                one,
+                0,
+                vec![(full("1"), true, M1)],
+                vec!["1"],
+            ),
+            (
+                "a full pool that gets no place takes no room",
+                one,
+                0,
+                vec![(full("1"), true, M1), (b("2"), true, M1)],
+                vec!["1"],
+            ),
+            (
+                "one place for two of a full pool",
+                &[("m1", 3000)],
+                1,
+                vec![
+                    (full("1"), true, M1),
+                    (full("2"), true, M1),
+                    (b("3"), true, M1),
+                ],
+                vec!["2"],
             ),
         ] {
-            let mut coming = Coming {
-                machines: vec![("machine".to_owned(), vec![[cpu, 100, 0]])],
-                places: HashMap::from([("a".to_owned(), places)]),
-                count: 0,
-            };
-            let mut served = HashSet::new();
-            coming.holds("elsewhere", requests.iter(), &mut served);
-            assert!(served.is_empty(), "{what}: on another machine");
-            coming.holds("machine", requests.iter(), &mut served);
-            let mut served: Vec<_> = served.into_iter().collect();
-            served.sort_unstable();
-            assert_eq!(served, expected, "{what}");
+            assert_eq!(unserved(left, places, &cases), expected, "{what}");
         }
     }
 }

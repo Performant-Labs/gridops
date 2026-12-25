@@ -87,6 +87,12 @@ async fn jobs_of_another_pool(warm: usize, jobs: i64) -> Result<(Fleet, Vec<Stri
         jobs,
         "the setup: a request for each job"
     );
+    // The request for the pool's own minimum comes after those of the jobs.
+    sql(
+        database,
+        "UPDATE workload_intents SET created_at=created_at+60000 WHERE pool_id='pool-gh' AND status='queued'",
+    )
+    .await?;
     seen_listening(&fleet.setup).await?;
     Ok((fleet, runners))
 }
@@ -130,6 +136,28 @@ async fn without_a_run_each_waiting_job_costs_one_warm_runner() -> Result<()> {
     Ok(())
 }
 
+/// The request for the pool's minimum is older than the job's, so admission gives it the
+/// first place. The job doesn't wait for a place that goes to another: it costs a second
+/// runner, and not a third.
+#[tokio::test]
+async fn a_job_behind_an_older_request_gets_a_place_of_its_own() -> Result<()> {
+    let (fleet, runners) = jobs_of_another_pool(3, 1).await?;
+    let database = &fleet.setup.app.database;
+    sql(
+        database,
+        "UPDATE workload_intents SET created_at=created_at-120000 WHERE pool_id='pool-gh' AND status='queued'",
+    )
+    .await?;
+    let mut counts = Vec::new();
+    for _ in 0..4 {
+        fleet.pass().await?;
+        counts.push(left(database, &runners).await?.len());
+        the_clock_moves(1).await;
+    }
+    assert_eq!(counts, [2, 1, 1, 1], "warm runners after each pass");
+    fleet.finish().await
+}
+
 /// Once the machine has proved the runner gone, the room is the job's: no other
 /// runner goes before admission has given it out. If something else takes the room,
 /// the job costs the next runner.
@@ -138,12 +166,6 @@ async fn a_place_that_came_free_costs_no_second_runner_unless_it_is_taken() -> R
     for taken in [false, true] {
         let (fleet, runners) = jobs_of_another_pool(3, 1).await?;
         let database = &fleet.setup.app.database;
-        // The request for the pool's own minimum comes after the job's.
-        sql(
-            database,
-            "UPDATE workload_intents SET created_at=created_at+60000 WHERE pool_id='pool-gh' AND status='queued'",
-        )
-        .await?;
         fleet.pass().await?;
         assert_eq!(left(database, &runners).await?.len(), 2, "the setup");
         // The pass that asks the machine to clean up.
@@ -173,47 +195,6 @@ async fn a_place_that_came_free_costs_no_second_runner_unless_it_is_taken() -> R
 /// The machines that runners were given up on whose places still count.
 async fn noted(app: &Reconciler) -> Result<Vec<String>> {
     Ok(crate::given_up::Coming::load(app).await?.machines())
-}
-
-/// Two machines, each full of two warm runners, could take a job that needs the room
-/// of two. Both go on the same machine, and none on the other.
-#[tokio::test]
-async fn a_job_that_needs_more_room_gets_it_on_one_machine() -> Result<()> {
-    let (mut fleet, mut runners) = full(Full::Machine, 2).await?;
-    fleet.add_machine(1, 2000).await?;
-    let database = &fleet.setup.app.database;
-    sql(
-        database,
-        "UPDATE runner_pools SET min_count=4,desired_count=4 WHERE id='pool-gh'",
-    )
-    .await?;
-    for _ in 0..2 {
-        runners.push(fleet.running().await?.0);
-    }
-    later(database, 5).await?;
-    sql(
-        database,
-        "UPDATE runner_pools SET min_count=5,desired_count=5 WHERE id='pool-gh'",
-    )
-    .await?;
-    a_job_of_another_pool_waits(database).await?;
-    sql(
-        database,
-        "UPDATE pool_execution_profiles SET cpu_millis=2000 WHERE pool_id='pool-two'",
-    )
-    .await?;
-    github_shows(&fleet.setup, "online", false).await?;
-    fleet.pass().await?;
-    seen_listening(&fleet.setup).await?;
-    let mut counts = Vec::new();
-    for _ in 0..4 {
-        fleet.pass().await?;
-        counts.push(left(database, &runners).await?.len());
-        the_clock_moves(1).await;
-    }
-    assert_eq!(counts, [3, 2, 2, 2], "warm runners after each pass");
-    assert_eq!(noted(&fleet.setup.app).await?.len(), 1, "machines");
-    fleet.finish().await
 }
 
 /// A machine that is too small for the job's runner loses none for it.
@@ -291,7 +272,7 @@ async fn a_place_that_comes_free_in_the_middle_of_a_pass_is_the_jobs() -> Result
             "pool-gh",
             &runners[1],
             false,
-            &mut std::collections::HashMap::new(),
+            &mut crate::JobsRequests::default(),
         )
         .await?;
         assert_eq!(wanted.is_some(), taken, "the room is taken: {taken}");
