@@ -1028,15 +1028,21 @@ the pool or its machines. Fleet health has the same as the concern
 `empty-places:<pool>`. `emptyPlaces` is `null` when it could not be read, which
 is not the same as no empty places.
 
+Runners that are being started, or are ready and have no job yet, count for the
+oldest waiting jobs, so `machines` stays empty while every job has one on its
+way. A machine that was away counts from its return. The end of pressure has no
+such record: right after it, `since` can reach back into the time under pressure.
+
 | `cause` | Meaning |
 | --- | --- |
 | `limit_too_low` | The pool is at its maximum, or one runner per machine short of it |
-| `slow_refill` | Nothing stands in the way, but the places are not filled fast enough |
+| `slow_refill` | None of the other causes, but the places are not filled fast enough |
+| `provisioning_paused` | New runners are paused for all pools in Settings |
 | `not_active` | The machine is paused, draining or in maintenance |
 | `no_heartbeat` | No heartbeat for 45 seconds |
 | `unconfirmed_runner` | A runner on it couldn't be confirmed, so it takes no new ones |
 | `failed_starts` | Too many runner starts failed there |
-| `not_ready` | It is under pressure or quarantined, or its runtime isn't ready |
+| `not_ready` | It is under pressure or quarantined, its inventory or authority is out of date, or its runtime isn't ready |
 
 ### Rollback
 

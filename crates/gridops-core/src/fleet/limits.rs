@@ -70,6 +70,23 @@ pub async fn is_automatic(
     )
 }
 
+/// Whether `GridOps` keeps the pool's limit now: it is automatic, and the pool has a fleet
+/// platform that is on. With all of them off, the number is whoever's who sets it.
+pub async fn is_kept_automatic(
+    executor: impl SqliteExecutor<'_>,
+    pool_id: &str,
+) -> Result<bool, FleetError> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT ",
+        limit_is_automatic!("?1"),
+        " AND EXISTS (SELECT 1 FROM pool_execution_profiles running
+                       WHERE running.pool_id=?1 AND running.archived_at IS NULL AND running.enabled=1)"
+    ))
+    .bind(pool_id)
+    .fetch_one(executor)
+    .await?)
+}
+
 /// The active machines the pool may use, by name, with their places: the smallest of budget
 /// divided by reservation over CPU, memory and disk, of the backend's resource domain and of
 /// those above it. What runs there now, a heartbeat that is late and pressure don't count, so

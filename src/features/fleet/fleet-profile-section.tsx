@@ -134,7 +134,7 @@ function RunnerLimit({ poolId }: { poolId: string }) {
         {emptyPlaces === null ? " Whether places stand empty while jobs wait is unknown right now." : null}
       </p>
       {notice ? (
-        <Callout title={notice.title} tone="warning">
+        <Callout title={notice.title} tone={notice.tone}>
           {notice.lines.map((line) => <span className="block" key={line}>{line}</span>)}
         </Callout>
       ) : null}

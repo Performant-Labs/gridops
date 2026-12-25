@@ -534,7 +534,7 @@ async fn reject(
 /// updating, backoff, blocked) don't hold work back: the pass that raises a
 /// pool to scaling is the one asking for this runner, and backoff and blocked
 /// track failures on the built-in host, not on machines.
-async fn pool_refusal(
+pub(super) async fn pool_refusal(
     tx: &mut Transaction<'_, Sqlite>,
     pool_id: &str,
 ) -> Result<Option<&'static str>, FleetError> {

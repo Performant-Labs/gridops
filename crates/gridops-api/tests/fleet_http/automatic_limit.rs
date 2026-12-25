@@ -296,3 +296,56 @@ async fn a_desired_count_above_the_limit_can_be_lowered() -> Result<()> {
     }
     Ok(())
 }
+
+/// A reading that fails is unknown, not "no empty places", and the rest is still answered.
+#[tokio::test]
+async fn empty_places_that_cannot_be_read_are_unknown() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_pool(&f).await?;
+    sqlx::raw_sql("ALTER TABLE gitlab_jobs RENAME TO out_of_reach")
+        .execute(&f.database)
+        .await?;
+    let read = capacity(&f).await?;
+    assert_eq!(read.get("emptyPlaces"), Some(&Value::Null), "{read}");
+    assert_eq!(read["automatic"], false);
+    Ok(())
+}
+
+/// The pool's form can't set an automatic limit, but can once the pool has left its machines.
+#[tokio::test]
+async fn the_form_sets_the_maximum_only_of_a_pool_that_is_not_kept_automatic() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_pool(&f).await?;
+    let machine = active_machine(&f, &f.origin, Arc::new(FakeDocker::default())).await?;
+    budget(&f, &machine, 10).await?;
+    let automatic = json!({"minCount": 0, "desiredCount": 1, "automatic": true});
+    assert_eq!(
+        put(&f, CAPACITY, &automatic).await?.status(),
+        StatusCode::OK
+    );
+
+    assert_eq!(save_form(&f, 5).await?, 10, "GridOps keeps it");
+    sqlx::query("UPDATE pool_execution_profiles SET enabled=0 WHERE pool_id='fleet-pool'")
+        .execute(&f.database)
+        .await?;
+    assert_eq!(save_form(&f, 5).await?, 5, "no machines any more");
+    stop(machine).await
+}
+
+/// Saves the pool's form with this maximum, and returns the one that is stored.
+async fn save_form(f: &Fixture, max: i64) -> Result<i64> {
+    let form = json!({
+        "name": "fleet", "mode": "ephemeral", "provider": "docker", "providers": ["docker"],
+        "labels": [], "image": "runner:fixture", "dockerImage": "runner:fixture",
+        "desiredCount": 1, "minCount": 0, "maxCount": max, "autoscalingEnabled": true,
+        "queueScaleFactor": 1, "idleTimeoutMinutes": 5, "cpuLimit": 1, "memoryLimitMb": 1024,
+        "runnerGroupId": 1,
+    });
+    let (status, answer) = super::pool_choice::put(f, "fleet-pool", &form).await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    Ok(
+        sqlx::query_scalar("SELECT max_count FROM runner_pools WHERE id='fleet-pool'")
+            .fetch_one(&f.database)
+            .await?,
+    )
+}

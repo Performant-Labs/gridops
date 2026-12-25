@@ -44,24 +44,8 @@ pub(super) struct WaitingJob {
     pub needs_runner: bool,
 }
 
-/// The jobs a pool has to start a runner for.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct PoolWait {
-    pub jobs: i64,
-    /// When the oldest of them began to wait.
-    pub since: i64,
-}
-
-impl PoolWait {
-    pub fn add(&mut self, since: i64) {
-        self.since = if self.jobs == 0 {
-            since
-        } else {
-            self.since.min(since)
-        };
-        self.jobs += 1;
-    }
-}
+/// Each pool's jobs that lack only a runner, by when they began to wait.
+pub(crate) type PoolWaits = HashMap<String, Vec<i64>>;
 
 /// A pool the viewer can see, with the labels a job can ask it for.
 #[derive(Debug, Clone)]
@@ -147,7 +131,7 @@ pub(crate) struct QueueBreakdown {
     /// Waiting and manual jobs by the pool they are under.
     pub by_pool: HashMap<String, i64>,
     /// The jobs an autoscaling pool only lacks a runner for, by pool.
-    pub runnable: HashMap<String, PoolWait>,
+    pub runnable: PoolWaits,
     pub oldest_waiting_millis: Option<i64>,
     /// The job that has waited `oldest_waiting_millis`.
     pub oldest_waiting_job: Option<i64>,
@@ -250,8 +234,11 @@ pub(super) fn split_queue(
             breakdown.waiting += 1;
             *breakdown.by_pool.entry(pool.clone()).or_default() += 1;
             if job.needs_runner {
-                let wait = breakdown.runnable.entry(pool.clone()).or_default();
-                wait.add(job.created_at);
+                breakdown
+                    .runnable
+                    .entry(pool.clone())
+                    .or_default()
+                    .push(job.created_at);
             }
             let age = now.saturating_sub(job.created_at);
             if breakdown.oldest_waiting_millis < Some(age) {

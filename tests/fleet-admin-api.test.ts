@@ -39,9 +39,11 @@ describe("a pool's limit", () => {
     const machine = { hostId, name: "one", places: 4, since: 1000, cause: "limit_too_low" };
     const notice = (emptyPlaces: Parameters<typeof emptyPlacesNotice>[0]) => emptyPlacesNotice(emptyPlaces, (at) => `t${at}`);
     expect(notice({ waitingJobs: 11, machines: [machine, { ...machine, name: "two", places: 1, cause: "new_one" }] })).toEqual({
+      tone: "warning",
       title: "5 places are empty while 11 jobs wait",
       lines: ["one: 4 empty since t1000, the pool’s maximum is too low.", "two: 1 empty since t1000, for a reason this page doesn’t know."],
     });
+    expect(notice({ waitingJobs: 3, machines: [{ ...machine, cause: "not_active" }] })?.tone).toBe("info");
     expect(notice({ waitingJobs: 3, machines: [] })).toBeNull();
     expect(notice(null)).toBeNull();
     const counts = { minCount: 0, desiredCount: 1, maxCount: 1 };

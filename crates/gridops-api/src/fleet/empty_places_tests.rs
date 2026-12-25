@@ -3,7 +3,7 @@
 use anyhow::{Context as _, Result};
 use gridops_core::fleet_health::{
     Concern, ConcernSubject, Severity,
-    testdata::{self, JobSeed, SeededFleet},
+    testdata::{self, JobSeed, SampleSeed, SeededFleet},
 };
 use sqlx::SqlitePool;
 
@@ -34,10 +34,16 @@ impl Waiting {
         };
         for name in ["host-e", "host-i"] {
             let id = this.seeded.host(name)?.id.clone();
+            let later = NOW + 60 * MINUTE;
+            // A sample each minute, from an hour ago to ten minutes from now.
+            let samples: Vec<_> = (-60..=10)
+                .map(|minute| SampleSeed::at(NOW + minute * MINUTE))
+                .collect();
+            testdata::insert_samples(&this.db, this.seeded.host(name)?, &samples).await?;
             this.run(&format!(
                 "INSERT INTO host_target_grants (host_id,target_id,allow_schedule) VALUES ('{id}','{}',1);
                  UPDATE host_resource_domains SET cpu_millis=20000,memory_mib=65536 WHERE host_id='{id}';
-                 UPDATE fleet_hosts SET last_heartbeat_at={NOW},pressure_state='normal' WHERE id='{id}';",
+                 UPDATE fleet_hosts SET last_inventory_at={later},authority_expires_at={later},pressure_state='normal' WHERE id='{id}';",
                 this.seeded.target_id
             ))
             .await?;
@@ -91,15 +97,8 @@ async fn a_limit_below_the_places_is_named_after_two_minutes_until_it_is_raised(
         None,
         "the job has waited one minute"
     );
-    let heartbeat = NOW + 2 * MINUTE;
-    f.run(&format!(
-        "UPDATE fleet_hosts SET last_heartbeat_at={heartbeat}"
-    ))
-    .await?;
-    let warning = f
-        .warning_at(heartbeat)
-        .await?
-        .context("after three minutes")?;
+    let raised = NOW + 2 * MINUTE;
+    let warning = f.warning_at(raised).await?.context("after three minutes")?;
     assert_eq!(warning.severity, Severity::Warning);
     assert_eq!(
         warning.subject,
@@ -120,14 +119,12 @@ async fn a_limit_below_the_places_is_named_after_two_minutes_until_it_is_raised(
     f.run(&format!(
         "UPDATE runner_pools SET max_count=40;
          INSERT INTO audit_events (id,actor_label,action,target_type,target_id,metadata,created_at)
-         VALUES ('raised','admin','fleet.pool.capacity_saved','runner_pool','{}','{{}}',{heartbeat});",
+         VALUES ('raised','admin','fleet.pool.capacity_saved','runner_pool','{}','{{}}',{raised});",
         f.seeded.pool_id
     ))
     .await?;
-    assert_eq!(f.warning_at(heartbeat).await?, None, "just raised");
-    let later = heartbeat + 2 * MINUTE;
-    f.run(&format!("UPDATE fleet_hosts SET last_heartbeat_at={later}"))
-        .await?;
+    assert_eq!(f.warning_at(raised).await?, None, "just raised");
+    let later = raised + 2 * MINUTE;
     let warning = f.warning_at(later).await?.context("still empty")?;
     assert!(
         warning.detail.contains("refilling takes too long"),
@@ -194,5 +191,54 @@ async fn a_machine_that_takes_no_runners_is_named_with_its_reason() -> Result<()
         .await?;
     let warning = f.warning_at(NOW).await?.context("both drain")?;
     assert_eq!(warning.severity, Severity::Info);
+    f.close().await
+}
+
+#[tokio::test]
+async fn a_job_with_a_runner_on_its_way_needs_no_place() -> Result<()> {
+    let f = Waiting::new(5).await?;
+    f.run(
+        "UPDATE runner_pools SET max_count=40; UPDATE runners SET status='starting' WHERE id='r1'",
+    )
+    .await?;
+    assert_eq!(
+        f.warning_at(NOW).await?,
+        None,
+        "its runner is being started"
+    );
+    let second = JobSeed::queued(2, "lint", NOW - 3 * MINUTE);
+    testdata::insert_jobs(&f.db, &f.seeded, &[second]).await?;
+    let warning = f.warning_at(NOW).await?.context("the second has none")?;
+    assert_eq!(warning.since, Some(NOW - 3 * MINUTE));
+    f.close().await
+}
+
+#[tokio::test]
+async fn paused_starts_and_a_machine_that_was_away_are_not_a_slow_refill() -> Result<()> {
+    let f = Waiting::new(30).await?;
+    f.run("UPDATE runner_pools SET max_count=40").await?;
+    // The first machine is back since four minutes, the second since one.
+    for (name, back) in [("host-e", 4), ("host-i", 1)] {
+        f.run(&format!(
+            "DELETE FROM host_samples WHERE host_id='{}' AND observed_at BETWEEN {} AND {}",
+            f.seeded.host(name)?.id,
+            NOW - 20 * MINUTE,
+            NOW - back * MINUTE - 1
+        ))
+        .await?;
+    }
+    assert_eq!(
+        f.detail().await?,
+        "host-e has had 10 empty places for 4 min: refilling takes too long."
+    );
+    f.run("INSERT INTO settings (key,value,updated_at) VALUES ('provisioningPaused','true',1) ON CONFLICT (key) DO UPDATE SET value='true'")
+        .await?;
+    let warning = f.warning_at(NOW).await?.context("paused")?;
+    assert_eq!(warning.severity, Severity::Info);
+    assert!(
+        warning.detail.contains("paused in Settings"),
+        "{}",
+        warning.detail
+    );
     f.close().await
 }

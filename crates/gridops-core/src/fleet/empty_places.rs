@@ -14,7 +14,9 @@ use super::{
 pub const EMPTY_FOR_MILLIS: i64 = 2 * 60_000;
 /// How far back the start is looked for.
 const LOOK_BACK_MILLIS: i64 = 60 * 60_000;
-/// The heartbeat a machine needs for new work, as admission asks for it.
+/// Heartbeats bring samples every 15 seconds: a longer gap than this, and the machine was away.
+const AWAY_MILLIS: i64 = 2 * 60_000;
+/// The heartbeat and inventory a machine needs for new work, as admission asks for them.
 const HEARTBEAT_MILLIS: i64 = 45_000;
 
 /// Why places stay empty.
@@ -23,14 +25,16 @@ const HEARTBEAT_MILLIS: i64 = 45_000;
 pub enum Cause {
     /// The pool runs, or is about to run, as many runners as its maximum allows.
     LimitTooLow,
-    /// Nothing stands in the way; the places are not filled fast enough.
+    /// None of the others holds; the places are not filled fast enough.
     SlowRefill,
+    /// New runners are paused for all pools in the settings.
+    ProvisioningPaused,
     /// The machine is paused, draining or in maintenance: someone took it out.
     NotActive,
     NoHeartbeat,
     UnconfirmedRunner,
     FailedStarts,
-    /// Under pressure, quarantined, or its runtime isn't ready.
+    /// Under pressure, quarantined, out of date, or its runtime isn't ready.
     NotReady,
 }
 
@@ -43,7 +47,8 @@ pub struct EmptyPlaces {
     /// How many were empty all through the last [`EMPTY_FOR_MILLIS`].
     pub places: i64,
     /// Since when at least one was, at most an hour ago; not before the oldest waiting job
-    /// or the last change someone made to the pool or its machines.
+    /// without a runner on its way, the last change someone made to the pool or its machines,
+    /// or the machine's return.
     pub since: i64,
     pub cause: Cause,
 }
@@ -67,19 +72,29 @@ struct Machine {
     usable: bool,
 }
 
-/// The pool's machines whose places stand empty at `now`, by name. `waiting_since` is when the
-/// oldest job the pool has to start a runner for began to wait.
+/// The pool's machines whose places stand empty at `now`, by name. `waiting` is when each job
+/// that lacks only a runner began to wait. The oldest of them get the runners that are on their
+/// way; places are needed for the others.
 pub async fn empty_places(
     pool: &SqlitePool,
     pool_id: &str,
-    waiting_since: i64,
+    waiting: &[i64],
     now: i64,
 ) -> Result<Vec<EmptyPlaces>, FleetError> {
-    if waiting_since > now - EMPTY_FOR_MILLIS {
+    let mut waiting = waiting.to_vec();
+    waiting.sort_unstable();
+    if waiting
+        .first()
+        .is_none_or(|oldest| *oldest > now - EMPTY_FOR_MILLIS)
+    {
         return Ok(Vec::new());
     }
     // One moment for all of it: a place given away meanwhile must not look empty.
     let mut tx = pool.begin().await?;
+    let coming = usize::try_from(runners_on_their_way(&mut tx, pool_id).await?).unwrap_or(0);
+    let Some(&waiting_since) = waiting.get(coming) else {
+        return Ok(Vec::new());
+    };
     let backends = limits::backends(&mut tx, pool_id, false).await?;
     let mut since = waiting_since
         .max(now - LOOK_BACK_MILLIS)
@@ -95,7 +110,7 @@ pub async fn empty_places(
          SELECT a.host_id,a.domain_id,a.cpu_millis,a.memory_mib,a.disk_bytes,a.created_at,a.released_at
            FROM workload_placements w INDEXED BY workload_placements_state_idx
            CROSS JOIN capacity_allocations a ON a.placement_id=w.id
-          WHERE w.state IN ('stopped','cleaned','retryable','failed') AND w.updated_at>?1
+          WHERE w.state IN ('stopped','cleaned','retryable','failed','uncertain') AND w.updated_at>?1
             AND a.released_at>?1",
     )
     .bind(since)
@@ -110,7 +125,12 @@ pub async fn empty_places(
             .iter()
             .filter(|allocation| allocation.host_id == *host_id)
             .collect();
-        let Some((places, since)) = stood_empty(group, &domains, &held, since, now) else {
+        let cause = machine_cause(&mut tx, group, now).await?;
+        let mut from = since;
+        if cause == Cause::SlowRefill {
+            from = from.max(here_since(&mut tx, host_id, since, now).await?);
+        }
+        let Some((places, since)) = stood_empty(group, &domains, &held, from, now) else {
             continue;
         };
         found.push(EmptyPlaces {
@@ -118,7 +138,7 @@ pub async fn empty_places(
             name: group[0].name.clone(),
             places,
             since,
-            cause: machine_cause(&mut tx, group, now).await?,
+            cause,
         });
     }
 
@@ -136,15 +156,77 @@ pub async fn empty_places(
             .fetch_one(&mut *tx)
             .await?;
         let room = max - admission::pool_runner_count(&mut tx, pool_id).await?;
-        if room <= 0 || (room <= machines && room < places) {
-            for empty in &mut found {
-                if empty.cause == Cause::SlowRefill {
-                    empty.cause = Cause::LimitTooLow;
-                }
+        let cause =
+            if admission::pool_refusal(&mut tx, pool_id).await? == Some("provisioning_paused") {
+                Cause::ProvisioningPaused
+            } else if room <= 0 || (room <= machines && room < places) {
+                Cause::LimitTooLow
+            } else {
+                Cause::SlowRefill
+            };
+        for empty in &mut found {
+            if empty.cause == Cause::SlowRefill {
+                empty.cause = cause;
             }
         }
     }
     Ok(found)
+}
+
+/// The pool's runners that have no job yet: being started, or just ready for one.
+async fn runners_on_their_way(
+    tx: &mut sqlx::SqliteConnection,
+    pool_id: &str,
+) -> Result<i64, FleetError> {
+    Ok(sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM workload_placements w INDEXED BY workload_placements_state_idx
+                  CROSS JOIN workload_intents i ON i.id=w.intent_id
+                  WHERE w.state IN ('reserved','preparing','registering','starting')
+                    AND i.pool_id=?1 AND i.kind='ci_runner')
+              + (SELECT COUNT(*) FROM runners r
+                  WHERE r.pool_id=?1 AND r.deleted_at IS NULL AND r.status IN ('starting','online','idle')
+                    AND NOT EXISTS (SELECT 1 FROM workload_placements w WHERE w.runner_id=r.id
+                                     AND w.state IN ('reserved','preparing','registering','starting')))",
+    )
+    .bind(pool_id)
+    .fetch_one(tx)
+    .await?)
+}
+
+/// Since when the machine has been here without a gap, not before `from`: its places before a
+/// time away could not have been filled.
+async fn here_since(
+    tx: &mut sqlx::SqliteConnection,
+    host_id: &str,
+    from: i64,
+    now: i64,
+) -> Result<i64, FleetError> {
+    let samples: Vec<i64> = sqlx::query_scalar(
+        "SELECT observed_at FROM host_samples
+          WHERE host_id=? AND observed_at>=? AND observed_at<=? ORDER BY observed_at DESC",
+    )
+    .bind(host_id)
+    .bind(from)
+    .bind(now)
+    .fetch_all(tx)
+    .await?;
+    Ok(without_a_gap(&samples, from, now))
+}
+
+/// The start of the samples, newest first, that follow each other up to `now`.
+fn without_a_gap(samples: &[i64], from: i64, now: i64) -> i64 {
+    let mut here = now;
+    for sample in samples {
+        if here - sample > AWAY_MILLIS {
+            return here;
+        }
+        here = *sample;
+    }
+    if here - from > AWAY_MILLIS {
+        here
+    } else {
+        from
+    }
 }
 
 /// When someone last changed the pool, or one of its machines in a way that moves its places.
@@ -254,11 +336,14 @@ async fn machine_cause(
                 NOT ",
         crate::fleet_host_takes_new_work!("h"),
         " AS unconfirmed,
-                h.integrity_state='verified' AND h.pressure_state='normal' AS usable
+                h.integrity_state='verified' AND h.pressure_state='normal'
+                  AND COALESCE(h.last_inventory_at>?2,0)
+                  AND COALESCE(h.authority_expires_at>?3,0) AS usable
            FROM fleet_hosts h WHERE h.id=?1"
     ))
     .bind(host_id)
     .bind(now - HEARTBEAT_MILLIS)
+    .bind(now)
     .fetch_one(&mut **tx)
     .await?;
     Ok(if machine.lifecycle_state != "active" {
@@ -364,6 +449,19 @@ mod tests {
             None,
             "filled a minute ago"
         );
+    }
+
+    #[test]
+    fn a_machine_counts_from_its_return() {
+        let from = NOW - 30 * MINUTE;
+        let samples =
+            |minutes: &[i64]| -> Vec<i64> { minutes.iter().map(|at| NOW - at * MINUTE).collect() };
+        let here = |minutes: &[i64]| (NOW - without_a_gap(&samples(minutes), from, NOW)) / MINUTE;
+        let always: Vec<i64> = (0..30).collect();
+        assert_eq!(here(&always), 30, "never away");
+        assert_eq!(here(&[0, 1, 2, 3, 13, 14]), 3, "away for ten minutes");
+        assert_eq!(here(&[0, 1]), 1, "seen for a minute");
+        assert_eq!(here(&[]), 0, "no sample");
     }
 
     #[test]

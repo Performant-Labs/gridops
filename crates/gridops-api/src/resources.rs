@@ -119,7 +119,7 @@ pub(crate) use pool_deletion::PoolDeletions;
 pub use pool_deletion::delete_runner_pool;
 // #201's `collect_live` reads it (D-3(b)).
 #[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use self::overview_queue::{PoolWait, fleet_queue_breakdown};
+pub(crate) use self::overview_queue::{PoolWaits, fleet_queue_breakdown};
 // #197 (D-3(b)): the fleet-wide queue breakdown #201 reads.
 #[cfg(test)]
 mod fleet_queue_tests;
@@ -1878,8 +1878,8 @@ pub async fn update_runner_pool(
         },
     )
     .map_err(|message| ApiError::BadRequest(message.into()))?;
-    // An automatic limit is not the form's to set (#461).
-    let max_count = if gridops_core::fleet::limits::is_automatic(&mut *transaction, &pool_id)
+    // An automatic limit is not the form's to set (#461), as long as the pool runs on machines.
+    let max_count = if gridops_core::fleet::limits::is_kept_automatic(&mut *transaction, &pool_id)
         .await
         .map_err(|error| ApiError::Internal(error.into()))?
     {
