@@ -35,6 +35,7 @@ use gridops_core::disk;
 use gridops_core::fleet::failure::{PLACEMENT_FAILED_EVENT, PlacementFailureReason};
 use gridops_core::fleet::registry::{COMMAND_UNDELIVERED_EVENT, host_live_reads};
 use gridops_core::fleet::start_health::is_start_failure;
+use gridops_core::fleet::targets::{PoolOverItsMachines, pools_over_their_machines};
 use gridops_core::fleet_health::{
     Concern, ConcernSubject, FleetLiveStats, HostLiveStats, JobCategory, OldestQueued, PoolQueue,
     Severity,
@@ -595,6 +596,12 @@ pub(crate) async fn collect_live(
     // The latest cache-gate scan's findings and unreadable repositories
     // (#344), as the reconciler's daily scan stored them.
     concerns.extend(cache_gate_concerns(db).await?);
+    concerns.extend(
+        pools_over_their_machines(db)
+            .await?
+            .into_iter()
+            .map(pool_over_its_machines),
+    );
 
     let names: HashMap<String, String> =
         sqlx::query_as::<_, (String, String)>("SELECT id,name FROM runner_pools")
@@ -646,6 +653,28 @@ pub(crate) async fn collect_live(
         running_by_category: fleet_running,
     };
     Ok((fleet, hosts, concerns))
+}
+
+/// A pool pinned to machines whose budgets hold fewer runners than its maximum
+/// (#400): it never reaches that maximum, and passes the jobs beyond on.
+fn pool_over_its_machines(pool: PoolOverItsMachines) -> Concern {
+    let PoolOverItsMachines {
+        pool_id,
+        pool_name,
+        max_count,
+        fits,
+    } = pool;
+    Concern {
+        key: format!("pool-over-machines:{pool_id}"),
+        severity: Severity::Info,
+        title: format!("{pool_name}'s machines hold {fits} of its {max_count} runners"),
+        detail: format!(
+            "{pool_name} may have {max_count} runners, but the CPU, memory and disk budgets of the machines it is pinned to hold {fits}."
+        ),
+        subject: ConcernSubject::Pool(pool_id),
+        link: None,
+        since: None,
+    }
 }
 
 /// The concerns of the latest cache-gate scan (#344): its findings and the
@@ -2152,6 +2181,52 @@ mod tests {
             let concerns = io_concerns(&seeded).await?;
             assert!(concerns.is_empty(), "a gap of 2.5 min: {concerns:?}");
         }
+        seeded.close().await
+    }
+
+    /// #400: a pool pinned to a machine whose budget holds fewer runners than its
+    /// maximum is named, with both numbers, until the maximum fits.
+    #[tokio::test]
+    async fn a_pool_pinned_to_machines_too_small_for_its_maximum_raises_a_concern() -> Result<()> {
+        let seeded = Seeded::new().await?;
+        let concerns = async || -> Result<Vec<Concern>> {
+            let (_, _, concerns) = collect_live(&seeded.db, NOW).await?;
+            Ok(concerns
+                .into_iter()
+                .filter(|concern| concern.key.starts_with("pool-over-machines:"))
+                .collect())
+        };
+        let host = seeded.id("host-i")?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "UPDATE runner_pools SET max_count=20;
+             UPDATE host_resource_domains SET cpu_millis=16000,memory_mib=65536 WHERE host_id='{host}';
+             INSERT INTO host_target_grants (host_id,target_id,allow_schedule) SELECT '{host}',id,1 FROM fleet_ci_targets;"
+        )))
+        .execute(&seeded.db)
+        .await?;
+        assert_eq!(concerns().await?, [], "a pool that runs on any machine");
+
+        sqlx::query(
+            "INSERT INTO profile_host_selectors (profile_id,kind,host_id)
+             SELECT id,'host',? FROM pool_execution_profiles",
+        )
+        .bind(&host)
+        .execute(&seeded.db)
+        .await?;
+        let named = concerns().await?;
+        let [concern] = named.as_slice() else {
+            anyhow::bail!("one concern, on the pinned pool: {named:?}");
+        };
+        assert!(
+            concern.detail.contains("20 runners") && concern.detail.contains("hold 8"),
+            "{concern:?}"
+        );
+        assert!(matches!(&concern.subject, ConcernSubject::Pool(_)));
+
+        sqlx::query("UPDATE runner_pools SET max_count=8")
+            .execute(&seeded.db)
+            .await?;
+        assert_eq!(concerns().await?, [], "the maximum fits");
         seeded.close().await
     }
 }

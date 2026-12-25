@@ -1,3 +1,4 @@
+use crate::fleet::targets::{RunKey, StartedFor};
 use sqlx::Row as _;
 use sqlx::SqlitePool;
 
@@ -390,6 +391,16 @@ struct PoolRoom {
     all: i64,
     /// For jobs that ask for a runner of their own run: never more than `all`.
     for_runs: i64,
+    /// For the other jobs, which can't take the place of a runner started for a run:
+    /// less than `all` only in a pinned pool (#400).
+    plain: i64,
+}
+
+impl PoolRoom {
+    /// For a job that asks for a runner of its own run, or for one that doesn't.
+    fn for_a(self, per_run: bool) -> i64 {
+        if per_run { self.for_runs } else { self.plain }
+    }
 }
 
 /// Every pool's room, by pool id; for runs only when `runs_wait`.
@@ -408,7 +419,16 @@ async fn pool_rooms(
     .fetch_all(database)
     .await?
     .into_iter()
-    .map(|(pool, all, for_runs)| (pool, PoolRoom { all, for_runs }))
+    .map(|(pool, all, for_runs)| {
+        (
+            pool,
+            PoolRoom {
+                all,
+                for_runs,
+                plain: all,
+            },
+        )
+    })
     .collect())
 }
 
@@ -731,12 +751,19 @@ impl KeyedJobOwner {
 /// while the next pool never scaled for them: on 2026-12-10 one uncertain
 /// placement on the lossy host stalled every `self-hosted-linux` job this way (#316).
 ///
-/// Owners depend only on the queued jobs, the pools, their busy counts and
-/// whether each pool's machines can take new work, and every ordering ends in
+/// A pool pinned to certain machines has no more room than they have
+/// ([`crate::fleet::targets::pinned_rooms`]): with a maximum above what their
+/// budgets hold, or with one of them offline, it would claim jobs that only wait
+/// there, while the next pool never scaled for them (#400).
+///
+/// Owners depend only on the queued jobs, the pools, their busy counts and what
+/// each pool's machines can take, and every ordering ends in
 /// an id, so the same state always gives the same owners. Since older jobs
 /// claim room first, a newly queued job never moves an older one; a pool near
 /// its limit only gains or loses jobs when its own busy count, the queue, a
-/// pool's settings or its machines' eligibility change. A machine that goes
+/// pool's settings or its machines' eligibility change, and a pinned one also when
+/// another pool's runner comes to its machines or a finished runner's allocation
+/// there is released. A machine that goes
 /// offline, loses its authority or gets an uncertain placement moves the jobs
 /// only its pool could take to the next pool, and they come back when it can
 /// take new work again.
@@ -1041,6 +1068,15 @@ struct QueuedJobCandidate {
     pool: String,
     /// Filled in by [`queued_job_candidates`] once it has every candidate.
     room: PoolRoom,
+    /// In a pinned pool of which only some platforms run the job: which, and the
+    /// room on their machines (#400). Filled in with `room`.
+    on_platforms: Option<(Vec<bool>, PoolRoom)>,
+    /// The pool's room under its maximum, when it is pinned to machines (#400): what
+    /// [`room`](Self::room) would be if they were never full.
+    under_maximum: Option<PoolRoom>,
+    /// The runners without a job that a pinned pool started for a run. `room` counts
+    /// them, but only their own run's jobs can use them (#400).
+    started: std::sync::Arc<[StartedFor]>,
     /// Some platform of the pool that runs the job can take new work now
     /// (see [`pool_platforms!`]). A pool with none has no room for the job.
     eligible: bool,
@@ -1094,6 +1130,13 @@ impl QueuedJobCandidate {
             .is_some_and(|github| github.labels.run_label.is_some())
     }
 
+    /// That run, and the label its runner is registered with.
+    fn run(&self) -> Option<RunKey> {
+        let github = self.github.as_ref()?;
+        let label = github.labels.run_label.as_ref()?;
+        Some((github.run_id, label.to_ascii_lowercase()))
+    }
+
     fn from_row(
         job: QueuedJobKey,
         github: Option<GithubCandidate>,
@@ -1105,6 +1148,9 @@ impl QueuedJobCandidate {
             queued_at: row.get::<i64, _>("queued_at"),
             pool: row.get::<String, _>("pool_id"),
             room: PoolRoom::default(),
+            on_platforms: None,
+            under_maximum: None,
+            started: std::sync::Arc::default(),
             eligible: row.get::<bool, _>("eligible"),
             standing: PoolStanding::of(
                 row.get::<bool, _>("paused"),
@@ -1143,8 +1189,40 @@ async fn queued_job_candidates(
     if !candidates.is_empty() {
         let runs_wait = candidates.iter().any(QueuedJobCandidate::per_run);
         let rooms = pool_rooms(database, runs_wait).await?;
+        // A pinned pool has no more room than its machines have, whatever its
+        // maximum (#400).
+        let pinned = crate::fleet::targets::pinned_rooms(database).await?;
+        let mut found = std::collections::HashMap::<(String, Option<Vec<bool>>), PoolRoom>::new();
+        let started = pinned
+            .iter()
+            .map(|(pool, machines)| (pool, machines.started()))
+            .collect::<std::collections::HashMap<_, _>>();
         for candidate in &mut candidates {
-            candidate.room = rooms.get(&candidate.pool).copied().unwrap_or_default();
+            let room = rooms.get(&candidate.pool).copied().unwrap_or_default();
+            candidate.room = room;
+            let Some(machines) = pinned.get(&candidate.pool) else {
+                continue;
+            };
+            let mut within = |platforms: Option<Vec<bool>>| {
+                *found
+                    .entry((candidate.pool.clone(), platforms))
+                    .or_insert_with_key(|(_, platforms)| {
+                        let machines = machines.room(platforms.as_deref());
+                        PoolRoom {
+                            all: room.all.min(machines.all),
+                            for_runs: room.for_runs.min(machines.for_runs),
+                            plain: room.plain.min(machines.plain),
+                        }
+                    })
+            };
+            candidate.room = within(None);
+            candidate.under_maximum = Some(room);
+            candidate.started = started.get(&candidate.pool).cloned().unwrap_or_default();
+            candidate.on_platforms = candidate
+                .github
+                .as_ref()
+                .and_then(|github| machines.platforms_for(&github.labels.pool_labels))
+                .map(|platforms| (platforms.clone(), within(Some(platforms))));
         }
     }
     Ok(candidates)
@@ -1396,9 +1474,16 @@ struct Offer {
     job: QueuedJobKey,
     pool: String,
     room: PoolRoom,
+    /// See [`QueuedJobCandidate::on_platforms`].
+    on_platforms: Option<(Vec<bool>, PoolRoom)>,
+    /// See [`QueuedJobCandidate::under_maximum`].
+    under_maximum: Option<PoolRoom>,
+    /// See [`QueuedJobCandidate::started`].
+    started: std::sync::Arc<[StartedFor]>,
     eligible: bool,
     turn: Turn,
-    per_run: bool,
+    /// The run, if the job asks for a runner of its own run.
+    run: Option<RunKey>,
 }
 
 /// `(job, pool, room, eligible)` of a plain job in today's order.
@@ -1411,10 +1496,14 @@ impl From<(QueuedJobKey, String, i64, bool)> for Offer {
             room: PoolRoom {
                 all: room,
                 for_runs: room,
+                plain: room,
             },
+            on_platforms: None,
+            under_maximum: None,
+            started: std::sync::Arc::default(),
             eligible,
             turn: Turn::default(),
-            per_run: false,
+            run: None,
         }
     }
 }
@@ -1471,6 +1560,9 @@ fn offers<'a>(candidates: impl Iterator<Item = &'a QueuedJobCandidate> + Clone) 
                 job: candidate.job.clone(),
                 pool: candidate.pool.clone(),
                 room: candidate.room,
+                on_platforms: candidate.on_platforms.clone(),
+                under_maximum: candidate.under_maximum,
+                started: std::sync::Arc::clone(&candidate.started),
                 eligible: candidate.eligible
                     && !(per_run
                         && candidate
@@ -1478,7 +1570,7 @@ fn offers<'a>(candidates: impl Iterator<Item = &'a QueuedJobCandidate> + Clone) 
                             .as_ref()
                             .is_some_and(|github| github.circuit_waits)),
                 turn,
-                per_run,
+                run: candidate.run(),
             }
         })
         .collect()
@@ -1496,25 +1588,64 @@ fn offers<'a>(candidates: impl Iterator<Item = &'a QueuedJobCandidate> + Clone) 
 /// jobs are placed in that order.
 ///
 /// It keeps no more jobs than it has room for, and of those that ask for a
-/// runner of their own run no more than it has room for runs ([`PoolRoom`]).
+/// runner of their own run no more than it has room for runs ([`PoolRoom`]). Of the jobs
+/// that only some platforms of a pinned pool run, it keeps no more than fit on
+/// those platforms' machines (#400). Jobs for different platforms are not added up below
+/// the whole pool: two platforms that share a machine beside a third one elsewhere can
+/// keep a job too many, which waits.
+///
+/// A runner without a job that a pinned pool started for a run is room for that run
+/// only. Each run uses its own first; the jobs beyond those, and the plain ones, share
+/// the room without the runners of the other runs.
+///
+/// A job for which no pool has room waits in the first pinned pool that could take it
+/// but for its full machines, so that a start request there keeps its turn for them.
 fn assign_queued_jobs<O: Into<Offer>>(
     candidates: impl IntoIterator<Item = O>,
 ) -> Vec<KeyedJobOwner> {
-    let mut room = std::collections::HashMap::<String, PoolRoom>::new();
-    let mut jobs = Vec::<(QueuedJobKey, bool, Vec<(String, bool, Turn)>)>::new();
+    /// A pool a job may go to.
+    struct Choice {
+        pool: String,
+        on_platforms: Option<(Vec<bool>, PoolRoom)>,
+        under_maximum: Option<PoolRoom>,
+        eligible: bool,
+        turn: Turn,
+    }
+    /// How many of a pool's jobs it keeps: of those only `platforms` run, or of all.
+    struct Limit<'a> {
+        platforms: Option<&'a Vec<bool>>,
+        /// The plain jobs count.
+        plain: bool,
+        /// The jobs of these runs count.
+        runs: std::rc::Rc<std::collections::HashSet<&'a RunKey>>,
+        room: i64,
+    }
+    let mut room =
+        std::collections::HashMap::<String, (PoolRoom, std::sync::Arc<[StartedFor]>)>::new();
+    let mut jobs = Vec::<(QueuedJobKey, Option<RunKey>, Vec<Choice>)>::new();
     for offer in candidates {
         let Offer {
             job,
             pool,
             room: pool_room,
+            on_platforms,
+            under_maximum,
+            started,
             eligible,
             turn,
-            per_run,
+            run,
         } = offer.into();
-        room.entry(pool.clone()).or_insert(pool_room);
+        room.entry(pool.clone()).or_insert((pool_room, started));
+        let choice = Choice {
+            pool,
+            on_platforms,
+            under_maximum,
+            eligible,
+            turn,
+        };
         match jobs.last_mut() {
-            Some((last, _, pools)) if *last == job => pools.push((pool, eligible, turn)),
-            _ => jobs.push((job, per_run, vec![(pool, eligible, turn)])),
+            Some((last, _, pools)) if *last == job => pools.push(choice),
+            _ => jobs.push((job, run, vec![choice])),
         }
     }
     // The jobs each pool keeps, by turn, and each job's pool, both as indexes.
@@ -1523,53 +1654,170 @@ fn assign_queued_jobs<O: Into<Offer>>(
     let mut owner = vec![None; jobs.len()];
     let mut next_pool = vec![0; jobs.len()];
     for first in 0..jobs.len() {
-        let mut placing = Some(first);
-        while let Some(job) = placing.take() {
+        let mut placing = vec![first];
+        while let Some(job) = placing.pop() {
             // Only a job the pool can take uses up its room. One left with
             // the first pool because nowhere has room takes none: that pool
             // may be ineligible with room to spare, and its room is kept for
             // the jobs it can run (#316).
-            while let Some((pool, eligible, turn)) = jobs[job].2.get(next_pool[job]) {
+            while let Some(choice) = jobs[job].2.get(next_pool[job]) {
                 let index = next_pool[job];
                 next_pool[job] += 1;
-                let room = room.get(pool).copied().unwrap_or_default();
-                let per_run = jobs[job].1;
-                if !eligible || (if per_run { room.for_runs } else { room.all }) <= 0 {
+                let (whole, started) = room.get(&choice.pool).cloned().unwrap_or_default();
+                let per_run = jobs[job].1.is_some();
+                let runs_there =
+                    |kept: usize, owner: &[Option<usize>], platforms: Option<&Vec<bool>>| {
+                        let on =
+                            owner[kept].and_then(|index| jobs[kept].2[index].on_platforms.as_ref());
+                        platforms.is_none_or(|limited| {
+                            // Every platform that runs the job is one of the limit's.
+                            on.is_some_and(|(runs, _)| {
+                                runs.iter()
+                                    .zip(limited)
+                                    .all(|(runs, limited)| *limited || !runs)
+                            })
+                        })
+                    };
+                let counts = |kept: usize, owner: &[Option<usize>], limit: &Limit| {
+                    let of_its_kind = match &jobs[kept].1 {
+                        Some(run) => limit.runs.contains(run),
+                        None => limit.plain,
+                    };
+                    of_its_kind && runs_there(kept, owner, limit.platforms)
+                };
+                let limits = |keeps: &std::collections::BTreeSet<(Turn, usize)>,
+                              owner: &[Option<usize>],
+                              platforms,
+                              room: PoolRoom| {
+                    // Each run's jobs beyond the runners it has waiting there.
+                    let mut beyond = std::collections::HashMap::<&RunKey, i64>::new();
+                    for (_, kept) in keeps {
+                        if let Some(run) = &jobs[*kept].1
+                            && runs_there(*kept, owner, platforms)
+                        {
+                            *beyond.entry(run).or_default() += 1;
+                        }
+                    }
+                    let there = || {
+                        started.iter().filter(|runner| {
+                            platforms.is_none_or(|limited| {
+                                runner
+                                    .platforms
+                                    .iter()
+                                    .zip(limited)
+                                    .any(|(its, limited)| *its && *limited)
+                            })
+                        })
+                    };
+                    for runner in there() {
+                        if let Some(jobs) = beyond.get_mut(&runner.run) {
+                            *jobs -= 1;
+                        }
+                    }
+                    beyond.retain(|_, jobs| *jobs > 0);
+                    // The runners of the other runs are room for none of these jobs.
+                    let others = there()
+                        .filter(|runner| !beyond.contains_key(&runner.run))
+                        .count();
+                    let others = i64::try_from(others).unwrap_or(i64::MAX);
+                    let runs = std::rc::Rc::new(beyond.into_keys().collect());
+                    [
+                        (true, std::rc::Rc::clone(&runs), room.all - others),
+                        (false, runs, room.for_runs - others),
+                        (true, std::rc::Rc::default(), room.plain),
+                    ]
+                    .map(|(plain, runs, room)| Limit {
+                        platforms,
+                        plain,
+                        runs,
+                        room,
+                    })
+                };
+                let own = choice
+                    .on_platforms
+                    .as_ref()
+                    .map_or(whole, |(_, room)| *room);
+                if !choice.eligible || [whole, own].iter().any(|room| room.for_a(per_run) <= 0) {
                     continue;
                 }
-                let keeps = kept.entry(pool).or_default();
-                keeps.insert((*turn, job));
+                let keeps = kept.entry(&choice.pool).or_default();
+                keeps.insert((choice.turn, job));
                 owner[job] = Some(index);
-                let over = |jobs: usize, room| i64::try_from(jobs).unwrap_or(i64::MAX) > room;
-                let for_runs = || keeps.iter().filter(|(_, kept)| jobs[*kept].1);
-                let gives_up = if per_run && over(for_runs().count(), room.for_runs) {
-                    for_runs().next_back().copied()
-                } else if over(keeps.len(), room.all) {
-                    keeps.last().copied()
-                } else {
-                    None
-                };
-                if let Some(last) = gives_up {
+                // One job that counts for every limit that is passed gives up its
+                // place. The new one always does, so there is such a job.
+                while owner[job].is_some() {
+                    let sets = keeps
+                        .iter()
+                        .filter_map(|(_, kept)| jobs[*kept].2[owner[*kept]?].on_platforms.as_ref())
+                        .map(|(platforms, room)| (platforms, *room))
+                        .collect::<std::collections::HashMap<_, _>>();
+                    let passed = sets
+                        .into_iter()
+                        .map(|(platforms, room)| (Some(platforms), room))
+                        .chain([(None, whole)])
+                        .flat_map(|(platforms, room)| limits(keeps, &owner, platforms, room))
+                        .filter(|limit| counts(job, &owner, limit))
+                        .filter(|limit| {
+                            let kept = keeps
+                                .iter()
+                                .filter(|(_, kept)| counts(*kept, &owner, limit))
+                                .count();
+                            i64::try_from(kept).unwrap_or(i64::MAX) > limit.room
+                        })
+                        .collect::<Vec<_>>();
+                    if passed.is_empty() {
+                        break;
+                    }
+                    let last = keeps
+                        .iter()
+                        .rev()
+                        .find(|(_, kept)| passed.iter().all(|limit| counts(*kept, &owner, limit)))
+                        .copied();
+                    let Some(last) = last else { break };
                     keeps.remove(&last);
-                    let (_, last) = last;
-                    owner[last] = None;
-                    placing = Some(last);
+                    owner[last.1] = None;
+                    placing.push(last.1);
                 }
                 break;
             }
         }
     }
+    // No machine has room for these: they wait for one, by turn.
+    let mut left = (0..jobs.len())
+        .filter(|job| owner[*job].is_none())
+        .collect::<Vec<_>>();
+    left.sort_by_key(|job| (jobs[*job].2.iter().map(|choice| choice.turn).min(), *job));
+    for job in left {
+        let (_, run, pools) = &jobs[job];
+        owner[job] = pools.iter().position(|choice| {
+            let Some(room) = choice.under_maximum.filter(|_| choice.eligible) else {
+                return false;
+            };
+            let keeps = kept.entry(&choice.pool).or_default();
+            let runs = keeps
+                .iter()
+                .filter(|(_, kept)| jobs[*kept].1.is_some())
+                .count();
+            let below = |kept: usize, room| i64::try_from(kept).unwrap_or(i64::MAX) < room;
+            let waits =
+                below(keeps.len(), room.all) && (run.is_none() || below(runs, room.for_runs));
+            if waits {
+                keeps.insert((choice.turn, job));
+            }
+            waits
+        });
+    }
     drop(kept);
     jobs.into_iter()
         .zip(owner)
-        .filter_map(|((job, per_run, pools), owner)| {
-            let (pool_id, _, turn) = pools.into_iter().nth(owner.unwrap_or_default())?;
+        .filter_map(|((job, run, pools), owner)| {
+            let Choice { pool, turn, .. } = pools.into_iter().nth(owner.unwrap_or_default())?;
             Some(KeyedJobOwner {
                 job,
-                pool_id,
+                pool_id: pool,
                 over_capacity: owner.is_none(),
                 turn,
-                per_run,
+                per_run: run.is_some(),
             })
         })
         .collect()
@@ -1697,7 +1945,7 @@ pub async fn pool_demand(
     // a platform of the pool can take them now.
     let offered = offers
         .iter()
-        .filter(|offer| offer.pool == pool_id && offer.per_run)
+        .filter(|offer| offer.pool == pool_id && offer.run.is_some())
         .map(|offer| (offer.job.clone(), (offer.turn, offer.eligible)))
         .collect::<std::collections::HashMap<_, _>>();
     let mut served_elsewhere = Vec::<(QueuedJobKey, String)>::new();
@@ -2563,6 +2811,228 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An offer of pool `pinned`, whose whole room is `whole`, to a job that only
+    /// `platforms` run, with room for `room` jobs there (#400).
+    fn on_platforms(
+        id: i64,
+        platforms: &[bool],
+        room: PoolRoom,
+        whole: PoolRoom,
+        since: i64,
+        per_run: bool,
+    ) -> [Offer; 2] {
+        let offer = |pool: &str, room, on_platforms| Offer {
+            job: github(id),
+            pool: pool.to_owned(),
+            room,
+            on_platforms,
+            under_maximum: None,
+            started: std::sync::Arc::default(),
+            eligible: true,
+            turn: Turn {
+                since,
+                ..Turn::default()
+            },
+            run: per_run.then(|| (1, "shared--run-1".to_owned())),
+        };
+        let plenty = PoolRoom {
+            all: 100,
+            for_runs: 100,
+            plain: 100,
+        };
+        [
+            offer("pinned", whole, Some((platforms.to_vec(), room))),
+            offer("last", plenty, None),
+        ]
+    }
+
+    fn passed_on(offers: Vec<[Offer; 2]>) -> Vec<QueuedJobKey> {
+        assign_queued_jobs(offers.into_iter().flatten())
+            .into_iter()
+            .filter(|owner| owner.pool_id == "last")
+            .map(|owner| owner.job)
+            .collect()
+    }
+
+    /// A job that takes a place costs one job its place, not one for each limit.
+    #[test]
+    fn one_job_gives_up_its_place_for_a_job_with_an_earlier_turn() {
+        let whole = PoolRoom {
+            all: 5,
+            for_runs: 2,
+            plain: 5,
+        };
+        let linux = PoolRoom {
+            all: 2,
+            for_runs: 2,
+            plain: 2,
+        };
+        let mac = PoolRoom {
+            all: 3,
+            for_runs: 2,
+            plain: 3,
+        };
+        assert_eq!(
+            passed_on(vec![
+                on_platforms(1, &[false, true], mac, whole, 1, true),
+                on_platforms(2, &[true, false], linux, whole, 2, true),
+                on_platforms(3, &[true, false], linux, whole, 3, false),
+                on_platforms(4, &[true, false], linux, whole, 0, true),
+            ]),
+            [github(2)]
+        );
+    }
+
+    /// Jobs for one architecture and jobs for either share the machines they have in
+    /// common, whichever kind is queued first.
+    #[test]
+    fn jobs_with_overlapping_platforms_share_their_room() {
+        let room = |all| PoolRoom {
+            all,
+            for_runs: all,
+            plain: all,
+        };
+        let either = |id| on_platforms(id, &[true, true, false], room(2), room(6), id, false);
+        let arm = |id| on_platforms(id, &[false, true, false], room(2), room(6), id, false);
+        assert_eq!(
+            passed_on(vec![either(1), either(2), arm(3), arm(4)]),
+            [github(3), github(4)]
+        );
+        assert_eq!(
+            passed_on(vec![arm(1), arm(2), either(3), either(4)]),
+            [github(3), github(4)]
+        );
+    }
+
+    /// The place of a runner started for a run is none for a plain job, however old.
+    #[test]
+    fn a_plain_job_takes_no_place_of_a_runner_for_a_run() {
+        let whole = PoolRoom {
+            all: 2,
+            for_runs: 2,
+            plain: 1,
+        };
+        assert_eq!(
+            passed_on(vec![
+                on_platforms(1, &[true, false], whole, whole, 1, false),
+                on_platforms(2, &[true, false], whole, whole, 2, false),
+                on_platforms(3, &[true, false], whole, whole, 3, true),
+            ]),
+            [github(2)]
+        );
+    }
+
+    /// A runner started for a run is that run's on the platform it runs: another run's
+    /// job for the same platform goes on, and one for another platform stays.
+    #[test]
+    fn a_runner_for_a_run_counts_for_it_on_its_own_platform() {
+        let room = |all, plain| PoolRoom {
+            all,
+            for_runs: all,
+            plain,
+        };
+        let run = |id: i64| Some((id, format!("shared--run-{id}")));
+        // One Linux runner started for run 7, and one free place on a Mac.
+        let started: std::sync::Arc<[StartedFor]> = [StartedFor {
+            run: (7, "shared--run-7".to_owned()),
+            platforms: vec![true, false],
+        }]
+        .into();
+        let offer = |id, linux: bool, of| {
+            let there = if linux { room(1, 0) } else { room(1, 1) };
+            on_platforms(id, &[linux, !linux], there, room(2, 1), id, true).map(|offer| Offer {
+                run: run(of),
+                started: std::sync::Arc::clone(&started),
+                ..offer
+            })
+        };
+        assert_eq!(
+            passed_on(vec![
+                offer(1, true, 8),
+                offer(2, true, 7),
+                offer(3, false, 8),
+                offer(4, true, 7),
+            ]),
+            [github(1), github(4)]
+        );
+        // The Mac's place is run 7's as much as run 8's.
+        assert_eq!(
+            passed_on(vec![
+                offer(1, false, 7),
+                offer(2, true, 7),
+                offer(3, false, 8),
+            ]),
+            [github(3)]
+        );
+    }
+
+    /// Jobs no machine has room for wait in the pinned pool, the earliest turn first, up
+    /// to its maximum. They cost no job with room its place.
+    #[test]
+    fn a_job_no_machine_has_room_for_waits_in_the_pinned_pool() {
+        let room = |all, for_runs| PoolRoom {
+            all,
+            for_runs,
+            plain: all,
+        };
+        let offer = |id, since| Offer {
+            job: github(id),
+            pool: "pinned".to_owned(),
+            room: room(1, 1),
+            on_platforms: None,
+            under_maximum: Some(room(5, 2)),
+            started: std::sync::Arc::default(),
+            eligible: true,
+            turn: Turn {
+                since,
+                ..Turn::default()
+            },
+            run: (id != 5).then(|| (1, "shared--run-1".to_owned())),
+        };
+        let waiting = assign_queued_jobs([
+            offer(1, 1),
+            offer(2, 4),
+            offer(3, 2),
+            offer(4, 3),
+            offer(5, 9),
+            Offer {
+                eligible: false,
+                ..offer(6, 0)
+            },
+        ]);
+        assert_eq!(
+            waiting
+                .into_iter()
+                .map(|owner| owner.over_capacity)
+                .collect::<Vec<_>>(),
+            [false, true, false, true, false, true]
+        );
+    }
+
+    /// #400: queue ownership reads the few allocations still held, never the history.
+    #[tokio::test]
+    async fn the_held_allocations_are_read_from_their_own_index() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = connect_database_path(&directory.path().join("db.sqlite")).await?;
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::fleet::targets::HELD_BY_DOMAIN
+        )))
+        .fetch_all(&database)
+        .await?
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("capacity_allocations_held_idx")),
+            "{plan:?}"
+        );
+        database.close().await;
+        directory.close()?;
+        Ok(())
     }
 
     /// #409: a pass reads a pool's idle plain runners, never every runner.
