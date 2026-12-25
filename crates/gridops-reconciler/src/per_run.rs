@@ -861,12 +861,13 @@ pub(super) async fn clean_up(
     }
 
     let mut removed = 0;
-    let settled: Vec<(String, bool)> = sqlx::query_as(SETTLED_RUN_RUNNERS)
+    let mut settled: Vec<(String, bool)> = sqlx::query_as(SETTLED_RUN_RUNNERS)
         .bind(&pool.id)
         .bind(now - GRACE_MILLIS)
         .bind(now - idle_for)
         .fetch_all(&app.database)
         .await?;
+    settled.sort_by_key(|(id, _)| app.sightings.removals.failed_at(id));
     for (id, wanted) in settled {
         let Some(runner) = current.iter().find(|runner| runner.id == id) else {
             continue;
@@ -1810,9 +1811,16 @@ pub(super) async fn make_room(
     let mut freed = Freed::None;
     let mut current = runners(app, &pool.id).await?;
     // One whose question hangs uses up the pass's time, so those GitHub gave no
-    // answer about last time come last (#434). Before them, those of the built-in
-    // host first: their place is free at once (#432). The rest keep their order.
-    current.sort_by_key(|runner| (app.sightings.unanswered.failed_at(&runner.id), runner.fleet));
+    // answer about last time come last (#434), and so do those whose removal it did
+    // not confirm (#452). Before them, those of the built-in host first: their place
+    // is free at once (#432). The rest keep their order.
+    current.sort_by_key(|runner| {
+        (
+            app.sightings.removals.failed_at(&runner.id),
+            app.sightings.unanswered.failed_at(&runner.id),
+            runner.fleet,
+        )
+    });
     for runner in current.iter().filter(|runner| {
         settled.contains_key(&runner.id)
             && runner.ci_platform == "github"
@@ -1845,8 +1853,27 @@ pub(super) async fn make_room(
         if delete_runner(app, view, pool, runner).await? {
             return Ok(Freed::One);
         }
+        release(app, runner).await?;
     }
     Ok(freed)
+}
+
+/// Takes the claim of a runner back that stays after all, since GitHub did not
+/// confirm that it has no job (#452): no place is on its way, so another runner may
+/// be given up at once ([`ANOTHER_RUNNER_IS_CLAIMED`]). `runner` is as it was read
+/// before the claim. One that got a job meanwhile keeps the time of that.
+pub(super) async fn release(app: &Reconciler, runner: &Runner) -> Result<()> {
+    sqlx::query(
+        "UPDATE runners SET updated_at=?
+          WHERE id=? AND status=? AND busy=0 AND last_job_id IS ? AND deleted_at IS NULL",
+    )
+    .bind(runner.updated_at)
+    .bind(&runner.id)
+    .bind(&runner.status)
+    .bind(runner.last_job_id)
+    .execute(&app.database)
+    .await?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

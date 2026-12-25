@@ -22,8 +22,8 @@ use gridops_core::{
     job_log::{LogAnnotation, StructuredLogStep, structure_job_log},
     next_runner_provider, next_runner_repository, now_millis,
     provisioning::{
-        UnwantedRegistration, deleted_meanwhile, remove_registration, remove_registration_now,
-        still_wanted,
+        Deregistered, UnwantedRegistration, deleted_meanwhile, deregister_idle, may_have_a_job,
+        remove_registration, remove_registration_now, still_wanted,
     },
     retention, validate_per_run_mode, validate_pool_choice,
 };
@@ -2963,7 +2963,9 @@ pub async fn runner_action(
     let runner = runner_access(&state, &user, &runner_id).await?;
     assert_installation_admin(&state, &user, runner.installation_id).await?;
     match input.action.as_str() {
-        "delete" => delete_runner_resources(&state, &user, &runner, Removal::Ordered).await?,
+        "delete" => {
+            delete_runner_resources(&state, &user, &runner, Removal::Ordered).await?;
+        }
         "rebuild" => {
             // Refuse before deleting: a rebuild starts a runner on this host.
             if !builtin_host_enabled(&state).await {
@@ -4736,13 +4738,12 @@ async fn set_pool_paused(
             .await?;
     }
     if paused {
-        for runner in runners_for_pool(state, pool_id)
-            .await?
+        let runners = runners_for_pool(state, pool_id).await?;
+        let idle = runners
             .iter()
             .filter(|runner| !runner.busy)
-        {
-            delete_runner_resources(state, user, runner, Removal::Upkeep).await?;
-        }
+            .collect::<Vec<_>>();
+        remove_idle(state, user, &idle).await?;
     } else {
         reconcile_pool(state, user, pool_id).await?;
     }
@@ -4846,7 +4847,11 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
         .into_iter()
         .filter(|runner| runner.runner_status == "failed" && !out_of_sight(runner))
         .collect::<Vec<_>>();
+    let began = tokio::time::Instant::now();
     for runner in &failed {
+        if began.elapsed() >= FAILED_REMOVALS_LIMIT {
+            break;
+        }
         delete_runner_resources(state, user, runner, Removal::Upkeep).await?;
     }
     let mut rotated = 0;
@@ -4861,8 +4866,7 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
                 && !out_of_sight(runner)
         })
     {
-        delete_runner_resources(state, user, &stale, Removal::Upkeep).await?;
-        rotated = 1;
+        rotated = remove_idle(state, user, &[&stale]).await?;
     }
     if pool.paused {
         let idle = runners_for_pool(state, pool_id)
@@ -4875,10 +4879,7 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
                     && !out_of_sight(runner)
             })
             .collect::<Vec<_>>();
-        let removed = idle.len();
-        for runner in &idle {
-            delete_runner_resources(state, user, runner, Removal::Upkeep).await?;
-        }
+        let removed = remove_idle(state, user, &idle.iter().collect::<Vec<_>>()).await?;
         let active = runners_for_pool(state, pool_id)
             .await?
             .into_iter()
@@ -4934,16 +4935,14 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
         }
     } else if plain.len() > plain_desired {
         let count = plain.len() - plain_desired;
-        for runner in plain
+        let surplus = plain
             .into_iter()
             .filter(|runner| {
                 runner.ci_platform != "bitbucket" && !runner.busy && !out_of_sight(runner)
             })
             .take(count)
-        {
-            delete_runner_resources(state, user, runner, Removal::Upkeep).await?;
-            removed += 1;
-        }
+            .collect::<Vec<_>>();
+        removed = remove_idle(state, user, &surplus).await?;
     }
     let final_runners = runners_for_pool(state, pool_id).await?;
     let final_active = final_runners
@@ -4989,17 +4988,56 @@ enum Removal {
     Upkeep,
 }
 
+/// What came of a removal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Ended {
+    Removed,
+    /// GitHub says that it is running a job, so it stays.
+    HasAJob,
+    /// GitHub did not say whether it has a job, so it stays, and the reconciler
+    /// tries again (#452).
+    Unconfirmed,
+}
+
+/// Removes idle runners for upkeep; how many went. GitHub may take long to fail, so
+/// after the first one it says nothing about it is asked about no other: the
+/// reconciler does the rest of them. Other platforms' runners it does not hold up.
+async fn remove_idle(
+    state: &AppState,
+    user: &AuthUser,
+    runners: &[&RunnerAccess],
+) -> ApiResult<usize> {
+    let mut removed = 0;
+    let mut github_answers = true;
+    for runner in runners {
+        if runner.ci_platform == "github"
+            && !github_answers
+            && may_have_a_job(&state.database, &runner.runner_id).await?
+        {
+            continue;
+        }
+        match delete_runner_resources(state, user, runner, Removal::Upkeep).await? {
+            Ended::Removed => removed += 1,
+            Ended::HasAJob => {}
+            Ended::Unconfirmed => github_answers = false,
+        }
+    }
+    Ok(removed)
+}
+
+/// How long a pool action spends on removing failed runners. The request may last
+/// 30 seconds, and the reconciler removes the rest.
+const FAILED_REMOVALS_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long GitHub may take to remove a registration.
+const DEREGISTRATION_LIMIT: Duration = Duration::from_secs(5);
+
 async fn delete_runner_resources(
     state: &AppState,
     user: &AuthUser,
     runner: &RunnerAccess,
     removal: Removal,
-) -> ApiResult<()> {
-    if runner.container_id.is_some()
-        && let Err(error) = archive_runner_logs(state, runner).await
-    {
-        tracing::warn!(runner_id = %runner.runner_id, error = ?error, "could not archive runner logs");
-    }
+) -> ApiResult<Ended> {
     // The GitHub registration that was found and removed.
     let mut removed: Option<i64> = None;
     let registration = UnwantedRegistration {
@@ -5017,7 +5055,32 @@ async fn delete_runner_resources(
     // names only that platform's cleanup.
     let (cleanup_key, cleanup_error, deferred_note) = match runner.ci_platform.as_str() {
         "github" => {
-            let github_cleanup = remove_from_github(state, user, &registration).await;
+            let github_cleanup = if removal == Removal::Ordered
+                || !may_have_a_job(&state.database, &runner.runner_id).await?
+            {
+                remove_from_github(state, user, &registration).await
+            } else {
+                match deregister_from_github(state, user, &registration).await {
+                    Ok(Deregistered::Gone(id)) => Ok(id),
+                    Ok(Deregistered::HasAJob) => {
+                        tracing::info!(runner_id = %runner.runner_id, "GitHub says the runner is running a job; keeping it");
+                        sqlx::query(
+                            "UPDATE runners SET busy=1,status='busy',updated_at=? WHERE id=? AND deleted_at IS NULL",
+                        )
+                        .bind(now_millis())
+                        .bind(&runner.runner_id)
+                        .execute(&state.database)
+                        .await?;
+                        keep_registration(state, &runner.runner_id).await?;
+                        return Ok(Ended::HasAJob);
+                    }
+                    Err(error) => {
+                        tracing::warn!(runner_id = %runner.runner_id, error = ?error, "GitHub did not confirm that a runner has no job; keeping it");
+                        keep_registration(state, &runner.runner_id).await?;
+                        return Ok(Ended::Unconfirmed);
+                    }
+                }
+            };
             removed = *github_cleanup.as_ref().unwrap_or(&None);
             let github_cleanup_error = github_cleanup
                 .err()
@@ -5092,6 +5155,12 @@ async fn delete_runner_resources(
             )));
         }
     };
+    // Only now: one that stays writes more.
+    if runner.container_id.is_some()
+        && let Err(error) = archive_runner_logs(state, runner).await
+    {
+        tracing::warn!(runner_id = %runner.runner_id, error = ?error, "could not archive runner logs");
+    }
     if let Some(container_id) = &runner.container_id {
         if let Err(error) = manager_json(
             state,
@@ -5136,7 +5205,7 @@ async fn delete_runner_resources(
         return match runner_access(state, user, &runner.runner_id).await {
             Ok(changed) => Box::pin(delete_runner_resources(state, user, &changed, removal)).await,
             // Its pool was deleted, and the row with it.
-            Err(ApiError::NotFound(_)) => Ok(()),
+            Err(ApiError::NotFound(_)) => Ok(Ended::Removed),
             Err(error) => Err(error),
         };
     }
@@ -5162,7 +5231,7 @@ async fn delete_runner_resources(
             ("ordered".to_owned(), json!(removal == Removal::Ordered)),
         ])).to_string())
         .bind(now).execute(&state.database).await?;
-    Ok(())
+    Ok(Ended::Removed)
 }
 
 /// Removes the registration from GitHub now; answers its id if there was one.
@@ -5171,10 +5240,53 @@ async fn remove_from_github(
     user: &AuthUser,
     registration: &UnwantedRegistration<'_>,
 ) -> ApiResult<Option<i64>> {
-    let token = control_token(state, &user.id, registration.installation_id).await?;
-    remove_registration_now(&state.github, &token, registration)
+    in_time(async {
+        let token = control_token(state, &user.id, registration.installation_id).await?;
+        remove_registration_now(&state.github, &token, registration)
+            .await
+            .map_err(ApiError::Internal)
+    })
+    .await
+}
+
+/// Removes the registration of a runner that must not lose a job, or says that it
+/// has one.
+async fn deregister_from_github(
+    state: &AppState,
+    user: &AuthUser,
+    registration: &UnwantedRegistration<'_>,
+) -> ApiResult<Deregistered> {
+    in_time(async {
+        let token = control_token(state, &user.id, registration.installation_id).await?;
+        deregister_idle(&state.github, &token, registration)
+            .await
+            .map_err(ApiError::Internal)
+    })
+    .await
+}
+
+/// An earlier try to remove the runner may have left word to remove its
+/// registration. It stays in service, so that is not to be done.
+async fn keep_registration(state: &AppState, runner_id: &str) -> ApiResult<()> {
+    sqlx::query(
+        "DELETE FROM github_runner_cleanup
+          WHERE id=?1 AND EXISTS (SELECT 1 FROM runners WHERE id=?1 AND deleted_at IS NULL)",
+    )
+    .bind(runner_id)
+    .execute(&state.database)
+    .await?;
+    Ok(())
+}
+
+/// What GitHub answers within [`DEREGISTRATION_LIMIT`].
+async fn in_time<T>(answer: impl Future<Output = ApiResult<T>>) -> ApiResult<T> {
+    tokio::time::timeout(DEREGISTRATION_LIMIT, answer)
         .await
-        .map_err(ApiError::Internal)
+        .unwrap_or_else(|_| {
+            Err(ApiError::Internal(anyhow::anyhow!(
+                "GitHub gave no answer in time"
+            )))
+        })
 }
 
 async fn cleanup_bitbucket_runner(state: &AppState, runner: &RunnerAccess) -> ApiResult<()> {

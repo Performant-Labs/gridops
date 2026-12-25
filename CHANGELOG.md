@@ -300,6 +300,17 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **An idle runner no longer loses a job because GitHub answered its removal with
+  an error.** When a pool shrinks, changes, is paused or moves its runners, a runner
+  goes only once GitHub removed its registration, which GitHub refuses while a job
+  runs, or no longer has it. After an error it stays, and the next pass asks again.
+  Pausing a pool or switching off the built-in host waits at most 10 minutes for
+  GitHub; then the runner goes with a warning in the pool's Events, unless GridOps
+  knows of its job. Deleting a pool or a runner waits for nothing, as before. The
+  API's **Pause**, **Scale** and **Reconcile** also keep a runner that GitHub says
+  is running a job; they used to remove it. Removals GitHub never answers no longer
+  hold up a pass. No migration. See
+  [Fleet API](docs/fleet-api.md#when-an-idle-runner-is-removed). (#452)
 - **An idle runner that GitHub gives no answer about no longer holds up a waiting
   run without a limit.** After 5 minutes of errors about one runner the pool's
   Events show a warning; after 10 its place no longer counts as room for a run,

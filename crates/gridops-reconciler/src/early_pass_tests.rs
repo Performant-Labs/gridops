@@ -162,8 +162,8 @@ async fn host_runner(fleet: &Fleet, pool: &str, id: &str, repository: &str) -> R
     sql(
         database(fleet),
         &format!(
-            "INSERT INTO runners (id,pool_id,name,status,busy,provider,container_id,target_repository_id,configuration_version,registered_at,created_at,updated_at)
-               VALUES ('{id}','{pool}','{id}','online',0,'docker','ctr-{id}',{repository},99,{then},{then},{then})"
+            "INSERT INTO runners (id,pool_id,name,status,busy,provider,container_id,github_runner_id,target_repository_id,configuration_version,registered_at,created_at,updated_at)
+               VALUES ('{id}','{pool}','{id}','online',0,'docker','ctr-{id}',9001,{repository},99,{then},{then},{then})"
         ),
     )
     .await?;

@@ -42,6 +42,10 @@ impl GitHubClient {
         let http = reqwest::Client::builder()
             .user_agent("GridOps/0.1")
             .redirect(reqwest::redirect::Policy::none())
+            // A pass of the reconciler waits for its answers. The second is between two
+            // parts of an answer, so a long download is not cut off.
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(30))
             .build()?;
         Ok(Self {
             http,
