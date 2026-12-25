@@ -997,7 +997,8 @@ macro_rules! pool_query {
     };
 }
 
-/// Every pool, in the order a pass reconciles them: "Choose first" pools,
+/// Every pool, in the order a pass reconciles them: pools that are first on
+/// shared machines (#461) before the others; among each, "Choose first" pools,
 /// then unmarked, then "Choose last" (#310), each oldest first, so a pass
 /// raises the pools that should take work before their overflow.
 async fn load_pools(database: &SqlitePool) -> Result<Vec<Pool>> {

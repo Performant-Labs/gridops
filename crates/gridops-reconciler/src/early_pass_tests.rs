@@ -802,6 +802,68 @@ async fn the_pool_that_is_first_also_asks_first() -> Result<()> {
     Ok(())
 }
 
+/// Merges wait all the time, and the ordinary pool got no place for an hour. Its
+/// requests are given up after ten minutes and made anew, and still the next place is
+/// its own; the one after that is the merges' again.
+#[tokio::test]
+async fn a_pool_without_a_place_for_an_hour_gets_the_next_one_before_the_first_pool() -> Result<()>
+{
+    for (minutes, placed) in [(61, [1, 1]), (30, [0, 2])] {
+        let (fleet, runners) = fleet_with(1, 5).await?;
+        room(&fleet, 1).await?;
+        add_merge_pool(&fleet, true).await?;
+        sql(
+            database(&fleet),
+            "UPDATE runners SET status='busy',busy=1 WHERE pool_id='pool-gh'",
+        )
+        .await?;
+        for id in 0..2 {
+            plain_job(&fleet, 200 + id, 9, LABEL).await?;
+            plain_job(&fleet, 300 + id, 1, "first").await?;
+        }
+        fleet.pass().await?;
+        assert_eq!(both(&fleet).await?, [(1, 2), (0, 2)], "the setup");
+        sql(
+            database(&fleet),
+            &format!(
+                "UPDATE workload_intents SET created_at=created_at-{minutes}*60000 WHERE status='admitted';
+                 DROP TRIGGER fleet_operations_immutable_request;
+                 UPDATE fleet_operations SET created_at=created_at-11*60000
+                  WHERE id IN (SELECT id FROM workload_intents WHERE status='queued')"
+            ),
+        )
+        .await?;
+        for _ in 0..2 {
+            fleet.pass().await?;
+        }
+        assert_eq!(both(&fleet).await?, [(1, 2), (0, 2)], "asked anew");
+        let given_up: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM workload_intents WHERE status='cancelled'")
+                .fetch_one(database(&fleet))
+                .await?;
+        assert_eq!(given_up, 4, "the first requests of both pools");
+
+        ends(&fleet, &runners[0], 1).await?;
+        round(&fleet).await?;
+        let [ordinary, merges] = both(&fleet).await?;
+        assert_eq!(
+            [ordinary.0 - 1, merges.0],
+            [placed[0], 1 - placed[0]],
+            "the first place, {minutes} minutes after the ordinary pool's last"
+        );
+        room(&fleet, 2).await?;
+        fleet.pass().await?;
+        let [ordinary, merges] = both(&fleet).await?;
+        assert_eq!(
+            [ordinary.0 - 1, merges.0],
+            placed,
+            "the second place, {minutes} minutes"
+        );
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
 /// The first pool takes no more than its maximum, and no place is held for it: what it
 /// can't use goes to the ordinary pool at once.
 #[tokio::test]

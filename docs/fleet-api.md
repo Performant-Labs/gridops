@@ -1006,7 +1006,11 @@ runners that wait for the old one are asked for again.
 - No place is held empty. When the pool has nothing waiting, is at its maximum
   or needs more room than came free, the other pools get the place.
 - The other pools don't starve: the pool takes no more than its own maximum, and
-  each other pool's next runner comes level with it after waiting an hour.
+  a platform of another pool that got no place for an hour gets the next one that
+  suits it, one runner before the pool's.
+- A pool that starts on the built-in host too, or whose circuit is open, is served
+  by the full pass only. While it is short of runners, the pools after it leave
+  its machines to that pass, so they may wait for the next one.
 - Within a pool the order stays as it was.
 - It does not decide which pool a job counts against; that is
   [choose first and choose last](#choose-first-and-choose-last-pools).

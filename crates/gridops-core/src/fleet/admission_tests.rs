@@ -4530,11 +4530,12 @@ async fn requests_of_runners_that_are_gone_take_no_turn_and_the_others_keep_thei
     database.close().await
 }
 
-/// The requests of a pool that is first on shared machines come before the others'
-/// (#461). Each other pool's next request comes level with them once it has waited an
-/// hour, so that none starves. Which requests a slice looks at does not change, so a
-/// first pool that no machine can serve hides nobody. With no first pool in line
-/// nothing changes, also not for a request that has waited long.
+/// The requests of a pool that is first on shared machines (#461) come before all
+/// others, save one of each platform of another pool that got no place in the last
+/// hour, so that none starves. How long that request waits says nothing: requests are
+/// given up after ten minutes and made anew. Which requests a slice looks at does not
+/// change, so a first pool that no machine can serve hides nobody. With no first pool
+/// in line nothing changes.
 #[tokio::test]
 async fn requests_of_a_pool_that_is_first_come_before_the_others() -> Result<()> {
     const MINUTE: i64 = 60_000;
@@ -4550,19 +4551,25 @@ async fn requests_of_a_pool_that_is_first_come_before_the_others() -> Result<()>
     let now = now_millis();
     // (request, pool, minutes it has waited)
     for (id, pool, waited) in [
-        ("a-1", "a", 61),
-        ("a-2", "a", 60),
+        ("a-1", "a", 9),
+        ("a-2", "a", 8),
         ("a-3", "a", 5),
-        ("b-1", "b", 30),
-        ("b-2", "b", 20),
+        ("a-arm", "a", 1),
+        ("b-1", "b", 7),
+        ("b-2", "b", 6),
         ("m-1", "m", 3),
         ("m-2", "m", 2),
         ("m-3", "m", 1),
+        // Placed already: pool a's last place on its first platform, and pool b's.
+        ("a-placed", "a", 61),
+        ("b-placed", "b", 59),
     ] {
         sqlx::query(
             "INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,
-               target_id,expected_profile_revision,created_at,updated_at)
-             VALUES (?1,?1,1,'ci_runner',?2,CASE ?2 WHEN 'm' THEN ?3 ELSE 'other' END,'other',1,?4,?4)",
+               target_id,expected_profile_revision,status,created_at,updated_at)
+             VALUES (?1,?1,1,'ci_runner',?2,
+               CASE WHEN ?2='m' THEN ?3 WHEN ?1='a-arm' THEN 'a-arm' ELSE ?2 END,'other',1,
+               CASE WHEN ?1 LIKE '%-placed' THEN 'admitted' ELSE 'queued' END,?4,?4)",
         )
         .bind(id)
         .bind(pool)
@@ -4575,12 +4582,16 @@ async fn requests_of_a_pool_that_is_first_come_before_the_others() -> Result<()>
         (
             "{}",
             100_i64,
-            &["a-1", "b-1", "m-1", "a-2", "b-2", "m-2", "a-3", "m-3"][..],
+            &[
+                "a-1", "b-1", "m-1", "a-2", "b-2", "m-2", "a-3", "m-3", "a-arm",
+            ][..],
         ),
         (
             r#"{"first_on_shared_machines":true}"#,
             100,
-            &["a-1", "m-1", "m-2", "m-3", "b-1", "a-2", "b-2", "a-3"],
+            &[
+                "a-1", "a-arm", "m-1", "m-2", "m-3", "b-1", "a-2", "b-2", "a-3",
+            ],
         ),
         (
             r#"{"first_on_shared_machines":true}"#,
@@ -4652,8 +4663,11 @@ async fn whether_a_requests_runner_is_gone_is_looked_up_by_its_key() -> Result<(
         for step in &plan {
             assert!(
                 !step.contains("AUTOMATIC")
-                    // The scan sorts the queued requests it found, in a subquery.
-                    && (!step.starts_with("SCAN") || step.starts_with("SCAN (subquery")),
+                    // The scan sorts the queued requests it found, in subqueries; the
+                    // one with the slice's requests is `waits`.
+                    && (!step.starts_with("SCAN")
+                        || step.starts_with("SCAN (subquery")
+                        || step == "SCAN waits"),
                 "no table is read in full: {plan:?}"
             );
         }

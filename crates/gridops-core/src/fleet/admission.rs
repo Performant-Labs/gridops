@@ -147,9 +147,9 @@ macro_rules! runner_is_gone {
 }
 pub(super) use runner_is_gone;
 
-/// How long another pool's request waits before it comes level with those of a
-/// pool that is first on shared machines (#461).
-macro_rules! level_after_millis {
+/// How long a platform of another pool goes without a place before its next
+/// request is tried ahead of a pool that is first on shared machines (#461).
+macro_rules! turn_after_millis {
     () => {
         "3600000"
     };
@@ -165,9 +165,11 @@ macro_rules! level_after_millis {
 ///
 /// Of the intents found that way, those of a pool that is first on shared
 /// machines (#461) are tried before the others, whatever their age. So that no
-/// pool starves, the next intent of each other pool comes level with them once
-/// it has waited an hour. The limit is applied before that, so a first
-/// pool whose machines are away can't fill the slice. With no such pool in
+/// pool starves, one intent goes ahead of them for each profile of another pool
+/// that had none admitted in the last hour. An intent's own age can't tell that:
+/// it is given up after [`super::targets::QUEUE_TIMEOUT_MILLIS`] and made anew.
+/// The limit is applied before that, so a first pool whose machines are away
+/// can't fill the slice. With no such pool in
 /// line the order is the one above. Binds now and the limit.
 pub(crate) const QUEUED_SCAN: &str = concat!(
     "SELECT * FROM (
@@ -201,11 +203,17 @@ pub(crate) const QUEUED_SCAN: &str = concat!(
     runner_is_gone!(),
     "
           ORDER BY turn,i.created_at,i.id
-          LIMIT ?2)
-       ORDER BY CASE WHEN is_first
-                       OR (turn=1 AND created_at <= ?1 - ",
-    level_after_millis!(),
-    " AND MAX(is_first) OVER ()) THEN 0 ELSE 1 END,
+          LIMIT ?2) waits
+       ORDER BY CASE WHEN is_first THEN 1
+                     WHEN MAX(is_first) OVER ()
+                      AND ROW_NUMBER() OVER (PARTITION BY pool_id,profile_id ORDER BY turn)=1
+                      AND NOT EXISTS (SELECT 1 FROM workload_intents placed
+                            WHERE placed.status='admitted' AND placed.pool_id=waits.pool_id
+                              AND placed.profile_id=waits.profile_id
+                              AND placed.created_at > ?1 - ",
+    turn_after_millis!(),
+    ") THEN 0
+                     ELSE 2 END,
                 turn,created_at,id"
 );
 
