@@ -313,6 +313,10 @@ Known problems in the current release are in the README's
   the runner starts it broke off counted as the machine's failures and closed
   its start gate. They are still retried, but no longer count, and fleet health
   no longer warns about them. (#493)
+- A pool whose maximum GridOps sets itself lost all places of a machine at once
+  when that machine started to drain, although its runners still counted. Places
+  that came free on the other machines stayed empty while jobs waited. The
+  maximum now falls runner by runner. (#492)
 - A GitHub runner registration could stay for good when its runner registered
   itself while GitHub was still answering that it knew none: the note to look
   again was deleted together with the older one it had renewed. A note written

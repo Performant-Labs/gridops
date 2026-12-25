@@ -208,17 +208,22 @@ async fn an_automatic_limit_counts_the_runners_a_draining_machine_still_has() ->
         StatusCode::OK
     );
     assert_eq!(limit(&f).await?, (20, true, vec![10, 10]));
-    assert_eq!(capacity(&f).await?["runnersElsewhere"], 0);
+    assert_eq!(capacity(&f).await?["runnersWithoutPlace"], 0);
 
     for state in ["draining", "paused"] {
         lifecycle(&f, &one, state).await?;
         assert_eq!(limit(&f).await?, (12, true, vec![10]), "{state}");
-        assert_eq!(capacity(&f).await?["runnersElsewhere"], 2, "{state}");
+        assert_eq!(capacity(&f).await?["runnersWithoutPlace"], 2, "{state}");
         let saved = put(&f, CAPACITY, &automatic).await?;
         assert_eq!(saved.json::<Value>().await?["maxCount"], 12, "{state}");
     }
     lifecycle(&f, &one, "active").await?;
     assert_eq!(limit(&f).await?, (20, true, vec![10, 10]));
+    // Its budget falls below what it has: the other machine keeps all its places.
+    budget(&f, &one, 1).await?;
+    let (stored, _, places) = limit(&f).await?;
+    assert_eq!((stored, places.iter().sum::<i64>()), (12, 11));
+    assert_eq!(capacity(&f).await?["runnersWithoutPlace"], 1);
     stop(one).await?;
     stop(two).await
 }

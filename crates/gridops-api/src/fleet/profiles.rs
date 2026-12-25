@@ -147,9 +147,9 @@ pub(super) struct Capacity {
     automatic: bool,
     /// The active machines the pool may use, with the places each has for it.
     machines: Vec<limits::MachinePlaces>,
-    /// The pool's runners on its other machines, which take no new ones (#492).
-    #[serde(rename = "runnersElsewhere")]
-    runners_elsewhere: i64,
+    /// The pool's runners that take none of those places, such as on a machine that drains (#492).
+    #[serde(rename = "runnersWithoutPlace")]
+    runners_without_place: i64,
 }
 
 /// [`Capacity`] as it is read: also whether jobs wait while places stand empty (#461).
@@ -320,7 +320,7 @@ async fn read_capacity(
         automatic: limits::is_automatic(&mut *connection, pool_id)
             .await
             .map_err(fleet_down)?,
-        runners_elsewhere: limits::runners_elsewhere(&mut connection, pool_id, &machines)
+        runners_without_place: limits::runners_without_place(&mut connection, pool_id, &machines)
             .await
             .map_err(fleet_down)?,
         machines,

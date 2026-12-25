@@ -1,5 +1,5 @@
 //! A pool's automatic limit (#461): as many runners as its active machines have places for,
-//! and those its other machines still have (#492).
+//! and the runners it still has beyond those places (#492).
 //!
 //! `runner_pools.max_count` stays the limit everything reads. For a pool with the switch on,
 //! [`refresh`] writes the number there: after each change of a machine or of the pool, and at
@@ -209,10 +209,10 @@ const RUNNERS_BY_MACHINE: &str = "SELECT p.host_id,COUNT(*) FROM workload_placem
     AND i.pool_id=? AND i.kind='ci_runner'
   GROUP BY p.host_id";
 
-/// How many runners the pool still has on machines that are not among `machines`: on one that
-/// drains, is paused or is no longer the pool's. They count against its maximum until they end,
-/// but take no place of `machines`.
-pub async fn runners_elsewhere(
+/// How many runners the pool has that take no place of `machines`: those on a machine that
+/// drains, is paused or is no longer the pool's, and those an active one has beyond its places
+/// since its budget fell. They count against the pool's maximum until they end.
+pub async fn runners_without_place(
     connection: &mut SqliteConnection,
     pool_id: &str,
     machines: &[MachinePlaces],
@@ -223,34 +223,32 @@ pub async fn runners_elsewhere(
         .await?;
     Ok(runners
         .iter()
-        .filter(|(host, _)| machines.iter().all(|machine| machine.host_id != *host))
-        .map(|(_, count)| count)
+        .map(|(host, count)| {
+            let places = machines
+                .iter()
+                .find(|machine| machine.host_id == *host)
+                .map_or(0, |machine| machine.places);
+            (count - places).max(0)
+        })
         .sum())
 }
 
-/// The limit the pool's machines give it now, for a pool that keeps `min` runners.
+/// The limit the pool's machines give it now, for a pool that keeps `min` runners: never below
+/// that, nor below one, since a pool's counts must stay in order while all its machines are away.
 pub async fn current_limit(
     connection: &mut SqliteConnection,
     pool_id: &str,
     min: i64,
 ) -> Result<i64, FleetError> {
     let machines = machine_places(connection, pool_id).await?;
-    let elsewhere = runners_elsewhere(connection, pool_id, &machines).await?;
-    Ok(automatic_limit(&machines, elsewhere, min))
-}
-
-/// The limit these machines give a pool that keeps `min` runners and has `elsewhere` more on
-/// machines that take no new ones: never below `min`, nor below one, since a pool's counts must
-/// stay in order while all its machines are away.
-#[must_use]
-fn automatic_limit(machines: &[MachinePlaces], elsewhere: i64, min: i64) -> i64 {
-    machines
+    let without_place = runners_without_place(connection, pool_id, &machines).await?;
+    Ok(machines
         .iter()
         .map(|machine| machine.places)
-        .fold(elsewhere, i64::saturating_add)
+        .fold(without_place, i64::saturating_add)
         .min(MAX_AUTOMATIC)
         .max(min)
-        .max(1)
+        .max(1))
 }
 
 /// Switches the pool's automatic limit, for all its current platforms. Raises no revision: the

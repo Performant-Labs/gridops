@@ -863,19 +863,21 @@ async fn a_draining_machine_costs_the_other_machines_no_place() -> Result<()> {
     let (mut fleet, mut runners) = fleet_with(2, 10).await?;
     room(&fleet, 2).await?;
     let other = fleet.add_machine(1, 2_500).await?.to_string();
-    sql(
-        database(&fleet),
-        "UPDATE runner_pools SET min_count=4,desired_count=4 WHERE id='pool-gh';
-         UPDATE fleet_hosts SET max_pending_prepares=5",
-    )
-    .await?;
-    for _ in 0..2 {
+    for count in 3..=4 {
+        sql(
+            database(&fleet),
+            &format!(
+                "UPDATE runner_pools SET min_count={count},desired_count={count} WHERE id='pool-gh'"
+            ),
+        )
+        .await?;
         runners.push(fleet.running().await?);
     }
     sql(
         database(&fleet),
         "UPDATE runners SET status='busy',busy=1;
          UPDATE runner_pools SET min_count=0 WHERE id='pool-gh';
+         UPDATE fleet_hosts SET max_pending_prepares=5;
          UPDATE pool_execution_profiles SET config_json=json_set(config_json,'$.automatic_limit',json('true')) WHERE pool_id='pool-gh'",
     )
     .await?;
@@ -904,8 +906,18 @@ async fn a_draining_machine_costs_the_other_machines_no_place() -> Result<()> {
         (4, 2, 2),
         "the free place has its next runner"
     );
-    for (ended, limit) in [(2, 3), (3, 2)] {
-        ends(&fleet, &runners[ended], ended as i64 + 1).await?;
+    // While its runner has ended but is not proved gone, it still counts.
+    fleet.fresh().await?;
+    job_ended(&fleet, &runners[2].0, 3).await?;
+    tick(&fleet, now_millis() + 1_000).await?;
+    fleet.pass().await?;
+    assert_eq!(
+        limit_and_held(&fleet, &other).await?,
+        (4, 2, 2),
+        "no runner of the other machine is given up for it"
+    );
+    for (runner, job, limit) in [(&runners[2], 3, 3), (&runners[3], 4, 2)] {
+        ends(&fleet, runner, job).await?;
         fleet.pass().await?;
         assert_eq!(
             limit_and_held(&fleet, &other).await?,
