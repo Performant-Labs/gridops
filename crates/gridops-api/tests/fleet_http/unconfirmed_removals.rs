@@ -8,7 +8,7 @@ use std::sync::{
     atomic::{AtomicU16, Ordering},
 };
 
-use axum::{Json, Router, http::Method, routing::post};
+use axum::{Json, Router, http::Method, response::IntoResponse as _, routing::post};
 
 use super::{
     tart_outage::{app_private_key, send},
@@ -24,14 +24,24 @@ async fn serve(app: Router) -> Result<String> {
     Ok(url)
 }
 
+/// What [`github`] answers a removal with when it gives no answer, and when it gives
+/// the server no token to ask with.
+const HANGS: u16 = 0;
+const NO_TOKEN: u16 = 1;
+
 /// GitHub, which answers the status `answer` and `message` when asked to remove a runner.
 async fn github(answer: Arc<AtomicU16>, message: &'static str) -> Result<String> {
+    let tokens = Arc::clone(&answer);
     serve(
         Router::new()
             .route(
                 "/app/installations/{id}/access_tokens",
-                post(|| async {
+                post(move || async move {
+                    if tokens.load(Ordering::SeqCst) == NO_TOKEN {
+                        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
                     Json(json!({ "token": "stand-in", "expires_at": "2099-01-01T00:00:00Z" }))
+                        .into_response()
                 }),
             )
             .fallback(move |method: Method| {
@@ -41,6 +51,9 @@ async fn github(answer: Arc<AtomicU16>, message: &'static str) -> Result<String>
                     500
                 };
                 async move {
+                    if status == HANGS {
+                        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                    }
                     (
                         axum::http::StatusCode::from_u16(status)
                             .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
@@ -178,6 +191,21 @@ async fn an_idle_runner_stays_when_github_answers_with_an_error() -> Result<()> 
                 "{what}, {status}: the registration of a runner in service is to be removed"
             );
         }
+    }
+    Ok(())
+}
+
+/// Nor does it go when GitHub gives no answer, or no token. The operator doesn't wait
+/// for GitHub longer than a few seconds.
+#[tokio::test]
+async fn an_idle_runner_stays_when_github_gives_no_answer_or_no_token() -> Result<()> {
+    for answer in [HANGS, NO_TOKEN] {
+        let world = World::new(answer, "It broke").await?;
+        let began = std::time::Instant::now();
+        world.act(POOL, json!({ "action": "pause" })).await?;
+        assert!(began.elapsed().as_secs() < 20, "{answer}");
+        assert_eq!(world.left().await?.len(), 2, "{answer}");
+        assert_eq!(world.containers_removed(), 0, "{answer}");
     }
     Ok(())
 }
