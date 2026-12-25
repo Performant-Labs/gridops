@@ -2178,6 +2178,61 @@ async fn as_many_warm_runners_go_for_plain_jobs_as_no_job_needs() -> Result<()> 
     fleet.finish().await
 }
 
+/// Both warm runners are on the built-in host. The oldest job is for the Mac, which is
+/// full, and two are for a machine, as is the run behind them. The warm runner that goes
+/// for the first job leaves its place to the second one, not to the run (#453).
+#[tokio::test]
+async fn a_place_the_first_job_cant_use_goes_to_the_next_job_before_the_run() -> Result<()> {
+    let (fleet, _) = warm_fleet(0, 2, 0).await?;
+    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+    switch(database, true).await?;
+    sql(
+        database,
+        "UPDATE runner_pools SET min_count=2,desired_count=2,idle_timeout_minutes=100000000,providers='[\"docker\",\"tart\"]',tart_image='base' WHERE id='pool-gh';
+         UPDATE pool_execution_profiles SET placement='host_first' WHERE pool_id='pool-gh';",
+    )
+    .await?;
+    for _ in 0..3 {
+        fleet.pass().await?;
+    }
+    assert_eq!(setup.manager.starts("docker").len(), 2, "the setup");
+    add_platform(database, false, 8000).await?;
+    mac(setup, 0);
+    let (_, other) = architectures();
+    sql(
+        database,
+        &format!(
+            "UPDATE pool_execution_profiles SET placement='machines_first' WHERE pool_id='pool-gh' AND architecture='{other}'; {}{}{}{}{}{}",
+            run(200, "pull_request", "topic"),
+            job(2000, 200, 30, &format!("{LABEL}\",\"macos")),
+            job(2001, 200, 20, &format!("{LABEL}\",\"{other}")),
+            job(2002, 200, 15, &format!("{LABEL}\",\"{other}")),
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 5, other)
+        ),
+    )
+    .await?;
+    later(database, PAST_GRACE).await?;
+    seen_listening(setup).await?;
+    fleet.pass().await?;
+    let asked = number(
+        database,
+        "SELECT COUNT(*) FROM workload_intents i JOIN runners r ON r.id=i.workload_id
+          WHERE i.pool_id='pool-gh' AND r.target_run_id IS NULL",
+    )
+    .await?;
+    assert_eq!(
+        (
+            setup.manager.removed().len(),
+            asked,
+            rows_in_service(database, "pool-gh", Some(100)).await?
+        ),
+        (2, 2, 0),
+        "(warm runners gone, machine runners for the plain jobs, runners for the run)"
+    );
+    fleet.finish().await
+}
+
 /// A plain job behind the last run, which keeps no place, costs no warm runner: the pool
 /// is full, and no run needs one.
 #[tokio::test]
