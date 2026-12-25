@@ -49,17 +49,15 @@ async fn the_request_for_the_minimum_costs_no_second_runner_while_a_run_waits() 
     fleet.finish().await
 }
 
-/// A full machine with `warm` warm runners of a pool that wants `short` more, whose
-/// requests wait, and `jobs` jobs of another pool that those runners can't take, each with its
+/// A full machine with `warm` warm runners of a pool that wants one more, whose
+/// request waits, and `jobs` jobs of another pool that those runners can't take, each with its
 /// request. No run waits. The runners have listened for long enough.
-async fn jobs_of_another_pool(warm: usize, short: i64, jobs: i64) -> Result<(Fleet, Vec<String>)> {
+async fn jobs_of_another_pool(warm: usize, jobs: i64) -> Result<(Fleet, Vec<String>)> {
     let (fleet, runners) = full(Full::Machine, warm).await?;
     let database = &fleet.setup.app.database;
     sql(
         database,
-        &format!(
-            "UPDATE runner_pools SET min_count=min_count+{short},desired_count=desired_count+{short} WHERE id='pool-gh'"
-        ),
+        "UPDATE runner_pools SET min_count=min_count+1,desired_count=desired_count+1 WHERE id='pool-gh'",
     )
     .await?;
     a_job_of_another_pool_waits(database).await?;
@@ -114,7 +112,7 @@ async fn places_come_free(fleet: &Fleet) -> Result<()> {
 #[tokio::test]
 async fn without_a_run_each_waiting_job_costs_one_warm_runner() -> Result<()> {
     for (jobs, expected) in [(1, [2, 2, 2, 2]), (2, [2, 1, 1, 1])] {
-        let (fleet, runners) = jobs_of_another_pool(3, 1, jobs).await?;
+        let (fleet, runners) = jobs_of_another_pool(3, jobs).await?;
         // At most two minutes apart, so within the time a place may take.
         fleet.pass().await?;
         let mut counts = vec![left(&fleet.setup.app.database, &runners).await?.len()];
@@ -138,8 +136,14 @@ async fn without_a_run_each_waiting_job_costs_one_warm_runner() -> Result<()> {
 #[tokio::test]
 async fn a_place_that_came_free_costs_no_second_runner_unless_it_is_taken() -> Result<()> {
     for taken in [false, true] {
-        let (fleet, runners) = jobs_of_another_pool(3, 0, 1).await?;
+        let (fleet, runners) = jobs_of_another_pool(3, 1).await?;
         let database = &fleet.setup.app.database;
+        // The request for the pool's own minimum comes after the job's.
+        sql(
+            database,
+            "UPDATE workload_intents SET created_at=created_at+60000 WHERE pool_id='pool-gh' AND status='queued'",
+        )
+        .await?;
         fleet.pass().await?;
         assert_eq!(left(database, &runners).await?.len(), 2, "the setup");
         // The pass that asks the machine to clean up.
@@ -168,7 +172,7 @@ async fn a_place_that_came_free_costs_no_second_runner_unless_it_is_taken() -> R
 /// A place the machine doesn't give back holds the job up for five minutes only.
 #[tokio::test]
 async fn a_place_that_does_not_come_back_costs_another_runner_after_five_minutes() -> Result<()> {
-    let (fleet, runners) = jobs_of_another_pool(3, 1, 1).await?;
+    let (fleet, runners) = jobs_of_another_pool(3, 1).await?;
     let mut counts = Vec::new();
     for _ in 0..4 {
         fleet.pass().await?;
@@ -183,7 +187,7 @@ async fn a_place_that_does_not_come_back_costs_another_runner_after_five_minutes
 /// (#452), served nothing: the next one goes for the job.
 #[tokio::test]
 async fn a_runner_that_stays_does_not_count_as_given_up() -> Result<()> {
-    let (fleet, runners) = jobs_of_another_pool(2, 1, 1).await?;
+    let (fleet, runners) = jobs_of_another_pool(2, 1).await?;
     let database = &fleet.setup.app.database;
     let github: i64 = sqlx::query_scalar("SELECT github_runner_id FROM runners WHERE id=?")
         .bind(&runners[0])

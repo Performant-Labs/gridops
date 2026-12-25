@@ -253,11 +253,8 @@ order. Each serves its own waiting jobs in order, but when both want the
 machine's next place, the younger job of one pool can get it before the older job
 of the other.
 
-**A pool with a minimum above 0, or a pool of repositories** (#437):
+**A pool of repositories** (#437):
 
-- **Warm runners can be swapped for the same kind of runner** when the pool has a
-  minimum above 0: while a run's runner holds the machine's room, each start for
-  the minimum can cost another warm runner.
 - **A younger plain job can start before a run** in a pool of repositories, when
   its repository is prioritised or has an older job waiting. Such a pool can also
   hold back its plain jobs behind a run whose repository no machine is allowed to
@@ -272,8 +269,6 @@ built-in host a job's further runners come after the runs.
 **These can happen in every pool.** They change no order between waiting jobs for
 longer than a moment, so the check doesn't look for them:
 
-- **A run with several jobs can cost a warm runner although the machine has
-  room,** because a machine prepares only a few runners at a time (#437).
 - **A free place can stay empty until the next pass,** 30 seconds unless set
   otherwise: after an outage, and in a pool that may use the built-in host. No
   later job may have a request there meanwhile. The place of a finished runner on
@@ -291,9 +286,11 @@ One thing changes for a pool that serves no per-run label too:
   runner checks it, so two reconcilers, or a pass and an action in the web app,
   can't both take the last place. An action that comes too late answers `409`.
 
-Everything else is as it was. In particular an idle runner on a machine still
-gives way when a request of its own pool waits there, also when that request is
-only the replacement of a runner that just finished.
+Everything else is as it was. In particular an idle runner on a machine gives way
+when a request waits there for a job that the runner can't take, of its own pool or
+another. Each such request costs one runner: no other goes for it until the machine
+has proved the first one gone and the request had its chance at the room, or five
+minutes are over (#437).
 
 ## Runners on machines that say nothing
 
