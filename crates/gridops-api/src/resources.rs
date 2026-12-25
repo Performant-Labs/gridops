@@ -1994,6 +1994,8 @@ pub async fn update_runner_pool(
         .await?;
     }
     transaction.commit().await?;
+    // The form sends a maximum, also for a pool whose limit is automatic (#461).
+    gridops_core::fleet::limits::refresh_after_a_change(&state.database).await;
     audit(
         &state,
         &user,
@@ -2914,7 +2916,9 @@ pub async fn runner_pool_action(
             let desired = input
                 .desired_count
                 .ok_or_else(|| ApiError::BadRequest("desiredCount is required.".into()))?;
-            if desired < pool.min_count || desired > pool.max_count {
+            // An automatic limit can fall below the desired count (#461), which can then
+            // still be lowered step by step.
+            if desired < pool.min_count || desired > pool.max_count.max(pool.desired_count) {
                 return Err(ApiError::BadRequest(format!(
                     "Desired capacity must be between {} and {}.",
                     pool.min_count, pool.max_count

@@ -124,6 +124,10 @@ struct OperatorConfiguration {
     /// [`QUEUED_SCAN`] and the order of the pool loop read it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     first_on_shared_machines: bool,
+    /// The pool's limit is automatic (#461), written by [`super::limits`],
+    /// which alone reads it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    automatic_limit: bool,
 }
 
 #[derive(Debug, Clone)]

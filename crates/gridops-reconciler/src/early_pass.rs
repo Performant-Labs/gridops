@@ -129,6 +129,7 @@ pub(super) async fn round(app: &Reconciler) -> Result<()> {
     let a_job_waits: bool = sqlx::query_scalar(A_JOB_WAITS)
         .fetch_one(&app.database)
         .await?;
+    gridops_core::fleet::limits::refresh_after_a_change(&app.database).await;
     let mut kept = HashSet::new();
     for pool in load_pools(&app.database).await? {
         if let Err(error) = visit(app, &pool, builtin_enabled, a_job_waits, &mut kept).await {
