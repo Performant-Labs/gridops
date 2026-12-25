@@ -21,15 +21,20 @@
 //! The pool loop of a pass and a round never overlap ([`EarlyPass::gate`]): each
 //! reads what is there after the other has ended. A lost wake costs time only.
 
-use std::{collections::HashSet, future::Future, time::Duration};
+use std::{
+    collections::HashSet,
+    future::Future,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use anyhow::Result;
 use gridops_core::{assigned_queued_jobs, fleet::targets, now_millis};
 use tokio::sync::{Mutex, MutexGuard, Notify};
 
 use super::{
-    ManagerView, Pool, Reconciler, active_plain_runners, fleet, load_pools, reconcile_pool,
-    setting_bool, starts_on_the_host,
+    ManagerView, Pool, Reconciler, active_plain_runners, fleet, load_pool, load_pools,
+    reconcile_pool, setting_bool, starts_on_the_host,
 };
 
 /// The least time between the end of a round and the next one, so that a burst of
@@ -48,6 +53,8 @@ pub(super) enum PassKind {
 #[derive(Debug, Default)]
 pub(super) struct EarlyPass {
     pub(super) wakes: Notify,
+    /// The pool being reconciled withdrew start requests that it has to make again.
+    again: AtomicBool,
     gate: Mutex<()>,
 }
 
@@ -55,6 +62,17 @@ impl EarlyPass {
     /// A place was freed. Many wakes before the next round are one.
     pub(super) fn wake(&self) {
         self.wakes.notify_one();
+    }
+
+    /// The pool being reconciled is to be gone over once more, see
+    /// [`reconcile_and_ask_again`].
+    pub(super) fn ask_again(&self) {
+        self.again.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether requests were withdrawn, so that the pool is gone over once more.
+    pub(super) fn asks_again(&self) -> bool {
+        self.again.load(Ordering::Relaxed)
     }
 
     /// Held by the pool loop of a pass, and by a round, from before it reads the
@@ -179,12 +197,48 @@ async fn visit(
         }
     }
     let view = ManagerView::default();
-    // Boxed, as in the pass.
+    reconcile_and_ask_again(app, pool, &view, false, builtin_enabled, PassKind::Early).await
+}
+
+/// [`reconcile_pool`], and if it withdrew the requests of later runs for an earlier one in a
+/// pool that is first on shared machines, once more by the rules of a round: it read what
+/// the pool needs before that, and the places that come free until the next pass would go
+/// to other pools (#472). Under the gate, so one pool at a time. If the first go fails, the
+/// next pass or round makes them.
+pub(super) async fn reconcile_and_ask_again(
+    app: &Reconciler,
+    pool: &Pool,
+    view: &ManagerView,
+    provisioning_paused: bool,
+    builtin_enabled: bool,
+    kind: PassKind,
+) -> Result<()> {
+    app.early.again.store(false, Ordering::Relaxed);
+    // Boxed, since it is by far the largest part of a pass's future.
     Box::pin(reconcile_pool(
         app,
         pool,
-        &view,
-        false,
+        view,
+        provisioning_paused,
+        builtin_enabled,
+        kind,
+    ))
+    .await?;
+    if !app.early.again.swap(false, Ordering::Relaxed) {
+        return Ok(());
+    }
+    app.demands.forget(&pool.id).await;
+    let Some(pool) = load_pool(&app.database, &pool.id).await? else {
+        return Ok(());
+    };
+    if pool.paused || pool.provision_circuit_open || pool.retry_deferred(now_millis()) {
+        return Ok(());
+    }
+    Box::pin(reconcile_pool(
+        app,
+        &pool,
+        view,
+        provisioning_paused,
         builtin_enabled,
         PassKind::Early,
     ))

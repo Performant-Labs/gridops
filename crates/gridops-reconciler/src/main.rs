@@ -813,15 +813,14 @@ async fn reconcile(app: &Reconciler) -> Result<()> {
         if pool.state == PROVIDER_UNAVAILABLE_STATE {
             end_provider_unavailable(&app.database, &mut pool).await?;
         }
-        // Boxed, since it is by far the largest part of the pass's future.
-        let pass = Box::pin(reconcile_pool(
+        let pass = early_pass::reconcile_and_ask_again(
             app,
             &pool,
             &view,
             provisioning_paused,
             builtin_enabled,
             PassKind::Normal,
-        ));
+        );
         if let Err(error) = pass.await {
             tracing::error!(pool_id = %pool.id, pool = %pool.name, error = ?error, "pool reconciliation failed");
             system_event(
@@ -1261,6 +1260,7 @@ async fn reconcile_pool(
     if !provisioning_blocked && !pool.paused {
         per_run::hold_platforms_without_machines(app, pool, builtin_enabled, &mut starting).await?;
         per_run::free_the_kept_place(app, pool, &starting).await?;
+        per_run::keep_the_order(app, pool, &starting).await?;
     }
     // The deferral this pass records, once, however many starts were refused.
     let mut refusal: Option<Refusal> = None;
@@ -3740,6 +3740,11 @@ async fn provision(
             .await?
             .map(|profile| (profile, true)),
     };
+    // Requests were withdrawn, and the pool is gone over once more: made now, a plain
+    // one would be in line before those of the runs (#472).
+    if run.is_none() && app.early.asks_again() {
+        return Ok(ProvisionAttempt::NoDemand);
+    }
     // A platform that a run before this start waits for gets no plain request, and
     // while any run waits, one that has its one such request waiting gets no
     // other: the runner is for another platform that is behind, or for none.

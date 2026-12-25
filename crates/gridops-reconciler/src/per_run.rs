@@ -1031,6 +1031,9 @@ fn after(demand: &PoolDemand, runner: &str) -> Option<usize> {
 /// rest of the pass, also when a machine takes the earlier request meanwhile.
 /// Where no machine takes work the platform is held already
 /// ([`hold_platforms_without_machines`]).
+///
+/// A pool that is first on shared machines has a request for each job instead
+/// ([`may_ask_beside`]), made in the order of the runs.
 pub(super) async fn requests_behind(
     app: &Reconciler,
     pool: &Pool,
@@ -1053,22 +1056,70 @@ pub(super) async fn requests_behind(
     .bind(platform)
     .fetch_all(&app.database)
     .await?;
-    let mut waits = turn.is_some_and(|turn| starting.waited_for_before(platform, turn));
+    let held = turn.is_some_and(|turn| starting.waited_for_before(platform, turn));
+    let mut ahead = false;
     let mut behind = Vec::with_capacity(waiting.len());
     for (request, runner, wanted) in waiting {
         let comes_later =
             matches!((after(demand, &runner), turn), (Some(after), Some(turn)) if after > turn);
         if wanted && !comes_later {
-            waits = true;
+            ahead = true;
         } else {
             behind.push(request);
         }
     }
+    let waits = held || (ahead && !may_ask_beside(app, pool, platform, turn, starting).await?);
     if waits {
         starting.waits_for(app, platform, run, &behind).await?;
         return Ok(None);
     }
     Ok(Some(behind))
+}
+
+/// Whether a start request for `platform` may be made while others with an earlier turn wait
+/// there: in a pool that is first on shared machines (#461), as long as it has fewer open
+/// than free places. With one at a time, the places that came free before the next pass went
+/// to other pools (#472). Not while a plain job of the pool has an earlier turn: that one
+/// waits behind no more than one of the run's requests. A pool that also uses the built-in host keeps to
+/// one: what it does about a place kept for a run counts on that. So does one with several
+/// platforms, since a request ties its job to one of them.
+async fn may_ask_beside(
+    app: &Reconciler,
+    pool: &Pool,
+    platform: &str,
+    turn: Option<usize>,
+    starting: &Starting<'_>,
+) -> Result<bool> {
+    let demand = starting.demand;
+    let without_a_request = demand
+        .without_a_runner
+        .iter()
+        .any(|job| turn.is_none_or(|turn| job.at < turn));
+    if without_a_request || !asks_for_every_job(app, pool, platform, starting).await? {
+        return Ok(false);
+    }
+    let mut open = waiting_requests(app, pool).await?;
+    open.retain(|(_, runner, _)| {
+        !matches!((after(demand, runner), turn), (Some(after), Some(turn)) if after > turn)
+    });
+    if open.iter().any(|(_, _, for_a_run)| !for_a_run) {
+        return Ok(false);
+    }
+    let places = pool_places(&app.database, &pool.id).await?.for_a_run;
+    Ok(i64::try_from(open.len()).unwrap_or(i64::MAX) < places)
+}
+
+/// Whether the pool may have a request open for each job of its runs (#472): it is first on
+/// shared machines, and `platform` is all it starts runners on.
+async fn asks_for_every_job(
+    app: &Reconciler,
+    pool: &Pool,
+    platform: &str,
+    starting: &Starting<'_>,
+) -> Result<bool> {
+    Ok(!starting.mixed
+        && targets::first_on_shared_machines(&app.database, platform).await?
+        && fleet::profiles(app, &pool.id).await?.len() == 1)
 }
 
 /// Holds each platform that runs on machines only, and has none that takes work
@@ -1312,10 +1363,113 @@ async fn an_earlier_run_waits(
         .any(|runner| after(starting.demand, runner).is_none_or(|after| after <= starting.at)))
 }
 
+/// A start request in the pool's line.
+struct InLine {
+    request: String,
+    run: Option<i64>,
+    /// Its place among the requests by the turns of their jobs.
+    turn: usize,
+    /// As [`QueuedStart::after`](gridops_core::autoscaling::QueuedStart::after).
+    after: usize,
+}
+
+/// Withdraws the requests that are in line before one with an earlier turn, in a pool that
+/// has one open for each job of its runs, and has them made again in their turn. The turns
+/// change when a run's oldest job starts and its next ones are newer than another run's, or
+/// when a plain job has waited long. With one request at a time the next start asks in its
+/// turn; here those behind it asked already (#472). A run keeps one request
+/// before a plain job if it is the first in line: with one at a time it would have that too,
+/// unless a machine took one since the turns changed. The plain job then
+/// usually waits for one more place.
+pub(super) async fn keep_the_order(
+    app: &Reconciler,
+    pool: &Pool,
+    starting: &Starting<'_>,
+) -> Result<()> {
+    let demand = starting.demand;
+    if starting.mixed || demand.queued_starts.len() < 2 {
+        return Ok(());
+    }
+    let turns: HashMap<&str, (usize, usize)> = demand
+        .queued_starts
+        .iter()
+        .enumerate()
+        .map(|(turn, start)| (&*start.runner, (turn, start.after)))
+        .collect();
+    let requests: Vec<(String, String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT request.id,request.workload_id,request.profile_id,asking.target_run_id
+           FROM workload_intents request JOIN runners asking ON asking.id=request.workload_id
+          WHERE request.status='queued' AND request.pool_id=?
+            AND asking.status='starting' AND asking.deleted_at IS NULL
+          ORDER BY request.created_at,request.id",
+    )
+    .bind(&pool.id)
+    .fetch_all(&app.database)
+    .await?;
+    let Some((_, _, platform, _)) = requests.first() else {
+        return Ok(());
+    };
+    if !asks_for_every_job(app, pool, platform, starting).await? {
+        return Ok(());
+    }
+    let line: Vec<InLine> = requests
+        .into_iter()
+        .filter_map(|(request, runner, _, run)| {
+            let (turn, after) = turns.get(&*runner).copied()?;
+            Some(InLine {
+                request,
+                run,
+                turn,
+                after,
+            })
+        })
+        .collect();
+    let next_plain = demand.without_a_runner.iter().map(|job| job.at).min();
+    let too_early = |(at, asking): &(usize, &InLine)| {
+        let lets_plain_jobs_by = asking.run.is_some() && *at > 0;
+        (lets_plain_jobs_by && next_plain.is_some_and(|plain| plain < asking.after))
+            || line[at + 1..].iter().any(|behind| {
+                behind.turn < asking.turn
+                    && behind.run != asking.run
+                    && (behind.run.is_some() || lets_plain_jobs_by)
+            })
+    };
+    let early: Vec<usize> = line
+        .iter()
+        .enumerate()
+        .filter(too_early)
+        .map(|(at, _)| at)
+        .collect();
+    // The first of them gets in line again behind all others, so those that come after it
+    // go too.
+    let Some(first) = early
+        .iter()
+        .map(|at| &line[*at])
+        .min_by_key(|asking| asking.turn)
+    else {
+        return Ok(());
+    };
+    let withdrawn: Vec<String> = line
+        .iter()
+        .enumerate()
+        .filter(|(at, asking)| {
+            early.contains(at) || (asking.turn > first.turn && asking.run != first.run)
+        })
+        .map(|(_, asking)| asking.request.clone())
+        .collect();
+    give_way(app, &withdrawn).await?;
+    app.early.ask_again();
+    Ok(())
+}
+
 /// The platforms the pool asks for no further plain runner now: those a run with
 /// an earlier turn than this start waits for, and while a run waits at all,
 /// those that have a plain request waiting. More than one per platform would
 /// only be withdrawn for the run's own start.
+///
+/// A run waits for a platform too when more than one request of runs with an earlier turn is
+/// open there: with one at a time, the second would wait and hold it (#472). A machine that
+/// may not serve the runs would take the plain one before them.
 pub(super) async fn platforms_asked(
     app: &Reconciler,
     pool: &Pool,
@@ -1330,8 +1484,37 @@ pub(super) async fn platforms_asked(
     if a_run_waits(app, pool, starting).await? {
         let queued = queued_plain_starts(app, pool).await?;
         asked.extend(queued.into_iter().map(|(_, platform, _)| platform));
+        asked.extend(asked_for_by_runs(app, pool, starting).await?);
     }
     Ok(asked)
+}
+
+/// The platform for which more than one request of runs with an earlier turn than the start
+/// being made is open, in a pool that has one for each job of its runs.
+async fn asked_for_by_runs(
+    app: &Reconciler,
+    pool: &Pool,
+    starting: &Starting<'_>,
+) -> Result<Option<String>> {
+    if starting.mixed {
+        return Ok(None);
+    }
+    let runs: Vec<(String, String)> = sqlx::query_as(
+        "SELECT request.workload_id,request.profile_id FROM workload_intents request
+           JOIN runners asking ON asking.id=request.workload_id
+          WHERE request.status='queued' AND request.pool_id=? AND asking.target_run_id IS NOT NULL",
+    )
+    .bind(&pool.id)
+    .fetch_all(&app.database)
+    .await?;
+    let mut earlier = runs.into_iter().filter(|(runner, _)| {
+        after(starting.demand, runner).is_none_or(|after| after <= starting.at)
+    });
+    let (Some(_), Some((_, platform))) = (earlier.next(), earlier.next()) else {
+        return Ok(None);
+    };
+    let every = asks_for_every_job(app, pool, &platform, starting).await?;
+    Ok(every.then_some(platform))
 }
 
 /// Which idle plain runners can make room for a run's runner.

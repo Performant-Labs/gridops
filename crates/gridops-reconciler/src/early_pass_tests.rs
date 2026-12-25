@@ -18,6 +18,9 @@ use per_run_runner_tests::{
 use start_tests::PASS_LIMIT;
 use std::sync::atomic::AtomicUsize;
 
+#[path = "early_pass_tests/open_requests.rs"]
+mod open_requests;
+
 fn database(fleet: &Fleet) -> &SqlitePool {
     &fleet.setup.app.database
 }

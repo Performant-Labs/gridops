@@ -346,7 +346,8 @@ const INSERT_FLEET_RUNNER: &str = concat!(
 /// `profiles`, for any job or for one run, and tries to place it. A run asks
 /// only when its request is the next one a machine of the platform would take
 /// (`per_run::requests_behind`): a request no machine can take now would hold
-/// back the runs behind it, and the run itself in every other pool.
+/// back the runs behind it, and the run itself in every other pool. In a pool that is
+/// first on shared machines several wait, one for each job (#472).
 pub(super) async fn provision(
     app: &Reconciler,
     pool: &Pool,
@@ -361,6 +362,14 @@ pub(super) async fn provision(
             return Ok(ProvisionAttempt::NoDemand);
         };
         per_run::give_way(app, &behind).await?;
+        // This pass took the jobs of those requests for served, so it asks for none of them
+        // again (#472). In any other pool they wait for this run anyway.
+        if !behind.is_empty()
+            && !starting.mixed
+            && targets::first_on_shared_machines(&app.database, &profile.id).await?
+        {
+            app.early.ask_again();
+        }
     }
     let asked_for = starting.asked_for(run);
     // A GitLab pool's runner is placed for its selected connection's own
