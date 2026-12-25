@@ -151,7 +151,9 @@ struct World {
     start: Mutex<Option<Result<Start, String>>>,
     /// The start does not wait for the deletion: it goes on once the deletion
     /// has read the runner's row and asks GitHub for its registration, and
-    /// GitHub answers that only once the start has saved the container.
+    /// GitHub answers that only once the start has saved the container. Once the
+    /// deletion has ended, GitHub answers at once again: a deleted pool leaves no
+    /// row to wait for.
     overlaps: AtomicBool,
     /// GitHub was asked for its runners.
     asked: tokio::sync::Notify,
@@ -182,7 +184,7 @@ impl World {
 
     /// GitHub is asked for its runners: see [`World::overlaps`].
     async fn github_lists_its_runners(&self) {
-        if !self.overlaps.load(Ordering::SeqCst) {
+        if !self.overlaps.load(Ordering::SeqCst) || lock(&self.start).is_some() {
             return;
         }
         self.asked.notify_one();
@@ -1218,15 +1220,29 @@ async fn an_ephemeral_runner_deleted_while_its_container_is_made_leaves_nothing(
 /// The deletion reads the runner's row before the start saves its container, and
 /// marks the row deleted after. The start finds its row still there, and what
 /// the deletion read says there is no container: the deletion has to look at the
-/// row again.
+/// row again. Or the runner registers itself after that second look too, just
+/// before its container goes: a pass has to find the registration.
 #[tokio::test]
 async fn a_deletion_that_a_start_overtakes_leaves_nothing() -> Result<()> {
     let mut cases = Vec::new();
-    for what in [What::Pool, What::Runner] {
-        let scene = Scene::with_a_persistent_runner(what, During::ContainerStart).await?;
-        scene.world.overlaps.store(true, Ordering::SeqCst);
-        let start = scene.start().await?;
-        cases.push(after_the_deletion(scene, &start).await?);
+    for at_the_last_moment in [false, true] {
+        for what in [What::Pool, What::Runner] {
+            let scene = Scene::with_a_persistent_runner(what, During::ContainerStart).await?;
+            scene.world.overlaps.store(true, Ordering::SeqCst);
+            scene
+                .world
+                .registers_at_the_last_moment
+                .store(at_the_last_moment, Ordering::SeqCst);
+            let start = scene.start().await?;
+            if at_the_last_moment {
+                assert_eq!(
+                    scene.world.ever_registered().len(),
+                    1,
+                    "the set-up: {what:?}"
+                );
+            }
+            cases.push(after_the_deletion(scene, &start).await?);
+        }
     }
     assert_clean(&cases);
     Ok(())
