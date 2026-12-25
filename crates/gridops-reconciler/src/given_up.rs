@@ -2,9 +2,10 @@
 //! given up for a waiting job is noted here, and its room counts for the start
 //! requests that wait with a job behind them, until admission had the chance to give
 //! it out: a job costs another warm runner only if the room that is free or on its way
-//! doesn't hold its request as well as those of the other jobs. A request that needs
-//! more room than one runner frees costs as many as it needs, and room that something
-//! else took no longer counts.
+//! doesn't hold its request as well as those of the other jobs. Room that something else
+//! took no longer counts. A request that needs more room than one runner frees costs a
+//! runner in each pass until it fits, as it did before #437: places come back one at a
+//! time, and smaller requests may take each of them first (#477).
 //!
 //! Which request a runner went for is not noted: a pool makes new ones all the time,
 //! and any of them may be the one a job waits for.
@@ -177,6 +178,8 @@ pub(super) struct Coming {
     /// Of each machine a runner was given up on, for each of its resource domains
     /// that runner was in: what is left once they all are gone.
     machines: Vec<(String, Vec<Amount>)>,
+    /// The same for each of those runners, once it alone is gone.
+    one_by_one: Vec<(String, Vec<Vec<Amount>>)>,
     /// How many runners of each pool were given up.
     places: HashMap<String, usize>,
 }
@@ -199,18 +202,25 @@ impl Coming {
             }
         }
         for (machine, runners) in machines {
-            let left: Vec<(i64, i64, i64)> = sqlx::query_as(LEFT_ON_THE_MACHINE)
-                .bind(serde_json::to_string(&runners)?)
-                .bind(&machine)
-                .fetch_all(&mut *connection)
-                .await?;
-            let left = left
-                .into_iter()
-                .map(|(cpu, memory, disk)| [cpu, memory, disk])
-                .collect();
+            let left = left_without(&runners, &machine, connection).await?;
+            let mut each = Vec::with_capacity(runners.len());
+            for runner in &runners {
+                each.push(left_without(&[*runner], &machine, connection).await?);
+            }
+            coming.one_by_one.push((machine.clone(), each));
             coming.machines.push((machine, left));
         }
         Ok(coming)
+    }
+
+    /// Whether the place of a single runner that was given up on `machine`, with what is
+    /// free beside it, holds `needs`.
+    fn one_place_holds(&self, machine: &str, needs: Amount) -> bool {
+        self.one_by_one
+            .iter()
+            .filter(|(id, _)| id == machine)
+            .flat_map(|(_, each)| each)
+            .any(|left| !left.is_empty() && left.iter().all(|domain| holds(domain, needs)))
     }
 
     /// Which of the start requests with a job behind them have no place that is free or on
@@ -220,9 +230,10 @@ impl Coming {
     /// One counts as served only if the room holds it as well as the requests admission
     /// tries before it, with a job or without, both when all the room comes back at once
     /// and when it comes one place at a time. Otherwise its job costs a warm runner more.
-    /// It can still wait longer than for a runner of its own when it needs the room of
-    /// several, or when one before it whose pool is full gets a place there from a runner
-    /// that finishes elsewhere: that one is taken to need no room.
+    /// One that needs the room of several runners never does: a smaller one behind it may
+    /// take each place as it comes back. It can still wait longer than for a runner of its
+    /// own when one before it whose pool is full gets a place there from a runner that
+    /// finishes elsewhere: that one is taken to need no room.
     pub(super) fn without_a_place(
         &self,
         order: &[InLine],
@@ -293,7 +304,15 @@ impl Coming {
             // take what is left, mostly the worst for the one asked about.
             let mut fewest_first = ahead.clone();
             fewest_first.sort_by_key(|(_, on, _)| on.len());
-            if !may_go(asked) || !fits_behind(&ahead) || !fits_behind(&fewest_first) {
+            let one_place_is_enough = asked
+                .1
+                .iter()
+                .any(|index| self.one_place_holds(&machines[*index].0, needs(&asked.0.request)));
+            if !one_place_is_enough
+                || !may_go(asked)
+                || !fits_behind(&ahead)
+                || !fits_behind(&fewest_first)
+            {
                 unserved.insert(asked.0.request.id.clone());
             }
         }
@@ -368,14 +387,32 @@ const fn needs(request: &QueuedRequest) -> Amount {
     [request.cpu_millis, request.memory_mib, request.disk_bytes]
 }
 
+fn holds(left: &Amount, needs: Amount) -> bool {
+    left.iter().zip(needs).all(|(left, needs)| *left >= needs)
+}
+
+/// [`LEFT_ON_THE_MACHINE`] without `runners`.
+async fn left_without(
+    runners: &[&str],
+    machine: &str,
+    connection: &mut SqliteConnection,
+) -> Result<Vec<Amount>> {
+    let left: Vec<(i64, i64, i64)> = sqlx::query_as(LEFT_ON_THE_MACHINE)
+        .bind(serde_json::to_string(runners)?)
+        .bind(machine)
+        .fetch_all(connection)
+        .await?;
+    Ok(left
+        .into_iter()
+        .map(|(cpu, memory, disk)| [cpu, memory, disk])
+        .collect())
+}
+
 /// Takes the room for one request from the first machine of `on` that has it. It has to
 /// fit into every domain the runners were in: a machine reports only one today.
 fn take(left: &mut [(usize, Vec<Amount>)], on: &[usize], needs: Amount) -> bool {
     for (_, domains) in left.iter_mut().filter(|(index, _)| on.contains(index)) {
-        if domains
-            .iter()
-            .all(|domain| domain.iter().zip(needs).all(|(left, needs)| *left >= needs))
-        {
+        if domains.iter().all(|domain| holds(domain, needs)) {
             for (left, needs) in domains
                 .iter_mut()
                 .flat_map(|domain| domain.iter_mut().zip(needs))
@@ -431,10 +468,29 @@ mod tests {
     /// Which of `cases`, in the order of admission, have no place, when each of `left`
     /// has that much CPU and `places` runners of pool `a` went.
     fn unserved(left: &[(&str, i64)], places: usize, cases: &[Case]) -> Vec<String> {
+        // As if one runner had held all of it.
+        let one_by_one: Vec<_> = left.iter().map(|(on, cpu)| (*on, vec![*cpu])).collect();
+        unserved_with(left, &one_by_one, places, cases)
+    }
+
+    /// The same, when each runner that went leaves as much as `one_by_one` says.
+    fn unserved_with(
+        left: &[(&str, i64)],
+        one_by_one: &[(&str, Vec<i64>)],
+        places: usize,
+        cases: &[Case],
+    ) -> Vec<String> {
         let coming = Coming {
             machines: left
                 .iter()
                 .map(|(machine, cpu)| ((*machine).to_owned(), vec![[*cpu, 100, 0]]))
+                .collect(),
+            one_by_one: one_by_one
+                .iter()
+                .map(|(machine, each)| {
+                    let each = each.iter().map(|cpu| vec![[*cpu, 100, 0]]).collect();
+                    ((*machine).to_owned(), each)
+                })
                 .collect(),
             places: HashMap::from([("a".to_owned(), places)]),
         };
@@ -486,6 +542,22 @@ mod tests {
         ];
         let ids: Vec<_> = one_at_a_time(&order).into_iter().map(|it| it.id).collect();
         assert_eq!(ids, ["first-pools", "b1", "b2", "c1"]);
+    }
+
+    /// The room of two runners holds the large request, but comes back in two parts, and
+    /// the small one may take the first. So it goes on costing runners, as on its own.
+    /// Once one place holds it with what is free beside it, it costs no more.
+    #[test]
+    fn a_request_that_needs_the_room_of_several_is_never_served_by_parts() {
+        let large = (request("1", "a", 2000, false), true, &["m1"][..]);
+        let small = (request("2", "b", 1000, false), true, &["m1"][..]);
+        let both = [("m1", 2000)];
+        for cases in [vec![large.clone()], vec![large.clone(), small]] {
+            let parts = unserved_with(&both, &[("m1", vec![1000, 1000])], 2, &cases);
+            assert!(parts.contains(&"1".to_owned()), "{parts:?}");
+            let one = unserved_with(&both, &[("m1", vec![1000, 2000])], 2, &cases);
+            assert!(!one.contains(&"1".to_owned()), "{one:?}");
+        }
     }
 
     /// One that waits for a prepare elsewhere costs no runner, but may take the place.

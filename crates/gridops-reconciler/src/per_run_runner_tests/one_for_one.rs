@@ -350,9 +350,11 @@ async fn a_newer_request_of_the_jobs_pool_costs_no_second_runner() -> Result<()>
     fleet.finish().await
 }
 
-/// A job whose runner needs the room of two costs two warm runners, and not a third.
+/// A job whose runner needs the room of two costs a warm runner in each pass until it
+/// fits, as before #437. Were it to stop at two, a smaller request could take each place
+/// as it comes back, and the job would wait longer than it did (#477).
 #[tokio::test]
-async fn a_job_that_needs_more_room_costs_as_many_runners_as_it_needs() -> Result<()> {
+async fn a_job_that_needs_the_room_of_several_costs_a_runner_in_each_pass() -> Result<()> {
     let (fleet, runners) = jobs_of_another_pool(3, 1).await?;
     let database = &fleet.setup.app.database;
     sql(
@@ -367,7 +369,7 @@ async fn a_job_that_needs_more_room_costs_as_many_runners_as_it_needs() -> Resul
         fleet.pass().await?;
         counts.push(left(database, &runners).await?.len());
     }
-    assert_eq!(counts, [2, 1, 1, 1], "warm runners after each pass");
+    assert_eq!(counts, [2, 1, 0, 0], "warm runners after each pass");
     fleet.finish().await
 }
 

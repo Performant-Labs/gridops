@@ -316,9 +316,8 @@ Known problems in the current release are in the README's
   until the first place was free, so a pool could lose all its warm runners for one
   job. GridOps now counts the room that is on its way back, for the requests in the
   order in which they get it: a job behind an older request still costs one more. A job
-  whose runner needs more room than one runner frees costs as many as it needs, or more
-  if several machines could take it. After a restart a job may cost one more. No
-  migration. (#437)
+  whose runner needs more room than one runner frees still costs one in each pass
+  until it fits. After a restart a job may cost one more. No migration. (#437)
 - **An idle runner that GitHub gives no answer about no longer holds up a waiting
   run without a limit.** After 5 minutes of errors about one runner the pool's
   Events show a warning; after 10 its place no longer counts as room for a run,
