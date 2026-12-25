@@ -422,6 +422,7 @@ enough data never raises one.
 | `disk:<host>` | critical or warning | the Overview's disk alarm, from the same read (`crate::resources::fleet_root_disks`, #240): `disk::alarm_for` on the newest sample's free space against the root disk's observed size (`fleet_observed_domains`, not the admin-set budget), only for an approved machine that is not retired and whose heartbeat (`last_heartbeat_at`) is at most 120 s old |
 | `io-pressure:<host>` | warning | the machine's disks have stalled it for 15 minutes (#363): every root sample with `observed_at` in `[now − 15 min, now]` has `io_full_avg300_basis_points` ≥ 500 (`full avg300` ≥ 5.00 %), and the samples cover the window: at least 2, the oldest at most 2 min after its start, the newest at most 2 min before `now`, and no two in a row more than 2 min apart (#374; eight of the agent's 15 s heartbeats). A sample with no reading (an older agent's, a kernel without PSI) is never high, so it holds the concern off. One bounded range per machine on `host_samples_host_time_idx`. Keyed by the machine, not the disk, so the key stays the same when the busiest disk changes. Title "host-i is under I/O pressure"; `detail` gives the newest `full avg300` and names the busiest disk by util in the newest sample, with its util and await, and leaves the disk out when none is known; links to the machine's row (`/fleet/health#machine-<host>`); `since` is `null`. It clears on the first read whose window has a sample under 5.00 %. **Thresholds:** the loaded host of gridops#352 read `full avg300` 6–7 % during CI waves (disk await 12–14 ms, util 75–79 %, queue depth 32), and fsync-sensitive tests failed there; the pipeline host, busy (load average around 30) but healthy, read 0.07 % and averaged 0.13 % over 19 days of uptime (`full total` over uptime). 5 % sits under the loaded figure and far over the healthy one, and 15 minutes of the 5-minute average is a CI wave, not one burst. I/O pressure never feeds `pressure_state`, admission or the score |
 | `unmatched-jobs` | critical | queued jobs no pool can run (the Overview's split, `fleet_queue_breakdown`, plus the waiting GitLab jobs no pool will run, #253) |
+| `empty-places:<pool>` | warning; info when every machine named is one someone paused, drained or put in maintenance, or new runners are paused in Settings | jobs of the pool that lack only a runner, and have none on its way, have waited while places on its machines stood empty for 2 minutes (#461, `docs/fleet-api.md` § Automatic limit). `detail` names each machine, how many places, for how long and the cause; links to the pool; `since` is the earliest start. Read from the budgets and the times of the capacity allocations of the last hour at most |
 | `oldest-queued` | critical over 10 min, warning over 5 min | the oldest queued job's wait, GitHub or GitLab; `detail` names the job and the repository (a GitLab job's project path) |
 | `uncertain:<host>` | warning | the machine has placements in state `uncertain` |
 | `cache-gate:<owner>/<repo>:<file>:<job>:<step>:<rule>` | warning | the latest daily cache-gate scan (#344, `docs/fleet-agent.md` § Skipping a workflow's own dependency cache) found rule CG1, CG2 or CG3 at that step: a `cache_gate_findings` row, mapped by `gridops_core::cache_gate::concerns`. Title names the repository and the rule; `detail` is the rule's message (the fix) as the checker rendered it; no link; `since` is the scan that first found it, kept while later scans still do |
@@ -659,6 +660,16 @@ a check whose work runs its statements from other threads (a multi-thread runtim
 task) keeps those threads' waits; CPU time itself still grows when the host slows the CPU (a busy
 hyperthread sibling, a lower clock); where there is no `schedstat` (macOS) the timings are
 wall-clock time, as before.
+
+That slower CPU still failed the 50 ms limit in CI (#487: 52 to 68 ms on two machines, all three
+attempts, for what takes about 20 ms on others). So before a write transaction over 50 ms fails a
+check, the check times a fixed piece of the same kind of work there and then: a transaction of
+1,000 small inserts on a database in memory, and 200 patterns compiled on a few threads, none of it
+the product's code. If that takes longer than on an ordinary machine, the limit is stretched in
+proportion, to 100 ms at most; a line in the log says so (`speed_check: allowed:`). A faster
+machine keeps the 50 ms. The synthetic week's 20 s stretch the same way
+(`speed_check::on_this_machine`); the limit of a statement does not. `compiling_the_rules_for_every_job_inside_the_transaction_fails_the_check` builds the
+fault in: a classifier compiled again for every job fails on a machine of any speed.
 
 Two more ways the check went wrong under load or by test order (#247): it waited a fixed 25 ms
 for the last statement's log line, which sqlx writes after the caller has its row, so a slow

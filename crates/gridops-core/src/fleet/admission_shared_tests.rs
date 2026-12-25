@@ -228,3 +228,35 @@ async fn an_outdated_request_hides_no_newer_one() -> Result<()> {
     assert_eq!(revision, 2);
     database.close().await
 }
+
+/// How long the write lock is held for an ordinary request while many of the first pool wait
+/// and none fits (#472). Prints the times: `cargo test -- --ignored --nocapture lock_time`.
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn lock_time_with_many_requests_of_the_first_pool() -> Result<()> {
+    for waiting in [1, 20, 100, 400] {
+        let database = full_machine(1500).await?;
+        ask(&database, "ordinary", "legacy-pool", PROFILE).await?;
+        for n in 0..waiting {
+            ask(&database, &format!("merge-{n}"), "merges", MERGES).await?;
+        }
+        settle_fixture_placement(&database).await?;
+        let ordinary: String = sqlx::query_scalar(
+            "SELECT id FROM workload_intents WHERE status='queued' AND pool_id='legacy-pool'",
+        )
+        .fetch_one(&database.pool)
+        .await?;
+        let mut tx = database.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let started = std::time::Instant::now();
+        let served =
+            crate::fleet::admission::serve_ahead(&mut tx, &Principal::Reconciler, &ordinary, 2)
+                .await?;
+        let took = started.elapsed();
+        println!("{waiting} waiting: {took:?}");
+        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+        assert_eq!(served, 0);
+        tx.rollback().await?;
+        database.close().await?;
+    }
+    Ok(())
+}

@@ -22,7 +22,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use sqlx::SqlitePool;
 
-use super::{JobCategory, classifier_cache::ClassifierCache, speed_check, testdata};
+use super::{JobCategory, category, classifier_cache::ClassifierCache, speed_check, testdata};
 use crate::{
     fleet::ExternalId,
     gitlab::{
@@ -189,12 +189,40 @@ async fn classifying_inside_a_gitlab_write_transaction_holds_the_lock_briefly() 
     let mut attempt = 0;
     speed_check::confirmed(|| {
         attempt += 1;
-        classify_inside_a_gitlab_write_transaction(attempt)
+        classify_inside_a_gitlab_write_transaction(attempt, false)
     })
     .await
 }
 
-async fn classify_inside_a_gitlab_write_transaction(attempt: i64) -> Result<()> {
+/// The check above still sees a classifier that does too much under the
+/// lock, on a machine of any speed (#487): one that compiles the rules again
+/// for every job fails every attempt.
+#[tokio::test]
+async fn compiling_the_rules_for_every_job_inside_the_transaction_fails_the_check() -> Result<()> {
+    let _serial = testdata::CLASSIFIER_TEST_LOCK.lock().await;
+    let mut attempt = 0;
+    let outcome = speed_check::confirmed(|| {
+        attempt += 1;
+        classify_inside_a_gitlab_write_transaction(attempt, true)
+    })
+    .await;
+    let error = match outcome {
+        Ok(()) => anyhow::bail!("compiling the rules for every job passed the check"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        error.contains("failed on all") && error.contains("held the write lock"),
+        "the failure is the write lock's, on every attempt: {error}"
+    );
+    Ok(())
+}
+
+/// With `compile_every_time`, each job also compiles all the rules, as a
+/// cache that never keeps its classifier would.
+async fn classify_inside_a_gitlab_write_transaction(
+    attempt: i64,
+    compile_every_time: bool,
+) -> Result<()> {
     let (directory, db) = database().await?;
     sqlx::query("INSERT INTO gitlab_connections (id,name,base_url,scope_kind,scope_id,scope_path,access_token_key,webhook_secret_key,created_at,updated_at) VALUES ('gl','gl','https://gitlab.example.test','project',7,'team/app','gl.token','gl.webhook',1,1)")
         .execute(&db)
@@ -241,6 +269,10 @@ async fn classify_inside_a_gitlab_write_transaction(attempt: i64) -> Result<()> 
             .execute(&mut *transaction)
             .await?;
         for job_id in 1..=50_u64 {
+            if compile_every_time {
+                let rules = category::load_rules(&mut transaction).await?;
+                std::hint::black_box(category::compile(&rules));
+            }
             record_gitlab_job(
                 &mut transaction,
                 &JobObservation {

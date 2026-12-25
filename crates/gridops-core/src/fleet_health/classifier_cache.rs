@@ -662,7 +662,9 @@ mod tests {
         let directory = directory_temp.path().to_path_buf();
         let db = connect_database_path(&directory.join("gridops.sqlite")).await?;
         let fleet = testdata::seed_fleet(&db).await?;
-        let now = now_millis();
+        // Past the minute of any earlier test's check through the
+        // process-wide cache, so that the rule below is looked up.
+        let now = now_millis() + 20 * 60_000;
         sqlx::query(
             "INSERT INTO job_category_rules (position,category,field,pattern,created_at,updated_at)
              VALUES (4,'deploy','repository','^acme/',?,?)",

@@ -602,6 +602,8 @@ pub(crate) async fn collect_live(
             .await?
             .into_iter()
             .collect();
+    let waits = super::empty_places::with_gitlab(&queue.queue.runnable, &gitlab_waiting);
+    concerns.extend(super::empty_places::concerns(db, &waits, &names, now).await?);
     let mut by_pool = queue.queue.by_pool.clone();
     for (pool_id, jobs) in gitlab_by_pool {
         *by_pool.entry(pool_id).or_default() += jobs;
@@ -781,7 +783,7 @@ fn command_noun(kind: &str) -> &str {
 /// `42 s`, `7 min`, `10 min 1 s` under an hour, then `1 h 8 min` and
 /// `3 d 1 h`, as the live strip's "Oldest job waited 1 h 8 min" reads
 /// (#258); `1 h` and `2 d` when the smaller unit is zero.
-fn span_text(millis: i64) -> String {
+pub(super) fn span_text(millis: i64) -> String {
     let seconds = millis.max(0) / 1_000;
     let (minutes, seconds) = (seconds / 60, seconds % 60);
     let (hours, minutes) = (minutes / 60, minutes % 60);

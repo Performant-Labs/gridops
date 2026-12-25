@@ -12,9 +12,9 @@ import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { SearchableSelect } from "~/components/ui/searchable-select";
 import { useRefreshInterval } from "~/lib/use-refresh-interval";
-import { formatRelativeTime } from "~/lib/utils";
+import { formatDateTime, formatRelativeTime } from "~/lib/utils";
 import { getPoolCapacity, getPoolProfile, getPoolQueue, savePoolProfile } from "./admin-api";
-import { runnerLimitText } from "./runner-limit";
+import { emptyPlacesNotice, runnerLimitText } from "./runner-limit";
 import type { PlatformInput, Profile, ProfileInput } from "./admin-contracts";
 import { fleetErrorMessage, isForbidden } from "./fleet-ui";
 
@@ -125,7 +125,21 @@ function RunnerLimit({ poolId }: { poolId: string }) {
     refetchInterval: refetchInterval ?? false,
   });
   if (!capacity.data) return null;
-  return <p className="px-4 py-3 text-sm text-muted-foreground">{runnerLimitText(capacity.data)}</p>;
+  const { emptyPlaces } = capacity.data;
+  const notice = emptyPlacesNotice(emptyPlaces, (at) => formatDateTime(new Date(at).toISOString()));
+  return (
+    <div className="space-y-2 px-4 py-3">
+      <p className="text-sm text-muted-foreground">
+        {runnerLimitText(capacity.data)}
+        {emptyPlaces === null ? " Whether places stand empty while jobs wait is unknown right now." : null}
+      </p>
+      {notice ? (
+        <Callout title={notice.title} tone={notice.tone}>
+          {notice.lines.map((line) => <span className="block" key={line}>{line}</span>)}
+        </Callout>
+      ) : null}
+    </div>
+  );
 }
 
 /** Runners this pool queued that no machine has taken yet, and why. */
