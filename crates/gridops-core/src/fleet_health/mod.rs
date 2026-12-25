@@ -388,7 +388,7 @@ pub struct HostLiveStats {
     pub io_pressure: Option<IoPressureReadV1>,
     pub io_disks: Vec<DiskIoReadV1>,
     /// Start failures in the last hour: the machine's `placement_failed`
-    /// events that `start_health::is_start_failure` puts on it, as the start
+    /// events that `start_health::counted_failure` puts on it, as the start
     /// gate and the machine rollup count them (not an operator's release or
     /// a runner removed before its start, #253).
     pub start_failures_last_hour: u32,

@@ -12,7 +12,7 @@
 //! - `start_attempts`: placements of the machine that reached `starting` in
 //!   the hour; `uncertain_placements`: those that ended `uncertain` in it;
 //! - `start_failures_json`: `placement_failed` events of the hour that
-//!   `start_health::is_start_failure` counts, by reason code.
+//!   `start_health::counted_failure` counts, by reason code.
 //!
 //! `rollup_hour(db, hour, now)` writes one hour idempotently;
 //! `run_pass(db, now)` is the per-pass entry, as for #191.

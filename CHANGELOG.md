@@ -309,6 +309,10 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- A restart of GridOps could keep a healthy machine out of use for 15 minutes:
+  the runner starts it broke off counted as the machine's failures and closed
+  its start gate. They are still retried, but no longer count, and fleet health
+  no longer warns about them. (#493)
 - A GitHub runner registration could stay for good when its runner registered
   itself while GitHub was still answering that it knew none: the note to look
   again was deleted together with the older one it had renewed. A note written

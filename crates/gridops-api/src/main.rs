@@ -93,6 +93,15 @@ async fn main() -> Result<()> {
     let state = AppState::new(config.clone(), database, vault, github, bitbucket)?
         .with_gitlab(std::sync::Arc::new(GitLabClient::new()?));
     state.validate_api().await?;
+    // #493: starts this restart broke off are not their machine's failure.
+    if let Err(error) = gridops_core::fleet::server_restart::record_start(
+        &state.database,
+        gridops_core::now_millis(),
+    )
+    .await
+    {
+        tracing::warn!(error = ?error, "could not record the start of the API; starts it broke off count against their machines");
+    }
     // #204: the fleet health page's speed indexes, read now and every few
     // minutes, so no page waits on them.
     let _speed_refresher = state.fleet_health.start_speed_refresher();

@@ -197,6 +197,9 @@ def is_start_failure(detail_json):
         detail = json.loads(detail_json)
     except ValueError:
         detail = {}
+    if detail.get("server_restarted") is True:
+        # GridOps' own restart broke the start off.
+        return False
     reason = detail.get("reason") or ""
     if reason == "agent_reported":
         # The codes an agent reports that are not the machine's fault.

@@ -899,6 +899,10 @@ its retention cleanup on each pass.
   `windowMinutes`, `since` (the oldest failure counted), `until` (when it is
   reconsidered if nothing else changes) and `message`, for example "Not
   accepting new runners: 3 start failures in the last 15 minutes." A start
+  or prepare that a restart of GridOps itself broke off doesn't count: its
+  `placement_failed` event carries `server_restarted: true`. It is retried
+  like any other. This needs a machine that was in contact until GridOps
+  stopped; what it loses after it is back counts as usual. A start
   that succeeds on the machine lifts it at once. So does an operator, once
   they have fixed the cause, with `POST /api/v1/fleet/hosts/{host_id}/start-gate/lift`
   (`fleet:operate`, no body). It answers `200` with `status` `lifted` and the

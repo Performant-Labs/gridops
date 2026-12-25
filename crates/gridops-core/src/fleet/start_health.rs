@@ -17,7 +17,10 @@
 use serde_json::Value;
 use sqlx::{Row as _, Sqlite, Transaction};
 
-use super::failure::{PLACEMENT_FAILED_EVENT, PlacementFailureReason};
+use super::{
+    failure::{PLACEMENT_FAILED_EVENT, PlacementFailureReason},
+    server_restart::SERVER_RESTARTED,
+};
 
 /// Start failures, with no successful start after them, that take a machine
 /// out of placement. Three keeps a machine that loses one start in five or
@@ -74,6 +77,19 @@ pub fn is_start_failure(reason: PlacementFailureReason, agent_code: Option<&str>
         | PlacementFailureReason::RegistrationTimedOut
         | PlacementFailureReason::Unknown => false,
     }
+}
+
+/// The reason of a recorded `placement_failed` event, when it counts as the
+/// machine's start failure: [`is_start_failure`], and no restart of `GridOps`
+/// caused it (#493). The start gate, fleet health and the machine rollup all
+/// judge the events by this.
+#[must_use]
+pub fn counted_failure(detail: &Value) -> Option<PlacementFailureReason> {
+    let text = |key| detail.get(key).and_then(Value::as_str);
+    let reason = PlacementFailureReason::from_code(text("reason").unwrap_or(""));
+    (is_start_failure(reason, text("agent_code"))
+        && detail.get(SERVER_RESTARTED) != Some(&Value::Bool(true)))
+    .then_some(reason)
 }
 
 /// Whether a failed start is worth starting again: a start failure on the
@@ -164,12 +180,7 @@ pub async fn start_gate(
         .filter(|row| {
             let detail: Value =
                 serde_json::from_str(&row.get::<String, _>("detail_json")).unwrap_or_default();
-            is_start_failure(
-                PlacementFailureReason::from_code(
-                    detail.get("reason").and_then(Value::as_str).unwrap_or(""),
-                ),
-                detail.get("agent_code").and_then(Value::as_str),
-            )
+            counted_failure(&detail).is_some()
         })
         .map(|row| row.get("created_at"))
         .collect();
@@ -290,5 +301,26 @@ mod tests {
         // neither counts towards the start gate nor is retried elsewhere.
         assert!(!is_start_failure(R::RegistrationTimedOut, None));
         assert!(!is_start_failure(R::Unknown, None));
+    }
+
+    /// #493: the restart takes a failure out of the count, not out of the retry.
+    #[test]
+    fn a_failure_the_servers_restart_caused_does_not_count() {
+        use serde_json::json;
+        let lost = json!({"reason": "agent_session_lost"});
+        assert_eq!(
+            counted_failure(&lost),
+            Some(PlacementFailureReason::AgentSessionLost)
+        );
+        let restarted = json!({"reason": "agent_session_lost", "server_restarted": true});
+        assert_eq!(counted_failure(&restarted), None);
+        assert!(is_retryable_start_failure(
+            PlacementFailureReason::AgentSessionLost,
+            None
+        ));
+        assert_eq!(
+            counted_failure(&json!({"reason": "operator_released"})),
+            None
+        );
     }
 }

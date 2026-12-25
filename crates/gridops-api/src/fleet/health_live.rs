@@ -32,9 +32,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use gridops_core::cache_gate::{self, StoredFinding, Unscanned};
 use gridops_core::disk;
-use gridops_core::fleet::failure::{PLACEMENT_FAILED_EVENT, PlacementFailureReason};
+use gridops_core::fleet::failure::PLACEMENT_FAILED_EVENT;
 use gridops_core::fleet::registry::{COMMAND_UNDELIVERED_EVENT, host_live_reads};
-use gridops_core::fleet::start_health::is_start_failure;
+use gridops_core::fleet::server_restart::SERVER_RESTARTED;
+use gridops_core::fleet::start_health::counted_failure;
 use gridops_core::fleet::targets::{PoolOverItsMachines, pools_over_their_machines};
 use gridops_core::fleet_health::{
     Concern, ConcernSubject, FleetLiveStats, HostLiveStats, JobCategory, OldestQueued, PoolQueue,
@@ -174,7 +175,7 @@ pub(crate) async fn collect_live(
         }
 
         // Its start failures in the last hour, as the start gate and the
-        // machine rollup count them (`is_start_failure`): not every
+        // machine rollup count them (`counted_failure`): not every
         // `placement_failed` event, which `failed_placements_last_hour`
         // counts for `/fleet/hosts` (#253).
         let failures =
@@ -732,7 +733,7 @@ async fn cache_gate_concerns(db: &SqlitePool) -> anyhow::Result<Vec<Concern>> {
 }
 
 /// The times of `host_id`'s start failures in `[from, to]`: its
-/// `placement_failed` events that `start_health::is_start_failure` puts on
+/// `placement_failed` events that `start_health::counted_failure` puts on
 /// the machine, read and judged as `start_gate` and the machine rollup read
 /// them. One bounded read on `fleet_events_host_kind_time_idx`.
 async fn start_failures_since(
@@ -755,12 +756,7 @@ async fn start_failures_since(
         .into_iter()
         .filter(|(_, detail_json)| {
             let detail: Value = serde_json::from_str(detail_json).unwrap_or_default();
-            is_start_failure(
-                PlacementFailureReason::from_code(
-                    detail.get("reason").and_then(Value::as_str).unwrap_or(""),
-                ),
-                detail.get("agent_code").and_then(Value::as_str),
-            )
+            counted_failure(&detail).is_some()
         })
         .map(|(created_at, _)| created_at)
         .collect())
@@ -787,14 +783,18 @@ async fn undelivered_since(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(created_at, detail_json)| {
+        .filter_map(|(created_at, detail_json)| {
             let detail: Value = serde_json::from_str(&detail_json).unwrap_or_default();
+            // GridOps was away, not the machine slow (#493).
+            if detail.get(SERVER_RESTARTED) == Some(&Value::Bool(true)) {
+                return None;
+            }
             let kind = detail
                 .get("kind")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_owned();
-            (created_at, kind)
+            Some((created_at, kind))
         })
         .collect())
 }
@@ -1295,7 +1295,7 @@ mod tests {
 
     /// #253 item 1: a machine's start failures in the last hour are the
     /// `placement_failed` events the start gate and the machine rollup count
-    /// (`start_health::is_start_failure`): an operator's release, a runner
+    /// (`start_health::counted_failure`): an operator's release, a runner
     /// removed before its start, a registration timeout or a cancelled
     /// command are not the machine's start failures.
     #[tokio::test]
@@ -1315,6 +1315,17 @@ mod tests {
         ] {
             testdata::insert_placement_failure(&seeded.db, &host_i, at, reason, agent_code).await?;
         }
+        // One that GridOps' own restart broke off (#493).
+        let at = NOW - 5 * MINUTE;
+        testdata::insert_placement_failure(&seeded.db, &host_i, at, Reason::AgentSessionLost, None)
+            .await?;
+        sqlx::query(
+            "UPDATE fleet_events SET detail_json=json_set(detail_json,'$.server_restarted',json('true'))
+              WHERE kind='placement_failed' AND created_at=?",
+        )
+        .bind(at)
+        .execute(&seeded.db)
+        .await?;
         assert_eq!(
             host_stats(&seeded, "host-i")
                 .await?
@@ -1932,11 +1943,13 @@ mod tests {
     -> Result<()> {
         let seeded = Seeded::new().await?;
         let host_i = seeded.id("host-i")?;
-        for (kind, at) in [
-            ("start_runner", NOW - 5 * MINUTE),
-            ("start_runner", NOW - 20 * MINUTE),
-            ("inspect", NOW - 50 * MINUTE),
-            ("start_runner", NOW - 61 * MINUTE),
+        for (kind, at, restarted) in [
+            ("start_runner", NOW - 5 * MINUTE, false),
+            ("start_runner", NOW - 20 * MINUTE, false),
+            ("inspect", NOW - 50 * MINUTE, false),
+            ("start_runner", NOW - 61 * MINUTE, false),
+            // GridOps' own restart (#493).
+            ("cleanup", NOW - 6 * MINUTE, true),
         ] {
             sqlx::query(
                 "INSERT INTO fleet_events (id,host_id,kind,detail_json,created_at)
@@ -1944,7 +1957,7 @@ mod tests {
             )
             .bind(uuid::Uuid::new_v4().to_string())
             .bind(&host_i)
-            .bind(serde_json::json!({ "kind": kind }).to_string())
+            .bind(serde_json::json!({"kind": kind, "server_restarted": restarted}).to_string())
             .bind(at)
             .execute(&seeded.db)
             .await?;
