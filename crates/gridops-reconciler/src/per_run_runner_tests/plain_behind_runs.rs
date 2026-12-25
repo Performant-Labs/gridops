@@ -37,7 +37,7 @@ pub(super) fn plain_jobs(minutes: &[i64]) -> String {
 
 /// The run of each runner `pool-gh` still has, in the order they were asked for;
 /// `None` for a plain one.
-async fn asked_for(database: &SqlitePool) -> Result<Vec<Option<i64>>> {
+pub(super) async fn asked_for(database: &SqlitePool) -> Result<Vec<Option<i64>>> {
     Ok(sqlx::query_scalar(
         "SELECT target_run_id FROM runners WHERE pool_id='pool-gh' AND deleted_at IS NULL
             AND status IN ('starting','online','idle') ORDER BY rowid",

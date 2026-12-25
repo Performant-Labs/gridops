@@ -1,9 +1,10 @@
 /** Verifies fleet administration paths, bodies and response parsing. */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  deleteHost, getPoolProfile, listHostGrants, listTargets, savePoolProfile, setBackendEnabled, setHostGrant, setHostLifecycle,
+  deleteHost, getPoolCapacity, getPoolProfile, listHostGrants, listTargets, savePoolProfile, setBackendEnabled, setHostGrant, setHostLifecycle,
 } from "../src/features/fleet/admin-api";
 import type { ProfileInput } from "../src/features/fleet/admin-contracts";
+import { runnerLimitText } from "../src/features/fleet/runner-limit";
 
 const hostId = "00000001-0000-4000-8000-000000000001";
 const backendId = "00000002-0000-4000-8000-000000000001";
@@ -16,6 +17,24 @@ const profileInput: ProfileInput = {
 const calls = (fetcher: ReturnType<typeof vi.fn>) => fetcher.mock.calls as Array<[string, RequestInit]>;
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe("a pool's limit", () => {
+  const read = async (body: unknown) => {
+    const fetcher = vi.fn().mockResolvedValue(Response.json(body));
+    vi.stubGlobal("fetch", fetcher);
+    const text = runnerLimitText(await getPoolCapacity("pool-1"));
+    expect(calls(fetcher)[0]?.[0]).toBe("/api/v1/fleet/pools/pool-1/capacity");
+    return text;
+  };
+
+  it("says who sets it and what places each machine has", async () => {
+    const counts = { minCount: 0, desiredCount: 1 };
+    const machines = [{ hostId, name: "one", places: 10 }, { hostId: backendId, name: "two", places: 10 }];
+    expect(await read({ ...counts, maxCount: 20, automatic: true, machines })).toBe("At most 20 runners, set by its machines. Places: one 10, two 10.");
+    expect(await read({ ...counts, maxCount: 16, automatic: false, machines })).toBe("At most 16 runners, a fixed limit. Places: one 10, two 10.");
+    expect(await read({ ...counts, maxCount: 1, automatic: true, machines: [] })).toBe("At most 1 runner, set by its machines. No active machine has places for it.");
+  });
+});
 
 describe("fleet admin browser transport", () => {
   it("sends empty-response mutations as same-origin JSON without retrying", async () => {
@@ -48,7 +67,7 @@ describe("fleet admin browser transport", () => {
   });
 
   it("reads targets, grants and pool profiles and saves a profile with PUT", async () => {
-    const profile = { ...profileInput, platforms: profileInput.platforms.map((platform) => ({ ...platform, id: targetId, revision: 2 })), targetIds: [targetId], hostIds: [hostId], exclusiveLabels: true, inMemoryTmp: true };
+    const profile = { ...profileInput, platforms: profileInput.platforms.map((platform) => ({ ...platform, id: targetId, revision: 2 })), targetIds: [targetId], hostIds: [hostId], exclusiveLabels: true, inMemoryTmp: true, firstOnSharedMachines: true };
     const fetcher = vi.fn()
       .mockResolvedValueOnce(Response.json({ items: [{ id: targetId, kind: "github_repository", label: "acme/api" }] }))
       .mockResolvedValueOnce(Response.json({ items: [{ targetId, label: "acme/api", allowSchedule: true, allowNative: false, allowDockerSocket: false }] }))
@@ -64,10 +83,10 @@ describe("fleet admin browser transport", () => {
     await expect(getPoolProfile("fleet-pool")).rejects.toMatchObject({ code: "invalid_response" });
 
     // A server from before pinning (#131) sends no hostIds: the profile reads as unpinned. Nor does one from
-    // before them send exclusiveLabels (#134) or inMemoryTmp (#394), which read as off.
-    const { hostIds: _pins, exclusiveLabels: _exclusive, inMemoryTmp: _tmp, ...unpinned } = profile;
+    // before them send exclusiveLabels (#134), inMemoryTmp (#394) or firstOnSharedMachines (#461), which read as off.
+    const { hostIds: _pins, exclusiveLabels: _exclusive, inMemoryTmp: _tmp, firstOnSharedMachines: _first, ...unpinned } = profile;
     fetcher.mockResolvedValueOnce(Response.json({ item: unpinned }));
-    await expect(getPoolProfile("fleet-pool")).resolves.toEqual({ item: { ...unpinned, hostIds: [], exclusiveLabels: false, inMemoryTmp: false } });
+    await expect(getPoolProfile("fleet-pool")).resolves.toEqual({ item: { ...unpinned, hostIds: [], exclusiveLabels: false, inMemoryTmp: false, firstOnSharedMachines: false } });
 
     const sent = calls(fetcher);
     expect(sent.map(([path]) => path)).toEqual([

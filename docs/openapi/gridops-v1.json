@@ -302,6 +302,24 @@
         "required": ["lifecycle", "expectedRevision"],
         "additionalProperties": false
       },
+      "RenameRequest": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "description": "The new name. Spaces around it are removed; what is left has 1 to 128 characters and no control or invisible characters. No other machine that is not retired may have it, whatever the case." },
+          "expectedRevision": { "type": "integer", "minimum": 1, "description": "The machine's `policyRevision` as last read." }
+        },
+        "required": ["name", "expectedRevision"],
+        "additionalProperties": false
+      },
+      "RenameResponse": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 128, "description": "The name as stored." },
+          "revision": { "type": "integer", "minimum": 1, "description": "The machine's `policyRevision` now." }
+        },
+        "required": ["name", "revision"],
+        "additionalProperties": false
+      },
       "BackendEnabledRequest": {
         "type": "object",
         "properties": { "enabled": { "type": "boolean" } },
@@ -2787,7 +2805,7 @@
       "put": {
         "tags": ["fleet-operate"],
         "summary": "Save the pool's fleet execution profile",
-        "description": "Saves the pool's fleet execution profile. An optional `hostIds` (a list of machine ids, at most 64) pins the pool to those machines; `[]` clears the pin, and leaving it out keeps the current pin. An optional `exclusiveLabels` (boolean) makes the pool's runners skip the catch-all `self-hosted-linux` / `self-hosted-macos` label; leaving it out keeps the current setting. An optional `inMemoryTmp` (boolean, off by default) keeps `/tmp` of the pool's Docker runners in memory, at most 1 GiB of the runner's own memory limit; leaving it out keeps the current setting, and a save that leaves it on with `memoryMib` below 2048 is refused. `mode` `persistent` with `enabled` `true` is refused while the pool's `perRunRunners` is on (`400`, `invalid_request`, the reason in `message`), unless the pool had both already. See docs/fleet-api.md, Per-run runners, Pinning a pool to machines, Exclusive pools and In-memory `/tmp`.",
+        "description": "Saves the pool's fleet execution profile. An optional `hostIds` (a list of machine ids, at most 64) pins the pool to those machines; `[]` clears the pin, and leaving it out keeps the current pin. An optional `exclusiveLabels` (boolean) makes the pool's runners skip the catch-all `self-hosted-linux` / `self-hosted-macos` label; leaving it out keeps the current setting. An optional `inMemoryTmp` (boolean, off by default) keeps `/tmp` of the pool's Docker runners in memory, at most 1 GiB of the runner's own memory limit; leaving it out keeps the current setting, and a save that leaves it on with `memoryMib` below 2048 is refused. An optional `firstOnSharedMachines` (boolean, off by default) gives a place that comes free on a machine to this pool's waiting runners before those of the other pools there; leaving it out keeps the current setting. `mode` `persistent` with `enabled` `true` is refused while the pool's `perRunRunners` is on (`400`, `invalid_request`, the reason in `message`), unless the pool had both already. See docs/fleet-api.md, Per-run runners, Pinning a pool to machines, Exclusive pools, In-memory `/tmp` and First on shared machines.",
         "security": [{ "bearerAuth": ["fleet:operate"] }, { "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/PoolId" }],
         "requestBody": {
@@ -2803,7 +2821,7 @@
     "/api/v1/fleet/pools/{pool_id}/capacity": {
       "get": {
         "tags": ["fleet-read"],
-        "summary": "Pool runner counts (desired, min, max)",
+        "summary": "Pool runner counts (minCount, desiredCount, maxCount), whether the maximum is automatic, and the places per machine (machines: hostId, name, places)",
         "security": [{ "bearerAuth": ["fleet:read"] }, { "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/PoolId" }],
         "responses": {
@@ -2813,7 +2831,7 @@
       },
       "put": {
         "tags": ["fleet-operate"],
-        "summary": "Set pool runner counts",
+        "summary": "Set pool runner counts: minCount, desiredCount and either maxCount or automatic: true",
         "security": [{ "bearerAuth": ["fleet:operate"] }, { "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/PoolId" }],
         "requestBody": {
@@ -2931,6 +2949,23 @@
         "parameters": [{ "$ref": "#/components/parameters/HostId" }],
         "responses": {
           "200": { "description": "`{status: \"lifted\" | \"not_gated\", item}`, where `item` is the machine's read after the call (`HostReadV1`).", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "$ref": "#/components/responses/ErrorResponse" }
+        }
+      }
+    },
+    "/api/v1/fleet/hosts/{host_id}/name": {
+      "put": {
+        "tags": ["fleet-operate"],
+        "summary": "Rename a machine",
+        "description": "Changes the name shown for the machine, in any lifecycle, and nothing else about it: its id, credential, grants, budget and running jobs stay, and its agent needs no restart. The agent's reconnects, inventories and restarts, and a recovery with `enroll --replace`, keep the new name. A malformed or taken name is `400 invalid_request` with the reason in `message`; a stale `expectedRevision` is `409 revision_conflict`; a deleted machine is `404 not_found`. A rename raises the revision, so a recovery code issued before it no longer works. It records a `fleet.host.renamed` audit entry and event (kind `host_renamed`) with the old and the new name. Sending the name the machine already has changes and records nothing.",
+        "security": [{ "bearerAuth": ["fleet:operate"] }, { "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/HostId" }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RenameRequest" } } }
+        },
+        "responses": {
+          "200": { "description": "The name now shown, with the machine's new revision", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RenameResponse" } } } },
           "default": { "$ref": "#/components/responses/ErrorResponse" }
         }
       }

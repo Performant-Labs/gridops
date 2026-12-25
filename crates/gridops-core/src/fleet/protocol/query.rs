@@ -561,6 +561,8 @@ pub enum HostEventKindV1 {
     PlacementRetried,
     /// An operator lifted the machine's start gate early (#397).
     StartGateLifted,
+    /// An operator changed the machine's name (#459).
+    HostRenamed,
     PlacementChanged,
     CommandChanged,
     Other,

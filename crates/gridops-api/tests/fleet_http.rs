@@ -29,6 +29,8 @@ mod api_process;
 mod agent;
 #[path = "fleet_http/api_tokens.rs"]
 mod api_tokens;
+#[path = "fleet_http/automatic_limit.rs"]
+mod automatic_limit;
 #[path = "fleet_http/bootstrap_retry.rs"]
 mod bootstrap_retry;
 #[path = "fleet_http/budget.rs"]
@@ -45,6 +47,8 @@ mod compat;
 mod delete_during_start;
 #[path = "fleet_http/disk_alerts.rs"]
 mod disk_alerts;
+#[path = "fleet_http/first_on_shared_machines.rs"]
+mod first_on_shared_machines;
 #[path = "fleet_http/host_delete.rs"]
 mod host_delete;
 #[path = "fleet_http/in_memory_tmp.rs"]
@@ -75,6 +79,8 @@ mod query;
 mod recovery;
 #[path = "fleet_http/release_preflight.rs"]
 mod release_preflight;
+#[path = "fleet_http/rename.rs"]
+mod rename;
 #[path = "fleet_http/snapshot_retention_setting.rs"]
 mod snapshot_retention_setting;
 #[path = "fleet_http/start_gate_lift.rs"]
@@ -89,6 +95,8 @@ mod tart_outage;
 mod token_access;
 #[path = "fleet_http/uncertain.rs"]
 mod uncertain;
+#[path = "fleet_http/unconfirmed_removals.rs"]
+mod unconfirmed_removals;
 #[path = "fleet_http/webhooks.rs"]
 mod webhooks;
 

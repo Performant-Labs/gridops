@@ -4530,6 +4530,94 @@ async fn requests_of_runners_that_are_gone_take_no_turn_and_the_others_keep_thei
     database.close().await
 }
 
+/// The requests of a pool that is first on shared machines (#461) come before all
+/// others, save one of each platform of another pool that got no place in the last
+/// hour, so that none starves. How long that request waits says nothing: requests are
+/// given up after ten minutes and made anew. Which requests a slice looks at does not
+/// change, so a first pool that no machine can serve hides nobody. With no first pool
+/// in line nothing changes.
+#[tokio::test]
+async fn requests_of_a_pool_that_is_first_come_before_the_others() -> Result<()> {
+    const MINUTE: i64 = 60_000;
+    let database = Database::ready().await?;
+    configure_default(&database).await?;
+    let mut conn = database.pool.acquire().await?;
+    sqlx::query("PRAGMA foreign_keys=OFF")
+        .execute(&mut *conn)
+        .await?;
+    let template: String = sqlx::query_scalar("SELECT id FROM pool_execution_profiles LIMIT 1")
+        .fetch_one(&mut *conn)
+        .await?;
+    let now = now_millis();
+    // (request, pool, minutes it has waited)
+    for (id, pool, waited) in [
+        ("a-1", "a", 9),
+        ("a-2", "a", 8),
+        ("a-3", "a", 5),
+        ("a-arm", "a", 1),
+        ("b-1", "b", 7),
+        ("b-2", "b", 6),
+        ("m-1", "m", 3),
+        ("m-2", "m", 2),
+        ("m-3", "m", 1),
+        // Placed already: pool a's last place on its first platform, and pool b's.
+        ("a-placed", "a", 61),
+        ("b-placed", "b", 59),
+    ] {
+        sqlx::query(
+            "INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,
+               target_id,expected_profile_revision,status,created_at,updated_at)
+             VALUES (?1,?1,1,'ci_runner',?2,
+               CASE WHEN ?2='m' THEN ?3 WHEN ?1='a-arm' THEN 'a-arm' ELSE ?2 END,'other',1,
+               CASE WHEN ?1 LIKE '%-placed' THEN 'admitted' ELSE 'queued' END,?4,?4)",
+        )
+        .bind(id)
+        .bind(pool)
+        .bind(&template)
+        .bind(now - waited * MINUTE)
+        .execute(&mut *conn)
+        .await?;
+    }
+    for (config, limit, expected) in [
+        (
+            "{}",
+            100_i64,
+            &[
+                "a-1", "b-1", "m-1", "a-2", "b-2", "m-2", "a-3", "m-3", "a-arm",
+            ][..],
+        ),
+        (
+            r#"{"first_on_shared_machines":true}"#,
+            100,
+            &[
+                "a-1", "a-arm", "m-1", "m-2", "m-3", "b-1", "a-2", "b-2", "a-3",
+            ],
+        ),
+        (
+            r#"{"first_on_shared_machines":true}"#,
+            4,
+            &["a-1", "m-1", "b-1", "a-2"],
+        ),
+    ] {
+        sqlx::query("UPDATE pool_execution_profiles SET config_json=? WHERE id=?")
+            .bind(config)
+            .bind(&template)
+            .execute(&mut *conn)
+            .await?;
+        let order: Vec<String> = sqlx::query(super::QUEUED_SCAN)
+            .bind(now)
+            .bind(limit)
+            .fetch_all(&mut *conn)
+            .await?
+            .iter()
+            .map(|row| row.get("id"))
+            .collect();
+        assert_eq!(order, expected, "{config}, at most {limit}");
+    }
+    drop(conn);
+    database.close().await
+}
+
 /// What tells a request's runner is gone is one look-up by the runner's key,
 /// and neither statement of admission, nor the sweep of such requests, walks a
 /// table that keeps history (#295): the scan and the sweep read the requests that
@@ -4575,8 +4663,11 @@ async fn whether_a_requests_runner_is_gone_is_looked_up_by_its_key() -> Result<(
         for step in &plan {
             assert!(
                 !step.contains("AUTOMATIC")
-                    // The scan sorts the queued requests it found, in a subquery.
-                    && (!step.starts_with("SCAN") || step.starts_with("SCAN (subquery")),
+                    // The scan sorts the queued requests it found, in subqueries; the
+                    // one with the slice's requests is `waits`.
+                    && (!step.starts_with("SCAN")
+                        || step.starts_with("SCAN (subquery")
+                        || step == "SCAN waits"),
                 "no table is read in full: {plan:?}"
             );
         }
@@ -4685,5 +4776,33 @@ async fn requests_of_runners_that_are_gone_are_cancelled_and_no_others() -> Resu
     database.close().await
 }
 
+#[path = "admission_turns_tests.rs"]
+mod turns_tests;
+
 #[path = "admission_lock_tests.rs"]
 mod lock_tests;
+#[path = "admission_shared_tests.rs"]
+mod shared_tests;
+
+/// Nearly every runner row is a deleted one, and the pool's count runs inside
+/// admission's write transaction.
+#[tokio::test]
+async fn the_unplaced_runner_count_reads_only_live_runners() -> Result<()> {
+    let pool = SqlitePool::connect("sqlite::memory:").await?;
+    MIGRATOR.run(&pool).await?;
+    let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN QUERY PLAN {}",
+        super::UNPLACED_RUNNER_COUNT
+    )))
+    .fetch_all(&pool)
+    .await?
+    .iter()
+    .map(|row| row.get("detail"))
+    .collect();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("INDEX runners_live_pool_idx (pool_id=?)")),
+        "{plan:?}"
+    );
+    Ok(())
+}

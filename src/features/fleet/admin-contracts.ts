@@ -86,6 +86,8 @@ export const profileSchema = profileInputSchema.extend({
   exclusiveLabels: z.boolean().default(false),
   // In-memory /tmp (#394); a server from before it sends none.
   inMemoryTmp: z.boolean().default(false),
+  // First on shared machines (#461); a server from before it sends none.
+  firstOnSharedMachines: z.boolean().default(false),
 });
 export const profileResultSchema = z.strictObject({ item: profileSchema.nullable() });
 export const savedProfileResultSchema = z.strictObject({ item: profileSchema });
@@ -117,6 +119,16 @@ export const poolQueueSchema = z.strictObject({
   items: z.array(queuedRunnerSchema).max(50),
   blockedHosts: z.array(blockedHostSchema).max(1_000),
 });
+/** A pool's runner counts, whether GridOps sets the maximum itself, and the places per machine (#461). */
+export const poolCapacitySchema = z.object({
+  minCount: z.number().int().nonnegative(),
+  desiredCount: z.number().int().nonnegative(),
+  maxCount: z.number().int().nonnegative(),
+  // A server from before the automatic limit sends neither.
+  automatic: z.boolean().default(false),
+  machines: z.array(z.object({ hostId: fleetIdSchema, name: z.string(), places: z.number().int().nonnegative() })).default([]),
+});
+export type PoolCapacity = z.infer<typeof poolCapacitySchema>;
 export type QueuedRunner = z.infer<typeof queuedRunnerSchema>;
 export type BlockedHost = z.infer<typeof blockedHostSchema>;
 

@@ -3,6 +3,7 @@ mod builtin_host;
 // #344 (a): the daily cache-gate scan.
 mod cache_gate_scan;
 mod demands;
+mod early_pass;
 mod fleet;
 // #197: the fleet health passes (#190, #191, #200, #204).
 mod fleet_health_backfill;
@@ -12,7 +13,9 @@ mod fleet_health_snapshot;
 mod fleet_host_rollup;
 mod gitlab_lifecycle;
 mod gitlab_poll;
+mod given_up;
 mod per_run;
+mod removals;
 mod sightings;
 mod tart_lane;
 mod unanswered;
@@ -20,8 +23,11 @@ mod unanswered;
 // #344 (a): the daily cache-gate scan.
 #[cfg(test)]
 mod cache_gate_scan_tests;
+// #426: a replacement runner is requested without waiting for the next pass.
 #[cfg(test)]
 mod delete_during_start_tests;
+#[cfg(test)]
+mod early_pass_tests;
 // #410: a finished runner's slot is refilled within seconds.
 #[cfg(test)]
 mod fast_refill_tests;
@@ -74,6 +80,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
+use early_pass::PassKind;
 use futures_util::StreamExt as _;
 use gridops_core::fleet::warm_runner;
 use gridops_core::fleet_health::classifier_cache::{JobOrigin, NewJob, category_for_insert};
@@ -83,8 +90,8 @@ use gridops_core::idle_runner::{
 };
 use gridops_core::per_run::SETTLED_RUNNERS;
 use gridops_core::provisioning::{
-    UnwantedRegistration, deleted_meanwhile, remove_registration, remove_registration_now,
-    still_wanted,
+    Deregistered, UnwantedRegistration, deleted_meanwhile, deregister_idle, remove_registration,
+    remove_registration_now, still_wanted,
 };
 use gridops_core::retention::{self, RetentionTable};
 use gridops_core::{
@@ -131,6 +138,8 @@ struct Reconciler {
     sightings: Arc<sightings::Sightings>,
     /// What each pool's demand was when this pass first asked (#405).
     demands: Arc<demands::PassDemands>,
+    /// Starts replacement runners between two passes (#426).
+    early: Arc<early_pass::EarlyPass>,
     /// The places pools keep for a run while the built-in host is busy (#432).
     kept_places: Arc<per_run::KeptPlaces>,
 }
@@ -360,7 +369,7 @@ fn provider_label(provider: &str) -> String {
 /// container or VM it listed, and the providers it could not ask. A runner of
 /// such a provider is out of sight, not missing, so the pass neither takes it
 /// for failed nor removes it, and starts nothing with that provider (#122).
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ManagerView {
     container_states: HashMap<String, String>,
     exit_reasons: HashMap<String, String>,
@@ -550,6 +559,7 @@ async fn main() -> Result<()> {
             tart_lane::SLOT_WATCH_INTERVAL,
         )),
         sightings: Arc::default(),
+        early: Arc::default(),
         demands: Arc::default(),
         kept_places: Arc::default(),
     };
@@ -571,6 +581,9 @@ async fn main() -> Result<()> {
     // A finished runner's slot is refilled within seconds, not after one to
     // three passes (#410).
     tokio::spawn(fleet::end_worker(reconciler.clone()));
+    // Where no request waited for that slot, the replacement is asked for then
+    // too, not in the next pass (#426).
+    tokio::spawn(early_pass::worker(reconciler.clone()));
     // Once a day, jittered: reads every recent repository's workflows from
     // GitHub, so it never runs in a pass (#344).
     tokio::spawn(cache_gate_scan::worker(reconciler.clone()));
@@ -716,8 +729,18 @@ async fn reconcile(app: &Reconciler) -> Result<()> {
     if let Err(error) = gitlab_lifecycle::maybe_sweep(app).await {
         tracing::warn!(error = ?error, "GitLab orphaned runner sweep failed");
     }
-    if let Err(error) = fleet::tick(app).await {
-        tracing::warn!(error = ?error, "fleet reconciliation pass failed");
+    let free_again = given_up::free_again(app).await.unwrap_or_else(|error| {
+        tracing::warn!(error = ?error, "could not read whether the places of given up runners are free");
+        Vec::new()
+    });
+    match fleet::tick(app).await {
+        // What of their room is left is as free as any other from here on.
+        Ok(()) => {
+            for runner in free_again {
+                app.sightings.given_up.forget(&runner);
+            }
+        }
+        Err(error) => tracing::warn!(error = ?error, "fleet reconciliation pass failed"),
     }
     fleet_health_passes(&app.database).await;
     let provisioning_paused = setting_bool(&app.database, "provisioningPaused", false).await;
@@ -757,6 +780,9 @@ async fn reconcile(app: &Reconciler) -> Result<()> {
     if let Some(warning) = view.unavailable_warning() {
         tracing::warn!("{warning}");
     }
+    // From here to the end of the loop no early round runs (#426).
+    let gate = app.early.gate().await;
+    gridops_core::fleet::limits::refresh_after_a_change(&app.database).await;
     let pools = load_pools(&app.database).await?;
     if let Err(error) = record_provider_changes(app, &view, &pools).await {
         tracing::warn!(error = ?error, "could not record a change in runner provider availability");
@@ -793,6 +819,7 @@ async fn reconcile(app: &Reconciler) -> Result<()> {
             &view,
             provisioning_paused,
             builtin_enabled,
+            PassKind::Normal,
         ));
         if let Err(error) = pass.await {
             tracing::error!(pool_id = %pool.id, pool = %pool.name, error = ?error, "pool reconciliation failed");
@@ -807,6 +834,7 @@ async fn reconcile(app: &Reconciler) -> Result<()> {
             .await?;
         }
     }
+    drop(gate);
     cleanup_retention(app).await?;
     prune_agent_logs(app).await;
     sqlx::query("DELETE FROM oauth_states WHERE expires_at < ?")
@@ -982,13 +1010,16 @@ macro_rules! pool_query {
     };
 }
 
-/// Every pool, in the order a pass reconciles them: "Choose first" pools,
+/// Every pool, in the order a pass reconciles them: pools that are first on
+/// shared machines (#461) before the others; among each, "Choose first" pools,
 /// then unmarked, then "Choose last" (#310), each oldest first, so a pass
 /// raises the pools that should take work before their overflow.
 async fn load_pools(database: &SqlitePool) -> Result<Vec<Pool>> {
     Ok(sqlx::query_as::<_, Pool>(concat!(
         pool_query!(),
         " ORDER BY ",
+        gridops_core::pool_is_first_on_shared_machines!("p.id"),
+        " DESC,",
         gridops_core::pool_choice_tier!("p"),
         ",p.created_at,p.id"
     ))
@@ -1007,14 +1038,24 @@ async fn load_pool(database: &SqlitePool, pool_id: &str) -> Result<Option<Pool>>
     )
 }
 
+/// Brings one pool to what it should have. An early round (`kind`, #426) starts
+/// what is missing by the same rules, and leaves to the pass whatever removes a
+/// runner, asks GitHub or the runner manager, or records the pass.
 async fn reconcile_pool(
     app: &Reconciler,
     pool: &Pool,
     view: &ManagerView,
     provisioning_paused: bool,
     builtin_enabled: bool,
+    kind: PassKind,
 ) -> Result<()> {
-    let known_runners = runners(app, &pool.id).await?;
+    let is_pass = kind == PassKind::Normal;
+    // A round's `view` is empty: it says nothing about the runners on the host.
+    let known_runners = if is_pass {
+        runners(app, &pool.id).await?
+    } else {
+        Vec::new()
+    };
     // A GitLab runner leaving service counts towards, or resets, the pool's
     // provisioning circuit (#139); the rest of the pass then uses the pool
     // as that left it.
@@ -1070,23 +1111,29 @@ async fn reconcile_pool(
         pool
     };
 
-    let cleaned_up = per_run::clean_up(app, view, pool, builtin_enabled).await?;
-    let failed = runners(app, &pool.id)
-        .await?
-        .into_iter()
-        .filter(|runner| runner.status == "failed")
-        .collect::<Vec<_>>();
-    for runner in &failed {
-        delete_runner(app, view, pool, runner).await?;
+    let mut cleaned_up = 0;
+    if is_pass {
+        cleaned_up = per_run::clean_up(app, view, pool, builtin_enabled).await?;
+        let failed = runners(app, &pool.id)
+            .await?
+            .into_iter()
+            .filter(|runner| runner.status == "failed")
+            .collect::<Vec<_>>();
+        for runner in &failed {
+            delete_runner(app, view, pool, runner).await?;
+        }
     }
 
     // With the built-in host off, idle runners on it are wound down; busy ones
     // finish their job first. Nothing replaces them there.
     let mut retired = 0;
-    if !builtin_enabled {
-        for runner in runners(app, &pool.id).await?.iter().filter(|runner| {
+    if is_pass && !builtin_enabled {
+        let mut on_it = runners(app, &pool.id).await?;
+        on_it.retain(|runner| {
             !per_run::is_for_a_run(runner) && builtin_host::retire_when_off(builtin_enabled, runner)
-        }) {
+        });
+        on_it.sort_by_key(|runner| app.sightings.removals.failed_at(&runner.id));
+        for runner in &on_it {
             if delete_runner(app, view, pool, runner).await? {
                 retired += 1;
             }
@@ -1118,16 +1165,21 @@ async fn reconcile_pool(
     // before one is chosen, here and wherever a pass picks runners to remove:
     // `delete_runner` would refuse it, and picking it would stop the pass
     // from acting on the runners it can see (#122).
-    if !provisioning_blocked
-        && let Some(stale) = current.iter().find(|runner| {
-            runner.ci_platform != "bitbucket"
+    if is_pass
+        && !provisioning_blocked
+        && let Some(stale) = current
+            .iter()
+            .filter(|runner| {
+                runner.ci_platform != "bitbucket"
                 && !runner.busy
                 // It serves one run and goes when that is done; it may have
                 // accepted a job already (#409).
                 && !per_run::is_for_a_run(runner)
                 && runner_needs_update(pool, runner)
                 && !view.out_of_sight(runner)
-        })
+            })
+            // One GitHub fails about does not keep the others (#452).
+            .min_by_key(|runner| app.sightings.removals.failed_at(&runner.id))
     {
         if delete_runner(app, view, pool, stale).await? {
             rotated = 1;
@@ -1149,7 +1201,9 @@ async fn reconcile_pool(
     if !provisioning_blocked {
         maybe_scale_up(app, pool, &current).await?;
     }
-    maybe_scale_down(app, pool, &current).await?;
+    if is_pass {
+        maybe_scale_down(app, pool, &current).await?;
+    }
     let Some(desired) =
         sqlx::query_scalar::<_, i64>("SELECT desired_count FROM runner_pools WHERE id=?")
             .bind(&pool.id)
@@ -1164,7 +1218,7 @@ async fn reconcile_pool(
     } else {
         desired.clamp(pool.min_count, pool.max_count)
     };
-    let mut rebalanced = if provisioning_blocked {
+    let mut rebalanced = if provisioning_blocked || !is_pass {
         0
     } else {
         rebalance_repository_capacity(app, view, pool, desired).await?
@@ -1195,7 +1249,8 @@ async fn reconcile_pool(
     let mut removed = cleaned_up;
     let mut capacity_deferred = false;
     let mut held_back = false;
-    let mut starting = per_run::Starting::new(&demand, mixed, missing, below_minimum);
+    let mut starting = per_run::Starting::new(&demand, kind, mixed, missing, below_minimum);
+    starting.for_each_job = usize::try_from(pool.queue_scale_factor).unwrap_or(1);
     starting.kept_place = per_run::kept_place(app, view, pool, builtin_enabled, &demand).await?;
     starting.in_use = app.kept_places.in_use(pool);
     let kept = starts.iter().position(|purpose| {
@@ -1210,7 +1265,12 @@ async fn reconcile_pool(
     let mut refusal: Option<Refusal> = None;
     // A Tart start that ran beside an earlier pass is recorded now, as the
     // pass that started it would have recorded it (`tart_lane`).
-    match app.tart.take_finished(&pool.id) {
+    let finished = if is_pass {
+        app.tart.take_finished(&pool.id)
+    } else {
+        None
+    };
+    match finished {
         None => {}
         Some(tart_lane::Finished::Provisioned) => provisioned += 1,
         Some(tart_lane::Finished::Deferred {
@@ -1368,11 +1428,12 @@ async fn reconcile_pool(
     if let Some(error) = failure {
         return Err(error);
     }
-    let active = refreshed
+    let mut active = refreshed
         .iter()
         .filter(|runner| !per_run::is_for_a_run(runner) && active_status(&runner.status))
         .collect::<Vec<_>>();
-    if active.len() > desired as usize {
+    active.sort_by_key(|runner| app.sightings.removals.failed_at(&runner.id));
+    if is_pass && active.len() > desired as usize {
         let excess = active.len() - desired as usize;
         // A smaller pool loses its idle runners at once, however new they are,
         // but not one with a job whose own row does not say so yet (#405).
@@ -1404,24 +1465,36 @@ async fn reconcile_pool(
         .any(|purpose| matches!(purpose, RunnerPurpose::Run(_)));
     // One place costs one warm runner: a pass that gave one up for a run gives
     // up no other (#409).
-    let may_give_one_up = !provisioning_blocked && starting.made_places == 0;
+    let may_give_one_up = is_pass && !provisioning_blocked && starting.made_places == 0;
     let gave_one_up = may_give_one_up
         && evict_idle_fleet_runner(app, view, pool, &mut starting.lookups, a_run_waits).await?;
     if gave_one_up {
         removed += 1;
     }
-    let marked = unanswered::marked(&app.database, &pool.id).await?;
-    // Also when nothing waits here any more: a marked runner counts again as soon
-    // as GitHub answers about it (#434).
-    starting.lookups.look_at(app, pool, &marked).await?;
+    if is_pass {
+        let marked = unanswered::marked(&app.database, &pool.id).await?;
+        // Also when nothing waits here any more: a marked runner counts again as soon
+        // as GitHub answers about it (#434).
+        starting.lookups.look_at(app, pool, &marked).await?;
+    }
     if may_give_one_up && !gave_one_up && unanswered::let_one_go(app, view, pool).await? {
         removed += 1;
+        per_run::keep_for_the_first_run(app, view, pool, builtin_enabled, &mut starting).await?;
     }
     let final_runners = runners(app, &pool.id).await?;
     let desired = desired.saturating_add(per_run::active_for_runs(&final_runners));
     let active_count = final_runners
         .iter()
         .filter(|runner| active_status(&runner.status))
+        .count();
+    let unconfirmed = final_runners
+        .iter()
+        .filter(|runner| {
+            active_status(&runner.status)
+                && !runner.busy
+                && !per_run::is_for_a_run(runner)
+                && app.sightings.removals.failed_at(&runner.id).is_some()
+        })
         .count();
     let outdated_count = final_runners
         .iter()
@@ -1434,6 +1507,7 @@ async fn reconcile_pool(
         retry_deferred,
         held_back,
         outdated: outdated_count,
+        unconfirmed,
         active: active_count,
         desired: usize::try_from(desired).unwrap_or_default(),
         ..PassOutcome::for_pool(pool, now_millis())
@@ -1453,8 +1527,15 @@ async fn reconcile_pool(
         outcome.retry_deferred = retry_at.is_some_and(|retry_at| retry_at > now_millis());
     }
     let state = pool_state(&outcome);
-    finish_pool_pass(&app.database, &pool.id, state).await?;
-    record_capacity_sample(app, pool, &final_runners).await?;
+    if is_pass {
+        finish_pool_pass(&app.database, &pool.id, state).await?;
+        record_capacity_sample(app, pool, &final_runners).await?;
+    } else if load_pool(&app.database, &pool.id)
+        .await?
+        .is_some_and(|now| now.state != state)
+    {
+        finish_pool_pass(&app.database, &pool.id, state).await?;
+    }
     if provisioned > 0 || removed > 0 || rotated > 0 || rebalanced > 0 || retired > 0 {
         system_event(
             app,
@@ -1487,6 +1568,9 @@ struct PassOutcome {
     held_back: bool,
     outdated: usize,
     active: usize,
+    /// How many of those stay only because GitHub does not confirm that they have no
+    /// job (#452). It may never do so.
+    unconfirmed: usize,
     desired: usize,
 }
 
@@ -1533,7 +1617,9 @@ fn pool_state(outcome: &PassOutcome) -> &'static str {
         "backoff"
     } else if outcome.outdated > 0 {
         "updating"
-    } else if outcome.active > outcome.desired {
+    } else if outcome.active.saturating_sub(outcome.unconfirmed) > outcome.desired {
+        // Such a pool gets no machine, not even for a run, so only what goes by itself
+        // counts.
         "draining"
     } else {
         "active"
@@ -1780,7 +1866,7 @@ impl Lookups {
 /// a machine indefinitely.
 ///
 /// A GitHub runner that listens is only given up for a job that waits behind a
-/// start request ([`a_waiting_job_wants_its_place`]), and that it cannot take
+/// start request ([`wanted_place`]), and that it cannot take
 /// itself: a job it could take keeps it (#405). A request with no job behind it is
 /// the pool's own replacement of a runner that finished: giving up a warm runner
 /// for it only gets a cold one of the same kind. One that is offline for good is
@@ -1790,8 +1876,9 @@ impl Lookups {
 /// GitHub says whether one is ([`gives_up_its_place`]). Asking takes time, so the
 /// database is asked again in the statement that claims the runner: a job that
 /// arrived meanwhile keeps it, and of two passes or processes that chose the same
-/// runner one removes it. The claim renews `updated_at`, so a runner that is kept
-/// after all is not looked at again before another grace period.
+/// runner one removes it. The claim renews `updated_at`; for a runner that is kept
+/// after all it is taken back ([`per_run::release`]), so that another can go. The
+/// kept one must be seen listening anew before it is chosen again.
 ///
 /// A runner of another CI platform (GitLab, Bitbucket) is only known to the
 /// database, which is all that is asked, as it always was ([`idle_other_fleet_runner`]).
@@ -1822,13 +1909,19 @@ async fn evict_idle_fleet_runner(
     };
     // Those asked about longest ago first, so that each has its turn: a warm
     // runner no job wants the place of stays, however often it is asked about.
-    candidates.sort_by_key(|(id, _)| app.sightings.last_asked(id));
+    // Behind them those GitHub did not remove when they had been chosen (#452).
+    candidates.sort_by_key(|(id, _)| {
+        (
+            app.sightings.removals.failed_at(id),
+            app.sightings.last_asked(id),
+        )
+    });
     let current = if candidates.is_empty() {
         Vec::new()
     } else {
         runners(app, &pool.id).await?
     };
-    let mut requests = std::collections::HashMap::new();
+    let mut requests = JobsRequests::new();
     for (id, running_since) in &candidates {
         let Some(runner) = current.iter().find(|runner| runner.id == *id) else {
             continue;
@@ -1840,17 +1933,14 @@ async fn evict_idle_fleet_runner(
             GivesUp::Nothing => continue,
             GivesUp::ADeadRunner => {}
             GivesUp::AWarmRunner => {
-                match a_waiting_job_wants_its_place(
-                    app,
-                    &pool.id,
-                    &runner.id,
-                    a_run_waits,
-                    &mut requests,
-                )
-                .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => continue,
+                match wanted_place(app, &pool.id, &runner.id, a_run_waits, &mut requests).await {
+                    // Another pass may have given one up for it just now.
+                    Ok(Some((machine, count)))
+                        if app
+                            .sightings
+                            .given_up
+                            .note(&runner.id, &pool.id, &machine, count) => {}
+                    Ok(_) => continue,
                     Err(error) => {
                         tracing::warn!(runner_id = %runner.id, error = ?error, "could not read whether a job waits for an idle runner's place; keeping it");
                         continue;
@@ -1858,17 +1948,43 @@ async fn evict_idle_fleet_runner(
                 }
             }
         }
-        match claim_idle_fleet_runner(app, pool, &runner.id, a_run_waits).await? {
-            per_run::Claim::Taken => {}
-            per_run::Claim::Needed => continue,
-            per_run::Claim::Refused => return Ok(false),
+        let gone = match claim_idle_fleet_runner(app, pool, &runner.id, a_run_waits).await {
+            Ok(per_run::Claim::Taken) => {
+                app.sightings.forget(&runner.id);
+                tracing::info!(pool = %pool.id, runner = %runner.name, "evicting an idle fleet runner for queued work");
+                delete_runner(app, view, pool, runner).await
+            }
+            Ok(per_run::Claim::Needed) => {
+                app.sightings.given_up.forget(&runner.id);
+                continue;
+            }
+            Ok(per_run::Claim::Refused) => {
+                app.sightings.given_up.forget(&runner.id);
+                return Ok(false);
+            }
+            Err(error) => Err(error),
+        };
+        // It may have failed only once the runner was gone, and then its place comes.
+        if !matches!(gone, Ok(true)) && in_service(app, &runner.id).await.unwrap_or(true) {
+            app.sightings.given_up.forget(&runner.id);
         }
-        app.sightings.forget(&runner.id);
-        tracing::info!(pool = %pool.id, runner = %runner.name, "evicting an idle fleet runner for queued work");
-        return delete_runner(app, view, pool, runner).await;
+        if matches!(gone, Ok(false)) {
+            per_run::release(app, runner).await?;
+        }
+        return gone;
     }
     lookups.look_at(app, pool, &kept).await?;
     Ok(false)
+}
+
+/// Whether the runner has not been removed.
+async fn in_service(app: &Reconciler, runner: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM runners WHERE id=? AND deleted_at IS NULL)",
+    )
+    .bind(runner)
+    .fetch_one(&app.database)
+    .await?)
 }
 
 /// Claims `runner` for its removal ([`CLAIM_IDLE_FLEET_RUNNER`]), if it can.
@@ -1912,7 +2028,7 @@ async fn claim_for_waiting_work(
             return Ok(per_run::Claim::Needed);
         }
     }
-    let served = requests_with_a_place_coming(connection, pool_id, a_run_waits).await?;
+    let served = requests_with_a_place_coming(connection, pool_id, a_run_waits, "[]").await?;
     let claimed = sqlx::query(CLAIM_IDLE_FLEET_RUNNER)
         .bind(now)
         .bind(runner)
@@ -1949,67 +2065,125 @@ async fn a_run_start_waits(connection: &mut SqliteConnection, pool_id: &str) -> 
         .is_some())
 }
 
-/// Whether a job waits that a queued start request would serve on the place of
-/// the idle runner `runner_id` of `pool_id`: some request, of any pool, could be
-/// placed on the runner's machine, and has a job behind it. That the runner cannot take the job itself
-/// is known already: else it would be none of [`idle_fleet_runners`]. A request
-/// that waits because its own pool is full is helped only by a runner of that
-/// pool. One of this pool whose place is already on its way back, while a run
-/// waits, needs no other ([`requests_with_a_place_coming`]).
-/// What is in `requests` (by machine) is read once per pass of the eviction, and each
-/// pool's demand once per pass of the reconciler ([`demands::PassDemands`]).
-async fn a_waiting_job_wants_its_place(
+/// The queued start requests that a machine could take, by machine. Read once per
+/// eviction of a pool.
+type JobsRequests = std::collections::HashMap<String, Vec<given_up::Waiting>>;
+
+/// The machine of the idle runner `runner_id` of `pool_id`, if a job waits there that
+/// would be served on its place: one behind a start request of any pool that the
+/// machine could take. With it comes the count for [`given_up::GivenUpRunners::note`].
+/// That the runner cannot take the job itself is known already: else it would be none
+/// of [`idle_fleet_runners`]. A request that waits because its own pool is full is
+/// helped only by a runner of that pool. One that gets the room of a runner given up
+/// already needs no other ([`given_up`], #437), nor does one of this pool whose place
+/// is on its way back while a run waits ([`requests_with_a_place_coming`]).
+async fn wanted_place(
     app: &Reconciler,
     pool_id: &str,
     runner_id: &str,
     a_run_waits: bool,
-    requests: &mut std::collections::HashMap<String, Vec<warm_runner::QueuedRequest>>,
-) -> Result<bool> {
+    requests: &mut JobsRequests,
+) -> Result<Option<(String, u64)>> {
     let Some(machine) = warm_runner::machine_of(&app.database, runner_id).await? else {
-        return Ok(false);
+        return Ok(None);
     };
-    if !requests.contains_key(&machine) {
-        let mut queued = warm_runner::queued_requests_on(&app.database, &machine).await?;
-        let served: Vec<String> = {
-            let mut connection = app.database.acquire().await?;
-            let a_run_waits = a_run_waits || a_run_start_waits(&mut connection, pool_id).await?;
-            serde_json::from_str(
-                &requests_with_a_place_coming(&mut connection, pool_id, a_run_waits).await?,
-            )?
-        };
-        queued.retain(|request| {
-            !served.contains(&request.id)
-                && (request.pool_id == pool_id
-                    || request.reason.as_deref() != Some("pool_capacity_exhausted"))
-        });
-        requests.insert(machine.clone(), queued);
+    let on_it = waiting_on(app, &machine, requests).await?.to_vec();
+    if !on_it.iter().any(|it| it.for_a_job) {
+        return Ok(None);
     }
-    let on_machine = &requests[&machine];
-    let mut asked = std::collections::HashSet::new();
-    for request in on_machine {
-        if !asked.insert(&request.pool_id) {
-            continue;
+    // Once, and before all that is read below.
+    let given_up = app.sightings.given_up.snapshot();
+    let mut unserved: HashSet<String> = if given_up.is_empty() {
+        on_it
+            .iter()
+            .filter(|it| it.for_a_job)
+            .map(|it| it.request.id.clone())
+            .collect()
+    } else {
+        let mut machines = vec![(machine.clone(), on_it.clone())];
+        for other in given_up.machines() {
+            if other != machine {
+                let on_other = waiting_on(app, &other, requests).await?.to_vec();
+                machines.push((other, on_other));
+            }
         }
-        let demand = app
-            .demands
-            .of(
-                &app.database,
-                &request.pool_id,
-                request.queue_scale_factor,
-                &app.sightings.last_shown(),
-            )
-            .await?;
-        let has_a_job = |start: &gridops_core::QueuedStart| {
-            start.for_a_job
-                && on_machine.iter().any(|queued| {
-                    queued.pool_id == request.pool_id && queued.runner == start.runner
-                })
-        };
-        if demand.queued_starts.iter().any(has_a_job) {
-            return Ok(true);
-        }
+        // By name, so that the answer is the same whichever runner is asked about.
+        machines.sort_by(|(a, _), (b, _)| a.cmp(b));
+        // The room and who waits for it as of one moment: a request that a machine took
+        // since `requests` was read is in the one no more, nor its room in the other.
+        let mut read = app.database.begin().await?;
+        let coming = given_up::Coming::load(&given_up, &mut read).await?;
+        let order = warm_runner::admission_order(&mut read).await?;
+        drop(read);
+        coming.without_a_place(&order, &machines)
+    };
+    unserved.retain(|id| {
+        on_it.iter().any(|it| {
+            it.request.id == *id
+                && (it.request.pool_id == pool_id || !it.request.waits_for_its_pool())
+        })
+    });
+    if unserved.is_empty() {
+        return Ok(None);
     }
-    Ok(false)
+    let on_their_way: Vec<String> = {
+        let mut connection = app.database.acquire().await?;
+        let a_run_waits = a_run_waits || a_run_start_waits(&mut connection, pool_id).await?;
+        // The places of those noted are counted above, for whoever gets them: that may be
+        // an older job of another pool, and not the run.
+        let noted = given_up.runners()?;
+        serde_json::from_str(
+            &requests_with_a_place_coming(&mut connection, pool_id, a_run_waits, &noted).await?,
+        )?
+    };
+    unserved.retain(|request| !on_their_way.contains(request));
+    // A machine may have taken it since the requests were read, while GitHub was asked.
+    let still_waits: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM json_each(?) asked
+                          JOIN workload_intents request ON request.id=asked.value
+                         WHERE request.status='queued')",
+    )
+    .bind(serde_json::to_string(&unserved)?)
+    .fetch_one(&app.database)
+    .await?;
+    Ok(still_waits.then_some((machine, given_up.count())))
+}
+
+/// The start requests that `machine` could take, and whether a job waits behind each.
+/// Each pool's demand is read once per pass of the reconciler ([`demands::PassDemands`]).
+async fn waiting_on<'a>(
+    app: &Reconciler,
+    machine: &str,
+    requests: &'a mut JobsRequests,
+) -> Result<&'a [given_up::Waiting]> {
+    if !requests.contains_key(machine) {
+        let queued = warm_runner::queued_requests_on(&app.database, machine).await?;
+        let mut asked = HashSet::new();
+        let mut with_a_job = HashSet::new();
+        for request in &queued {
+            if !asked.insert(&request.pool_id) {
+                continue;
+            }
+            let demand = app
+                .demands
+                .of(
+                    &app.database,
+                    &request.pool_id,
+                    request.queue_scale_factor,
+                    &app.sightings.last_shown(),
+                )
+                .await?;
+            with_a_job.extend(
+                demand
+                    .queued_starts
+                    .iter()
+                    .filter(|start| start.for_a_job)
+                    .map(|start| start.runner.clone()),
+            );
+        }
+        requests.insert(machine.to_owned(), given_up::waiting(queued, &with_a_job));
+    }
+    Ok(&requests[machine])
 }
 
 /// Whether GitHub's word lets waiting work take the place of `runner`, running
@@ -2110,7 +2284,7 @@ async fn idle_fleet_runners(
     let needed = runners_jobs_need(connection, pool_id, grace, shown).await?;
     let a_run_start_waits = a_run_start_waits(connection, pool_id).await?;
     let a_run_waits = a_run_waits || a_run_start_waits;
-    let served = requests_with_a_place_coming(connection, pool_id, a_run_waits).await?;
+    let served = requests_with_a_place_coming(connection, pool_id, a_run_waits, "[]").await?;
     let candidates = sqlx::query_as(IDLE_FLEET_RUNNERS)
         .bind(pool_id)
         .bind(grace)
@@ -2165,7 +2339,7 @@ async fn idle_other_fleet_runner(
 ) -> Result<Option<String>> {
     let (cutoff, heartbeat_now) = gridops_core::platform_eligibility();
     let a_run_waits = a_run_waits || a_run_start_waits(connection, pool_id).await?;
-    let served = requests_with_a_place_coming(connection, pool_id, a_run_waits).await?;
+    let served = requests_with_a_place_coming(connection, pool_id, a_run_waits, "[]").await?;
     Ok(sqlx::query_scalar(IDLE_OTHER_FLEET_RUNNER)
         .bind(pool_id)
         .bind(now - FLEET_IDLE_EVICTION_GRACE_MS)
@@ -2181,7 +2355,8 @@ async fn idle_other_fleet_runner(
 /// request. Another runner of the pool has left there, and its machine has still
 /// to prove it gone. Binds the pool, whether the pool is full and a place of it is
 /// coming back, and the heartbeat cutoff and now of
-/// [`fleet_authorized_backends!`](gridops_core::fleet_authorized_backends).
+/// [`fleet_authorized_backends!`](gridops_core::fleet_authorized_backends), then as `?5`
+/// the runners whose places don't count, a JSON array.
 const REQUESTS_WITH_A_PLACE_COMING: &str = concat!(
     "SELECT waiting.id FROM workload_intents waiting
       WHERE waiting.pool_id=? AND waiting.status='queued' AND (? OR EXISTS (",
@@ -2192,7 +2367,8 @@ const REQUESTS_WITH_A_PLACE_COMING: &str = concat!(
     gridops_core::unsettled_without_row!(
         "waiting.pool_id",
         concat!(
-            "left_over.host_id=b.host_id AND NOT ",
+            "left_over.host_id=b.host_id
+             AND left_over.workload_id NOT IN (SELECT value FROM json_each(?5)) AND NOT ",
             gridops_core::not_coming_back!()
         )
     ),
@@ -2201,26 +2377,36 @@ const REQUESTS_WITH_A_PLACE_COMING: &str = concat!(
 
 /// How many places of pool `?1` are on their way back, as
 /// [`PoolPlaces::coming_back`](gridops_core::PoolPlaces) counts them. Asked first:
-/// it reads no runner in service, and most of the time there is none.
+/// it reads no runner in service, and most of the time there is none. Without those of
+/// the runners `?2`, a JSON array.
 const PLACES_COMING_BACK: &str = concat!(
     "SELECT ",
-    gridops_core::unsettled_without_row!("?1", concat!("NOT ", gridops_core::not_coming_back!()))
+    gridops_core::unsettled_without_row!(
+        "?1",
+        concat!(
+            "left_over.workload_id NOT IN (SELECT value FROM json_each(?2)) AND NOT ",
+            gridops_core::not_coming_back!()
+        )
+    )
 );
 
 /// Those requests, as a JSON array, for which no idle runner is given up now: one
 /// place costs one runner, for a plain request as for a run's (#409). Only while
-/// a run waits for the pool. Otherwise there are none, and a runner may go in each
-/// pass for work that waits, as it always could (#405).
+/// a run waits for the pool. Otherwise there are none here; what the runners given up
+/// for a job leave behind counts always ([`given_up`], #437). The places of the runners
+/// `except`, a JSON array, don't count: who gets those is known already.
 async fn requests_with_a_place_coming(
     connection: &mut SqliteConnection,
     pool_id: &str,
     a_run_waits: bool,
+    except: &str,
 ) -> Result<String> {
     if !a_run_waits {
         return Ok("[]".to_owned());
     }
     let coming_back: i64 = sqlx::query_scalar(PLACES_COMING_BACK)
         .bind(pool_id)
+        .bind(except)
         .fetch_one(&mut *connection)
         .await?;
     if coming_back == 0 {
@@ -2234,6 +2420,7 @@ async fn requests_with_a_place_coming(
         .bind(places.for_a_run <= 0)
         .bind(cutoff)
         .bind(now)
+        .bind(except)
         .fetch_all(connection)
         .await?;
     Ok(serde_json::to_string(&requests)?)
@@ -2415,10 +2602,11 @@ async fn evict_surplus_runner(
         .bind(now_millis() - FLEET_IDLE_EVICTION_GRACE_MS)
         .fetch_all(&app.database)
         .await?;
-    let current = current
+    let mut current = current
         .into_iter()
         .filter(|runner| settled.contains(&runner.id))
         .collect::<Vec<_>>();
+    current.sort_by_key(|runner| app.sightings.removals.failed_at(&runner.id));
     let Some(runner) = surplus_runner(
         &current,
         &capacities,
@@ -2573,7 +2761,12 @@ async fn retry_github_runner_cleanup(app: &Reconciler) -> Result<()> {
     .bind(now)
     .fetch_all(&app.database)
     .await?;
+    let began = tokio::time::Instant::now();
     for cleanup in pending {
+        // The rest has its turn in the next pass: GitHub may hang on each (#452).
+        if began.elapsed() >= removals::ONE_REMOVAL {
+            break;
+        }
         let result = async {
             let registration = UnwantedRegistration {
                 runner_id: &cleanup.id,
@@ -3457,7 +3650,9 @@ async fn start_next(
     // the host full: reclaim its slot and retry straight away.
     // Rebalancing waits for the pool to reach its desired size, which
     // a full host never allows, so it cannot free the slot itself.
-    if let Some(provider) = &full_provider {
+    if starting.kind == PassKind::Normal
+        && let Some(provider) = &full_provider
+    {
         let made_room = if *purpose == RunnerPurpose::Plain && !starting.makes_way {
             let current = runners(app, &pool.id).await?;
             evict_surplus_runner(app, view, pool, &current, Some(provider)).await? > 0
@@ -3481,6 +3676,19 @@ async fn start_next(
         }
     }
     Ok(Some(attempt))
+}
+
+/// The pool's plain runners in service, by the index whatever the planner's
+/// statistics say. Binds the pool.
+const ACTIVE_PLAIN_RUNNERS: &str = "SELECT COUNT(*) FROM runners INDEXED BY runners_pool_status_idx
+      WHERE pool_id=? AND deleted_at IS NULL AND target_run_id IS NULL
+       AND status IN ('starting','online','idle','busy','paused','stopped')";
+
+async fn active_plain_runners(database: &SqlitePool, pool_id: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar(ACTIVE_PLAIN_RUNNERS)
+        .bind(pool_id)
+        .fetch_one(database)
+        .await?)
 }
 
 /// Starts one runner for the pool, for any job or for one run (#409), on the
@@ -3520,7 +3728,7 @@ async fn provision(
         None => fleet::choose_profile(app, pool, profiles)
             .await?
             .map(|(profile, behind)| (profile, behind || for_a_job.is_some())),
-        Some(run) => fleet::run_profile(app, pool, profiles, run)
+        Some(run) => fleet::run_profile(app, pool, builtin_enabled, profiles, run)
             .await?
             .map(|profile| (profile, true)),
     };
@@ -3566,13 +3774,7 @@ async fn provision(
     // platform can run stays queued. Above the pool's minimum, start fleet
     // runners only for platforms that are behind.
     if !behind && placement == Placement::Machines {
-        let active: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM runners WHERE pool_id=? AND deleted_at IS NULL AND target_run_id IS NULL
-               AND status IN ('starting','online','idle','busy','paused','stopped')",
-        )
-        .bind(&pool.id)
-        .fetch_one(&app.database)
-        .await?;
+        let active = active_plain_runners(&app.database, &pool.id).await?;
         if active >= pool.min_count {
             return Ok(ProvisionAttempt::NoDemand);
         }
@@ -3665,7 +3867,8 @@ async fn run_start(
         }
     };
     let profiles = fleet::profiles(app, &pool.id).await?;
-    let Some(profile) = fleet::run_profile(app, pool, &profiles, run).await? else {
+    let Some(profile) = fleet::run_profile(app, pool, builtin_enabled, &profiles, run).await?
+    else {
         return Ok(if machines_only(&profiles) {
             RunStart::Impossible
         } else {
@@ -4407,6 +4610,21 @@ async fn delete_runner(
     retire_runner(app, view, pool, runner, None).await
 }
 
+/// Where GitHub has `runner`.
+fn registration_of<'a>(pool: &'a Pool, runner: &'a Runner) -> UnwantedRegistration<'a> {
+    UnwantedRegistration {
+        runner_id: &runner.id,
+        runner_name: &runner.name,
+        installation_id: runner.installation_id,
+        owner: runner
+            .repository_owner
+            .as_deref()
+            .unwrap_or(&pool.account_login),
+        repository: runner.repository_name.as_deref(),
+        github_runner_id: runner.github_runner_id,
+    }
+}
+
 /// [`delete_runner`], of a runner whose registration `deregistered` GitHub has
 /// removed already, if it is given: then GitHub is not asked again (#434).
 async fn retire_runner(
@@ -4428,13 +4646,10 @@ async fn retire_runner(
     if view.out_of_sight(runner) {
         return Ok(false);
     }
-    if runner.container_id.is_some()
-        && let Err(error) = archive_runner_logs(app, pool, runner).await
-    {
-        tracing::warn!(runner_id = %runner.id, error = ?error, "could not archive runner logs");
-    }
     // The GitHub registration that was found and removed.
     let mut removed = deregistered;
+    // What the operator is told once it is gone.
+    let mut word = None;
     if runner.ci_platform == "bitbucket" {
         // A runner whose registration failed never reached Bitbucket, so there
         // is nothing to deregister. Requiring a UUID here used to fail every
@@ -4447,62 +4662,47 @@ async fn retire_runner(
         // never keeps the runner in service or fails the pass (#139).
         gitlab_lifecycle::deregister_runner(app, &pool.id, runner).await;
     } else if removed.is_none() {
-        let removed = &mut removed;
-        let target = registration_target(pool, runner);
-        match installation_token(app, runner.installation_id).await {
-            Ok(Some(token)) => {
-                let github_cleanup = async {
-                    let github_runner_id = match runner.github_runner_id {
-                        Some(id) => Some(id),
-                        None => app
-                            .github
-                            .runner_by_name(target, &token, &runner.name)
-                            .await?
-                            .map(|runner| runner.id),
-                    };
-                    let Some(github_runner_id) = github_runner_id else {
-                        return Result::<bool>::Ok(true);
-                    };
-                    let path = match (&runner.repository_owner, &runner.repository_name) {
-                        (Some(owner), Some(repository)) => format!(
-                            "/repos/{owner}/{repository}/actions/runners/{github_runner_id}"
-                        ),
-                        _ => format!(
-                            "/orgs/{}/actions/runners/{github_runner_id}",
-                            pool.account_login
-                        ),
-                    };
-                    let gone = app.github.remove_runner(&path, &token).await?;
-                    *removed = gone.then_some(github_runner_id);
-                    Ok(gone)
-                }
-                .await;
-                match github_cleanup {
-                    Ok(false) if runner.status != "failed" => {
-                        tracing::info!(runner_id = %runner.id, "GitHub says the runner is running a job; keeping it");
-                        let now = now_millis();
-                        sqlx::query(
-                            "UPDATE runners SET busy=1,status='busy',updated_at=? WHERE id=? AND deleted_at IS NULL",
-                        )
-                        .bind(now)
-                        .bind(&runner.id)
-                        .execute(&app.database)
-                        .await?;
-                        return Ok(false);
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!(runner_id = %runner.id, error = ?error, "could not remove GitHub runner registration");
-                    }
-                }
+        let registration = registration_of(pool, runner);
+        let deregistered = async {
+            let token = installation_token(app, runner.installation_id)
+                .await?
+                .context("GitHub App credentials are unavailable")?;
+            deregister_idle(&app.github, &token, &registration).await
+        };
+        let removals = &app.sightings.removals;
+        let passes = app.sightings.both_passes();
+        match removals.ask(&runner.id, passes, deregistered).await {
+            Some(Ok(Deregistered::Gone(id))) => removed = id,
+            Some(Ok(Deregistered::HasAJob)) if runner.status != "failed" => {
+                removals.forget(&runner.id);
+                tracing::info!(runner_id = %runner.id, "GitHub says the runner is running a job; keeping it");
+                let now = now_millis();
+                sqlx::query(
+                    "UPDATE runners SET busy=1,status='busy',updated_at=? WHERE id=? AND deleted_at IS NULL",
+                )
+                .bind(now)
+                .bind(&runner.id)
+                .execute(&app.database)
+                .await?;
+                return Ok(false);
             }
-            Ok(None) => {
-                tracing::warn!(runner_id = %runner.id, "GitHub App credentials unavailable during runner cleanup");
-            }
-            Err(error) => {
-                tracing::warn!(runner_id = %runner.id, error = ?error, "GitHub installation unavailable during runner cleanup");
+            Some(Ok(Deregistered::HasAJob)) => {}
+            unconfirmed => {
+                let error = unconfirmed.and_then(Result::err);
+                match removals::fate(app, pool, runner, error.as_ref()).await? {
+                    removals::Fate::Stays => return Ok(false),
+                    removals::Fate::Goes => {}
+                    removals::Fate::GoesUnconfirmed(message) => word = Some(message),
+                }
+                tracing::warn!(runner_id = %runner.id, error = ?error, "could not remove GitHub runner registration");
             }
         }
+    }
+    // Only now: one that stays writes more.
+    if runner.container_id.is_some()
+        && let Err(error) = archive_runner_logs(app, pool, runner).await
+    {
+        tracing::warn!(runner_id = %runner.id, error = ?error, "could not archive runner logs");
     }
     if let Some(container_id) = &runner.container_id {
         remove_manager_container(app, container_id).await?;
@@ -4516,18 +4716,7 @@ async fn retire_runner(
         && removed.is_none()
         && (runner.github_runner_id.is_some() || runner.container_id.is_some())
     {
-        let registration = UnwantedRegistration {
-            runner_id: &runner.id,
-            runner_name: &runner.name,
-            installation_id: runner.installation_id,
-            owner: runner
-                .repository_owner
-                .as_deref()
-                .unwrap_or(&pool.account_login),
-            repository: runner.repository_name.as_deref(),
-            github_runner_id: runner.github_runner_id,
-        };
-        remove_registration(&app.database, &registration).await?;
+        remove_registration(&app.database, &registration_of(pool, runner)).await?;
     }
     let now = now_millis();
     let mut tx = app.database.begin_with("BEGIN IMMEDIATE").await?;
@@ -4570,6 +4759,10 @@ async fn retire_runner(
         json!({ "poolId": pool.id }),
     )
     .await?;
+    app.sightings.removals.forget(&runner.id);
+    if let Some(message) = word {
+        removals::tell(app, pool, runner, "runner.removed_unconfirmed", &message).await?;
+    }
     Ok(true)
 }
 
@@ -4780,10 +4973,15 @@ async fn remove_from_github(
     app: &Reconciler,
     registration: &UnwantedRegistration<'_>,
 ) -> Result<Option<i64>> {
-    let token = installation_token(app, registration.installation_id)
-        .await?
-        .context("GitHub App credentials are unavailable")?;
-    remove_registration_now(&app.github, &token, registration).await
+    let removal = async {
+        let token = installation_token(app, registration.installation_id)
+            .await?
+            .context("GitHub App credentials are unavailable")?;
+        remove_registration_now(&app.github, &token, registration).await
+    };
+    tokio::time::timeout(removals::ONE_REMOVAL, removal)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("GitHub gave no answer in time")))
 }
 
 /// Removes what the manager still has for a runner whose registration is looked
@@ -4828,16 +5026,18 @@ async fn remove_bitbucket_runner(
         .await
 }
 
+/// Every runner that is not deleted.
+const LIVE_RUNNER_IDS: &str = "SELECT id FROM runners WHERE deleted_at IS NULL";
+
 async fn cleanup_orphaned_manager_containers(
     app: &Reconciler,
     managed: &[ManagedRunner],
 ) -> Result<()> {
-    let live_runner_ids =
-        sqlx::query_scalar::<_, String>("SELECT id FROM runners WHERE deleted_at IS NULL")
-            .fetch_all(&app.database)
-            .await?
-            .into_iter()
-            .collect::<HashSet<_>>();
+    let live_runner_ids = sqlx::query_scalar::<_, String>(LIVE_RUNNER_IDS)
+        .fetch_all(&app.database)
+        .await?
+        .into_iter()
+        .collect::<HashSet<_>>();
     for runner in orphaned_manager_containers(managed, &live_runner_ids) {
         let Some(runner_id) = runner.labels.get("io.gridops.runner-id") else {
             continue;
@@ -4884,9 +5084,8 @@ fn orphaned_manager_containers<'a>(
         .collect()
 }
 
-async fn runners(app: &Reconciler, pool_id: &str) -> Result<Vec<Runner>> {
-    Ok(sqlx::query_as::<_, Runner>(
-        r#"SELECT runner.id,COALESCE(repo.installation_id,pool.installation_id) AS installation_id,
+/// The pool's runners that are not deleted, newest first. Binds the pool.
+const POOL_RUNNERS: &str = r#"SELECT runner.id,COALESCE(repo.installation_id,pool.installation_id) AS installation_id,
            runner.name,runner.container_id,runner.github_runner_id,runner.ci_platform,
            runner.bitbucket_connection_id,runner.bitbucket_runner_uuid,
            runner.gitlab_connection_id,runner.gitlab_runner_id,
@@ -4895,11 +5094,13 @@ async fn runners(app: &Reconciler, pool_id: &str) -> Result<Vec<Runner>> {
            EXISTS(SELECT 1 FROM workload_intents intent WHERE intent.workload_id=runner.id) AS fleet
            FROM runners runner JOIN runner_pools pool ON pool.id=runner.pool_id
            LEFT JOIN repositories repo ON repo.id=runner.target_repository_id
-           WHERE runner.pool_id=? AND runner.deleted_at IS NULL ORDER BY runner.created_at DESC"#,
-    )
-    .bind(pool_id)
-    .fetch_all(&app.database)
-    .await?)
+           WHERE runner.pool_id=? AND runner.deleted_at IS NULL ORDER BY runner.created_at DESC"#;
+
+async fn runners(app: &Reconciler, pool_id: &str) -> Result<Vec<Runner>> {
+    Ok(sqlx::query_as::<_, Runner>(POOL_RUNNERS)
+        .bind(pool_id)
+        .fetch_all(&app.database)
+        .await?)
 }
 
 /// How long the fleet health rollups and snapshots are kept (#197).
@@ -4908,6 +5109,18 @@ const FLEET_HEALTH_RETENTION_DAYS: i64 = 90;
 /// default of `webhookRetentionDays`, which now governs only its payload. A
 /// delivery that is not processed is never deleted.
 const WEBHOOK_ROW_RETENTION_DAYS: i64 = 90;
+
+/// Fleet output whose runner ended without the agent closing its stream (it
+/// restarted, or lost the session) still counts against the budget. It runs on
+/// every pass under the write lock, so it starts from the few open streams, not
+/// from the placement history. Binds the time before which a stream was last
+/// written.
+const CLOSE_ABANDONED_OUTPUT: &str =
+    "UPDATE log_streams INDEXED BY log_streams_incomplete_idx SET complete=1
+      WHERE complete=0 AND updated_at < ?
+        AND EXISTS (SELECT 1 FROM fleet_output_streams o
+          CROSS JOIN workload_placements p ON p.id=o.placement_id
+          WHERE o.log_stream_id=log_streams.id AND p.state IN ('stopped','cleaned','failed'))";
 
 async fn cleanup_retention(app: &Reconciler) -> Result<()> {
     let now = now_millis();
@@ -4937,17 +5150,10 @@ async fn cleanup_retention(app: &Reconciler) -> Result<()> {
         .bind(now)
         .execute(&app.database)
         .await?;
-    // Fleet output whose runner ended without the agent closing its stream
-    // (it restarted, or lost the session) still counts against the budget.
-    sqlx::query(
-        "UPDATE log_streams SET complete=1 WHERE complete=0 AND updated_at < ?
-           AND id IN (SELECT o.log_stream_id FROM fleet_output_streams o
-             JOIN workload_placements p ON p.id=o.placement_id
-             WHERE p.state IN ('stopped','cleaned','failed'))",
-    )
-    .bind(now - 3_600_000)
-    .execute(&app.database)
-    .await?;
+    sqlx::query(CLOSE_ABANDONED_OUTPUT)
+        .bind(now - 3_600_000)
+        .execute(&app.database)
+        .await?;
     enforce_log_storage_budget(app).await?;
     for table in RetentionTable::ALL {
         let cutoff = match table {
@@ -7061,6 +7267,7 @@ mod tests {
                 tart_lane::SLOT_WATCH_INTERVAL,
             )),
             sightings: Arc::default(),
+            early: Arc::default(),
             demands: Arc::default(),
             kept_places: Arc::default(),
         })

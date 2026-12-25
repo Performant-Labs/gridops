@@ -9,6 +9,7 @@ use axum::{
 };
 use gridops_core::fleet::{
     Architecture, CiTargetId, ExecutionOs, Generation, HostId, NonNilUuid, PlacementId, Revision,
+    limits,
     protocol::{
         browser::{BoundedItems, ErrorCode},
         primitives::{BrowserCounter, IdempotencyKey, Sha256Digest, WireTimestamp},
@@ -361,11 +362,45 @@ pub(super) async fn lifecycle(
 ) -> Result<Response, FleetApiError> {
     let expected_revision = Revision::new(body.expected_revision.get())
         .map_err(|_| context.error(ErrorCode::InvalidRequest))?;
-    RegistryService::new(state.database, state.vault)
+    RegistryService::new(state.database.clone(), state.vault)
         .set_host_lifecycle(user.principal(), host_id, expected_revision, body.lifecycle)
         .await
         .map_err(|error| context.registry_error(&error))?;
+    limits::refresh_after_a_change(&state.database).await;
     Ok(StatusCode::OK.into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct RenameBody {
+    name: String,
+    expected_revision: BrowserCounter,
+}
+
+#[derive(Serialize)]
+pub(super) struct RenameReceipt {
+    name: String,
+    revision: i64,
+}
+
+/// Changes the name shown for a machine, and nothing else about it (#459).
+pub(super) async fn rename(
+    State(state): State<AppState>,
+    context: RequestContext,
+    user: FleetWriteUser<Operate>,
+    FleetPath(host_id): FleetPath<HostId>,
+    FleetJson(body): FleetJson<RenameBody>,
+) -> Result<Json<RenameReceipt>, FleetApiError> {
+    let expected_revision = Revision::new(body.expected_revision.get())
+        .map_err(|_| context.error(ErrorCode::InvalidRequest))?;
+    let renamed = RegistryService::new(state.database, state.vault)
+        .rename_host(user.principal(), host_id, expected_revision, &body.name)
+        .await
+        .map_err(|error| context.registry_error(&error))?;
+    Ok(Json(RenameReceipt {
+        name: renamed.name,
+        revision: renamed.revision,
+    }))
 }
 
 /// What a start-gate lift did, with the machine's read after it (#397).
@@ -467,7 +502,7 @@ pub(super) async fn backend_enabled(
     FleetPath(path): FleetPath<BackendPath>,
     FleetJson(body): FleetJson<BackendEnabledBody>,
 ) -> Result<Response, FleetApiError> {
-    RegistryService::new(state.database, state.vault)
+    RegistryService::new(state.database.clone(), state.vault)
         .set_backend_enabled(
             user.principal(),
             path.host_id,
@@ -476,6 +511,7 @@ pub(super) async fn backend_enabled(
         )
         .await
         .map_err(|error| context.registry_error(&error))?;
+    limits::refresh_after_a_change(&state.database).await;
     Ok(StatusCode::OK.into_response())
 }
 
@@ -502,7 +538,7 @@ pub(super) async fn set_budget(
     FleetPath(host_id): FleetPath<HostId>,
     FleetJson(body): FleetJson<BudgetBody>,
 ) -> Result<Json<BudgetReceipt>, FleetApiError> {
-    let budget = RegistryService::new(state.database, state.vault)
+    let budget = RegistryService::new(state.database.clone(), state.vault)
         .set_host_budget(
             user.principal(),
             host_id,
@@ -515,6 +551,7 @@ pub(super) async fn set_budget(
         )
         .await
         .map_err(|error| context.registry_error(&error))?;
+    limits::refresh_after_a_change(&state.database).await;
     Ok(Json(BudgetReceipt { budget }))
 }
 
@@ -557,7 +594,7 @@ pub(super) async fn set_grant(
     FleetPath(path): FleetPath<GrantPath>,
     FleetJson(body): FleetJson<GrantBody>,
 ) -> Result<Response, FleetApiError> {
-    RegistryService::new(state.database, state.vault)
+    RegistryService::new(state.database.clone(), state.vault)
         .set_host_grant(
             user.principal(),
             path.host_id,
@@ -568,6 +605,7 @@ pub(super) async fn set_grant(
         )
         .await
         .map_err(|error| context.registry_error(&error))?;
+    limits::refresh_after_a_change(&state.database).await;
     Ok(StatusCode::OK.into_response())
 }
 
@@ -592,10 +630,11 @@ pub(super) async fn retire(
     let policy = gridops_core::fleet::registry::RetirePolicy {
         token_min_offline_millis: state.config.token_retire_min_offline_millis(),
     };
-    RegistryService::new(state.database, state.vault)
+    RegistryService::new(state.database.clone(), state.vault)
         .retire_host_with_policy(user.principal(), host_id, expected_revision, policy)
         .await
         .map_err(|error| context.registry_error(&error))?;
+    limits::refresh_after_a_change(&state.database).await;
     Ok(StatusCode::OK.into_response())
 }
 

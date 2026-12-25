@@ -11,7 +11,7 @@ const OTHER_HOST: &str = "b1000000-0000-4000-8000-000000000101";
 
 /// `pool-gh`, chosen first, with one place; `pool-two` with room for more, whose machine is full; and
 /// run 100, which waits for `jobs` runners.
-pub(super) async fn two_pools(jobs: i64) -> Result<Fleet> {
+pub(crate) async fn two_pools(jobs: i64) -> Result<Fleet> {
     let mut fleet = fleet(jobs).await?;
     fleet.add_machine(1, 500).await?;
     let database = &fleet.setup.app.database;

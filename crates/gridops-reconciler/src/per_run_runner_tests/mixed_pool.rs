@@ -34,7 +34,7 @@ fn mac_only() -> String {
 
 /// `pool-gh` with a warm plain runner on its machine as its minimum and its
 /// maximum of `max`, able to run macOS on the built-in Mac.
-async fn mixed(max: i64) -> Result<(Fleet, String)> {
+pub(super) async fn mixed(max: i64) -> Result<(Fleet, String)> {
     let (fleet, mut runners) = mixed_with(1, max).await?;
     Ok((fleet, runners.swap_remove(0)))
 }
@@ -80,7 +80,7 @@ async fn machine_works(fleet: &Fleet) -> Result<()> {
 
 /// One pass, three minutes after the last one. The machine has worked by the
 /// next, and GitHub has shown its runners idle since they started.
-async fn round(fleet: &Fleet) -> Result<()> {
+pub(super) async fn round(fleet: &Fleet) -> Result<()> {
     fleet.pass().await?;
     fleet.setup.tart_start_ended().await?;
     machine_works(fleet).await?;
@@ -97,7 +97,7 @@ fn line(setup: &Setup) -> std::sync::MutexGuard<'_, Option<MacLine>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn mac(setup: &Setup, free: usize) {
+pub(super) fn mac(setup: &Setup, free: usize) {
     *line(setup) = Some(MacLine::new(free));
 }
 
@@ -127,7 +127,7 @@ fn architectures() -> (&'static str, &'static str) {
 }
 
 /// How many runners `pool-gh` ever had for any job.
-async fn plain_ever(database: &SqlitePool) -> Result<i64> {
+pub(super) async fn plain_ever(database: &SqlitePool) -> Result<i64> {
     number(
         database,
         "SELECT COUNT(*) FROM runners WHERE pool_id='pool-gh' AND target_run_id IS NULL",
@@ -329,13 +329,10 @@ async fn a_warm_runner_of_the_built_in_host_goes_before_one_on_a_machine() -> Re
     fleet.finish().await
 }
 
-/// Linux on both, with different architectures: the warm runner is on a machine
-/// of the one the built-in host has not. The built-in Docker host has no line, and
-/// other pools leave it room in every third pass only. The run gets that room the
-/// second time at the latest, and costs one warm runner.
-#[tokio::test]
-async fn a_run_gets_the_built_in_docker_hosts_room_though_its_pools_warm_runner_is_elsewhere()
--> Result<()> {
+/// A full pool of one: Linux on both, with different architectures, and the warm runner
+/// is on a machine of the one the built-in host has not. The built-in Docker host has no
+/// room. Returns the architecture of that host too.
+async fn warm_on_a_machine_unlike_the_host() -> Result<(Fleet, &'static str)> {
     let (fleet, _) = warm_fleet(0, 1, 0).await?;
     let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
     switch(database, true).await?;
@@ -365,6 +362,18 @@ async fn a_run_gets_the_built_in_docker_hosts_room_though_its_pools_warm_runner_
         1,
         "the setup: one warm runner, on the machine"
     );
+    Ok((fleet, own))
+}
+
+/// Linux on both, with different architectures: the warm runner is on a machine
+/// of the one the built-in host has not. The built-in Docker host has no line, and
+/// other pools leave it room in every third pass only. The run gets that room the
+/// second time at the latest, and costs one warm runner.
+#[tokio::test]
+async fn a_run_gets_the_built_in_docker_hosts_room_though_its_pools_warm_runner_is_elsewhere()
+-> Result<()> {
+    let (fleet, own) = warm_on_a_machine_unlike_the_host().await?;
+    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
     sql(
         database,
         &format!(
@@ -394,6 +403,45 @@ async fn a_run_gets_the_built_in_docker_hosts_room_though_its_pools_warm_runner_
          {plain} warm runners of the pool"
     );
     fleet.finish().await
+}
+
+/// GitHub gave no answer about the pool's only warm runner until the limit, so it makes
+/// way for nobody now. The built-in host is not asked for room that no start can use
+/// (#453).
+#[tokio::test]
+async fn the_host_is_not_asked_while_the_only_warm_runner_is_an_unanswered_one() -> Result<()> {
+    for (marked, asked) in [(false, true), (true, false)] {
+        let (fleet, own) = warm_on_a_machine_unlike_the_host().await?;
+        let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+        sql(
+            database,
+            &format!(
+                "{}{}",
+                run(100, "pull_request", "topic"),
+                job_on(1000, 100, 1, own)
+            ),
+        )
+        .await?;
+        later(database, PAST_GRACE).await?;
+        if marked {
+            sql(
+                database,
+                "INSERT INTO runner_events (id,runner_id,pool_id,level,event,message,created_at)
+                   SELECT 'marked',id,pool_id,'warning','runner.github_unanswered_limit','No answer',unixepoch()*1000
+                     FROM runners WHERE pool_id='pool-gh' AND deleted_at IS NULL",
+            )
+            .await?;
+        }
+        let before = setup.manager.admissions("docker").len();
+        fleet.pass().await?;
+        assert_eq!(
+            setup.manager.admissions("docker").len() > before,
+            asked,
+            "marked: {marked}; whether the host was asked"
+        );
+        fleet.finish().await?;
+    }
+    Ok(())
 }
 
 /// Two places, one busy. A macOS run waits in the Mac's line with the other one
@@ -505,7 +553,7 @@ async fn warm_on_the_mac(placement: &str) -> Result<Fleet> {
 }
 
 /// The built-in host starts no Linux runners any more; the Mac still does macOS.
-async fn linux_off_the_built_in_host(database: &SqlitePool) -> Result<()> {
+pub(super) async fn linux_off_the_built_in_host(database: &SqlitePool) -> Result<()> {
     sql(
         database,
         "UPDATE settings SET value='false' WHERE key='builtinRunnerHostEnabled'",
@@ -1206,7 +1254,8 @@ fn a_start_that_cant_be_made_ends_only_those_with_the_same_need() {
         ],
         ..PoolDemand::default()
     };
-    let mut starting = crate::per_run::Starting::new(&demand, true, 1, 1);
+    let mut starting =
+        crate::per_run::Starting::new(&demand, crate::early_pass::PassKind::Normal, true, 1, 1);
     let ended = |starting: &mut crate::per_run::Starting<'_>| {
         [&plain, &plain, &plain, &plain, &run, &plain]
             .into_iter()
@@ -1231,6 +1280,40 @@ fn a_start_that_cant_be_made_ends_only_those_with_the_same_need() {
         "and the desired count"
     );
 }
+/// The desired count holds two runners for each job. The one job that got none leaves
+/// neither of its two to a runner of another kind (#453).
+#[test]
+fn a_job_without_a_runner_leaves_none_of_its_share_to_another_kind() {
+    use gridops_core::{PoolDemand, RunTarget, RunnerPurpose};
+    let run = RunnerPurpose::Run(RunTarget {
+        run_id: 100,
+        label: "label--run-100".to_owned(),
+        repository_id: 1,
+        labels: Vec::new(),
+    });
+    let demand = PoolDemand {
+        wanted: vec![RunnerPurpose::Plain, run],
+        without_a_runner: vec![without_a_runner(0)],
+        ..PoolDemand::default()
+    };
+    for (missing, share, all) in [(2, 1, false), (2, 2, true), (3, 2, false)] {
+        let mut starting = crate::per_run::Starting::new(
+            &demand,
+            crate::early_pass::PassKind::Normal,
+            true,
+            missing,
+            0,
+        );
+        starting.for_each_job = share;
+        starting.at = 2;
+        assert_eq!(
+            starting.has_all_its_plain_runners(),
+            all,
+            "{missing} missing, {share} for each job"
+        );
+    }
+}
+
 /// Of the plain runners wanted ahead of a run only those that are the first of their
 /// job are listed there. A further one is among those for the desired count, which come
 /// last. In a pool that runs on machines only the list is as it was before #432.
@@ -1710,6 +1793,78 @@ async fn no_more_plain_requests_wait_beside_a_kept_place_than_there_are_other_pl
     Ok(())
 }
 
+/// Three places are on their way back: one is kept for the run on the Mac, the next run
+/// waits for another, and the third is left for the request of the plain job behind them.
+/// It stays: made anew, it would lose its turn at the machine (#453).
+#[tokio::test]
+async fn a_place_kept_and_on_its_way_back_is_taken_from_no_plain_request_twice() -> Result<()> {
+    let (fleet, _) = mixed_with(3, 4).await?;
+    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+    add_platform(database, false, 0).await?;
+    linux_off_the_built_in_host(database).await?;
+    sql(
+        database,
+        &format!(
+            "UPDATE runner_pools SET idle_timeout_minutes=100000000 WHERE id='pool-gh';
+             UPDATE pool_execution_profiles SET placement='machines_first' WHERE pool_id='pool-gh'; {}{}",
+            run(300, "pull_request", "topic"),
+            job(3000, 300, 2, &format!("{LABEL}\",\"arm64"))
+        ),
+    )
+    .await?;
+    fleet.pass().await?;
+    let asked: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id,workload_id FROM workload_intents WHERE pool_id='pool-gh' AND status='queued'",
+    )
+    .fetch_all(database)
+    .await?;
+    let [(request, runner)] = asked.as_slice() else {
+        anyhow::bail!("the setup: one request waits for the full machine: {asked:?}");
+    };
+    sql(
+        database,
+        &format!(
+            "UPDATE runner_pools SET min_count=0,desired_count=0,max_count=3 WHERE id='pool-gh'; {}{}{}{}",
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 20, "macos"),
+            run(200, "pull_request", "topic"),
+            job_on(2000, 200, 10, "x64")
+        ),
+    )
+    .await?;
+    seen_listening(setup).await?;
+    mac(setup, 0);
+    fleet.pass().await?;
+    assert_eq!(setup.app.kept_places.run("pool-gh"), Some(100), "the setup");
+    // The others leave as well, and the job's request waits, as if made just before.
+    sql(
+        database,
+        &format!(
+            "UPDATE runners SET status='deleted',deleted_at=unixepoch()*1000,updated_at=unixepoch()*1000
+               WHERE pool_id='pool-gh' AND deleted_at IS NULL AND id!='{runner}';
+             UPDATE runners SET status='starting',failure_reason=NULL,deleted_at=NULL WHERE id='{runner}';
+             UPDATE workload_intents SET status='queued',reason_code=NULL WHERE id='{request}';
+             UPDATE fleet_operations SET status='queued',reason_code=NULL WHERE id='{request}';"
+        ),
+    )
+    .await?;
+    let places = gridops_core::pool_places(database, "pool-gh").await?;
+    assert_eq!(
+        (places.for_a_run, places.coming_back, places.plain_requests),
+        (0, 3, 1),
+        "the setup: (free, on their way back, plain requests)"
+    );
+    // Only then does the first run wait for its place, and not for the Mac.
+    a_slot_is_free(setup);
+    fleet.pass().await?;
+    let status: String = sqlx::query_scalar("SELECT status FROM workload_intents WHERE id=?")
+        .bind(request)
+        .fetch_one(database)
+        .await?;
+    assert_eq!(status, "queued", "the plain job's request");
+    fleet.finish().await
+}
+
 /// Two warm runners, and the Mac is full. One makes way for the run on the Mac, which
 /// keeps the place, and the other for the younger run, which starts on the machine.
 /// The first run keeps its place meanwhile and gets the Mac's next slot.
@@ -2177,6 +2332,61 @@ async fn as_many_warm_runners_go_for_plain_jobs_as_no_job_needs() -> Result<()> 
     fleet.finish().await
 }
 
+/// Both warm runners are on the built-in host. The oldest job is for the Mac, which is
+/// full, and two are for a machine, as is the run behind them. The warm runner that goes
+/// for the first job leaves its place to the second one, not to the run (#453).
+#[tokio::test]
+async fn a_place_the_first_job_cant_use_goes_to_the_next_job_before_the_run() -> Result<()> {
+    let (fleet, _) = warm_fleet(0, 2, 0).await?;
+    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+    switch(database, true).await?;
+    sql(
+        database,
+        "UPDATE runner_pools SET min_count=2,desired_count=2,idle_timeout_minutes=100000000,providers='[\"docker\",\"tart\"]',tart_image='base' WHERE id='pool-gh';
+         UPDATE pool_execution_profiles SET placement='host_first' WHERE pool_id='pool-gh';",
+    )
+    .await?;
+    for _ in 0..3 {
+        fleet.pass().await?;
+    }
+    assert_eq!(setup.manager.starts("docker").len(), 2, "the setup");
+    add_platform(database, false, 8000).await?;
+    mac(setup, 0);
+    let (_, other) = architectures();
+    sql(
+        database,
+        &format!(
+            "UPDATE pool_execution_profiles SET placement='machines_first' WHERE pool_id='pool-gh' AND architecture='{other}'; {}{}{}{}{}{}",
+            run(200, "pull_request", "topic"),
+            job(2000, 200, 30, &format!("{LABEL}\",\"macos")),
+            job(2001, 200, 20, &format!("{LABEL}\",\"{other}")),
+            job(2002, 200, 15, &format!("{LABEL}\",\"{other}")),
+            run(100, "pull_request", "topic"),
+            job_on(1000, 100, 5, other)
+        ),
+    )
+    .await?;
+    later(database, PAST_GRACE).await?;
+    seen_listening(setup).await?;
+    fleet.pass().await?;
+    let asked = number(
+        database,
+        "SELECT COUNT(*) FROM workload_intents i JOIN runners r ON r.id=i.workload_id
+          WHERE i.pool_id='pool-gh' AND r.target_run_id IS NULL",
+    )
+    .await?;
+    assert_eq!(
+        (
+            setup.manager.removed().len(),
+            asked,
+            rows_in_service(database, "pool-gh", Some(100)).await?
+        ),
+        (2, 2, 0),
+        "(warm runners gone, machine runners for the plain jobs, runners for the run)"
+    );
+    fleet.finish().await
+}
+
 /// A plain job behind the last run, which keeps no place, costs no warm runner: the pool
 /// is full, and no run needs one.
 #[tokio::test]
@@ -2574,50 +2784,99 @@ async fn a_runs_second_job_has_its_own_half_hour() -> Result<()> {
     fleet.finish().await
 }
 
+/// Run 100 has a job for the machine as well, whose runner is up and newer than the one
+/// that starts on the Mac.
+async fn on_a_machine_too(database: &SqlitePool) -> Result<()> {
+    sql(
+        database,
+        &format!(
+            "{}
+             INSERT INTO runners (id,pool_id,name,status,target_run_id,target_run_label,created_at,updated_at,registered_at)
+               SELECT 'machines',pool_id,'machines','online',target_run_id,target_run_label,created_at+1,updated_at+1,created_at+1
+                 FROM runners WHERE target_run_id=100 AND deleted_at IS NULL;
+             CREATE TEMP TABLE op AS SELECT * FROM fleet_operations
+               WHERE id=(SELECT id FROM workload_intents WHERE pool_id='pool-gh' LIMIT 1);
+             CREATE TEMP TABLE asked AS SELECT * FROM workload_intents WHERE id=(SELECT id FROM op);
+             UPDATE op SET id='machines',idempotency_key='machines';
+             UPDATE asked SET id='machines',workload_id='machines',status='admitted';
+             INSERT INTO fleet_operations SELECT * FROM op;
+             INSERT INTO workload_intents SELECT * FROM asked;
+             DROP TABLE op; DROP TABLE asked;",
+            job_on(1001, 100, 19, "x64")
+        ),
+    )
+    .await
+}
+
 /// The start on the Mac fails after the pass has read the pool's demand, which lacks
 /// the run then: its runner was still starting. The run keeps its place, and nothing
-/// takes it in that pass. The next one reads the run's job as waiting.
+/// takes it in that pass. The next one reads the run's job as waiting. So it is when the
+/// run has a newer runner on a machine that takes another of its jobs (#453).
 #[tokio::test]
 async fn a_start_that_fails_within_a_pass_leaves_the_run_its_place() -> Result<()> {
-    let fleet = with_a_kept_place().await?;
-    let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
-    let app = &setup.app;
-    let read_demand = async || {
-        let settled = now_millis() - 2 * MINUTE;
-        gridops_core::pool_demand(database, "pool-gh", 1, settled, &app.sightings.last_shown())
-            .await
-    };
-    let permits = setup.manager.tart_gate.forget_permits(50);
-    a_slot_is_free(setup);
-    fleet.pass().await?;
-    assert!(app.tart.claimed(), "the setup: the start runs");
-    let demand = read_demand().await?;
-    assert_eq!(demand.wanted, [], "the setup: the run has a runner");
-    setup.manager.tart_start_drops.store(true, Ordering::SeqCst);
-    setup.manager.tart_gate.add_permits(permits);
-    setup.tart_start_ended().await?;
+    for another_on_a_machine in [false, true] {
+        let fleet = with_a_kept_place().await?;
+        let (setup, database) = (&fleet.setup, &fleet.setup.app.database);
+        let app = &setup.app;
+        let read_demand = async || {
+            let settled = now_millis() - 2 * MINUTE;
+            gridops_core::pool_demand(database, "pool-gh", 1, settled, &app.sightings.last_shown())
+                .await
+        };
+        let permits = setup.manager.tart_gate.forget_permits(50);
+        a_slot_is_free(setup);
+        fleet.pass().await?;
+        assert!(app.tart.claimed(), "the setup: the start runs");
+        if another_on_a_machine {
+            on_a_machine_too(database).await?;
+        }
+        let demand = read_demand().await?;
+        assert_eq!(
+            demand.wanted,
+            [],
+            "the setup: each job of the run has a runner"
+        );
+        setup.manager.tart_start_drops.store(true, Ordering::SeqCst);
+        setup.manager.tart_gate.add_permits(permits);
+        setup.tart_start_ended().await?;
 
-    let listed =
-        manager_request::<ManagerRunners>(app, Method::GET, MANAGER_RUNNER_LIST, None).await?;
-    let view = ManagerView::from_list(listed);
-    let pool = load_pool(database, "pool-gh").await?.context("the pool")?;
-    let kept = crate::per_run::kept_place(app, &view, &pool, true, &demand).await?;
-    assert_eq!(kept.as_ref().map(|run| run.run_id), Some(100));
-    let mut starting = crate::per_run::Starting::new(&demand, true, 1, 1);
-    starting.kept_place = kept;
-    let plain = [gridops_core::RunnerPurpose::Plain];
-    assert!(
-        !crate::per_run::has_place(app, &view, &pool, true, &plain, &mut starting).await?,
-        "a runner for the pool's minimum gets the place"
-    );
-    let demand = read_demand().await?;
-    let kept = crate::per_run::kept_place(app, &view, &pool, true, &demand).await?;
-    assert_eq!(kept.map(|run| run.run_id), Some(100), "in the next pass");
-    cancel(database, 1000).await?;
-    let demand = read_demand().await?;
-    let kept = crate::per_run::kept_place(app, &view, &pool, true, &demand).await?;
-    assert_eq!(kept, None, "once the run is cancelled");
-    fleet.finish().await
+        let listed =
+            manager_request::<ManagerRunners>(app, Method::GET, MANAGER_RUNNER_LIST, None).await?;
+        let view = ManagerView::from_list(listed);
+        let pool = load_pool(database, "pool-gh").await?.context("the pool")?;
+        let kept = crate::per_run::kept_place(app, &view, &pool, true, &demand).await?;
+        assert_eq!(
+            kept.as_ref().map(|run| run.run_id),
+            Some(100),
+            "another on a machine: {another_on_a_machine}"
+        );
+        let mut starting =
+            crate::per_run::Starting::new(&demand, crate::early_pass::PassKind::Normal, true, 1, 1);
+        starting.kept_place = kept;
+        let plain = [gridops_core::RunnerPurpose::Plain];
+        assert!(
+            !crate::per_run::has_place(app, &view, &pool, true, &plain, &mut starting).await?,
+            "a runner for the pool's minimum gets the place"
+        );
+        if another_on_a_machine {
+            // Until it does, that runner counts for the run's first job, the Mac's.
+            sql(
+                database,
+                "UPDATE workflow_jobs SET status='in_progress',runner_name='machines',started_at=updated_at WHERE id=1001;
+                 UPDATE runners SET busy=1,status='busy',current_job_id=1001 WHERE id='machines'",
+            )
+            .await?;
+        }
+        let demand = read_demand().await?;
+        let kept = crate::per_run::kept_place(app, &view, &pool, true, &demand).await?;
+        assert_eq!(kept.map(|run| run.run_id), Some(100), "in the next pass");
+        cancel(database, 1000).await?;
+        let demand = read_demand().await?;
+        let kept = crate::per_run::kept_place(app, &view, &pool, true, &demand).await?;
+        assert_eq!(kept, None, "once the run is cancelled");
+        fleet.finish().await?;
+    }
+    Ok(())
 }
 
 /// The start on the Mac fails while a pass goes on that has made it, or that found it
@@ -2647,7 +2906,8 @@ async fn a_start_that_fails_while_the_pass_goes_on_leaves_the_run_its_place() ->
         let view = ManagerView::from_list(listed);
         let pool = load_pool(database, "pool-gh").await?.context("the pool")?;
 
-        let mut starting = crate::per_run::Starting::new(&before, true, 1, 1);
+        let mut starting =
+            crate::per_run::Starting::new(&before, crate::early_pass::PassKind::Normal, true, 1, 1);
         if made_in_this_pass {
             let [run @ gridops_core::RunnerPurpose::Run(target)] = before.wanted.as_slice() else {
                 bail!("the pool wants {:?}", before.wanted);

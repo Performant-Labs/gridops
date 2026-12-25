@@ -13,7 +13,8 @@ import { Input } from "~/components/ui/input";
 import { SearchableSelect } from "~/components/ui/searchable-select";
 import { useRefreshInterval } from "~/lib/use-refresh-interval";
 import { formatRelativeTime } from "~/lib/utils";
-import { getPoolProfile, getPoolQueue, savePoolProfile } from "./admin-api";
+import { getPoolCapacity, getPoolProfile, getPoolQueue, savePoolProfile } from "./admin-api";
+import { runnerLimitText } from "./runner-limit";
 import type { PlatformInput, Profile, ProfileInput } from "./admin-contracts";
 import { fleetErrorMessage, isForbidden } from "./fleet-ui";
 
@@ -114,6 +115,18 @@ const waitingReason: Record<string, string> = {
   capability_unverified: "The machine hasn’t confirmed this runtime recently.",
   unsupported_mode: "The machine’s runtime doesn’t support this runner mode.",
 };
+
+/** The pool's maximum, who sets it, and the places its active machines have for it. */
+function RunnerLimit({ poolId }: { poolId: string }) {
+  const refetchInterval = useRefreshInterval(10_000);
+  const capacity = useQuery({
+    queryKey: ["fleet", "capacity", poolId],
+    queryFn: ({ signal }) => getPoolCapacity(poolId, signal),
+    refetchInterval: refetchInterval ?? false,
+  });
+  if (!capacity.data) return null;
+  return <p className="px-4 py-3 text-sm text-muted-foreground">{runnerLimitText(capacity.data)}</p>;
+}
 
 /** Runners this pool queued that no machine has taken yet, and why. */
 function WaitingRunners({ poolId }: { poolId: string }) {
@@ -244,6 +257,7 @@ function ProfileEditor({ poolId, poolDockerImage, profile, description, hostEnab
       >
         <Switch aria-label="Run on machines" checked={hostEnabled ? enabled : true} disabled={!hostEnabled} onCheckedChange={setEnabled} />
       </SettingsRow>
+      {profile?.enabled ? <RunnerLimit poolId={poolId} /> : null}
       {profile?.enabled ? <WaitingRunners poolId={poolId} /> : null}
       <div className="space-y-2 px-4 py-3">
         <div className="flex items-center justify-between gap-3">

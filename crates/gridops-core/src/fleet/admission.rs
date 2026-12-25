@@ -120,6 +120,14 @@ struct OperatorConfiguration {
     /// [`super::targets::save_pool_fleet`] and absent when it is off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     in_memory_tmp: bool,
+    /// The pool's `firstOnSharedMachines` (#461), written the same way. Only
+    /// [`QUEUED_SCAN`] and the order of the pool loop read it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    first_on_shared_machines: bool,
+    /// The pool's limit is automatic (#461), written by [`super::limits`],
+    /// which alone reads it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    automatic_limit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -143,19 +151,58 @@ macro_rules! runner_is_gone {
 }
 pub(super) use runner_is_gone;
 
+/// How long a platform of another pool goes without a place before its next
+/// request is tried ahead of a pool that is first on shared machines (#461).
+macro_rules! turn_after_millis {
+    () => {
+        "3600000"
+    };
+}
+
 /// The queued intents a slice looks at, in the order it tries them. Pools take
 /// turns: every pool's first waiting intent comes before any pool's second, so
 /// one busy pool can't starve the others. Within a pool, intents for a
 /// prioritised repository, or for one with a job queued longer than the pool's
-/// priority window, go first. An intent whose runner is gone is left out before
-/// the turns are given: such intents filled every slice of a pool, and its new
-/// ones were never looked at (#295). Binds now and the limit.
+/// priority window, go first, but for those made after the intent of a runner for
+/// one run that waits for the same platform: its turn comes before theirs (#437).
+/// An intent whose runner is gone is left out before the turns are given: such
+/// intents filled every slice of a pool, and its new ones were never looked at
+/// (#295).
+///
+/// Of the intents found that way, those of a pool that is first on shared
+/// machines (#461) are tried before the others, whatever their age. So that no
+/// pool starves, one intent goes ahead of them for each profile of another pool
+/// that had none admitted in the last hour. An intent's own age can't tell that:
+/// it is given up after [`super::targets::QUEUE_TIMEOUT_MILLIS`] and made anew.
+/// The limit is applied before that, so a first pool whose machines are away
+/// can't fill the slice. With no such pool in
+/// line the order is the one above. `rank` says which of the three an intent is: 0 for a
+/// turn ahead of the first pools, 1 for theirs, 2 for the rest. Binds now and the limit;
+/// -1 is no limit.
 pub(crate) const QUEUED_SCAN: &str = concat!(
-    "SELECT i.id,i.workload_id,i.generation,i.kind,i.pool_id,i.profile_id,i.target_id,
-                i.agent_run_id,i.expected_profile_revision,
+    "SELECT waits.*,
+            CASE WHEN is_first THEN 1
+                 WHEN MAX(is_first) OVER ()
+                  AND ROW_NUMBER() OVER (PARTITION BY pool_id,profile_id ORDER BY turn)=1
+                  AND NOT EXISTS (SELECT 1 FROM workload_intents placed
+                        WHERE placed.status='admitted' AND placed.pool_id=waits.pool_id
+                          AND placed.profile_id=waits.profile_id
+                          AND placed.created_at > ?1 - ",
+    turn_after_millis!(),
+    ") THEN 0
+                 ELSE 2 END AS rank
+       FROM (
+         SELECT i.id,i.workload_id,i.generation,i.kind,i.pool_id,i.profile_id,i.target_id,
+                i.agent_run_id,i.expected_profile_revision,i.created_at,
+                (SELECT o.requested_by_user_id FROM fleet_operations o WHERE o.id=i.id
+                ) AS requested_by,
+                EXISTS (SELECT 1 FROM pool_execution_profiles first
+                         WHERE first.id=i.profile_id
+                           AND json_extract(first.config_json,'$.first_on_shared_machines')=1
+                ) AS is_first,
                 ROW_NUMBER() OVER (
                   PARTITION BY i.pool_id
-                  ORDER BY CASE WHEN EXISTS (
+                  ORDER BY CASE WHEN (EXISTS (
                       SELECT 1 FROM fleet_ci_targets t
                         JOIN runner_pool_priority_repositories flagged
                           ON flagged.pool_id=i.pool_id AND flagged.repository_id=t.repository_id
@@ -166,10 +213,16 @@ pub(crate) const QUEUED_SCAN: &str = concat!(
                          AND wr.status IN ('requested','queued','pending','waiting','in_progress')
                         JOIN workflow_jobs wj ON wj.run_id=wr.id AND wj.status='queued'
                        WHERE t.id=i.target_id
-                         AND wj.created_at <= ? - 60000*COALESCE(
+                         AND wj.created_at <= ?1 - 60000*COALESCE(
                            (SELECT wait_minutes FROM runner_pool_priorities WHERE pool_id=i.pool_id),10)
+                    )) AND NOT EXISTS (
+                      SELECT 1 FROM workload_intents ahead CROSS JOIN runners asking ON asking.id=ahead.workload_id
+                       WHERE ahead.status='queued' AND ahead.pool_id=i.pool_id AND ahead.profile_id=i.profile_id
+                         AND ahead.created_at<i.created_at AND asking.target_run_id IS NOT NULL
+                         AND asking.status NOT IN ('deleted','failed')
                     ) THEN 0 ELSE 1 END,i.created_at,i.id
-                ) AS turn
+                ) AS turn,
+                EXISTS (SELECT 1 FROM runners own WHERE own.id=i.workload_id AND own.target_run_id IS NOT NULL) AS for_a_run
           FROM workload_intents i
           WHERE i.status = 'queued'
             AND NOT EXISTS (SELECT 1 FROM workload_placements p WHERE p.intent_id=i.id)
@@ -177,7 +230,8 @@ pub(crate) const QUEUED_SCAN: &str = concat!(
     runner_is_gone!(),
     "
           ORDER BY turn,i.created_at,i.id
-          LIMIT ?"
+          LIMIT ?2) waits
+       ORDER BY rank,turn,created_at,id"
 );
 
 /// The intent [`evaluate`] settles, with its operation. Binds the intent.
@@ -191,6 +245,14 @@ pub(crate) const INTENT_TO_ADMIT: &str = concat!(
            FROM workload_intents i JOIN fleet_operations o ON o.id=i.id
           WHERE i.id=?"
 );
+
+/// An intent for one run that found no room so far in a slice.
+struct RunWaiting {
+    pool: String,
+    platform: String,
+    made_at: i64,
+    operation: String,
+}
 
 pub(crate) async fn run_slice(
     pool: &SqlitePool,
@@ -215,8 +277,12 @@ pub(crate) async fn run_slice(
         scanned: rows.len(),
         ..SliceReport::default()
     };
+    let mut runs_waiting = Vec::<RunWaiting>::new();
     for row in rows {
         let operation_id: String = row.get("id");
+        let (pool_id, profile_id): (String, String) = (row.get("pool_id"), row.get("profile_id"));
+        let created_at: i64 = row.get("created_at");
+        let for_a_run: bool = row.get("for_a_run");
         // Most intents in a slice wait for a machine that is not there, and
         // stay queued for the same reason pass after pass. Finding that out
         // takes no write: only an intent with something to write takes the
@@ -224,12 +290,49 @@ pub(crate) async fn run_slice(
         match probe(pool, controller, &operation_id).await? {
             Some(AdmissionOutcome::Queued) => {
                 report.queued += 1;
+                if for_a_run {
+                    runs_waiting.push(RunWaiting {
+                        pool: pool_id,
+                        platform: profile_id,
+                        made_at: created_at,
+                        operation: operation_id,
+                    });
+                }
                 continue;
             }
             Some(AdmissionOutcome::Noop) => continue,
             Some(AdmissionOutcome::Admitted) | None => {}
         }
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rank: i64 = row.get("rank");
+        if rank > 0 {
+            report.admitted += serve_ahead(&mut tx, controller, &operation_id, rank).await?;
+        }
+        // Room may have come free since a run before this one found none, and it is
+        // that run's: it is asked again under the same write lock, so this intent
+        // gets only what the run can't use (#437). Only if this one would get a place:
+        // most have a new reason to note, no more.
+        let is_ahead = |run: &RunWaiting| {
+            run.pool == pool_id && run.platform == profile_id && run.made_at < created_at
+        };
+        if runs_waiting.iter().any(is_ahead)
+            && evaluate(&mut tx, controller, &operation_id, Pass::Probe).await?
+                == Some(AdmissionOutcome::Admitted)
+        {
+            let (ahead, mut still_waiting): (Vec<_>, Vec<_>) =
+                runs_waiting.into_iter().partition(is_ahead);
+            for run in ahead {
+                match admit_operation(&mut tx, controller, &run.operation).await? {
+                    AdmissionOutcome::Admitted => {
+                        report.queued -= 1;
+                        report.admitted += 1;
+                    }
+                    AdmissionOutcome::Noop => report.queued -= 1,
+                    AdmissionOutcome::Queued => still_waiting.push(run),
+                }
+            }
+            runs_waiting = still_waiting;
+        }
         match admit_operation(&mut tx, controller, &operation_id).await? {
             AdmissionOutcome::Admitted => {
                 tx.commit().await?;
@@ -238,11 +341,67 @@ pub(crate) async fn run_slice(
             AdmissionOutcome::Queued => {
                 tx.commit().await?;
                 report.queued += 1;
+                if for_a_run {
+                    runs_waiting.push(RunWaiting {
+                        pool: pool_id,
+                        platform: profile_id,
+                        made_at: created_at,
+                        operation: operation_id,
+                    });
+                }
             }
             AdmissionOutcome::Noop => tx.commit().await?,
         }
     }
     Ok(report)
+}
+
+/// Before `intent`, of the given rank in [`QUEUED_SCAN`], takes a place, gives the intents of a
+/// lower rank theirs: a turn that is due, then the pools that are first on shared machines.
+/// Returns how many got one. They had their try earlier in the slice, but a place that came
+/// free since would go to whichever intent is next (#461). Under the write lock of `intent`'s
+/// own admission none can come free in between. When `intent` finds no place, nothing is tried.
+async fn serve_ahead(
+    tx: &mut Transaction<'_, Sqlite>,
+    controller: &Principal,
+    intent: &str,
+    rank: i64,
+) -> Result<usize, FleetError> {
+    if evaluate(tx, controller, intent, Pass::Probe).await? != Some(AdmissionOutcome::Admitted) {
+        return Ok(0);
+    }
+    let waiting = sqlx::query(QUEUED_SCAN)
+        .bind(crate::now_millis())
+        .bind(-1_i64)
+        .fetch_all(&mut **tx)
+        .await?;
+    let mut admitted = 0;
+    // One that finds no place speaks for all that ask for the same in the same name.
+    let mut without_a_place = std::collections::HashSet::new();
+    for row in waiting {
+        if row.get::<i64, _>("rank") >= rank {
+            break;
+        }
+        let asks = (
+            row.get::<String, _>("profile_id"),
+            row.get::<Option<i64>, _>("expected_profile_revision"),
+            row.get::<String, _>("target_id"),
+            row.get::<String, _>("kind"),
+            row.get::<Option<String>, _>("agent_run_id"),
+            row.get::<Option<String>, _>("requested_by"),
+        );
+        if without_a_place.contains(&asks) {
+            continue;
+        }
+        match admit_operation(tx, controller, row.get("id")).await? {
+            AdmissionOutcome::Admitted => admitted += 1,
+            AdmissionOutcome::Queued => {
+                without_a_place.insert(asks);
+            }
+            AdmissionOutcome::Noop => {}
+        }
+    }
+    Ok(admitted)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,8 +415,10 @@ pub(crate) enum AdmissionOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pass {
     /// Inside a read transaction: write nothing. An intent that stays queued
-    /// for the reason it already has is settled; anything else answers
-    /// `None`, for a [`Pass::Write`] under `BEGIN IMMEDIATE`.
+    /// for the reason it already has is settled, and one that a machine could
+    /// take now answers `Admitted`, though a [`Pass::Write`] may still withdraw
+    /// it. Anything else answers `None`. Both need a [`Pass::Write`] under
+    /// `BEGIN IMMEDIATE`.
     Probe,
     /// Inside `BEGIN IMMEDIATE`: write what the intent's outcome needs.
     Write,
@@ -385,7 +546,7 @@ async fn evaluate(
             continue;
         }
         if pass == Pass::Probe {
-            return Ok(None);
+            return Ok(Some(AdmissionOutcome::Admitted));
         }
         let needed = run_needs_a_placed_runner(tx, &intent.workload_id).await?;
         if needed == Some(false) {
@@ -1166,6 +1327,13 @@ pub(crate) const MANAGED_RUNNER_COUNT: &str = "SELECT
           AND p.delayed_starts_excluded_at IS NOT NULL
           AND i.pool_id=?1 AND i.kind='ci_runner')";
 
+/// The pool's runners that never went through fleet admission: no placement and
+/// no intent. Binds the pool.
+const UNPLACED_RUNNER_COUNT: &str =
+    "SELECT COUNT(*) FROM runners r WHERE r.pool_id=? AND r.deleted_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM workload_placements p WHERE p.runner_id=r.id)
+          AND NOT EXISTS (SELECT 1 FROM workload_intents i WHERE i.workload_id=r.id)";
+
 async fn pool_has_capacity(
     tx: &mut Transaction<'_, Sqlite>,
     intent: &store::IntentRow,
@@ -1182,14 +1350,10 @@ async fn pool_has_capacity(
     else {
         return Err(FleetError::NotFound);
     };
-    let legacy: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM runners r WHERE r.pool_id=? AND r.deleted_at IS NULL
-          AND NOT EXISTS (SELECT 1 FROM workload_placements p WHERE p.runner_id=r.id)
-          AND NOT EXISTS (SELECT 1 FROM workload_intents i WHERE i.workload_id=r.id)",
-    )
-    .bind(&intent.pool_id)
-    .fetch_one(&mut **tx)
-    .await?;
+    let legacy: i64 = sqlx::query_scalar(UNPLACED_RUNNER_COUNT)
+        .bind(&intent.pool_id)
+        .fetch_one(&mut **tx)
+        .await?;
     let managed: i64 = sqlx::query_scalar(MANAGED_RUNNER_COUNT)
         .bind(&intent.pool_id)
         .fetch_one(&mut **tx)

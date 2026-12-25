@@ -76,12 +76,28 @@ long ones (#318):
      the worker issues it (the pass would, within 30 seconds).
   3. When the agent answers `Cleaned`, the worker finishes the placement and
      places the requests that waited for its room.
+  4. Then it wakes an **early round (#426)**, which asks for the runners that are
+     still missing, so that a pool with no request waiting gets its replacement
+     too without waiting for the next pass.
 
   The message is only a hint: a lost, late, repeated or wrong one changes
   nothing but the time, since only the agent's own answers decide, and the pass
   still finds every finished runner. Capacity is released only by the agent's
-  `Cleaned` result, as before. A pool whose runner was removed and which has no
-  request waiting still asks for its replacement on the next pass.
+  `Cleaned` result, as before.
+
+  An early round goes over all pools in the order of a pass and starts runners by
+  the same rules, but it removes none that a machine has taken (a start request
+  that waits behind an earlier run is withdrawn, as in a pass) and asks neither
+  GitHub nor the runner manager, so it also goes on while the manager does not
+  answer and the passes skip their pools. At least 3 seconds lie between two rounds, however many places come
+  free, and none runs while a pass goes over the pools. It leaves to the pass:
+  - a pool that may use the built-in host (its platforms are not all on machines
+    only, and that host is on);
+  - a pool whose provisioning circuit is open. One that is paused or pauses after
+    a failure starts nothing in a pass either;
+  - every pool behind such a one that uses the same machines, while the first one
+    is short of runners, or has a job waiting and a place that is not held by a
+    busy runner or one that a machine is starting: it must not lose its turn.
 - **The runner image.** A prepare pulls the image only when needed. An image
   named by its digest (`…@sha256:…`) that is already on the machine is used
   as it is. Otherwise the agent compares the digest the local copy was pulled
@@ -335,6 +351,37 @@ The full API sequence, with curl, is in
 `scripts/fleet-enroll-bot.sh recover <host-id>`, `approve --host <host-id>`
 and `activate <host-id>` run steps 1, 3 and 4.
 
+## Rename a machine
+
+`GRIDOPS_AGENT_NAME` names a machine only when it first enrolls. To change the
+name later, use an administrator's session or an API token that holds
+`fleet:operate`, with the machine's `policyRevision` from
+`GET /api/v1/fleet/hosts/{host_id}`:
+
+```sh
+curl -sS -X PUT "$GRIDOPS_URL/api/v1/fleet/hosts/$HOST_ID/name" \
+  -H "Authorization: Bearer $GRIDOPS_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"Comet","expectedRevision":<policyRevision>}'
+```
+
+- The answer is the stored `name` and the new `revision`. A stale
+  `expectedRevision` is `409 revision_conflict`: read the machine again.
+- Spaces around the name are removed. It must have 1 to 128 characters, no
+  control or invisible characters, and must not be the name of another machine that is not
+  retired, whatever the case. Otherwise the answer is `400 invalid_request`,
+  with the reason in `message`.
+- Only the shown name changes, in any lifecycle. The machine's id, credential,
+  grants, pools, budget and running jobs stay as they are, and the agent needs
+  no restart.
+- The name stays when the agent reconnects, reports its inventory or restarts,
+  whatever `GRIDOPS_AGENT_NAME` says, and after a recovery with
+  `enroll --replace`. A machine that enrolls anew, as a new machine, gets the
+  name its agent sends.
+- A rename raises the machine's revision, so a recovery code issued before it
+  no longer works: issue a new one.
+- The machine's events show **Machine renamed**. The stored event and the audit
+  entry (`fleet.host.renamed`) hold the old and the new name.
+
 ## Run as a service
 
 **macOS** (a LaunchAgent, so native jobs run as your user and Docker Desktop or
@@ -360,7 +407,7 @@ sudo systemctl enable --now gridops-host-agent
 |---|---|
 | `GRIDOPS_FLEET_URL` | GridOps address, overriding the one saved at enrollment. Must be HTTPS except on loopback. |
 | `GRIDOPS_AGENT_STATE_DIR` | Journal, credential, saved address, native runner files, the Git cache (`git-cache`), the package cache (`package-cache`), the runner cache (`runner-cache`) and the Playwright browser cache (`playwright-cache`) (default `~/.gridops/host-agent`). |
-| `GRIDOPS_AGENT_NAME` | Machine name shown in GridOps (default: hostname). |
+| `GRIDOPS_AGENT_NAME` | Machine name shown in GridOps (default: hostname), used when the machine first enrolls. To change it later, see [Rename a machine](#rename-a-machine). |
 | `GRIDOPS_AGENT_DOCKER_NETWORK` | Docker network for runner containers. |
 | `GRIDOPS_AGENT_DOCKER_SOCKET` | Host Docker socket (usually `/var/run/docker.sock`) to share with profiles that need Docker-in-job, when the machine's grant allows it. Must be set for the agent to advertise the capability at all; see below. |
 | `GRIDOPS_AGENT_HELPER_SOCKET` | Use a separate privileged helper (`gridops-host-agent helper <socket>`) instead of running runtimes in-process. The Git cache, the package cache, the runner cache and the Playwright browser cache do not run with it. |

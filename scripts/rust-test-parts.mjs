@@ -25,8 +25,8 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
  */
 export const slices = {
   "bin gridops-reconciler": [
-    ["::place_kept::", "::plain_behind_runs::", "::queued_jobs::", "::silent_machines::", "::who_stays::"],
-    ["per_run_"],
+    ["::place_kept::", "::plain_behind_runs::", "::queued_jobs::", "::silent_machines::", "::who_stays::", "idle_eviction_tests::"],
+    ["per_run_", "delete_during_start_tests::"],
   ],
 };
 
@@ -41,7 +41,8 @@ const SLICE_THREADS = 2;
  * and grouped by crate, so that a part compiles as little as it can.
  */
 export const parts = {
-  // The reconciler takes parts 1, 4 and 5. After part 1, CI runs its delete_during_start_tests once more with the real API (#412).
+  // The reconciler takes parts 1, 4 and 5, cut so that each takes about as long (from the run of 2026-12-24 on e4e28c56). After part 5,
+  // CI runs its delete_during_start_tests once more with the real API (#412).
   1: ["bin gridops-reconciler rest"],
   // about 660 s: gridops-api, and the test files of gridops-core
   2: [

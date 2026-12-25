@@ -123,7 +123,8 @@ describe("the CI workflow", () => {
   it("runs every part, and nothing in it can skip one or let it fail unseen", () => {
     const matrix = `    strategy:\n      fail-fast: false\n      matrix:\n        part: [${Object.keys(parts).join(", ")}]\n    runs-on: `;
     assert.ok(job("rust-tests").includes(matrix), "the matrix holds every part and nothing else");
-    assert.doesNotMatch(job("rust-tests"), /^    if:/m);
+    // One condition may skip them all: a push whose pull request's run tested the same files (#467).
+    assert.deepEqual(job("rust-tests").match(/^    if:.*/gm), ["    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}"]);
     assert.match(job("rust-tests"), /- name: Run Rust tests\n        env:\n          GRIDOPS_TEST_REQUIRE_TMPFS: "1"\n        run: /);
     for (const id of ["rust-checks", "rust-tests", "rust"]) assert.doesNotMatch(job(id), /continue-on-error/, id);
     assert.match(job("rust-tests"), /check-temp-leaks\.sh node scripts\/rust-test-parts\.mjs run \$\{\{ matrix\.part \}\}/);
@@ -137,12 +138,14 @@ describe("the CI workflow", () => {
     const beside = /^          cargo build --workspace --locked --bin gridops-api --test (\w+)\n          export GRIDOPS_TEST_API_BIN="\$PWD\/target\/debug\/gridops-api"$/m.exec(step)?.[1];
     assert.ok(programs.some((p) => p.name === `test ${beside}`), `test ${beside}`);
     const [, bin, filter] = /check-temp-leaks\.sh cargo test --workspace --locked --bin (\S+) -- (\S+) --include-ignored/.exec(step) ?? [];
-    // The slice that takes them, by their names: none of the other slices' words is in the filter, nor in a name of theirs.
+    // The slice that takes each of them: the first with a word in its name, else the rest. It is one slice for all, and in the step's part.
     const source = readFileSync(join(root, `crates/${bin}/src/${filter.replace("::", ".rs")}`), "utf8");
     const names = [...source.matchAll(/^async fn (\w+)\(/gm)].map((found) => `${filter}${found[1]}`);
-    const words = slices[`bin ${bin}`].flat();
-    assert.deepEqual(names.filter((name) => words.some((word) => name.includes(word))), []);
-    assert.ok(parts[part].includes(`bin ${bin} rest`));
+    const taking = partNames(`bin ${bin}`);
+    const at = names.map((name) => slices[`bin ${bin}`].findIndex((words) => words.some((word) => name.includes(word))));
+    const [slice, ...others] = new Set(at.map((index) => taking.at(index)));
+    assert.deepEqual(others, [], "the tests are in one slice");
+    assert.ok(parts[part].includes(slice), `part ${part} runs ${slice}`);
     // A filter that matches nothing passes: the tests are there, and so is the one that needs the API.
     assert.equal(source.match(/^#\[ignore = "needs GRIDOPS_TEST_API_BIN/gm)?.length, 1);
   });
@@ -151,8 +154,8 @@ describe("the CI workflow", () => {
     assert.equal(workflow.split("name: Rust format, lint, and tests\n").length, 2);
     const summary = job("rust");
     assert.match(summary, /^    name: Rust format, lint, and tests$/m);
-    assert.match(summary, /^    needs: \[rust-checks, rust-tests\]$/m);
-    assert.match(summary, /^    if: always\(\)$/m);
+    assert.match(summary, /^    needs: \[reuse, rust-checks, rust-tests\]$/m);
+    assert.match(summary, /^    if: \$\{\{ always\(\) && needs\.reuse\.outputs\.skip != 'true' \}\}$/m);
     assert.ok(summary.includes("CHECKS: ${{ needs.rust-checks.result }}\n          TESTS: ${{ needs.rust-tests.result }}\n"));
     assert.match(summary, /^          \[ "\$CHECKS" = success \] && \[ "\$TESTS" = success \]$/m);
   });

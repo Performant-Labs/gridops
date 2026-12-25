@@ -358,6 +358,12 @@ pub struct FleetSettingsInput {
     /// memory has no room for it. Applies to runners placed after the save.
     #[serde(default)]
     pub in_memory_tmp: Option<bool>,
+    /// Whether the pool's waiting runners get a place that comes free on a
+    /// machine before those of the other pools there (#461). Left out, the
+    /// pool keeps its setting (off for a new pool). Applies at once, also to
+    /// runners that wait already.
+    #[serde(default)]
+    pub first_on_shared_machines: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -391,6 +397,9 @@ pub struct FleetSettings {
     pub exclusive_labels: bool,
     /// Whether the pool's Docker runners keep `/tmp` in memory.
     pub in_memory_tmp: bool,
+    /// Whether the pool's waiting runners come first on the machines it
+    /// shares with other pools.
+    pub first_on_shared_machines: bool,
 }
 
 /// The pool's current (not archived) profiles, oldest first.
@@ -482,7 +491,22 @@ pub async fn pool_fleet(
         host_ids,
         exclusive_labels,
         in_memory_tmp: pool_in_memory_tmp(pool, pool_id).await?,
+        first_on_shared_machines: pool_is_first(pool, pool_id).await?,
     }))
+}
+
+/// Whether the pool is first on the machines it shares (#461).
+async fn pool_is_first(
+    executor: impl SqliteExecutor<'_>,
+    pool_id: &str,
+) -> Result<bool, FleetError> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT ",
+        crate::pool_is_first_on_shared_machines!("?")
+    ))
+    .bind(pool_id)
+    .fetch_one(executor)
+    .await?)
 }
 
 /// Whether the pool's current profiles keep a runner's `/tmp` in memory
@@ -729,6 +753,12 @@ pub async fn save_pool_fleet(
     if in_memory_tmp && !in_memory_tmp_fits(IN_MEMORY_TMP_MIB, u64::from(input.memory_mib)) {
         return Err(FleetError::InvalidRequest(NO_ROOM_FOR_IN_MEMORY_TMP));
     }
+    let first = match input.first_on_shared_machines {
+        Some(first) => first,
+        None => pool_is_first(&mut *tx, pool_id).await?,
+    };
+    // Set with the pool's counts; a platform this save adds takes it over.
+    let automatic = super::limits::is_automatic(&mut *tx, pool_id).await?;
     let mode = serde_value(&input.mode)?;
     let disk = i64::try_from(input.disk_bytes).map_err(|_| FleetError::InvalidRequest("disk"))?;
     let mut kept = Vec::new();
@@ -854,6 +884,21 @@ pub async fn save_pool_fleet(
         .execute(&mut *tx)
         .await?;
     }
+    // Apart from the platforms above, and without a new revision: it changes no
+    // runner, and the requests that wait name the revision they were made for.
+    sqlx::query(
+        "UPDATE pool_execution_profiles SET updated_at=?1,
+           config_json=CASE WHEN ?2 THEN json_set(config_json,'$.first_on_shared_machines',json('true'))
+                            ELSE json_remove(config_json,'$.first_on_shared_machines') END
+         WHERE pool_id=?3 AND archived_at IS NULL
+           AND COALESCE(json_extract(config_json,'$.first_on_shared_machines'),0) IS NOT ?2",
+    )
+    .bind(now)
+    .bind(first)
+    .bind(pool_id)
+    .execute(&mut *tx)
+    .await?;
+    super::limits::set_automatic(&mut tx, pool_id, automatic, now).await?;
     match input.exclusive_labels {
         Some(true) => {
             sqlx::query("INSERT OR IGNORE INTO runner_pool_exclusive_labels (pool_id) VALUES (?)")
@@ -2238,6 +2283,78 @@ pub async fn platform_eligible(pool: &SqlitePool, profile_id: &str) -> Result<bo
         ")"
     ))
     .bind(profile_id)
+    .bind(now - 45_000)
+    .bind(now)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// SQL: a machine for which `$takes_work` holds may run runners of the repository
+/// bound second for the platform bound first ([`repository_granted`]). What
+/// `$takes_work` binds comes after them.
+macro_rules! repository_granted {
+    ($($takes_work:expr),+) => {
+        concat!(
+            "SELECT EXISTS (SELECT 1 FROM pool_execution_profiles p
+            JOIN host_backends b ON b.runtime_kind=p.runtime_kind AND b.execution_os=p.execution_os
+                                AND b.architecture=p.architecture
+            JOIN fleet_hosts h ON h.id=b.host_id
+            JOIN host_target_grants g ON g.host_id=h.id AND g.allow_schedule=1 AND g.revoked_at IS NULL
+            JOIN fleet_ci_targets t ON t.id=g.target_id AND t.retired_at IS NULL
+            JOIN repositories r ON r.id=t.repository_id AND r.installation_id=t.installation_id
+           WHERE p.id=? AND r.id=?
+             AND (p.runtime_kind!='native_process' OR g.allow_native=1)
+             AND (p.requires_docker_socket=0 OR g.allow_docker_socket=1)
+             AND (p.requires_interactive=0 OR g.allow_interactive=1) AND ",
+            crate::fleet_profile_selects_host!("p", "b"),
+            " AND ",
+            $($takes_work,)+
+            ")"
+        )
+    };
+}
+
+/// Whether a machine the platform selects has the grants that admission asks for a
+/// runner of repository `repository_id`, so that it takes one as soon as it can. Any
+/// machine that is not retired counts, also one that is full, silent, paused or has
+/// its backend off: when it is back, the run whose turn it is goes first. A run in a
+/// pool of repositories for which there is none waits for nothing there (#437). A
+/// grant from an earlier installation of the app is none.
+///
+/// # Errors
+/// The read failed.
+pub async fn repository_granted(
+    pool: &SqlitePool,
+    profile_id: &str,
+    repository_id: i64,
+) -> Result<bool, FleetError> {
+    Ok(
+        sqlx::query_scalar(repository_granted!("h.lifecycle_state!='retired'"))
+            .bind(profile_id)
+            .bind(repository_id)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+/// [`repository_granted`] by a machine that takes new work now, though it may be full.
+///
+/// # Errors
+/// The read failed.
+pub async fn repository_served_now(
+    pool: &SqlitePool,
+    profile_id: &str,
+    repository_id: i64,
+) -> Result<bool, FleetError> {
+    let now = crate::now_millis();
+    Ok(sqlx::query_scalar(repository_granted!(
+        "b.enabled=1 AND b.readiness='ready' AND h.enrollment_state='approved'
+             AND h.lifecycle_state='active' AND h.integrity_state='verified'
+             AND h.pressure_state='normal' AND h.last_heartbeat_at>? AND h.authority_expires_at>? AND ",
+        crate::fleet_host_takes_new_work!("h")
+    ))
+    .bind(profile_id)
+    .bind(repository_id)
     .bind(now - 45_000)
     .bind(now)
     .fetch_one(pool)

@@ -12,6 +12,17 @@ Known problems in the current release are in the README's
 
 ### Upgrading
 
+- Migration `0069` adds two partial indexes, over the runners that are not
+  deleted and over the log streams still open. It reads the whole `runners`
+  and `log_streams` tables once and holds the database's write lock while it
+  does, so the API's start takes that much longer on a large database.
+  Nothing is rewritten or deleted. An older version refuses to start on a
+  database that has it: to roll back, stop the API and the reconciler and run
+  `DELETE FROM _sqlx_migrations WHERE version=69;`. The indexes stay and the
+  older version works with them.
+- The `api` and `reconciler` services may now use 2 CPUs each instead of 1.
+  Docker refuses to start them on a host with a single CPU: set
+  `GRIDOPS_CONTROL_PLANE_CPUS=1` in `.env` there.
 - The API's start raises the fleet control plane's protocol maximum to 3
   (#381, #394); it never lowers it, so an API rolled back to an older build still
   negotiates version 1. No migration.
@@ -88,6 +99,27 @@ Known problems in the current release are in the README's
   migration. (#394)
 
 ### Added
+- **One pool can go first on the machines it shares with others.** With the new
+  `firstOnSharedMachines` in a pool's fleet profile (API only, off by default), a
+  place that comes free goes to that pool's waiting runners first, so that merge
+  queue jobs don't wait behind long pull request jobs. Nothing running is
+  stopped, no place is held empty, and a platform of another pool that got
+  no place for an hour gets the next one. No migration and no agent change. Switch it off before a
+  rollback. See
+  [First on shared machines](docs/fleet-api.md#first-on-shared-machines). (#461)
+- A pool that is first on shared machines also gets a place that comes free in
+  the middle of a round. It went to an ordinary runner before. (#461)
+- A pool's maximum can be automatic: the sum of the places on its active
+  machines, which follows when a machine joins, drains or gets another budget.
+  Off by default; `GET .../capacity` also shows the places per machine. No
+  migration. Give such a pool a fixed maximum before a rollback. See
+  [Automatic limit](docs/fleet-api.md#automatic-limit). (#461)
+- **A machine can be renamed.** `PUT /api/v1/fleet/hosts/{host_id}/name`
+  (`fleet:operate`) changes the name shown for a machine without a new
+  enrollment, and nothing else about it: its jobs go on, its agent needs no
+  restart, and the new name stays when the agent reconnects. API only for now.
+  No migration and no agent change. See
+  [Rename a machine](docs/fleet-agent.md#rename-a-machine). (#459)
 - **Runs are served in order, with runners registered for one run.** A job can
   ask for `<pool label>--run-<run id>`. GridOps gives it a runner with that label
   only, so GitHub can't hand the runner to a newer run. With the new pool setting
@@ -256,11 +288,36 @@ Known problems in the current release are in the README's
   runner the moment the agent says it is gone, and places the waiting request
   when the agent's `Cleaned` result arrives, instead of after one to three
   30-second passes. Capacity is still released only by `Cleaned`; the pass
-  remains the fallback. A pool with no request waiting still asks for its
-  replacement on the next pass. No migration, no agent change. (#410)
+  remains the fallback. No migration, no agent change. (#410)
+- **A finished runner's replacement is also asked for within seconds when no
+  request is waiting.** It used to wait for the next 30-second pass, 16 s at the
+  median on a busy host. The reconciler now runs an early round over its pools
+  as soon as a place is freed, at most one every 3 seconds: the same rules, order
+  and limits as a pass, but it removes no running runner and asks GitHub nothing. Only
+  pools that run on fleet machines alone take part; one that may use the built-in
+  host waits for the pass as before. No setting, no migration, no agent change.
+  (#426)
 
 ### Fixed
 
+- **An idle runner no longer loses a job because GitHub answered its removal with
+  an error.** When a pool shrinks, changes, is paused or moves its runners, a runner
+  goes only once GitHub removed its registration, which GitHub refuses while a job
+  runs, or no longer has it. After an error it stays, and the next pass asks again.
+  Pausing a pool or switching off the built-in host waits at most 10 minutes for
+  GitHub; then the runner goes with a warning in the pool's Events, unless GridOps
+  knows of its job. Deleting a pool or a runner waits for nothing, as before. The
+  API's **Pause**, **Scale** and **Reconcile** also keep a runner that GitHub says
+  is running a job; they used to remove it. Removals GitHub never answers no longer
+  hold up a pass. No migration. See
+  [Fleet API](docs/fleet-api.md#when-an-idle-runner-is-removed). (#452)
+- **A waiting job costs one warm runner, not one in each pass.** On a full machine a
+  job that the idle runners there can't take used to cost one of them every pass
+  until the first place was free, so a pool could lose all its warm runners for one
+  job. GridOps now counts the room that is on its way back, for the requests in the
+  order in which they get it: a job behind another pool's request still costs one more. A job
+  whose runner needs more room than one runner frees still costs one in each pass
+  until it fits. After a restart a job may cost one more. No migration. (#437)
 - **An idle runner that GitHub gives no answer about no longer holds up a waiting
   run without a limit.** After 5 minutes of errors about one runner the pool's
   Events show a warning; after 10 its place no longer counts as room for a run,

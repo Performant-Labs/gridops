@@ -69,6 +69,10 @@ pub(super) struct Sightings {
     passes: Mutex<(Option<Instant>, Option<Instant>)>,
     /// Since when it has failed to answer about a runner (#434).
     pub(super) unanswered: super::unanswered::Clocks,
+    /// Which removals it has not confirmed (#452).
+    pub(super) removals: super::removals::Removals,
+    /// Which runners were given up for a waiting job (#437).
+    pub(super) given_up: super::given_up::GivenUpRunners,
 }
 
 impl Sightings {
@@ -128,6 +132,11 @@ impl Sightings {
         self.passes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// When the pass before this one began, and this one.
+    pub(super) fn both_passes(&self) -> (Option<Instant>, Option<Instant>) {
+        *self.passes()
+    }
+
     /// When the pass before this one began.
     pub(super) fn previous_pass(&self) -> Option<Instant> {
         self.passes().0
@@ -137,6 +146,7 @@ impl Sightings {
     pub(super) fn pass_begins(&self) {
         let mut passes = self.passes();
         *passes = (passes.1, Some(Instant::now()));
+        self.removals.pass_begins();
     }
 
     /// Whether GitHub last showed the runner listening for jobs.
@@ -172,7 +182,8 @@ impl Sightings {
         self.attempts().get(runner_id).copied()
     }
 
-    /// The runner is being removed.
+    /// The runner is chosen for its removal. What GitHub has not confirmed about it
+    /// stays known until it is gone: an operator's order goes on (#452).
     pub(super) fn forget(&self, runner_id: &str) {
         self.unanswered.forget(runner_id);
         self.seen().remove(runner_id);

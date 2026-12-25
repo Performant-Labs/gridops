@@ -22,8 +22,8 @@ use gridops_core::{
     job_log::{LogAnnotation, StructuredLogStep, structure_job_log},
     next_runner_provider, next_runner_repository, now_millis,
     provisioning::{
-        UnwantedRegistration, deleted_meanwhile, remove_registration, remove_registration_now,
-        still_wanted,
+        Deregistered, UnwantedRegistration, deleted_meanwhile, deregister_idle, may_have_a_job,
+        remove_registration, remove_registration_now, still_wanted,
     },
     retention, validate_per_run_mode, validate_pool_choice,
 };
@@ -123,6 +123,8 @@ pub(crate) use self::overview_queue::fleet_queue_breakdown;
 // #197 (D-3(b)): the fleet-wide queue breakdown #201 reads.
 #[cfg(test)]
 mod fleet_queue_tests;
+#[cfg(test)]
+mod pool_query_tests;
 mod tart_host;
 pub(crate) use self::gitlab::credentials as gitlab_credentials;
 pub use self::gitlab::{
@@ -343,6 +345,45 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     })))
 }
 
+/// The Overview's runner counts and run success numbers.
+const OVERVIEW_RUNNER_METRICS: &str = r#"SELECT
+          COUNT(DISTINCT r.id) AS runners,
+          COUNT(DISTINCT CASE WHEN r.status IN ('idle','busy','online') THEN r.id END) AS online,
+          -- Every runner that is not deleted is in exactly one of the next four.
+          COUNT(DISTINCT CASE WHEN (r.status='busy' OR (r.status IN ('idle','online') AND r.busy=1)) THEN r.id END) AS busy,
+          COUNT(DISTINCT CASE WHEN r.status IN ('idle','online') AND r.busy=0 THEN r.id END) AS idle,
+          COUNT(DISTINCT CASE WHEN r.status='starting' THEN r.id END) AS starting,
+          COUNT(DISTINCT CASE WHEN r.status NOT IN ('busy','idle','online','starting') THEN r.id END) AS unavailable,
+          (SELECT COUNT(*) FROM workflow_runs wr JOIN repositories repo ON repo.id=wr.repository_id
+            JOIN user_installations ui3 ON ui3.installation_id=repo.installation_id
+            WHERE ui3.user_id=? AND wr.completed_at>=?
+              AND wr.conclusion IN ('success','failure','startup_failure','timed_out')) AS counted_runs,
+          (SELECT COUNT(*) FROM workflow_runs wr JOIN repositories repo ON repo.id=wr.repository_id
+            JOIN user_installations ui4 ON ui4.installation_id=repo.installation_id
+            WHERE ui4.user_id=? AND wr.conclusion='success'
+              AND wr.completed_at>=?) AS successful_runs
+        FROM runner_pools p
+        LEFT JOIN runners r ON r.pool_id=p.id AND r.deleted_at IS NULL
+        WHERE EXISTS (SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id)
+          AND NOT EXISTS (
+            SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id
+              AND NOT EXISTS (SELECT 1 FROM user_installations access
+                WHERE access.user_id=? AND access.installation_id=mapped.installation_id)
+          )"#;
+
+/// The Overview's newest pools, with their runner counts.
+const OVERVIEW_POOLS: &str = r#"SELECT p.id,p.name,p.scope,p.desired_count,p.mode,p.state,p.paused,
+          COUNT(CASE WHEN r.status IN ('idle','busy','online') THEN 1 END) AS online,
+          COUNT(CASE WHEN r.busy=1 THEN 1 END) AS busy
+        FROM runner_pools p LEFT JOIN runners r ON r.pool_id=p.id AND r.deleted_at IS NULL
+        WHERE EXISTS (SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id)
+          AND NOT EXISTS (
+            SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id
+              AND NOT EXISTS (SELECT 1 FROM user_installations access
+                WHERE access.user_id=? AND access.installation_id=mapped.installation_id)
+          )
+        GROUP BY p.id ORDER BY p.created_at DESC LIMIT 8"#;
+
 pub async fn overview(
     State(state): State<AppState>,
     OptionalAuth(user): OptionalAuth,
@@ -380,42 +421,14 @@ pub async fn overview(
     //   conclusion -> left out of both the numerator and the denominator.
     let metrics_window_start =
         now_millis().saturating_sub(SUCCESS_RATE_WINDOW_DAYS * 24 * 60 * 60 * 1_000);
-    let metrics = sqlx::query(
-        r#"SELECT
-          COUNT(DISTINCT CASE WHEN r.deleted_at IS NULL THEN r.id END) AS runners,
-          COUNT(DISTINCT CASE WHEN r.deleted_at IS NULL AND r.status IN ('idle','busy','online') THEN r.id END) AS online,
-          -- Every runner that is not deleted is in exactly one of the next four.
-          COUNT(DISTINCT CASE WHEN r.deleted_at IS NULL
-            AND (r.status='busy' OR (r.status IN ('idle','online') AND r.busy=1)) THEN r.id END) AS busy,
-          COUNT(DISTINCT CASE WHEN r.deleted_at IS NULL
-            AND r.status IN ('idle','online') AND r.busy=0 THEN r.id END) AS idle,
-          COUNT(DISTINCT CASE WHEN r.deleted_at IS NULL AND r.status='starting' THEN r.id END) AS starting,
-          COUNT(DISTINCT CASE WHEN r.deleted_at IS NULL
-            AND r.status NOT IN ('busy','idle','online','starting') THEN r.id END) AS unavailable,
-          (SELECT COUNT(*) FROM workflow_runs wr JOIN repositories repo ON repo.id=wr.repository_id
-            JOIN user_installations ui3 ON ui3.installation_id=repo.installation_id
-            WHERE ui3.user_id=? AND wr.completed_at>=?
-              AND wr.conclusion IN ('success','failure','startup_failure','timed_out')) AS counted_runs,
-          (SELECT COUNT(*) FROM workflow_runs wr JOIN repositories repo ON repo.id=wr.repository_id
-            JOIN user_installations ui4 ON ui4.installation_id=repo.installation_id
-            WHERE ui4.user_id=? AND wr.conclusion='success'
-              AND wr.completed_at>=?) AS successful_runs
-        FROM runner_pools p
-        LEFT JOIN runners r ON r.pool_id=p.id
-        WHERE EXISTS (SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id)
-          AND NOT EXISTS (
-            SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id
-              AND NOT EXISTS (SELECT 1 FROM user_installations access
-                WHERE access.user_id=? AND access.installation_id=mapped.installation_id)
-          )"#,
-    )
-    .bind(&user.id)
-    .bind(metrics_window_start)
-    .bind(&user.id)
-    .bind(metrics_window_start)
-    .bind(&user.id)
-    .fetch_one(&state.database)
-    .await?;
+    let metrics = sqlx::query(OVERVIEW_RUNNER_METRICS)
+        .bind(&user.id)
+        .bind(metrics_window_start)
+        .bind(&user.id)
+        .bind(metrics_window_start)
+        .bind(&user.id)
+        .fetch_one(&state.database)
+        .await?;
     let counted_runs = metrics.get::<i64, _>("counted_runs");
     let success_rate = (counted_runs > 0).then(|| {
         ((metrics.get::<i64, _>("successful_runs") as f64 / counted_runs as f64) * 1_000.0).round()
@@ -593,22 +606,10 @@ pub async fn overview(
     alerts.extend(disk_alerts(&state, &user.role, now).await);
     alerts.extend(start_gate_alerts(&state, &user.role, now).await);
 
-    let pool_rows = sqlx::query(
-        r#"SELECT p.id,p.name,p.scope,p.desired_count,p.mode,p.state,p.paused,
-          COUNT(CASE WHEN r.deleted_at IS NULL AND r.status IN ('idle','busy','online') THEN 1 END) AS online,
-          COUNT(CASE WHEN r.deleted_at IS NULL AND r.busy=1 THEN 1 END) AS busy
-        FROM runner_pools p LEFT JOIN runners r ON r.pool_id=p.id
-        WHERE EXISTS (SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id)
-          AND NOT EXISTS (
-            SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id
-              AND NOT EXISTS (SELECT 1 FROM user_installations access
-                WHERE access.user_id=? AND access.installation_id=mapped.installation_id)
-          )
-        GROUP BY p.id ORDER BY p.created_at DESC LIMIT 8"#,
-    )
-    .bind(&user.id)
-    .fetch_all(&state.database)
-    .await?;
+    let pool_rows = sqlx::query(OVERVIEW_POOLS)
+        .bind(&user.id)
+        .fetch_all(&state.database)
+        .await?;
     let pools = pool_rows
         .iter()
         .map(|row| {
@@ -1357,6 +1358,40 @@ pub async fn search(
     Ok(Json(json!(items)))
 }
 
+/// One page of the pool list, with each pool's runner counts.
+const POOL_LIST: &str = r#"SELECT p.id,p.name,p.scope,p.mode,p.provider,p.providers,p.labels,p.image,
+          p.docker_image,p.tart_image,p.macos_runtime,p.desired_count,p.min_count,
+          p.max_count,CAST(p.cpu_limit AS REAL) AS cpu_limit,p.memory_limit_mb,p.paused,p.state,
+          p.choose_first,p.choose_last,p.per_run_runners,
+          p.provision_failure_count,p.provision_retry_at,p.provision_circuit_open,i.account_login,
+          (SELECT w.reason FROM runner_pool_waits w WHERE w.pool_id=p.id AND p.state IN ('waiting','provider-unavailable')) AS provision_wait_reason,
+          CASE WHEN NOT EXISTS (
+            SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id
+              AND NOT EXISTS (SELECT 1 FROM user_installations manage
+                WHERE manage.user_id=? AND manage.installation_id=mapped.installation_id
+                  AND manage.permission='admin')
+          ) THEN 'admin' ELSE 'read' END AS installation_permission,
+          repo.full_name AS repository,
+          (SELECT COUNT(*) FROM runner_pool_repositories membership WHERE membership.pool_id=p.id) AS repository_count,
+          (SELECT COUNT(*) FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id) AS account_count,
+          -- A pool with no runners still joins one all-NULL row, which is not a runner.
+          COUNT(r.id) AS total_runners,
+          COUNT(CASE WHEN r.status IN ('online','idle','busy') THEN 1 END) AS online_runners,
+          COUNT(CASE WHEN r.busy=1 THEN 1 END) AS busy_runners,
+          COUNT(CASE WHEN r.status='failed' THEN 1 END) AS failed_runners,
+          COUNT(CASE WHEN r.configuration_version < p.configuration_version THEN 1 END) AS outdated_runners,
+          p.created_at FROM runner_pools p
+        JOIN installations i ON i.id=p.installation_id LEFT JOIN repositories repo ON repo.id=p.repository_id
+        LEFT JOIN runners r ON r.pool_id=p.id AND r.deleted_at IS NULL
+        WHERE EXISTS (SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id)
+          AND NOT EXISTS (
+            SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id
+              AND NOT EXISTS (SELECT 1 FROM user_installations access
+                WHERE access.user_id=? AND access.installation_id=mapped.installation_id)
+          )
+        GROUP BY p.id ORDER BY p.created_at DESC
+        LIMIT ? OFFSET ?"#;
+
 pub async fn runner_pools(
     State(state): State<AppState>,
     Query(query): Query<PaginationQuery>,
@@ -1379,46 +1414,13 @@ pub async fn runner_pools(
     .fetch_one(&state.database)
     .await?;
     let (page, offset) = bounded_pagination(requested_page, total, per_page);
-    let rows = sqlx::query(
-        r#"SELECT p.id,p.name,p.scope,p.mode,p.provider,p.providers,p.labels,p.image,
-          p.docker_image,p.tart_image,p.macos_runtime,p.desired_count,p.min_count,
-          p.max_count,CAST(p.cpu_limit AS REAL) AS cpu_limit,p.memory_limit_mb,p.paused,p.state,
-          p.choose_first,p.choose_last,p.per_run_runners,
-          p.provision_failure_count,p.provision_retry_at,p.provision_circuit_open,i.account_login,
-          (SELECT w.reason FROM runner_pool_waits w WHERE w.pool_id=p.id AND p.state IN ('waiting','provider-unavailable')) AS provision_wait_reason,
-          CASE WHEN NOT EXISTS (
-            SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id
-              AND NOT EXISTS (SELECT 1 FROM user_installations manage
-                WHERE manage.user_id=? AND manage.installation_id=mapped.installation_id
-                  AND manage.permission='admin')
-          ) THEN 'admin' ELSE 'read' END AS installation_permission,
-          repo.full_name AS repository,
-          (SELECT COUNT(*) FROM runner_pool_repositories membership WHERE membership.pool_id=p.id) AS repository_count,
-          (SELECT COUNT(*) FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id) AS account_count,
-          -- `r.id IS NOT NULL`: a pool with no runners still joins one all-NULL row, which is not a runner.
-          COUNT(CASE WHEN r.id IS NOT NULL AND r.deleted_at IS NULL THEN 1 END) AS total_runners,
-          COUNT(CASE WHEN r.deleted_at IS NULL AND r.status IN ('online','idle','busy') THEN 1 END) AS online_runners,
-          COUNT(CASE WHEN r.deleted_at IS NULL AND r.busy=1 THEN 1 END) AS busy_runners,
-          COUNT(CASE WHEN r.deleted_at IS NULL AND r.status='failed' THEN 1 END) AS failed_runners,
-          COUNT(CASE WHEN r.deleted_at IS NULL AND r.configuration_version < p.configuration_version THEN 1 END) AS outdated_runners,
-          p.created_at FROM runner_pools p
-        JOIN installations i ON i.id=p.installation_id LEFT JOIN repositories repo ON repo.id=p.repository_id
-        LEFT JOIN runners r ON r.pool_id=p.id
-        WHERE EXISTS (SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id)
-          AND NOT EXISTS (
-            SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id
-              AND NOT EXISTS (SELECT 1 FROM user_installations access
-                WHERE access.user_id=? AND access.installation_id=mapped.installation_id)
-          )
-        GROUP BY p.id ORDER BY p.created_at DESC
-        LIMIT ? OFFSET ?"#,
-    )
-    .bind(&user.id)
-    .bind(&user.id)
-    .bind(per_page)
-    .bind(offset)
-    .fetch_all(&state.database)
-    .await?;
+    let rows = sqlx::query(POOL_LIST)
+        .bind(&user.id)
+        .bind(&user.id)
+        .bind(per_page)
+        .bind(offset)
+        .fetch_all(&state.database)
+        .await?;
     let blocked_pools = gridops_core::builtin_host::blocked_pool_ids(&state.database)
         .await
         .map_err(ApiError::Internal)?;
@@ -1994,6 +1996,8 @@ pub async fn update_runner_pool(
         .await?;
     }
     transaction.commit().await?;
+    // The form sends a maximum, also for a pool whose limit is automatic (#461).
+    gridops_core::fleet::limits::refresh_after_a_change(&state.database).await;
     audit(
         &state,
         &user,
@@ -2914,7 +2918,9 @@ pub async fn runner_pool_action(
             let desired = input
                 .desired_count
                 .ok_or_else(|| ApiError::BadRequest("desiredCount is required.".into()))?;
-            if desired < pool.min_count || desired > pool.max_count {
+            // An automatic limit can fall below the desired count (#461), which can then
+            // still be lowered step by step.
+            if desired < pool.min_count || desired > pool.max_count.max(pool.desired_count) {
                 return Err(ApiError::BadRequest(format!(
                     "Desired capacity must be between {} and {}.",
                     pool.min_count, pool.max_count
@@ -2957,7 +2963,9 @@ pub async fn runner_action(
     let runner = runner_access(&state, &user, &runner_id).await?;
     assert_installation_admin(&state, &user, runner.installation_id).await?;
     match input.action.as_str() {
-        "delete" => delete_runner_resources(&state, &user, &runner, Removal::Ordered).await?,
+        "delete" => {
+            delete_runner_resources(&state, &user, &runner, Removal::Ordered).await?;
+        }
         "rebuild" => {
             // Refuse before deleting: a rebuild starts a runner on this host.
             if !builtin_host_enabled(&state).await {
@@ -4730,13 +4738,12 @@ async fn set_pool_paused(
             .await?;
     }
     if paused {
-        for runner in runners_for_pool(state, pool_id)
-            .await?
+        let runners = runners_for_pool(state, pool_id).await?;
+        let idle = runners
             .iter()
             .filter(|runner| !runner.busy)
-        {
-            delete_runner_resources(state, user, runner, Removal::Upkeep).await?;
-        }
+            .collect::<Vec<_>>();
+        remove_idle(state, user, &idle).await?;
     } else {
         reconcile_pool(state, user, pool_id).await?;
     }
@@ -4840,7 +4847,11 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
         .into_iter()
         .filter(|runner| runner.runner_status == "failed" && !out_of_sight(runner))
         .collect::<Vec<_>>();
+    let began = tokio::time::Instant::now();
     for runner in &failed {
+        if began.elapsed() >= FAILED_REMOVALS_LIMIT {
+            break;
+        }
         delete_runner_resources(state, user, runner, Removal::Upkeep).await?;
     }
     let mut rotated = 0;
@@ -4855,8 +4866,7 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
                 && !out_of_sight(runner)
         })
     {
-        delete_runner_resources(state, user, &stale, Removal::Upkeep).await?;
-        rotated = 1;
+        rotated = remove_idle(state, user, &[&stale]).await?;
     }
     if pool.paused {
         let idle = runners_for_pool(state, pool_id)
@@ -4869,10 +4879,7 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
                     && !out_of_sight(runner)
             })
             .collect::<Vec<_>>();
-        let removed = idle.len();
-        for runner in &idle {
-            delete_runner_resources(state, user, runner, Removal::Upkeep).await?;
-        }
+        let removed = remove_idle(state, user, &idle.iter().collect::<Vec<_>>()).await?;
         let active = runners_for_pool(state, pool_id)
             .await?
             .into_iter()
@@ -4928,16 +4935,14 @@ async fn reconcile_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> Api
         }
     } else if plain.len() > plain_desired {
         let count = plain.len() - plain_desired;
-        for runner in plain
+        let surplus = plain
             .into_iter()
             .filter(|runner| {
                 runner.ci_platform != "bitbucket" && !runner.busy && !out_of_sight(runner)
             })
             .take(count)
-        {
-            delete_runner_resources(state, user, runner, Removal::Upkeep).await?;
-            removed += 1;
-        }
+            .collect::<Vec<_>>();
+        removed = remove_idle(state, user, &surplus).await?;
     }
     let final_runners = runners_for_pool(state, pool_id).await?;
     let final_active = final_runners
@@ -4983,17 +4988,56 @@ enum Removal {
     Upkeep,
 }
 
+/// What came of a removal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Ended {
+    Removed,
+    /// GitHub says that it is running a job, so it stays.
+    HasAJob,
+    /// GitHub did not say whether it has a job, so it stays, and the reconciler
+    /// tries again (#452).
+    Unconfirmed,
+}
+
+/// Removes idle runners for upkeep; how many went. GitHub may take long to fail, so
+/// after the first one it says nothing about it is asked about no other: the
+/// reconciler does the rest of them. Other platforms' runners it does not hold up.
+async fn remove_idle(
+    state: &AppState,
+    user: &AuthUser,
+    runners: &[&RunnerAccess],
+) -> ApiResult<usize> {
+    let mut removed = 0;
+    let mut github_answers = true;
+    for runner in runners {
+        if runner.ci_platform == "github"
+            && !github_answers
+            && may_have_a_job(&state.database, &runner.runner_id).await?
+        {
+            continue;
+        }
+        match delete_runner_resources(state, user, runner, Removal::Upkeep).await? {
+            Ended::Removed => removed += 1,
+            Ended::HasAJob => {}
+            Ended::Unconfirmed => github_answers = false,
+        }
+    }
+    Ok(removed)
+}
+
+/// How long a pool action spends on removing failed runners. The request may last
+/// 30 seconds, and the reconciler removes the rest.
+const FAILED_REMOVALS_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long GitHub may take to remove a registration.
+const DEREGISTRATION_LIMIT: Duration = Duration::from_secs(5);
+
 async fn delete_runner_resources(
     state: &AppState,
     user: &AuthUser,
     runner: &RunnerAccess,
     removal: Removal,
-) -> ApiResult<()> {
-    if runner.container_id.is_some()
-        && let Err(error) = archive_runner_logs(state, runner).await
-    {
-        tracing::warn!(runner_id = %runner.runner_id, error = ?error, "could not archive runner logs");
-    }
+) -> ApiResult<Ended> {
     // The GitHub registration that was found and removed.
     let mut removed: Option<i64> = None;
     let registration = UnwantedRegistration {
@@ -5011,7 +5055,32 @@ async fn delete_runner_resources(
     // names only that platform's cleanup.
     let (cleanup_key, cleanup_error, deferred_note) = match runner.ci_platform.as_str() {
         "github" => {
-            let github_cleanup = remove_from_github(state, user, &registration).await;
+            let github_cleanup = if removal == Removal::Ordered
+                || !may_have_a_job(&state.database, &runner.runner_id).await?
+            {
+                remove_from_github(state, user, &registration).await
+            } else {
+                match deregister_from_github(state, user, &registration).await {
+                    Ok(Deregistered::Gone(id)) => Ok(id),
+                    Ok(Deregistered::HasAJob) => {
+                        tracing::info!(runner_id = %runner.runner_id, "GitHub says the runner is running a job; keeping it");
+                        sqlx::query(
+                            "UPDATE runners SET busy=1,status='busy',updated_at=? WHERE id=? AND deleted_at IS NULL",
+                        )
+                        .bind(now_millis())
+                        .bind(&runner.runner_id)
+                        .execute(&state.database)
+                        .await?;
+                        keep_registration(state, &runner.runner_id).await?;
+                        return Ok(Ended::HasAJob);
+                    }
+                    Err(error) => {
+                        tracing::warn!(runner_id = %runner.runner_id, error = ?error, "GitHub did not confirm that a runner has no job; keeping it");
+                        keep_registration(state, &runner.runner_id).await?;
+                        return Ok(Ended::Unconfirmed);
+                    }
+                }
+            };
             removed = *github_cleanup.as_ref().unwrap_or(&None);
             let github_cleanup_error = github_cleanup
                 .err()
@@ -5086,6 +5155,12 @@ async fn delete_runner_resources(
             )));
         }
     };
+    // Only now: one that stays writes more.
+    if runner.container_id.is_some()
+        && let Err(error) = archive_runner_logs(state, runner).await
+    {
+        tracing::warn!(runner_id = %runner.runner_id, error = ?error, "could not archive runner logs");
+    }
     if let Some(container_id) = &runner.container_id {
         if let Err(error) = manager_json(
             state,
@@ -5130,7 +5205,7 @@ async fn delete_runner_resources(
         return match runner_access(state, user, &runner.runner_id).await {
             Ok(changed) => Box::pin(delete_runner_resources(state, user, &changed, removal)).await,
             // Its pool was deleted, and the row with it.
-            Err(ApiError::NotFound(_)) => Ok(()),
+            Err(ApiError::NotFound(_)) => Ok(Ended::Removed),
             Err(error) => Err(error),
         };
     }
@@ -5156,7 +5231,7 @@ async fn delete_runner_resources(
             ("ordered".to_owned(), json!(removal == Removal::Ordered)),
         ])).to_string())
         .bind(now).execute(&state.database).await?;
-    Ok(())
+    Ok(Ended::Removed)
 }
 
 /// Removes the registration from GitHub now; answers its id if there was one.
@@ -5165,10 +5240,53 @@ async fn remove_from_github(
     user: &AuthUser,
     registration: &UnwantedRegistration<'_>,
 ) -> ApiResult<Option<i64>> {
-    let token = control_token(state, &user.id, registration.installation_id).await?;
-    remove_registration_now(&state.github, &token, registration)
+    in_time(async {
+        let token = control_token(state, &user.id, registration.installation_id).await?;
+        remove_registration_now(&state.github, &token, registration)
+            .await
+            .map_err(ApiError::Internal)
+    })
+    .await
+}
+
+/// Removes the registration of a runner that must not lose a job, or says that it
+/// has one.
+async fn deregister_from_github(
+    state: &AppState,
+    user: &AuthUser,
+    registration: &UnwantedRegistration<'_>,
+) -> ApiResult<Deregistered> {
+    in_time(async {
+        let token = control_token(state, &user.id, registration.installation_id).await?;
+        deregister_idle(&state.github, &token, registration)
+            .await
+            .map_err(ApiError::Internal)
+    })
+    .await
+}
+
+/// An earlier try to remove the runner may have left word to remove its
+/// registration. It stays in service, so that is not to be done.
+async fn keep_registration(state: &AppState, runner_id: &str) -> ApiResult<()> {
+    sqlx::query(
+        "DELETE FROM github_runner_cleanup
+          WHERE id=?1 AND EXISTS (SELECT 1 FROM runners WHERE id=?1 AND deleted_at IS NULL)",
+    )
+    .bind(runner_id)
+    .execute(&state.database)
+    .await?;
+    Ok(())
+}
+
+/// What GitHub answers within [`DEREGISTRATION_LIMIT`].
+async fn in_time<T>(answer: impl Future<Output = ApiResult<T>>) -> ApiResult<T> {
+    tokio::time::timeout(DEREGISTRATION_LIMIT, answer)
         .await
-        .map_err(ApiError::Internal)
+        .unwrap_or_else(|_| {
+            Err(ApiError::Internal(anyhow::anyhow!(
+                "GitHub gave no answer in time"
+            )))
+        })
 }
 
 async fn cleanup_bitbucket_runner(state: &AppState, runner: &RunnerAccess) -> ApiResult<()> {
@@ -5737,6 +5855,29 @@ fn workflow_run_json(row: &sqlx::sqlite::SqliteRow, system_admin: bool) -> Value
     })
 }
 
+/// The pools that could take a queued job, with their runner counts.
+const QUEUED_JOB_POOLS: &str = r#"SELECT p.id,p.name,p.labels,p.providers,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.paused,p.provision_circuit_open,p.max_count,
+          (SELECT json_group_array(json_array(fp.execution_os,fp.architecture,fp.placement))
+            FROM pool_execution_profiles fp
+            WHERE fp.pool_id=p.id AND fp.enabled=1 AND fp.archived_at IS NULL) AS platforms,
+          COUNT(CASE WHEN r.status IN ('starting','online','idle','busy','paused','stopped') THEN 1 END) AS active_runners,
+          COUNT(CASE WHEN r.busy=1 THEN 1 END) AS busy_runners
+          FROM runner_pools p
+          LEFT JOIN runners r ON r.pool_id=p.id AND r.deleted_at IS NULL
+          WHERE (
+            EXISTS (SELECT 1 FROM runner_pool_repositories membership
+              WHERE membership.pool_id=p.id AND membership.repository_id=?)
+            OR p.repository_id=?
+            OR (p.scope='organization' AND p.installation_id=?)
+          )
+          AND EXISTS (SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id)
+          AND NOT EXISTS (
+            SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id
+              AND NOT EXISTS (SELECT 1 FROM user_installations access
+                WHERE access.user_id=? AND access.installation_id=mapped.installation_id)
+          )
+          GROUP BY p.id ORDER BY p.name"#;
+
 /// What a run's page says about a queued job: each pool assigned to its
 /// repository that the viewer can see, and whether it will run the job. Which
 /// pool runs it is not decided here: `waiting` is the job's entry in
@@ -5766,35 +5907,13 @@ async fn diagnose_queued_job(
 ) -> ApiResult<Value> {
     use gridops_core::{PoolStanding, WaitingJobOwner};
     let requested_labels = requested.pool_labels.as_slice();
-    let rows = sqlx::query(
-        r#"SELECT p.id,p.name,p.labels,p.providers,EXISTS (SELECT 1 FROM runner_pool_exclusive_labels exclusive WHERE exclusive.pool_id=p.id) AS exclusive_labels,p.paused,p.provision_circuit_open,p.max_count,
-          (SELECT json_group_array(json_array(fp.execution_os,fp.architecture,fp.placement))
-            FROM pool_execution_profiles fp
-            WHERE fp.pool_id=p.id AND fp.enabled=1 AND fp.archived_at IS NULL) AS platforms,
-          COUNT(CASE WHEN r.deleted_at IS NULL AND r.status IN ('starting','online','idle','busy','paused','stopped') THEN 1 END) AS active_runners,
-          COUNT(CASE WHEN r.deleted_at IS NULL AND r.busy=1 THEN 1 END) AS busy_runners
-          FROM runner_pools p
-          LEFT JOIN runners r ON r.pool_id=p.id
-          WHERE (
-            EXISTS (SELECT 1 FROM runner_pool_repositories membership
-              WHERE membership.pool_id=p.id AND membership.repository_id=?)
-            OR p.repository_id=?
-            OR (p.scope='organization' AND p.installation_id=?)
-          )
-          AND EXISTS (SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id)
-          AND NOT EXISTS (
-            SELECT 1 FROM runner_pool_installations mapped WHERE mapped.pool_id=p.id
-              AND NOT EXISTS (SELECT 1 FROM user_installations access
-                WHERE access.user_id=? AND access.installation_id=mapped.installation_id)
-          )
-          GROUP BY p.id ORDER BY p.name"#,
-    )
-    .bind(repository_id)
-    .bind(repository_id)
-    .bind(installation_id)
-    .bind(&user.id)
-    .fetch_all(&state.database)
-    .await?;
+    let rows = sqlx::query(QUEUED_JOB_POOLS)
+        .bind(repository_id)
+        .bind(repository_id)
+        .bind(installation_id)
+        .bind(&user.id)
+        .fetch_all(&state.database)
+        .await?;
     let owner = waiting.and_then(|job| job.owner.as_ref());
     let standing = |pool: &str| {
         waiting.and_then(|job| {

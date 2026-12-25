@@ -36,7 +36,7 @@ bot-driven automation.
 | GET | `/api/v1/fleet/health` | browser, `fleet:read` | Fleet health over a window (`1h`, `24h`, `7d`), administrators only |
 | GET | `/api/v1/fleet/pools/{pool_id}/profile` | browser, `fleet:read` | Pool fleet execution profile |
 | GET | `/api/v1/fleet/pools/{pool_id}/queue` | browser, `fleet:read` | Queued runners and blocked hosts |
-| GET | `/api/v1/fleet/pools/{pool_id}/capacity` | browser, `fleet:read` | The pool's minimum, desired and maximum runner counts; the desired count is of plain runners only ([per-run runners](#per-run-runners) come on top, within the maximum) |
+| GET | `/api/v1/fleet/pools/{pool_id}/capacity` | browser, `fleet:read` | The pool's minimum, desired and maximum runner counts, whether the maximum is [automatic](#automatic-limit), and the places per machine; the desired count is of plain runners only ([per-run runners](#per-run-runners) come on top, within the maximum) |
 | POST | `/api/v1/fleet/enrollments` | browser, `fleet:enroll` | Issue a single-use enrollment code |
 | GET | `/api/v1/fleet/enrollments/{enrollment_id}` | browser, `fleet:enroll` | Enrollment status |
 | POST | `/api/v1/fleet/enrollments/{enrollment_id}/revoke` | browser, `fleet:enroll` | Revoke an unused code |
@@ -44,11 +44,12 @@ bot-driven automation.
 | POST | `/api/v1/fleet/hosts/{host_id}/retire` | browser, `fleet:retire` (guard rails) | Retire a host (see [Retiring a machine](#retiring-a-machine)) |
 | POST | `/api/v1/fleet/hosts/{host_id}/lifecycle` | browser, `fleet:operate` | Set host intent (active, paused, draining, maintenance) |
 | POST | `/api/v1/fleet/hosts/{host_id}/start-gate/lift` | browser, `fleet:operate` | Lift the machine's start gate now, so it takes new runners again (see the start gate under [Domain relationships](#domain-relationships)) |
+| PUT | `/api/v1/fleet/hosts/{host_id}/name` | browser, `fleet:operate` | Change the name shown for the machine (see [Rename a machine](fleet-agent.md#rename-a-machine)) |
 | PUT | `/api/v1/fleet/hosts/{host_id}/budget` | browser, `fleet:operate` | Set the machine's physical budget (CPU, memory, disk), up to what it reports |
 | POST | `/api/v1/fleet/hosts/{host_id}/backends/{backend_id}/enabled` | browser, `fleet:operate` | Turn a runtime on or off |
 | POST | `/api/v1/fleet/hosts/{host_id}/grants/{target_id}` | browser, `fleet:operate` | Set a target grant |
 | PUT | `/api/v1/fleet/pools/{pool_id}/profile` | browser, `fleet:operate` | Save the pool's fleet execution profile, and the machines it is pinned to (see [Pinning a pool to machines](#pinning-a-pool-to-machines)) |
-| PUT | `/api/v1/fleet/pools/{pool_id}/capacity` | browser, `fleet:operate` | Set the pool's runner counts; runners above the new count finish their job and are not replaced |
+| PUT | `/api/v1/fleet/pools/{pool_id}/capacity` | browser, `fleet:operate` | Set the pool's runner counts, with a fixed or an [automatic](#automatic-limit) maximum; runners above the new count finish their job and are not replaced |
 | POST | `/api/v1/fleet/api-tokens` | browser (admin, cookie only) | Create an API token |
 | GET | `/api/v1/fleet/api-tokens` | browser (cookie only) | List own API tokens |
 | POST | `/api/v1/fleet/api-tokens/{token_id}/revoke` | browser (cookie only) | Revoke an API token |
@@ -216,6 +217,7 @@ cookie-only on purpose. Paths not listed here answer `404`.
 | GET | `/api/v1/fleet/hosts/{host_id}/unconfirmed` | required | `fleet:read` | — | accepted |
 | POST | `/api/v1/fleet/hosts/{host_id}/unconfirmed/repair` | required | — | exact | 403 `token_not_accepted` |
 | GET | `/api/v1/fleet/hosts/{host_id}/logs` | required | — | — | 403 `token_not_accepted` |
+| PUT | `/api/v1/fleet/hosts/{host_id}/name` | required | `fleet:operate` | exact | accepted |
 | PUT | `/api/v1/fleet/hosts/{host_id}/budget` | required | `fleet:operate` | exact | accepted |
 | POST | `/api/v1/fleet/hosts/{host_id}/lifecycle` | required | `fleet:operate` | exact | accepted |
 | POST | `/api/v1/fleet/hosts/{host_id}/start-gate/lift` | required | `fleet:operate` | exact | accepted |
@@ -657,8 +659,9 @@ Mutating browser routes protect replays in one of two ways:
 | `POST /fleet/api-tokens` | `Idempotency-Key` (required) | `201` with the plaintext once, then the token metadata without the secret; a different body with the same key is `idempotency_conflict` |
 | `POST /fleet/hosts/{id}/recover` | `Idempotency-Key` (required) | The original result |
 | `POST /fleet/hosts/{id}/credentials/rotate` | `Idempotency-Key` (required) | The original result |
-| `POST /fleet/hosts/{id}/approve` | `expectedRevision` | `revision_conflict` with `details.currentRevision`; if the host reads back `enrollment: "approved"`, the call already succeeded |
+| `POST /fleet/hosts/{id}/approve` | `expectedRevision` | `revision_conflict`; if the host reads back `enrollment: "approved"`, the call already succeeded |
 | `POST /fleet/hosts/{id}/lifecycle` | `expectedRevision` | as above, with `lifecycle` as the readback |
+| `PUT /fleet/hosts/{id}/name` | `expectedRevision` | `revision_conflict`; if the host reads back with the new `name`, the call already succeeded |
 | `POST /fleet/hosts/{id}/start-gate/lift` | idempotent by state | `200` with `status: "not_gated"`: the gate is already lifted, and nothing is recorded again |
 | `DELETE /fleet/hosts/{id}` | idempotent by state | `404 not_found`: the machine is already gone |
 | `POST /fleet/hosts/{id}/backends/{backend_id}/enabled` | last-write-wins | the new state |
@@ -918,6 +921,27 @@ its retention cleanup on each pass.
   name, with `detail` set to the gate's `message`, `until` as above and
   `href` `/fleet/machines/<id>`; the alert goes once the gate lifts.
 
+### When an idle runner is removed
+
+GridOps can learn of a job after GitHub gave it to a runner. So an idle GitHub
+runner that a pool can do without goes only once GitHub proves that it has no job:
+GitHub removes its registration, which it refuses while a job runs, or no longer
+lists the runner. If GitHub says that it is running a job, it stays and is shown
+busy. After any other answer, or none in time, it stays, and the next pass asks again,
+about other runners first (#452).
+
+| Why it is to go | How long GitHub's errors keep it |
+| --- | --- |
+| The pool shrinks or has changed, its runners move to another repository, or the runner's own run is over | Until GitHub answers. After 10 minutes the event `runner.removal_unconfirmed` names it. If the app has lost access, or GitHub never removes the registration (#448), delete the runner by hand |
+| The pool is paused, or the built-in runner host is off | 10 minutes, then it goes with the event `runner.removed_unconfirmed`, unless an open job names it. GitHub has been asked about it by then, so with many runners and a GitHub that hangs it can take a few minutes more. A restart or a resumed pool begins the time again |
+| Somebody deletes or rebuilds the runner, or deletes its pool | Not at all. A pool with runners on machines can only be deleted once they have stopped: pause it, and they stop within the time above |
+| It failed, or has neither a container nor a place on a machine | Not at all |
+
+GitHub has 10 seconds for one runner, 3 once it has not answered in time, and 20 for
+all of a pass; trying again the registrations of runners that are gone takes at most
+about 20 more. The API's pool actions wait 5 seconds, and leave the other GitHub
+runners to the reconciler after the first one without an answer.
+
 ## Exclusive pools
 
 Every Linux runner carries the catch-all label `self-hosted-linux` (macOS
@@ -974,6 +998,89 @@ start with `/tmp` on disk, and so do native and Tart runners and the runners
 of the built-in host. See
 [In-memory `/tmp`](fleet-agent.md#in-memory-tmp) for what it means on the
 machine and what to do before a rollback.
+
+## Automatic limit
+
+A pool's maximum can be a number someone sets, or GridOps can keep it equal to
+the places on the pool's machines. `GET /api/v1/fleet/pools/{pool_id}/capacity`
+shows which:
+
+    {"minCount": 0, "desiredCount": 1, "maxCount": 20, "automatic": true,
+     "machines": [{"hostId": "...", "name": "one", "places": 10},
+                  {"hostId": "...", "name": "two", "places": 10}]}
+
+`PUT` on the same path takes either `maxCount` (a fixed maximum, as before) or
+`"automatic": true` without `maxCount`. A pool needs a fleet platform for it.
+
+- A machine's places are the smallest of its budget divided by what one runner
+  of the pool reserves, rounded down, over CPU, memory and disk. A reservation
+  of 0 does not count.
+- `machines` holds the active machines the pool may use, those with
+  the grants its platforms need. One that is paused,
+  draining, in maintenance or retired is not in it.
+- The maximum follows at once when a machine changes its state, budget,
+  runtimes or grants and when the pool is saved, and within one pass after any
+  other change, such as a new machine.
+- A late heartbeat, pressure on a machine and the runners it has now don't
+  change it.
+- Pools that share a machine each count all its places. Together they never
+  take more than its budget.
+- It is never below the pool's minimum, nor below 1, also while no machine is
+  active, and never above 100, the most the pool's form takes.
+- Only machines count. A pool that also starts runners on the built-in host
+  counts those against the same maximum, so give it a fixed one.
+- The desired count stays when the maximum falls below it, and applies again
+  once the machines are back.
+- The pool's form still sends a maximum. For an automatic pool it is replaced
+  at once.
+
+Before a rollback to a GridOps from before this setting, give every such pool a
+fixed maximum. An older version does not know the stored setting and places no
+runner for a pool that has it on.
+
+## First on shared machines
+
+Pools that share a machine take turns for a place that comes free there: every
+pool's first waiting runner comes before any pool's second, the oldest first. A
+short merge job can so wait behind long pull request jobs. One pool, such as
+the one for merge queue runs, can go first instead.
+
+`PUT /api/v1/fleet/pools/{pool_id}/profile` takes an optional boolean
+`firstOnSharedMachines` (default off):
+
+- **left out**: the pool keeps its setting. The web form sends none;
+- **`true`**: on every fleet machine the pool may use, its waiting runners are
+  placed before those of the pools that have it off. Several pools may have it
+  on; they take turns among themselves;
+- **`false`**: the pool takes turns with the others. With no pool on, the order
+  is the one above.
+
+`GET` (and the `PUT` response) returns it as `firstOnSharedMachines`, and the
+audit entry `fleet.pool.profile_saved` records it. It applies at once, also to
+runners that wait already, and replaces no runner. Send each platform with the
+`id` that `GET` shows: one without an `id` is saved as a new platform, and the
+runners that wait for the old one are asked for again.
+
+- Nothing that runs is stopped, and an idle runner of another pool keeps its
+  place.
+- A place that comes free while GridOps goes through the waiting runners goes to
+  the pool too: its waiting runners are tried again right before one of another
+  pool takes a place.
+- No place is held empty. When the pool has nothing waiting, is at its maximum
+  or needs more room than came free, the other pools get the place.
+- The other pools don't starve: the pool takes no more than its own maximum, and
+  a platform of another pool that got no place for an hour gets the next one that
+  suits it, one runner before the pool's.
+- A pool that starts on the built-in host too, or whose circuit is open, is served
+  by the full pass only. While it is short of runners, the pools after it leave
+  its machines to that pass, so they may wait for the next one.
+- Within a pool the order stays as it was.
+- It does not decide which pool a job counts against; that is
+  [choose first and choose last](#choose-first-and-choose-last-pools).
+
+Before a rollback to a GridOps from before this setting, switch it off on every
+pool. An older version does not know the stored setting and places no runner for
+a pool that has it on.
 
 ## Choose-first and choose-last pools
 

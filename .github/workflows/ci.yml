@@ -28,8 +28,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # #467: a push to master whose pull request passed on the very same files does not run the tests again; this job's summary names that run.
+  # Any doubt runs everything, and so does this job failing: its answer is then empty.
+  reuse:
+    name: Reuse the pull request's run
+    if: github.event_name == 'push'
+    # A few seconds of work, so it asks for the light pool, as the job `rust` does.
+    runs-on: ${{ vars.CI_RUNNER_LIGHT || 'self-hosted-linux' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.decide.outputs.skip }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        timeout-minutes: 3
+        with:
+          sparse-checkout: scripts
+
+      - name: Decide
+        id: decide
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/reuse-pr-run.mjs
+
   web:
     name: Web build, lint, and tests
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
     # Trusted runs use the self-hosted fleet; the rest use GitHub-hosted runners
     # (free for this public repo). Trusted: a push or dispatch (only
     # collaborators can trigger those), or a pull request from a branch of this
@@ -90,6 +119,9 @@ jobs:
 
       - name: Test the fleet health guard
         run: node --test scripts/fleet-health-guard.test.mjs
+
+      - name: Test the reuse of a pull request's run
+        run: node --test scripts/reuse-pr-run.test.mjs
 
   fleet-health-guard:
     name: Fleet health guard
@@ -152,6 +184,8 @@ jobs:
   # (scripts/rust-test-parts.mjs). As one job it took 55 minutes. The job `rust` below sums them up.
   rust-checks:
     name: Rust format and lint
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
     # The same runner rule as the web job, but the trusted label is
     # self-hosted-linux-fast: the Rust builds are too slow on the light pool (#134).
     # It takes about 8 minutes; a busy runner host can double that.
@@ -216,23 +250,28 @@ jobs:
 
   rust-tests:
     name: Rust tests (part ${{ matrix.part }} of 5)
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
     # One failing part must not hide what the others would find.
     strategy:
       fail-fast: false
       matrix:
         part: [1, 2, 3, 4, 5]
     runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.TRUSTED_CI_AUTHORS || '[]'), github.event.pull_request.user.login))) && 'self-hosted-linux-fast' || 'ubuntu-latest' }}
-    # A part takes about 25 minutes, 11 of them to compile. A busy runner host pushed the
-    # single job past 45 minutes, 1.5 times its usual time (PR #403, 2026-12-22).
-    timeout-minutes: 50
+    # A part should take 25 to 30 minutes. A slow runner host needs much longer: one cut a part
+    # off at 50 minutes with every test passed (PR #462, 2026-12-24).
+    timeout-minutes: 75
     # A fresh checkout builds everything once, so incremental compilation only
     # adds writes it never reuses, and full debug info is most of what lands in
-    # target/. Line tables keep test backtraces' file and line. Together they
+    # target/. Together they
     # cut the job's disk writes on a runner host whose disk is shared by every
     # runner on it (#358).
+    # The test programs leave out debug data: it was up to half of target/, and every program holds
+    # its own copy. A panic still names its file and line; a backtrace may name only functions.
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_DEV_STRIP: debuginfo
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
@@ -273,11 +312,11 @@ jobs:
 
       # #412: above, the tests of a deletion during a start delete with the reconciler's own code. Here
       # they run once more with the real API deleting, and with them the one that can't do without it.
-      # Part 1 has built and run them already, so only the API is left to compile. Naming a test beside it
+      # Part 5 has built and run them already, so only the API is left to compile. Naming a test beside it
       # makes cargo choose the features of a test build: without one it leaves out those that only tests
       # ask for (tokio/test-util), and compiles tokio and all that uses it a second time.
       - name: Test deletions during a start with the real API
-        if: matrix.part == 1
+        if: matrix.part == 5
         run: |
           cargo build --workspace --locked --bin gridops-api --test cleanup_withheld_plan
           export GRIDOPS_TEST_API_BIN="$PWD/target/debug/gridops-api"
@@ -293,11 +332,11 @@ jobs:
           case "$out" in *"+build.4242 (abcdef0)") ;; *) echo "the agent does not report the build number"; exit 1 ;; esac
 
   # The name the single job had: merge rules and people look for it. It passes only when every Rust job
-  # passed; one that failed, was cancelled, timed out or was skipped fails it.
+  # passed; one that failed, was cancelled, timed out or was skipped fails it. Only a push that reuses its pull request's run (#467) skips it.
   rust:
     name: Rust format, lint, and tests
-    needs: [rust-checks, rust-tests]
-    if: always()
+    needs: [reuse, rust-checks, rust-tests]
+    if: ${{ always() && needs.reuse.outputs.skip != 'true' }}
     # The same runner rule as the web job, but the trusted label is the light pool's: this job runs
     # one `echo`. `always()` also runs it after a new push cancelled the run, and the new run waits
     # for it, so it must not queue behind the builds.

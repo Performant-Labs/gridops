@@ -105,7 +105,7 @@ async fn delete_pool(state: &AppState, user: &AuthUser, pool_id: &str) -> ApiRes
                 still_running_while_deleting()
             } else {
                 ApiError::Conflict(
-                    "This pool still has runners on fleet machines. Scale it to zero, wait for them to stop, then delete it."
+                    "This pool still has runners on fleet machines. Scale it to zero or pause it, wait for them to stop, then delete it. While GitHub gives no answer, only pausing it ends them, after about 10 minutes."
                         .into(),
                 )
             });

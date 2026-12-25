@@ -253,15 +253,15 @@ order. Each serves its own waiting jobs in order, but when both want the
 machine's next place, the younger job of one pool can get it before the older job
 of the other.
 
-**A pool with a minimum above 0, or a pool of repositories** (#437):
+**A pool of repositories** (#437):
 
-- **Warm runners can be swapped for the same kind of runner** when the pool has a
-  minimum above 0: while a run's runner holds the machine's room, each start for
-  the minimum can cost another warm runner.
-- **A younger plain job can start before a run** in a pool of repositories, when
-  its repository is prioritised or has an older job waiting. Such a pool can also
-  hold back its plain jobs behind a run whose repository no machine is allowed to
-  serve.
+- **A younger plain job can start before a run** in a pool of repositories if no
+  machine of the platform may serve the run's repository: that run holds nothing back
+  there. If one may, but is full or away, the run keeps its turn, and younger plain
+  jobs wait too, also for the platform's other machines.
+- **A run can wait for a full machine while another platform has room** in a pool of
+  repositories: GridOps picks the platform with the most room, and also counts the room
+  of machines that may not serve the run's repository.
 
 **A pool on fleet machines only whose `queueScaleFactor` is above 1.** While older
 plain jobs stay queued that nobody takes, a full pool can swap its idle runners for
@@ -272,11 +272,12 @@ built-in host a job's further runners come after the runs.
 **These can happen in every pool.** They change no order between waiting jobs for
 longer than a moment, so the check doesn't look for them:
 
-- **A run with several jobs can cost a warm runner although the machine has
-  room,** because a machine prepares only a few runners at a time (#437).
 - **A free place can stay empty until the next pass,** 30 seconds unless set
-  otherwise: in a full pool where a run waits, and after an outage. No later job
-  may have a request there meanwhile.
+  otherwise: after an outage, and in a pool that may use the built-in host. No
+  later job may have a request there meanwhile. The place of a finished runner on
+  a machine is given on within seconds, in the same order as in a pass
+  ([Fleet agent](fleet-agent.md), #426); only a warm runner that has to make way
+  for a run goes in a pass.
 - **A younger job can go first in a short moment inside a pass,** when a machine
   comes back or a failed start is recorded just between two of its steps.
 
@@ -288,9 +289,28 @@ One thing changes for a pool that serves no per-run label too:
   runner checks it, so two reconcilers, or a pass and an action in the web app,
   can't both take the last place. An action that comes too late answers `409`.
 
-Everything else is as it was. In particular an idle runner on a machine still
-gives way when a request of its own pool waits there, also when that request is
-only the replacement of a runner that just finished.
+Everything else is as it was. In particular an idle GitHub runner on a machine, one that
+is online, gives way when a request waits there for a job that the runner can't take, of
+its own pool or another, and the runner's own pool has a request waiting too: a pool
+that has all the runners it wants makes no room for others. It doesn't give way for a
+request that the machine can't take: one that is too large for it, or whose repository
+or organization it may not serve. Nor does it while the machine takes no new runners
+because its starts keep failing, up to 15 minutes, so a job that then goes there waits
+for the room only from that time on.
+
+A waiting job doesn't cost another idle runner while there is room for it on the way
+back (#437). That room counts for the requests in the order in which admission tries
+them. So a job behind another request, with a job or without, costs a runner of its
+own, also when that request could go to another machine. So does one when something
+else took the room, or when the machine hasn't proved the first runner gone within five
+minutes. The pools take turns, so of two jobs of one pool the second is behind the first
+request of every other pool, also a younger one: two such jobs can cost three idle
+runners. A job in a full pool can cost a second one when the room is on another machine.
+
+A job whose runner needs the room of several is the exception: it costs an idle runner
+in each pass until it fits, as before. Places come back one at a time, and a smaller
+request can take each of them first, so such a job can wait long on a full machine
+(#477).
 
 ## Runners on machines that say nothing
 
@@ -384,10 +404,9 @@ Four limits are accepted. The last one also holds in a single pool:
   how their last starts went: that is judged for each machine when a runner is
   placed. To judge it for every queued job as well would change how each pool's
   jobs are shared out.
-- **One job can cost a warm runner in both pools,** when each has one on a full
-  machine and both are idle for long enough before the first place is free. No pool
-  looks at the warm runners of another. No job waits longer for it, and a pool's
-  minimum comes back when there is room.
+- **One job can cost two warm runners,** when it has a start request in both pools:
+  each request counts as a job of its own. Both runners can be of the same pool. No job
+  waits longer for it, and a pool's minimum comes back when there is room.
 - **A run's next job can cost a warm runner although a place is about to come
   back.** In a full pool, a runner that has finished its job but is not cleaned up
   yet covers no other job, and its place doesn't count as coming back. The time
