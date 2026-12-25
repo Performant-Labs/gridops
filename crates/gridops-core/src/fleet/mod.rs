@@ -5,6 +5,7 @@ pub mod authorization;
 pub mod capabilities;
 pub mod cursor;
 pub mod domain;
+pub mod empty_places;
 pub mod failure;
 pub mod ids;
 pub mod limits;

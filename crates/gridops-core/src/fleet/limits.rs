@@ -14,7 +14,7 @@ pub const MAX_POOL_RUNNERS: i64 = 256;
 
 /// The highest limit `GridOps` sets itself: the most the pool's form takes, so that the pool can
 /// still be edited there.
-const MAX_AUTOMATIC: i64 = 100;
+pub const MAX_AUTOMATIC: i64 = 100;
 
 /// SQL: whether the pool `$pool` sets its limit itself. Binds nothing.
 macro_rules! limit_is_automatic {
@@ -38,22 +38,23 @@ pub struct MachinePlaces {
 
 /// A platform's backend on a machine, and what one runner of the platform reserves.
 #[derive(FromRow)]
-struct Backend {
-    host_id: String,
-    name: String,
-    domain_id: String,
-    cpu_millis: i64,
-    memory_mib: i64,
-    disk_bytes: i64,
+pub(super) struct Backend {
+    pub host_id: String,
+    pub name: String,
+    pub domain_id: String,
+    pub cpu_millis: i64,
+    pub memory_mib: i64,
+    pub disk_bytes: i64,
+    pub ready: bool,
 }
 
-#[derive(FromRow)]
-struct Domain {
-    id: String,
-    parent_domain_id: Option<String>,
-    cpu_millis: i64,
-    memory_mib: i64,
-    disk_bytes: i64,
+#[derive(Clone, FromRow)]
+pub(super) struct Domain {
+    pub id: String,
+    pub parent_domain_id: Option<String>,
+    pub cpu_millis: i64,
+    pub memory_mib: i64,
+    pub disk_bytes: i64,
 }
 
 /// Whether the pool's limit is automatic.
@@ -78,43 +79,14 @@ pub async fn machine_places(
     connection: &mut SqliteConnection,
     pool_id: &str,
 ) -> Result<Vec<MachinePlaces>, FleetError> {
-    let backends: Vec<Backend> = sqlx::query_as(concat!(
-        "SELECT DISTINCT h.id AS host_id,h.name,b.domain_id,p.cpu_millis,p.memory_mib,p.disk_bytes
-           FROM pool_execution_profiles p
-           JOIN host_backends b ON b.runtime_kind=p.runtime_kind AND b.execution_os=p.execution_os
-                               AND b.architecture=p.architecture AND b.enabled=1
-           JOIN fleet_hosts h ON h.id=b.host_id
-           JOIN profile_ci_targets pt ON pt.profile_id=p.id AND pt.enabled=1 AND pt.revoked_at IS NULL
-           JOIN host_target_grants g ON g.host_id=h.id AND g.target_id=pt.target_id
-                                    AND g.allow_schedule=1 AND g.revoked_at IS NULL
-          WHERE p.pool_id=? AND p.enabled=1 AND p.archived_at IS NULL
-            AND h.enrollment_state='approved' AND h.lifecycle_state='active'
-            AND (p.runtime_kind!='native_process' OR g.allow_native=1)
-            AND (p.requires_interactive=0 OR g.allow_interactive=1)
-            AND (p.requires_docker_socket=0 OR g.allow_docker_socket=1) AND ",
-        crate::fleet_profile_selects_host!("p", "b"),
-        " ORDER BY h.name,h.id"
-    ))
-    .bind(pool_id)
-    .fetch_all(&mut *connection)
-    .await?;
     let mut machines: Vec<MachinePlaces> = Vec::new();
-    let mut domains: HashMap<String, Domain> = HashMap::new();
-    for backend in backends {
+    let mut on_machine: HashMap<String, Domain> = HashMap::new();
+    for backend in backends(connection, pool_id, true).await? {
         if machines
             .last()
             .is_none_or(|last| last.host_id != backend.host_id)
         {
-            domains = sqlx::query_as::<_, Domain>(
-                "SELECT id,parent_domain_id,cpu_millis,memory_mib,disk_bytes
-                   FROM host_resource_domains WHERE host_id=?",
-            )
-            .bind(&backend.host_id)
-            .fetch_all(&mut *connection)
-            .await?
-            .into_iter()
-            .map(|domain| (domain.id.clone(), domain))
-            .collect();
+            on_machine = domains(connection, &backend.host_id).await?;
             machines.push(MachinePlaces {
                 host_id: backend.host_id.clone(),
                 name: backend.name.clone(),
@@ -123,14 +95,63 @@ pub async fn machine_places(
         }
         // Several platforms on one machine draw on the same budget: the roomiest counts.
         if let Some(machine) = machines.last_mut() {
-            machine.places = machine.places.max(places(&domains, &backend));
+            machine.places = machine.places.max(places(&on_machine, &backend));
         }
     }
     Ok(machines)
 }
 
+/// The backends the pool may use, machine by machine in the order of their names; also those of
+/// machines that are paused, draining or in maintenance unless `active_only`.
+pub(super) async fn backends(
+    connection: &mut SqliteConnection,
+    pool_id: &str,
+    active_only: bool,
+) -> Result<Vec<Backend>, FleetError> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT DISTINCT h.id AS host_id,h.name,b.domain_id,p.cpu_millis,p.memory_mib,p.disk_bytes,
+                b.readiness='ready' AS ready
+           FROM pool_execution_profiles p
+           JOIN host_backends b ON b.runtime_kind=p.runtime_kind AND b.execution_os=p.execution_os
+                               AND b.architecture=p.architecture AND b.enabled=1
+           JOIN fleet_hosts h ON h.id=b.host_id
+           JOIN profile_ci_targets pt ON pt.profile_id=p.id AND pt.enabled=1 AND pt.revoked_at IS NULL
+           JOIN host_target_grants g ON g.host_id=h.id AND g.target_id=pt.target_id
+                                    AND g.allow_schedule=1 AND g.revoked_at IS NULL
+          WHERE p.pool_id=?1 AND p.enabled=1 AND p.archived_at IS NULL
+            AND h.enrollment_state='approved' AND h.lifecycle_state!='retired'
+            AND (?2=0 OR h.lifecycle_state='active')
+            AND (p.runtime_kind!='native_process' OR g.allow_native=1)
+            AND (p.requires_interactive=0 OR g.allow_interactive=1)
+            AND (p.requires_docker_socket=0 OR g.allow_docker_socket=1) AND ",
+        crate::fleet_profile_selects_host!("p", "b"),
+        " ORDER BY h.name,h.id"
+    ))
+    .bind(pool_id)
+    .bind(active_only)
+    .fetch_all(connection)
+    .await?)
+}
+
+/// The machine's resource domains by id.
+pub(super) async fn domains(
+    connection: &mut SqliteConnection,
+    host_id: &str,
+) -> Result<HashMap<String, Domain>, FleetError> {
+    Ok(sqlx::query_as::<_, Domain>(
+        "SELECT id,parent_domain_id,cpu_millis,memory_mib,disk_bytes
+           FROM host_resource_domains WHERE host_id=?",
+    )
+    .bind(host_id)
+    .fetch_all(connection)
+    .await?
+    .into_iter()
+    .map(|domain| (domain.id.clone(), domain))
+    .collect())
+}
+
 /// How many runners of the backend's platform fit its domain and each domain above it.
-fn places(domains: &HashMap<String, Domain>, backend: &Backend) -> i64 {
+pub(super) fn places(domains: &HashMap<String, Domain>, backend: &Backend) -> i64 {
     let mut fewest = MAX_POOL_RUNNERS;
     let mut next = Some(&backend.domain_id);
     // A domain has at most all the others above it: a circle in the data ends here.

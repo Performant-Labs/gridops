@@ -4,7 +4,7 @@ import {
   deleteHost, getPoolCapacity, getPoolProfile, listHostGrants, listTargets, savePoolProfile, setBackendEnabled, setHostGrant, setHostLifecycle,
 } from "../src/features/fleet/admin-api";
 import type { ProfileInput } from "../src/features/fleet/admin-contracts";
-import { runnerLimitText } from "../src/features/fleet/runner-limit";
+import { emptyPlacesNotice, runnerLimitText } from "../src/features/fleet/runner-limit";
 
 const hostId = "00000001-0000-4000-8000-000000000001";
 const backendId = "00000002-0000-4000-8000-000000000001";
@@ -33,6 +33,20 @@ describe("a pool's limit", () => {
     expect(await read({ ...counts, maxCount: 20, automatic: true, machines })).toBe("At most 20 runners, set by its machines. Places: one 10, two 10.");
     expect(await read({ ...counts, maxCount: 16, automatic: false, machines })).toBe("At most 16 runners, a fixed limit. Places: one 10, two 10.");
     expect(await read({ ...counts, maxCount: 1, automatic: true, machines: [] })).toBe("At most 1 runner, set by its machines. No active machine has places for it.");
+  });
+
+  it("names the machines whose places stand empty while jobs wait", async () => {
+    const machine = { hostId, name: "one", places: 4, since: 1000, cause: "limit_too_low" };
+    const notice = (emptyPlaces: Parameters<typeof emptyPlacesNotice>[0]) => emptyPlacesNotice(emptyPlaces, (at) => `t${at}`);
+    expect(notice({ waitingJobs: 11, machines: [machine, { ...machine, name: "two", places: 1, cause: "new_one" }] })).toEqual({
+      title: "5 places are empty while 11 jobs wait",
+      lines: ["one: 4 empty since t1000, the pool’s maximum is too low.", "two: 1 empty since t1000, for a reason this page doesn’t know."],
+    });
+    expect(notice({ waitingJobs: 3, machines: [] })).toBeNull();
+    expect(notice(null)).toBeNull();
+    const counts = { minCount: 0, desiredCount: 1, maxCount: 1 };
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(() => Promise.resolve(Response.json({ ...counts, emptyPlaces: null }))));
+    expect((await getPoolCapacity("pool-1")).emptyPlaces).toBeNull();
   });
 });
 

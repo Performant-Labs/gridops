@@ -6,6 +6,7 @@ mod auth;
 pub(crate) mod boundary;
 mod commands;
 mod credentials;
+mod empty_places;
 mod enrollment;
 mod error;
 // #197: the fleet health endpoint (#194), its live half (#201), its
@@ -23,6 +24,8 @@ mod query_boundary;
 // #197: the fleet health tests. The contract tests are #197's whatever issue
 // fills them in (D-3(e)): a wave-1 agent removes its markers and edits nothing
 // here.
+#[cfg(test)]
+mod empty_places_tests;
 #[cfg(test)]
 mod health_contract_tests;
 // #204: the end-to-end test against the Python oracle, and the timings on a

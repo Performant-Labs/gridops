@@ -123,6 +123,18 @@ async fn an_automatic_limit_follows_the_places_of_the_active_machines() -> Resul
         (&answer["maxCount"], &answer["automatic"]),
         (&json!(20), &json!(true))
     );
+    assert_eq!(answer.get("emptyPlaces"), None, "only the read tells");
+    assert_eq!(
+        capacity(&f).await?["emptyPlaces"],
+        json!({"waitingJobs": 0, "machines": []})
+    );
+    let too_many = put(
+        &f,
+        CAPACITY,
+        &json!({"minCount": 0, "desiredCount": 101, "automatic": true}),
+    )
+    .await?;
+    assert_eq!(too_many.status(), StatusCode::BAD_REQUEST);
     assert_eq!(limit(&f).await?, (20, true, vec![10, 10]));
 
     // It follows a machine that drains and comes back, with no request about the pool.

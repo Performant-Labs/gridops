@@ -1223,22 +1223,29 @@ async fn pool_has_capacity(
     else {
         return Err(FleetError::NotFound);
     };
+    Ok(pool_runner_count(tx, &intent.pool_id).await? < max_count)
+}
+
+/// The pool's runners that count against its maximum.
+pub(super) async fn pool_runner_count(
+    connection: &mut sqlx::SqliteConnection,
+    pool_id: &str,
+) -> Result<i64, FleetError> {
     let legacy: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM runners r WHERE r.pool_id=? AND r.deleted_at IS NULL
           AND NOT EXISTS (SELECT 1 FROM workload_placements p WHERE p.runner_id=r.id)
           AND NOT EXISTS (SELECT 1 FROM workload_intents i WHERE i.workload_id=r.id)",
     )
-    .bind(&intent.pool_id)
-    .fetch_one(&mut **tx)
+    .bind(pool_id)
+    .fetch_one(&mut *connection)
     .await?;
     let managed: i64 = sqlx::query_scalar(MANAGED_RUNNER_COUNT)
-        .bind(&intent.pool_id)
-        .fetch_one(&mut **tx)
+        .bind(pool_id)
+        .fetch_one(connection)
         .await?;
-    Ok(legacy
+    legacy
         .checked_add(managed)
-        .ok_or(FleetError::Invariant("pool count overflow"))?
-        < max_count)
+        .ok_or(FleetError::Invariant("pool count overflow"))
 }
 
 /// Whether the machine already holds as many runners prepared but not yet
