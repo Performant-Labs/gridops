@@ -33,6 +33,7 @@ describe("a pool's limit", () => {
     expect(await read({ ...counts, maxCount: 20, automatic: true, machines })).toBe("At most 20 runners, set by its machines. Places: one 10, two 10.");
     expect(await read({ ...counts, maxCount: 16, automatic: false, machines })).toBe("At most 16 runners, a fixed limit. Places: one 10, two 10.");
     expect(await read({ ...counts, maxCount: 1, automatic: true, machines: [] })).toBe("At most 1 runner, set by its machines. No active machine has places for it.");
+    expect(await read({ ...counts, maxCount: 21, automatic: true, machines, runnersElsewhere: 1 })).toBe("At most 21 runners, set by its machines. Places: one 10, two 10. 1 more runner is finishing on machines that take no new ones.");
   });
 
   it("names the machines whose places stand empty while jobs wait", async () => {

@@ -24,9 +24,12 @@ export function emptyPlacesNotice(empty: PoolCapacity["emptyPlaces"], time: (at:
 }
 
 /** The pool's maximum in a sentence: who sets it, and the places its active machines have for it (#461). */
-export function runnerLimitText({ automatic, machines, maxCount }: PoolCapacity): string {
+export function runnerLimitText({ automatic, machines, maxCount, runnersElsewhere }: PoolCapacity): string {
   const places = machines.length > 0
     ? `Places: ${machines.map((machine) => `${machine.name} ${machine.places}`).join(", ")}.`
     : "No active machine has places for it.";
-  return `At most ${maxCount} ${maxCount === 1 ? "runner" : "runners"}, ${automatic ? "set by its machines" : "a fixed limit"}. ${places}`;
+  const elsewhere = runnersElsewhere > 0
+    ? ` ${runnersElsewhere} more ${runnersElsewhere === 1 ? "runner is" : "runners are"} finishing on machines that take no new ones.`
+    : "";
+  return `At most ${maxCount} ${maxCount === 1 ? "runner" : "runners"}, ${automatic ? "set by its machines" : "a fixed limit"}. ${places}${elsewhere}`;
 }

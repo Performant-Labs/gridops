@@ -1,4 +1,5 @@
-//! A pool's automatic limit (#461): as many runners as its active machines have places for.
+//! A pool's automatic limit (#461): as many runners as its active machines have places for,
+//! and those its other machines still have (#492).
 //!
 //! `runner_pools.max_count` stays the limit everything reads. For a pool with the switch on,
 //! [`refresh`] writes the number there: after each change of a machine or of the pool, and at
@@ -194,14 +195,59 @@ pub(super) fn places(domains: &HashMap<String, Domain>, backend: &Backend) -> i6
     }
 }
 
-/// The limit these machines give a pool that keeps `min` runners: never below that, nor below
-/// one, since a pool's counts must stay in order while all its machines are away.
+/// The pool's runners by machine, as admission counts them against the pool's maximum
+/// ([`MANAGED_RUNNER_COUNT`](super::admission::MANAGED_RUNNER_COUNT)): not proved gone yet, or
+/// still holding capacity. Binds the pool.
+const RUNNERS_BY_MACHINE: &str = "SELECT p.host_id,COUNT(*) FROM workload_placements p
+   CROSS JOIN workload_intents i ON i.id=p.intent_id
+  WHERE p.id IN (
+          SELECT u.id FROM workload_placements u INDEXED BY workload_placements_unsettled_idx
+           WHERE u.local_absence_proven_at IS NULL OR u.delayed_starts_excluded_at IS NULL
+          UNION
+          SELECT a.placement_id FROM capacity_allocations a INDEXED BY capacity_allocations_held_idx
+           WHERE a.state != 'released')
+    AND i.pool_id=? AND i.kind='ci_runner'
+  GROUP BY p.host_id";
+
+/// How many runners the pool still has on machines that are not among `machines`: on one that
+/// drains, is paused or is no longer the pool's. They count against its maximum until they end,
+/// but take no place of `machines`.
+pub async fn runners_elsewhere(
+    connection: &mut SqliteConnection,
+    pool_id: &str,
+    machines: &[MachinePlaces],
+) -> Result<i64, FleetError> {
+    let runners: Vec<(String, i64)> = sqlx::query_as(RUNNERS_BY_MACHINE)
+        .bind(pool_id)
+        .fetch_all(connection)
+        .await?;
+    Ok(runners
+        .iter()
+        .filter(|(host, _)| machines.iter().all(|machine| machine.host_id != *host))
+        .map(|(_, count)| count)
+        .sum())
+}
+
+/// The limit the pool's machines give it now, for a pool that keeps `min` runners.
+pub async fn current_limit(
+    connection: &mut SqliteConnection,
+    pool_id: &str,
+    min: i64,
+) -> Result<i64, FleetError> {
+    let machines = machine_places(connection, pool_id).await?;
+    let elsewhere = runners_elsewhere(connection, pool_id, &machines).await?;
+    Ok(automatic_limit(&machines, elsewhere, min))
+}
+
+/// The limit these machines give a pool that keeps `min` runners and has `elsewhere` more on
+/// machines that take no new ones: never below `min`, nor below one, since a pool's counts must
+/// stay in order while all its machines are away.
 #[must_use]
-pub fn automatic_limit(machines: &[MachinePlaces], min: i64) -> i64 {
+fn automatic_limit(machines: &[MachinePlaces], elsewhere: i64, min: i64) -> i64 {
     machines
         .iter()
         .map(|machine| machine.places)
-        .fold(0, i64::saturating_add)
+        .fold(elsewhere, i64::saturating_add)
         .min(MAX_AUTOMATIC)
         .max(min)
         .max(1)
@@ -254,14 +300,14 @@ pub async fn refresh(pool: &SqlitePool) -> Result<usize, FleetError> {
     let mut changed = 0;
     for (id, name, min, max) in pools {
         let mut connection = pool.acquire().await?;
-        if automatic_limit(&machine_places(&mut connection, &id).await?, min) == max {
+        if current_limit(&mut connection, &id, min).await? == max {
             continue;
         }
         drop(connection);
         // Counted again under the write lock: a machine that changed meanwhile has its own
         // refresh, and the older count must not be written over that one's.
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let limit = automatic_limit(&machine_places(&mut tx, &id).await?, min);
+        let limit = current_limit(&mut tx, &id, min).await?;
         // Not over a number someone has set meanwhile, nor on a pool made fixed.
         let saved = sqlx::query(concat!(
             "UPDATE runner_pools SET max_count=?1,updated_at=?2

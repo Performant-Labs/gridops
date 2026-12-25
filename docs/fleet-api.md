@@ -1011,7 +1011,8 @@ shows which:
 
     {"minCount": 0, "desiredCount": 1, "maxCount": 20, "automatic": true,
      "machines": [{"hostId": "...", "name": "one", "places": 10},
-                  {"hostId": "...", "name": "two", "places": 10}]}
+                  {"hostId": "...", "name": "two", "places": 10}],
+     "runnersElsewhere": 0}
 
 `PUT` on the same path takes either `maxCount` (a fixed maximum, as before) or
 `"automatic": true` without `maxCount`. A pool needs a fleet platform for it.
@@ -1022,11 +1023,15 @@ shows which:
 - `machines` holds the active machines the pool may use, those with
   the grants its platforms need. One that is paused,
   draining, in maintenance or retired is not in it.
+- `runnersElsewhere` counts the runners the pool still has on machines that are
+  not in `machines`, such as one that drains. They count on top of the places,
+  so the maximum falls runner by runner as such a machine empties, and a place
+  that comes free on another machine gets its next runner.
 - The maximum follows at once when a machine changes its state, budget,
   runtimes or grants and when the pool is saved, and within one pass after any
   other change, such as a new machine.
-- A late heartbeat, pressure on a machine and the runners it has now don't
-  change it.
+- A late heartbeat, pressure on a machine and the runners an active machine has
+  now don't change it.
 - Pools that share a machine each count all its places. Together they never
   take more than its budget.
 - It is never below the pool's minimum, nor below 1, also while no machine is
