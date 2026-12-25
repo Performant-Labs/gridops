@@ -12,6 +12,10 @@ use super::FleetError;
 /// The most runners one pool can be set to run at once.
 pub const MAX_POOL_RUNNERS: i64 = 256;
 
+/// The highest limit `GridOps` sets itself: the most the pool's form takes, so that the pool can
+/// still be edited there.
+const MAX_AUTOMATIC: i64 = 100;
+
 /// SQL: whether the pool `$pool` sets its limit itself. Binds nothing.
 macro_rules! limit_is_automatic {
     ($pool:literal) => {
@@ -68,7 +72,7 @@ pub async fn is_automatic(
 /// The active machines the pool may use, by name, with their places: the smallest of budget
 /// divided by reservation over CPU, memory and disk, of the backend's resource domain and of
 /// those above it. What runs there now, a heartbeat that is late and pressure don't count, so
-/// they don't move the limit. Machines shared with other pools count in full: placement keeps
+/// they don't move the limit; a grant that placement would refuse does. Machines shared with other pools count in full: placement keeps
 /// all pools together within the budget.
 pub async fn machine_places(
     connection: &mut SqliteConnection,
@@ -85,7 +89,9 @@ pub async fn machine_places(
                                     AND g.allow_schedule=1 AND g.revoked_at IS NULL
           WHERE p.pool_id=? AND p.enabled=1 AND p.archived_at IS NULL
             AND h.enrollment_state='approved' AND h.lifecycle_state='active'
-            AND (p.runtime_kind!='native_process' OR g.allow_native=1) AND ",
+            AND (p.runtime_kind!='native_process' OR g.allow_native=1)
+            AND (p.requires_interactive=0 OR g.allow_interactive=1)
+            AND (p.requires_docker_socket=0 OR g.allow_docker_socket=1) AND ",
         crate::fleet_profile_selects_host!("p", "b"),
         " ORDER BY h.name,h.id"
     ))
@@ -158,7 +164,7 @@ pub fn automatic_limit(machines: &[MachinePlaces], min: i64) -> i64 {
         .iter()
         .map(|machine| machine.places)
         .fold(0, i64::saturating_add)
-        .min(MAX_POOL_RUNNERS)
+        .min(MAX_AUTOMATIC)
         .max(min)
         .max(1)
 }
@@ -194,8 +200,9 @@ pub async fn set_automatic(
 }
 
 /// Brings the limit of every pool that sets it itself up to date, and returns how many changed.
-/// A pool whose fleet platforms are off keeps its number. The desired count stays: whoever uses
-/// it keeps it within the limit.
+/// A pool whose fleet platforms are off keeps its number. The desired count stays, also above the
+/// limit: it is what is wanted once the machines are back, and whoever uses it keeps within the
+/// limit.
 pub async fn refresh(pool: &SqlitePool) -> Result<usize, FleetError> {
     let pools: Vec<(String, String, i64, i64)> = sqlx::query_as(concat!(
         "SELECT p.id,p.name,p.min_count,p.max_count FROM runner_pools p
@@ -209,10 +216,14 @@ pub async fn refresh(pool: &SqlitePool) -> Result<usize, FleetError> {
     let mut changed = 0;
     for (id, name, min, max) in pools {
         let mut connection = pool.acquire().await?;
-        let limit = automatic_limit(&machine_places(&mut connection, &id).await?, min);
-        if limit == max {
+        if automatic_limit(&machine_places(&mut connection, &id).await?, min) == max {
             continue;
         }
+        drop(connection);
+        // Counted again under the write lock: a machine that changed meanwhile has its own
+        // refresh, and the older count must not be written over that one's.
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let limit = automatic_limit(&machine_places(&mut tx, &id).await?, min);
         // Not over a number someone has set meanwhile, nor on a pool made fixed.
         let saved = sqlx::query(concat!(
             "UPDATE runner_pools SET max_count=?1,updated_at=?2
@@ -224,9 +235,10 @@ pub async fn refresh(pool: &SqlitePool) -> Result<usize, FleetError> {
         .bind(&id)
         .bind(min)
         .bind(max)
-        .execute(&mut *connection)
+        .execute(&mut *tx)
         .await?;
-        if saved.rows_affected() > 0 {
+        tx.commit().await?;
+        if saved.rows_affected() > 0 && limit != max {
             changed += 1;
             tracing::info!(pool_id = %id, pool = %name, from = max, to = limit, "the pool's automatic limit follows its machines");
         }

@@ -195,3 +195,92 @@ async fn an_automatic_limit_needs_machines_and_takes_no_number() -> Result<()> {
     assert_eq!(capacity(&f).await?, before);
     Ok(())
 }
+
+/// Two pools on one machine each count all its places. A platform that needs the Docker socket
+/// has none where the grant for it is missing, since placement would refuse it there.
+#[tokio::test]
+async fn an_automatic_limit_counts_shared_machines_in_full_and_only_granted_ones() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_pool(&f).await?;
+    let machine = active_machine(&f, &f.origin, Arc::new(FakeDocker::default())).await?;
+    budget(&f, &machine, 10).await?;
+    sqlx::raw_sql(
+        "INSERT INTO runner_pools (id,installation_id,repository_id,name,scope,provider,providers,labels,image,docker_image,tart_image,created_at,updated_at)
+           SELECT 'merge-pool',installation_id,repository_id,'merges',scope,provider,providers,labels,image,docker_image,tart_image,2,2 FROM runner_pools WHERE id='fleet-pool';
+         INSERT INTO runner_pool_repositories (pool_id,repository_id,created_at) VALUES ('merge-pool',10,2);",
+    )
+    .execute(&f.database)
+    .await?;
+    let profile = |socket: bool| {
+        json!({
+            "enabled": true, "mode": "ephemeral", "cpuMillis": 1000, "memoryMib": 1024, "diskBytes": 0,
+            "platforms": [{"runtimeKind": "docker", "executionOs": "linux", "architecture": "arm64", "image": "runner:fixture", "requiresDockerSocket": socket}],
+        })
+    };
+    let automatic = json!({"minCount": 0, "desiredCount": 1, "automatic": true});
+    let saved = put(&f, "/pools/merge-pool/profile", &profile(false)).await?;
+    assert_eq!(saved.status(), StatusCode::OK);
+    for path in [CAPACITY, "/pools/merge-pool/capacity"] {
+        let saved = put(&f, path, &automatic).await?;
+        assert_eq!(saved.status(), StatusCode::OK, "{path}");
+        assert_eq!(saved.json::<Value>().await?["maxCount"], 10, "{path}");
+    }
+
+    assert_eq!(
+        put(&f, "/pools/fleet-pool/profile", &profile(true))
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        limit(&f).await?,
+        (1, true, vec![]),
+        "no grant for the socket"
+    );
+    let granted = put_grant(&f, &machine).await?;
+    assert_eq!(granted.status(), StatusCode::OK);
+    assert_eq!(limit(&f).await?, (10, true, vec![10]), "with the grant");
+    stop(machine).await
+}
+
+async fn put_grant(f: &Fixture, machine: &Machine) -> Result<Response> {
+    Ok(f.admin_post(&format!(
+        "/hosts/{}/grants/{}",
+        machine.host, machine.target
+    ))
+    .json(&json!({"allowSchedule": true, "allowNative": false, "allowDockerSocket": true}))
+    .send()
+    .await?)
+}
+
+/// The limit can fall below the desired count, which stays. It can then still be lowered by
+/// hand, one by one, but not raised.
+#[tokio::test]
+async fn a_desired_count_above_the_limit_can_be_lowered() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_pool(&f).await?;
+    sqlx::query(
+        "UPDATE runner_pools SET min_count=0,desired_count=20,max_count=10 WHERE id='fleet-pool'",
+    )
+    .execute(&f.database)
+    .await?;
+    for (desired, status) in [
+        (21, StatusCode::BAD_REQUEST),
+        (19, StatusCode::OK),
+        (20, StatusCode::BAD_REQUEST),
+    ] {
+        let scaled = f
+            .client
+            .post(format!(
+                "{}/api/v1/runner-pools/fleet-pool/action",
+                f.origin
+            ))
+            .header(header::COOKIE, &f.cookie)
+            .header(header::ORIGIN, &f.origin)
+            .json(&json!({"action": "scale", "desiredCount": desired}))
+            .send()
+            .await?;
+        assert_eq!(scaled.status(), status, "{desired}");
+    }
+    Ok(())
+}

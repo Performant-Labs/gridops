@@ -502,7 +502,7 @@ pub(super) async fn backend_enabled(
     FleetPath(path): FleetPath<BackendPath>,
     FleetJson(body): FleetJson<BackendEnabledBody>,
 ) -> Result<Response, FleetApiError> {
-    RegistryService::new(state.database, state.vault)
+    RegistryService::new(state.database.clone(), state.vault)
         .set_backend_enabled(
             user.principal(),
             path.host_id,
@@ -511,6 +511,7 @@ pub(super) async fn backend_enabled(
         )
         .await
         .map_err(|error| context.registry_error(&error))?;
+    limits::refresh_after_a_change(&state.database).await;
     Ok(StatusCode::OK.into_response())
 }
 
@@ -593,7 +594,7 @@ pub(super) async fn set_grant(
     FleetPath(path): FleetPath<GrantPath>,
     FleetJson(body): FleetJson<GrantBody>,
 ) -> Result<Response, FleetApiError> {
-    RegistryService::new(state.database, state.vault)
+    RegistryService::new(state.database.clone(), state.vault)
         .set_host_grant(
             user.principal(),
             path.host_id,
@@ -604,6 +605,7 @@ pub(super) async fn set_grant(
         )
         .await
         .map_err(|error| context.registry_error(&error))?;
+    limits::refresh_after_a_change(&state.database).await;
     Ok(StatusCode::OK.into_response())
 }
 

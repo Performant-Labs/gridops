@@ -994,18 +994,24 @@ shows which:
 - A machine's places are the smallest of its budget divided by what one runner
   of the pool reserves, rounded down, over CPU, memory and disk. A reservation
   of 0 does not count.
-- `machines` holds the active machines the pool may use. One that is paused,
+- `machines` holds the active machines the pool may use, those with
+  the grants its platforms need. One that is paused,
   draining, in maintenance or retired is not in it.
-- The maximum follows at once when a machine changes its state or budget and
-  when the pool's profile is saved, and within one pass after any other change.
+- The maximum follows at once when a machine changes its state, budget,
+  runtimes or grants and when the pool is saved, and within one pass after any
+  other change, such as a new machine.
 - A late heartbeat, pressure on a machine and the runners it has now don't
   change it.
 - Pools that share a machine each count all its places. Together they never
   take more than its budget.
 - It is never below the pool's minimum, nor below 1, also while no machine is
-  active, and never above 256.
+  active, and never above 100, the most the pool's form takes.
+- Only machines count. A pool that also starts runners on the built-in host
+  counts those against the same maximum, so give it a fixed one.
+- The desired count stays when the maximum falls below it, and applies again
+  once the machines are back.
 - The pool's form still sends a maximum. For an automatic pool it is replaced
-  within one pass.
+  at once.
 
 Before a rollback to a GridOps from before this setting, give every such pool a
 fixed maximum. An older version does not know the stored setting and places no
