@@ -99,6 +99,7 @@ issue: write the placeholders, and a result such as "all passed".
   - Commit SHA: `___`
 - [ ] 2. **Confirm CI is green** on that exact commit
   - Both jobs of `ci.yml` (Web, and Rust) passed: `gh run list --repo Performant-Labs/gridops --branch master --workflow ci.yml --limit 3`
+  - A run whose test jobs are **skipped** reused its pull request's run on the same files. Open its job **Reuse the pull request's run**: the summary links the run that tested them. Link that one
   - Link the specific run, not "CI passes in general": `___`
 - [ ] 3. **No ready work left unmerged**
   - `gh pr list --repo Performant-Labs/gridops --state open`
