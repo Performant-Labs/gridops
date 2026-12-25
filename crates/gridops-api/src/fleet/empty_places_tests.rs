@@ -208,7 +208,9 @@ async fn a_job_with_a_runner_on_its_way_needs_no_place() -> Result<()> {
     );
     // Recorded as starting too, but no machine has taken it: the places are empty for it.
     f.run(&format!(
-        "INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,target_id,expected_profile_revision,status,created_at,updated_at)
+        "INSERT INTO fleet_operations (id,kind,principal_kind,principal_scope,idempotency_key,request_hash,status,created_at,updated_at)
+           VALUES ('i1','submit_workload','autoscaler','autoscaler:test','i1','test','succeeded',1,1);
+         INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,target_id,expected_profile_revision,status,created_at,updated_at)
            SELECT 'i1','r1',1,'ci_runner',pool_id,id,'{}',1,'queued',1,1 FROM pool_execution_profiles WHERE pool_id='{}' LIMIT 1",
         f.seeded.target_id, f.seeded.pool_id
     ))
@@ -216,7 +218,7 @@ async fn a_job_with_a_runner_on_its_way_needs_no_place() -> Result<()> {
     assert!(f.warning_at(NOW).await?.is_some(), "it waits for a machine");
     f.run(
         "UPDATE workload_intents SET status='cancelled';
-         UPDATE runners SET status='online',ephemeral=1,last_job_id=7 WHERE id='r1'",
+         UPDATE runners SET status='online',ephemeral=1,last_job_id=(SELECT MIN(id) FROM workflow_jobs) WHERE id='r1'",
     )
     .await?;
     assert!(f.warning_at(NOW).await?.is_some(), "it has had its job");
