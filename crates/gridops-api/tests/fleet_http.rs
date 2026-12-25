@@ -81,6 +81,8 @@ mod recovery;
 mod release_preflight;
 #[path = "fleet_http/rename.rs"]
 mod rename;
+#[path = "fleet_http/restart_start_gate.rs"]
+mod restart_start_gate;
 #[path = "fleet_http/snapshot_retention_setting.rs"]
 mod snapshot_retention_setting;
 #[path = "fleet_http/start_gate_lift.rs"]
