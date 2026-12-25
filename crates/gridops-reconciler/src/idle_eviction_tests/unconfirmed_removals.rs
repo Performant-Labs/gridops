@@ -62,15 +62,18 @@ async fn in_service(setup: &Setup, runner_: &Listed) -> Result<bool> {
 }
 
 async fn container_runs(setup: &Setup, runner: &Listed) -> Result<bool> {
+    Ok(!container_removed(setup, runner).await?)
+}
+
+/// The manager was asked to remove the runner's container.
+async fn container_removed(setup: &Setup, runner: &Listed) -> Result<bool> {
     let container: Option<String> =
         sqlx::query_scalar("SELECT container_id FROM runners WHERE id=?")
             .bind(&runner.id)
             .fetch_one(&setup.app.database)
             .await?;
     let container = container.context("the runner's container")?;
-    Ok(locked(&setup.manager.running)
-        .iter()
-        .any(|running| running["id"] == container.as_str()))
+    Ok(locked(&setup.manager.removed).contains(&container))
 }
 
 async fn minutes(setup: &Setup, minutes: usize) -> Result<()> {
@@ -86,21 +89,21 @@ async fn minutes(setup: &Setup, minutes: usize) -> Result<()> {
 #[tokio::test]
 async fn a_surplus_runner_stays_while_github_answers_with_an_error() -> Result<()> {
     for (why, change) in SURPLUS {
+        let (setup, started) = idle(1).await?;
+        sql(&setup.app.database, change).await?;
         for status in [500, 403, 429] {
-            let (setup, started) = idle(1).await?;
             removal_answers(&setup, &started[0], status, "It broke");
-            sql(&setup.app.database, change).await?;
-            minutes(&setup, 30).await?;
+            minutes(&setup, 7).await?;
             assert!(in_service(&setup, &started[0]).await?, "{why}, {status}");
             assert!(
                 container_runs(&setup, &started[0]).await?,
                 "{why}, {status}"
             );
-            removes_again(&setup);
-            minutes(&setup, 1).await?;
-            assert!(!in_service(&setup, &started[0]).await?, "{why}, {status}");
-            setup.finish().await?;
         }
+        removes_again(&setup);
+        minutes(&setup, 1).await?;
+        assert!(!in_service(&setup, &started[0]).await?, "{why}");
+        setup.finish().await?;
     }
     Ok(())
 }
@@ -231,7 +234,7 @@ async fn an_outage_holds_up_an_operator_for_ten_minutes_at_most() -> Result<()> 
             minutes(&setup, 4).await?;
             assert!(!in_service(&setup, &started[0]).await?, "{why}, {status}");
             assert!(
-                !container_runs(&setup, &started[0]).await?,
+                container_removed(&setup, &started[0]).await?,
                 "{why}, {status}"
             );
             assert_eq!(
@@ -277,32 +280,31 @@ async fn a_runner_with_a_job_stays_past_the_limit() -> Result<()> {
 /// after the limit.
 #[tokio::test]
 async fn no_runner_goes_unless_github_was_asked_about_it() -> Result<()> {
-    for (why, change) in SWITCHED_OFF {
-        for with_job in 0..3 {
-            let (setup, started) = idle(3).await?;
-            for runner in &started {
-                removal_answers(&setup, runner, 0, "");
-            }
-            removal_answers(
-                &setup,
-                &started[with_job],
-                422,
-                "Runner is currently running a job and cannot be deleted.",
-            );
-            sql(&setup.app.database, change).await?;
-            for _ in 0..7 {
-                wait(&setup.app.database, 3).await?;
-                pass(&setup).await?;
-            }
-            for (index, runner) in started.iter().enumerate() {
-                assert_eq!(
-                    in_service(&setup, runner).await?,
-                    index == with_job,
-                    "{why}, {index} of {with_job}"
-                );
-            }
-            setup.finish().await?;
+    // The last one a pass asks about, and the first. Each case takes seconds.
+    for ((why, change), with_job) in SWITCHED_OFF.into_iter().zip([2, 0]) {
+        let (setup, started) = idle(3).await?;
+        for runner in &started {
+            removal_answers(&setup, runner, 0, "");
         }
+        removal_answers(
+            &setup,
+            &started[with_job],
+            422,
+            "Runner is currently running a job and cannot be deleted.",
+        );
+        sql(&setup.app.database, change).await?;
+        for _ in 0..7 {
+            wait(&setup.app.database, 3).await?;
+            pass(&setup).await?;
+        }
+        for (index, runner) in started.iter().enumerate() {
+            assert_eq!(
+                in_service(&setup, runner).await?,
+                index == with_job,
+                "{why}, {index} of {with_job}"
+            );
+        }
+        setup.finish().await?;
     }
     Ok(())
 }

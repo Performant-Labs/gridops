@@ -93,7 +93,7 @@ async fn a_built_in_runner_that_stays_does_not_keep_another_from_making_room() -
         switch(database, true).await?;
         pass(&setup).await?;
         let mut runners = Vec::new();
-        for registration in setup.github_registrations.accepted().iter() {
+        for registration in &setup.github_registrations.accepted() {
             runners.push(row(database, registration).await?.id);
         }
         assert_eq!(runners.len(), 2, "the pool's minimum");

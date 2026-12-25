@@ -3,7 +3,10 @@
 //! error, or that the runner is running a job, it stays, and the reconciler tries
 //! again. Deleting a runner is an order and waits for no answer.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{
+    Arc, Mutex, PoisonError,
+    atomic::{AtomicU16, Ordering},
+};
 
 use axum::{Json, Router, http::Method, routing::post};
 
@@ -21,8 +24,8 @@ async fn serve(app: Router) -> Result<String> {
     Ok(url)
 }
 
-/// GitHub, which answers `status` and `message` when asked to remove a runner.
-async fn github(status: u16, message: &'static str) -> Result<String> {
+/// GitHub, which answers the status `answer` and `message` when asked to remove a runner.
+async fn github(answer: Arc<AtomicU16>, message: &'static str) -> Result<String> {
     serve(
         Router::new()
             .route(
@@ -31,17 +34,19 @@ async fn github(status: u16, message: &'static str) -> Result<String> {
                     Json(json!({ "token": "stand-in", "expires_at": "2099-01-01T00:00:00Z" }))
                 }),
             )
-            .fallback(move |method: Method| async move {
+            .fallback(move |method: Method| {
                 let status = if method == Method::DELETE {
-                    status
+                    answer.load(Ordering::SeqCst)
                 } else {
                     500
                 };
-                (
-                    axum::http::StatusCode::from_u16(status)
-                        .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
-                    Json(json!({ "message": message })),
-                )
+                async move {
+                    (
+                        axum::http::StatusCode::from_u16(status)
+                            .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+                        Json(json!({ "message": message })),
+                    )
+                }
             }),
     )
     .await
@@ -72,17 +77,20 @@ async fn manager(removals: Calls) -> Result<String> {
 struct World {
     f: Fixture,
     removals: Calls,
+    /// The status GitHub answers a removal with.
+    answer: Arc<AtomicU16>,
 }
 
 impl World {
     async fn new(status: u16, message: &'static str) -> Result<Self> {
         let removals = Calls::default();
+        let answer = Arc::new(AtomicU16::new(status));
         let f = Fixture::start(
             Some(manager(Arc::clone(&removals)).await?),
             vec![
                 (
                     "GRIDOPS_GITHUB_API_URL".into(),
-                    github(status, message).await?,
+                    github(Arc::clone(&answer), message).await?,
                 ),
                 ("GITHUB_APP_ID".into(), "1".into()),
                 ("GITHUB_APP_PRIVATE_KEY".into(), app_private_key()?),
@@ -103,7 +111,11 @@ impl World {
         )
         .execute(&f.database)
         .await?;
-        Ok(Self { f, removals })
+        Ok(Self {
+            f,
+            removals,
+            answer,
+        })
     }
 
     async fn act(&self, path: &str, action: Value) -> Result<()> {
@@ -151,9 +163,10 @@ fn actions() -> [(&'static str, &'static str, Value); 4] {
 #[tokio::test]
 async fn an_idle_runner_stays_when_github_answers_with_an_error() -> Result<()> {
     for (what, before, action) in actions() {
+        let world = World::new(500, "It broke").await?;
+        sqlx::raw_sql(before).execute(&world.f.database).await?;
         for status in [500, 403, 429, 404] {
-            let world = World::new(status, "It broke").await?;
-            sqlx::raw_sql(before).execute(&world.f.database).await?;
+            world.answer.store(status, Ordering::SeqCst);
             world.act(POOL, action.clone()).await?;
             assert_eq!(world.left().await?.len(), 2, "{what}, {status}");
             assert_eq!(world.containers_removed(), 0, "{what}, {status}");
@@ -169,16 +182,20 @@ async fn an_idle_runner_stays_when_github_answers_with_an_error() -> Result<()> 
     Ok(())
 }
 
-/// The reconciler leaves Bitbucket's runners of a paused pool to this request, so
-/// GitHub's silence must not keep them.
+/// The reconciler leaves the runners of a paused Bitbucket pool to this request, so
+/// GitHub's silence about one runner must not keep those of another platform,
+/// whichever comes first. (With GitLab's here, whose removal needs no answer.)
 #[tokio::test]
-async fn a_bitbucket_runner_goes_though_github_fails_about_another() -> Result<()> {
-    let world = World::new(500, "It broke").await?;
-    sqlx::query("UPDATE runners SET ci_platform='bitbucket',github_runner_id=NULL WHERE id='one'")
-        .execute(&world.f.database)
-        .await?;
-    world.act(POOL, json!({ "action": "pause" })).await?;
-    assert_eq!(world.left().await?, [("two".to_owned(), false)]);
+async fn a_runner_of_another_platform_goes_though_github_fails_about_one() -> Result<()> {
+    for (other, githubs) in [("one", "two"), ("two", "one")] {
+        let world = World::new(500, "It broke").await?;
+        sqlx::query("UPDATE runners SET ci_platform='gitlab',github_runner_id=NULL WHERE id=?")
+            .bind(other)
+            .execute(&world.f.database)
+            .await?;
+        world.act(POOL, json!({ "action": "pause" })).await?;
+        assert_eq!(world.left().await?, [(githubs.to_owned(), false)]);
+    }
     Ok(())
 }
 

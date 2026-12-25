@@ -31,14 +31,15 @@ use super::{
 const LIMIT: Duration = Duration::from_mins(10);
 
 /// How long GitHub may take over one removal.
-pub(super) const ONE_REMOVAL: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+pub(super) const ONE_REMOVAL: Duration =
+    Duration::from_millis(if cfg!(test) { 1_000 } else { 10_000 });
 
 /// The same, once it has given no answer in time about a runner of this pass, or
 /// about this one before. It answers within a second when it works.
-const ONE_MORE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 3 });
+const ONE_MORE: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 3_000 });
 
 /// How long a pass waits for removals in all, however many runners it ends.
-const ALL_REMOVALS: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 20 });
+const ALL_REMOVALS: Duration = Duration::from_millis(if cfg!(test) { 2_000 } else { 20_000 });
 
 /// Wishes this close together are one, as are those of successive passes.
 const CONTINUOUS: Duration = Duration::from_mins(2);

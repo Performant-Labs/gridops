@@ -1880,7 +1880,13 @@ async fn evict_idle_fleet_runner(
     };
     // Those asked about longest ago first, so that each has its turn: a warm
     // runner no job wants the place of stays, however often it is asked about.
-    candidates.sort_by_key(|(id, _)| app.sightings.last_asked(id));
+    // Behind them those GitHub did not remove when they had been chosen (#452).
+    candidates.sort_by_key(|(id, _)| {
+        (
+            app.sightings.removals.failed_at(id),
+            app.sightings.last_asked(id),
+        )
+    });
     let current = if candidates.is_empty() {
         Vec::new()
     } else {
