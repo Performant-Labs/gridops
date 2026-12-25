@@ -921,6 +921,27 @@ its retention cleanup on each pass.
   name, with `detail` set to the gate's `message`, `until` as above and
   `href` `/fleet/machines/<id>`; the alert goes once the gate lifts.
 
+### When an idle runner is removed
+
+GridOps can learn of a job after GitHub gave it to a runner. So an idle GitHub
+runner that a pool can do without goes only once GitHub proves that it has no job:
+GitHub removes its registration, which it refuses while a job runs, or no longer
+lists the runner. If GitHub says that it is running a job, it stays and is shown
+busy. After any other answer, or none in time, it stays, and the next pass asks again,
+about other runners first (#452).
+
+| Why it is to go | How long GitHub's errors keep it |
+| --- | --- |
+| The pool shrinks or has changed, its runners move to another repository, or the runner's own run is over | Until GitHub answers. After 10 minutes the event `runner.removal_unconfirmed` names it. If the app has lost access, or GitHub never removes the registration (#448), delete the runner by hand |
+| The pool is paused, or the built-in runner host is off | 10 minutes, then it goes with the event `runner.removed_unconfirmed`, unless an open job names it. GitHub has been asked about it by then, so with many runners and a GitHub that hangs it can take a few minutes more. A restart or a resumed pool begins the time again |
+| Somebody deletes or rebuilds the runner, or deletes its pool | Not at all. A pool with runners on machines can only be deleted once they have stopped: pause it, and they stop within the time above |
+| It failed, or has neither a container nor a place on a machine | Not at all |
+
+GitHub has 10 seconds for one runner, 3 once it has not answered in time, and 20 for
+all of a pass; trying again the registrations of runners that are gone takes at most
+about 20 more. The API's pool actions wait 5 seconds, and leave the other GitHub
+runners to the reconciler after the first one without an answer.
+
 ## Exclusive pools
 
 Every Linux runner carries the catch-all label `self-hosted-linux` (macOS
@@ -1075,6 +1096,9 @@ runners that wait for the old one are asked for again.
 
 - Nothing that runs is stopped, and an idle runner of another pool keeps its
   place.
+- A place that comes free while GridOps goes through the waiting runners goes to
+  the pool too: its waiting runners are tried again right before one of another
+  pool takes a place.
 - No place is held empty. When the pool has nothing waiting, is at its maximum
   or needs more room than came free, the other pools get the place.
 - The other pools don't starve: the pool takes no more than its own maximum, and

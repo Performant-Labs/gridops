@@ -12,6 +12,17 @@ Known problems in the current release are in the README's
 
 ### Upgrading
 
+- Migration `0069` adds two partial indexes, over the runners that are not
+  deleted and over the log streams still open. It reads the whole `runners`
+  and `log_streams` tables once and holds the database's write lock while it
+  does, so the API's start takes that much longer on a large database.
+  Nothing is rewritten or deleted. An older version refuses to start on a
+  database that has it: to roll back, stop the API and the reconciler and run
+  `DELETE FROM _sqlx_migrations WHERE version=69;`. The indexes stay and the
+  older version works with them.
+- The `api` and `reconciler` services may now use 2 CPUs each instead of 1.
+  Docker refuses to start them on a host with a single CPU: set
+  `GRIDOPS_CONTROL_PLANE_CPUS=1` in `.env` there.
 - The API's start raises the fleet control plane's protocol maximum to 3
   (#381, #394); it never lowers it, so an API rolled back to an older build still
   negotiates version 1. No migration.
@@ -96,6 +107,8 @@ Known problems in the current release are in the README's
   no place for an hour gets the next one. No migration and no agent change. Switch it off before a
   rollback. See
   [First on shared machines](docs/fleet-api.md#first-on-shared-machines). (#461)
+- A pool that is first on shared machines also gets a place that comes free in
+  the middle of a round. It went to an ordinary runner before. (#461)
 - A pool's maximum can be automatic: the sum of the places on its active
   machines, which follows when a machine joins, drains or gets another budget.
   Off by default; `GET .../capacity` also shows the places per machine. No
@@ -293,6 +306,17 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **An idle runner no longer loses a job because GitHub answered its removal with
+  an error.** When a pool shrinks, changes, is paused or moves its runners, a runner
+  goes only once GitHub removed its registration, which GitHub refuses while a job
+  runs, or no longer has it. After an error it stays, and the next pass asks again.
+  Pausing a pool or switching off the built-in host waits at most 10 minutes for
+  GitHub; then the runner goes with a warning in the pool's Events, unless GridOps
+  knows of its job. Deleting a pool or a runner waits for nothing, as before. The
+  API's **Pause**, **Scale** and **Reconcile** also keep a runner that GitHub says
+  is running a job; they used to remove it. Removals GitHub never answers no longer
+  hold up a pass. No migration. See
+  [Fleet API](docs/fleet-api.md#when-an-idle-runner-is-removed). (#452)
 - **An idle runner that GitHub gives no answer about no longer holds up a waiting
   run without a limit.** After 5 minutes of errors about one runner the pool's
   Events show a warning; after 10 its place no longer counts as room for a run,

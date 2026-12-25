@@ -4778,3 +4778,28 @@ async fn requests_of_runners_that_are_gone_are_cancelled_and_no_others() -> Resu
 
 #[path = "admission_lock_tests.rs"]
 mod lock_tests;
+#[path = "admission_shared_tests.rs"]
+mod shared_tests;
+
+/// Nearly every runner row is a deleted one, and the pool's count runs inside
+/// admission's write transaction.
+#[tokio::test]
+async fn the_unplaced_runner_count_reads_only_live_runners() -> Result<()> {
+    let pool = SqlitePool::connect("sqlite::memory:").await?;
+    MIGRATOR.run(&pool).await?;
+    let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN QUERY PLAN {}",
+        super::UNPLACED_RUNNER_COUNT
+    )))
+    .fetch_all(&pool)
+    .await?
+    .iter()
+    .map(|row| row.get("detail"))
+    .collect();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("INDEX runners_live_pool_idx (pool_id=?)")),
+        "{plan:?}"
+    );
+    Ok(())
+}

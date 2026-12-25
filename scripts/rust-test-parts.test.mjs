@@ -123,7 +123,8 @@ describe("the CI workflow", () => {
   it("runs every part, and nothing in it can skip one or let it fail unseen", () => {
     const matrix = `    strategy:\n      fail-fast: false\n      matrix:\n        part: [${Object.keys(parts).join(", ")}]\n    runs-on: `;
     assert.ok(job("rust-tests").includes(matrix), "the matrix holds every part and nothing else");
-    assert.doesNotMatch(job("rust-tests"), /^    if:/m);
+    // One condition may skip them all: a push whose pull request's run tested the same files (#467).
+    assert.deepEqual(job("rust-tests").match(/^    if:.*/gm), ["    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}"]);
     assert.match(job("rust-tests"), /- name: Run Rust tests\n        env:\n          GRIDOPS_TEST_REQUIRE_TMPFS: "1"\n        run: /);
     for (const id of ["rust-checks", "rust-tests", "rust"]) assert.doesNotMatch(job(id), /continue-on-error/, id);
     assert.match(job("rust-tests"), /check-temp-leaks\.sh node scripts\/rust-test-parts\.mjs run \$\{\{ matrix\.part \}\}/);
@@ -153,8 +154,8 @@ describe("the CI workflow", () => {
     assert.equal(workflow.split("name: Rust format, lint, and tests\n").length, 2);
     const summary = job("rust");
     assert.match(summary, /^    name: Rust format, lint, and tests$/m);
-    assert.match(summary, /^    needs: \[rust-checks, rust-tests\]$/m);
-    assert.match(summary, /^    if: always\(\)$/m);
+    assert.match(summary, /^    needs: \[reuse, rust-checks, rust-tests\]$/m);
+    assert.match(summary, /^    if: \$\{\{ always\(\) && needs\.reuse\.outputs\.skip != 'true' \}\}$/m);
     assert.ok(summary.includes("CHECKS: ${{ needs.rust-checks.result }}\n          TESTS: ${{ needs.rust-tests.result }}\n"));
     assert.match(summary, /^          \[ "\$CHECKS" = success \] && \[ "\$TESTS" = success \]$/m);
   });
