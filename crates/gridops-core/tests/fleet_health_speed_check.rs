@@ -139,10 +139,15 @@ async fn attempt_the_synthetic_week_has_the_fixture_machines_at_realistic_volume
     )
     .await;
     let week = week?;
+    let by_the_clock = started.elapsed();
+    let mut budget = Duration::from_secs(20);
+    if took >= budget {
+        // A slow machine gets longer in proportion (#487).
+        budget = speed_check::on_this_machine(budget).await?;
+    }
     assert!(
-        took < Duration::from_secs(20),
-        "building the week took {took:?} less waits for a CPU ({:?} by the clock)",
-        started.elapsed()
+        took < budget,
+        "building the week took {took:?} less waits for a CPU ({by_the_clock:?} by the clock), over {budget:?}"
     );
 
     let hosts: Vec<(String, i64)> = sqlx::query_as(

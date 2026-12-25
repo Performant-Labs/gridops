@@ -51,6 +51,14 @@
 //! no `schedstat` (macOS), both are wall-clock time, as before. [`work_time`]
 //! times any work the transaction's way.
 //!
+//! A slower machine takes longer for the same work, though (#487: 52 to 68 ms
+//! on some CI machines for what takes 20 ms on others). So before a write
+//! transaction over [`WRITE_LOCK_LIMIT`] fails a check, the check times a
+//! fixed piece of the same kind of work there and then ([`reference_work`])
+//! and stretches the limit by how much longer than [`REFERENCE_WORK`] that
+//! took, to [`MAX_STRETCH`] times at the most. The reference work has nothing
+//! of the product's in it, so work that grows is not excused by it.
+//!
 //! Limits, by design: a write transaction is timed from its first row
 //! change, so a `BEGIN IMMEDIATE` held before any write, or a write to a
 //! `WITHOUT ROWID` table (no update hook), is not timed; a statement that
@@ -75,6 +83,7 @@ use std::{
     future::Future,
     io::Write as _,
     path::{Path, PathBuf},
+    str::FromStr as _,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicUsize, Ordering},
@@ -82,7 +91,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
+use sqlx::{
+    SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use tracing::{
     Dispatch, Event, Metadata,
     dispatcher::DefaultGuard,
@@ -93,6 +105,19 @@ use tracing::{
 
 /// The longest a write transaction may hold the write lock.
 pub const WRITE_LOCK_LIMIT: Duration = Duration::from_millis(50);
+
+/// What [`reference_work`] takes on a machine of ordinary speed, on which a
+/// write transaction has exactly [`WRITE_LOCK_LIMIT`].
+const REFERENCE_WORK: Duration = Duration::from_millis(18);
+
+/// How many rows [`reference_work`] inserts.
+const REFERENCE_ROWS: i64 = 1_000;
+
+/// How many patterns [`reference_work`] compiles.
+const REFERENCE_PATTERNS: usize = 200;
+
+/// The most a slow machine stretches [`WRITE_LOCK_LIMIT`].
+const MAX_STRETCH: u32 = 2;
 
 /// The longest a statement may take: `db.rs`'s slow-statement threshold,
 /// after which sqlx logs the warning this module reads.
@@ -113,7 +138,15 @@ const SLOW_TARGET: &str = "sqlx::query";
 #[derive(Default)]
 struct Observations {
     armed: usize,
-    found: Vec<String>,
+    found: Vec<Found>,
+}
+
+/// Something a check saw that breaks a limit.
+#[derive(Clone, Debug)]
+struct Found {
+    text: String,
+    /// For a write transaction: how long it held the write lock.
+    held: Option<Duration>,
 }
 
 /// One database file's instrumentation.
@@ -158,10 +191,14 @@ impl DatabaseState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn record(&self, observation: String) {
+    fn record(&self, text: String) {
+        self.record_found(Found { text, held: None });
+    }
+
+    fn record_found(&self, found: Found) {
         let mut observations = self.lock();
         if observations.armed > 0 {
-            observations.found.push(observation);
+            observations.found.push(found);
         }
     }
 }
@@ -532,14 +569,162 @@ impl WriteTimer {
         if let Some(started) = self.first_write().take() {
             let held = started.busy_on_worker(started.at.elapsed());
             if held > WRITE_LOCK_LIMIT {
-                self.state.record(format!(
-                    "a write transaction held the write lock {} ms, less waits for the machine (over {} ms), before its {outcome}",
-                    held.as_millis(),
-                    WRITE_LOCK_LIMIT.as_millis()
-                ));
+                self.state.record_found(Found {
+                    text: format!(
+                        "a write transaction held the write lock {} ms, less waits for the machine (over {} ms), before its {outcome}",
+                        held.as_millis(),
+                        WRITE_LOCK_LIMIT.as_millis()
+                    ),
+                    held: Some(held),
+                });
             }
         }
     }
+}
+
+/// How long a fixed piece of work takes here and now, made of what a long
+/// write transaction does: one transaction of [`REFERENCE_ROWS`] small
+/// inserts, each its own statement, on a database in memory, timed as
+/// [`work_time`] does, and [`REFERENCE_PATTERNS`] patterns compiled on
+/// threads of their own, by the clock. The threads are there because the
+/// timers can't take off what threads the work starts wait for a CPU, so a
+/// busy machine stretches a transaction that waits for them. The middle of
+/// three, so that one stall does not make the machine look slow.
+async fn reference_work() -> anyhow::Result<Duration> {
+    let options = SqliteConnectOptions::from_str("sqlite::memory:")?;
+    let path = options.get_filename().to_path_buf();
+    let pool = instrument(SqlitePoolOptions::new().max_connections(1), &path)
+        .connect_with(options)
+        .await?;
+    let times = time_reference_work(&pool).await;
+    pool.close().await;
+    databases()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&path);
+    let mut times = times?;
+    times.sort_unstable();
+    Ok(times[1])
+}
+
+async fn time_reference_work(pool: &SqlitePool) -> anyhow::Result<[Duration; 3]> {
+    sqlx::query("CREATE TABLE reference_work (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, at INTEGER NOT NULL)")
+        .execute(pool)
+        .await?;
+    // The first row makes the worker thread known, so its waits for a CPU
+    // are taken off, and compiles the statement.
+    insert_reference_rows(pool, -1, 1).await?;
+    let mut times = [Duration::ZERO; 3];
+    for (round, time) in (0_i64..).zip(&mut times) {
+        let (done, took) =
+            work_time(pool, insert_reference_rows(pool, round, REFERENCE_ROWS)).await;
+        done?;
+        *time = took.saturating_add(time_reference_threads());
+    }
+    Ok(times)
+}
+
+/// How long [`REFERENCE_PATTERNS`] patterns take to compile on up to eight
+/// threads, by the clock.
+fn time_reference_threads() -> Duration {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(8);
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        for thread in 0..threads {
+            scope.spawn(move || {
+                for index in (thread..REFERENCE_PATTERNS).step_by(threads) {
+                    let pattern = format!("^reference-{index}-(alpha|beta|gamma)[0-9]+$");
+                    let _ = std::hint::black_box(
+                        regex::RegexBuilder::new(&pattern)
+                            .case_insensitive(true)
+                            .build(),
+                    );
+                }
+            });
+        }
+    });
+    started.elapsed()
+}
+
+async fn insert_reference_rows(pool: &SqlitePool, round: i64, rows: i64) -> anyhow::Result<()> {
+    let mut transaction = pool.begin().await?;
+    for row in 0..rows {
+        sqlx::query("INSERT INTO reference_work (name,at) VALUES (?,?)")
+            .bind(format!("reference-{round}-{row}"))
+            .bind(row)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// `limit` for a machine that takes `reference` for [`reference_work`]:
+/// longer in proportion on a slower one, up to [`MAX_STRETCH`] times, and
+/// never shorter.
+fn stretched(limit: Duration, reference: Duration) -> Duration {
+    limit
+        .mul_f64(reference.as_secs_f64() / REFERENCE_WORK.as_secs_f64())
+        .clamp(limit, limit * MAX_STRETCH)
+}
+
+/// `limit`, a time budget for work timed by [`work_time`], on this machine as
+/// it is now: stretched as [`WRITE_LOCK_LIMIT`] is when it is slow.
+///
+/// # Errors
+/// The reference work could not be run.
+pub async fn on_this_machine(limit: Duration) -> anyhow::Result<Duration> {
+    Ok(stretched(limit, reference_work().await?))
+}
+
+/// `found` without the write transactions that were within the limit for
+/// this machine's speed. The machine is only timed when that can matter.
+async fn less_the_machines_speed(mut found: Vec<Found>) -> Vec<Found> {
+    let could_pass = |found: &Found| {
+        found
+            .held
+            .is_some_and(|held| held <= WRITE_LOCK_LIMIT * MAX_STRETCH)
+    };
+    if !found.iter().any(could_pass) {
+        return found;
+    }
+    let reference = match reference_work().await {
+        Ok(reference) => reference,
+        Err(error) => {
+            // The limit stays as it is.
+            let _ = writeln!(
+                std::io::stderr(),
+                "speed_check: no reference time: {error:#}"
+            );
+            return found;
+        }
+    };
+    let limit = stretched(WRITE_LOCK_LIMIT, reference);
+    let speed = format!(
+        "this machine's limit is {} ms: the reference work took {:.1} ms here, {} ms on an ordinary one",
+        limit.as_millis(),
+        reference.as_secs_f64() * 1_000.0,
+        REFERENCE_WORK.as_millis()
+    );
+    found.retain_mut(|found| match found.held {
+        Some(held) if held <= limit => {
+            // Past libtest's capture, as in [`confirmed`].
+            let _ = writeln!(
+                std::io::stderr(),
+                "speed_check: allowed: {}; {speed}",
+                found.text
+            );
+            false
+        }
+        Some(_) => {
+            found.text = format!("{}; {speed}", found.text);
+            true
+        }
+        None => true,
+    });
+    found
 }
 
 /// Instruments every connection of a pool on the database file `path` (the
@@ -581,7 +766,8 @@ pub(crate) fn instrument(options: SqlitePoolOptions, path: &Path) -> SqlitePoolO
 
 /// Runs `work` and fails when, on `db`'s database, any statement took over
 /// [`SLOW_STATEMENT_LIMIT`] or any write transaction held the write lock
-/// over [`WRITE_LOCK_LIMIT`] while it ran, both timed as the module says.
+/// over [`WRITE_LOCK_LIMIT`] (stretched on a slow machine) while it ran, both
+/// timed as the module says.
 /// The work's own error, if any, is returned as it is.
 ///
 /// # Errors
@@ -659,9 +845,11 @@ pub async fn check<T>(
         }
     };
     let value = outcome?;
+    let found = less_the_machines_speed(found).await;
     if found.is_empty() {
         Ok(value)
     } else {
+        let found = found.into_iter().map(|found| found.text).collect();
         Err(SpeedCheckFailed { path, found }.into())
     }
 }
@@ -1035,6 +1223,47 @@ mod tests {
         pool.close().await;
         directory_temp.close()?;
         Ok(())
+    }
+
+    /// #487: a slow machine gets a longer limit in proportion, a fast one
+    /// the usual, and none more than twice that.
+    #[test]
+    fn a_limit_follows_the_machines_speed_up_to_twice() {
+        let limit = Duration::from_millis(50);
+        assert_eq!(stretched(limit, Duration::ZERO), limit);
+        assert_eq!(stretched(limit, REFERENCE_WORK), limit);
+        assert_eq!(
+            stretched(limit, REFERENCE_WORK.mul_f64(1.5)),
+            limit.mul_f64(1.5)
+        );
+        assert_eq!(stretched(limit, REFERENCE_WORK * 10), limit * 2);
+    }
+
+    /// Whatever the machine's speed: a lock held longer than the longest
+    /// limit stays a failure, and so does everything that is not a lock.
+    #[tokio::test]
+    async fn the_machines_speed_excuses_only_a_lock_within_twice_the_limit() {
+        let found = less_the_machines_speed(vec![
+            Found {
+                text: "just over".to_owned(),
+                held: Some(WRITE_LOCK_LIMIT * MAX_STRETCH + Duration::from_millis(1)),
+            },
+            Found {
+                text: "allowed or not by the machine's speed".to_owned(),
+                held: Some(WRITE_LOCK_LIMIT + Duration::from_millis(1)),
+            },
+            Found {
+                text: "slow statement".to_owned(),
+                held: None,
+            },
+        ])
+        .await;
+        assert!(
+            found
+                .iter()
+                .any(|found| found.text.starts_with("just over"))
+        );
+        assert!(found.iter().any(|found| found.text == "slow statement"));
     }
 
     #[test]
