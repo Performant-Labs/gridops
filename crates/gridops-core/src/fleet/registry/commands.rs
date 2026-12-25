@@ -29,7 +29,7 @@ const REDELIVERY_MILLIS: i64 = 60_000;
 /// A command is handed to the agent only with at least this long left before
 /// its deadline. The agent checks the deadline by its own clock after fetching
 /// what the command needs, and refuses a command it gets too late.
-const DELIVERY_MARGIN_MILLIS: i64 = 5_000;
+pub(in crate::fleet) const DELIVERY_MARGIN_MILLIS: i64 = 5_000;
 const MAX_ATTEMPTS: i64 = 10;
 
 // The three statements below run under the write lock: on every heartbeat,

@@ -4015,6 +4015,114 @@ async fn a_cleanup_by_placement_is_issued_only_to_an_agent_that_declared_it() ->
     database.close().await
 }
 
+/// A placement has one open cleanup at a time. The reconciler asks for it on
+/// every pass and gives it the clock's minute as its key, so a cleanup that was
+/// still waiting for its machine when the minute changed was sent a second time.
+/// The next one is issued once the first is settled, past its deadline or too late
+/// to be handed out, or when the machine's authority has changed, since the agent
+/// refuses the first one then.
+#[tokio::test]
+async fn a_cleanup_is_not_issued_again_while_one_is_open() -> Result<()> {
+    use crate::fleet::{
+        ids::{PlacementId, UpstreamText},
+        placement::{self, IssuedCommand},
+        protocol::agent::LocalResourceIdentity,
+    };
+
+    let database = Database::ready().await?;
+    machine_with_uncertain_placement(&database).await?;
+    sqlx::query("UPDATE fleet_hosts SET cleans_by_placement=1 WHERE id=?")
+        .bind(HOST)
+        .execute(&database.pool)
+        .await?;
+    let placement: PlacementId = FIXTURE_PLACEMENT.parse()?;
+    let known = AgentOperation::Cleanup {
+        expected_resource: LocalResourceIdentity::Docker {
+            object_id: UpstreamText::new("fixture-container")?,
+        },
+    };
+    let by_placement = AgentOperation::CleanupPlacement;
+    // Each with a key of its own, as in another minute.
+    let minute = std::sync::atomic::AtomicU32::new(0);
+    let ask = |operation: &AgentOperation, ttl_ms: i64| {
+        let (pool, operation) = (database.pool.clone(), operation.clone());
+        let minute = minute.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        async move {
+            let key = format!("cleanup:minute-{minute}");
+            placement::issue_command(&pool, placement, operation, &key, ttl_ms).await
+        }
+    };
+    let set_state = |state: &'static str| {
+        let pool = database.pool.clone();
+        async move {
+            sqlx::query(
+                "UPDATE host_commands SET state=? WHERE cursor=
+                   (SELECT MAX(cursor) FROM host_commands WHERE placement_id=? AND kind='cleanup')",
+            )
+            .bind(state)
+            .bind(FIXTURE_PLACEMENT)
+            .execute(&pool)
+            .await
+        }
+    };
+
+    assert!(ask(&known, 55_000).await?.issued().is_some());
+    for state in ["pending", "delivered", "accepted", "running"] {
+        set_state(state).await?;
+        for operation in [&known, &by_placement] {
+            assert_eq!(
+                ask(operation, 55_000).await?,
+                IssuedCommand::Duplicate,
+                "the first cleanup is {state}"
+            );
+        }
+    }
+
+    // Settled without the runner gone: asked again, here by the placement.
+    set_state("failed").await?;
+    assert!(ask(&by_placement, 55_000).await?.issued().is_some());
+    assert_eq!(ask(&known, 55_000).await?, IssuedCommand::Duplicate);
+
+    // With under five seconds left it still runs if it was handed out, and never
+    // will be if it was not.
+    set_state("cancelled").await?;
+    assert!(ask(&known, 4_000).await?.issued().is_some());
+    set_state("delivered").await?;
+    assert_eq!(ask(&known, 55_000).await?, IssuedCommand::Duplicate);
+    set_state("pending").await?;
+    assert!(ask(&known, 1).await?.issued().is_some());
+
+    // Handed out, and past its deadline.
+    set_state("delivered").await?;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(ask(&known, 55_000).await?.issued().is_some());
+
+    // The machine's authority changed, in each of its parts. With the new epoch the
+    // placement is one from an earlier epoch (#316), and it too has one at a time.
+    for change in [
+        "agent_session_id='6f1c1f0e-7f0b-4a55-9d0f-0c6f3b1f4a01'",
+        "epoch=epoch+1",
+        "authority_incarnation='6f1c1f0e-7f0b-4a55-9d0f-0c6f3b1f4a02'",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE fleet_hosts SET {change} WHERE id=?"
+        )))
+        .bind(HOST)
+        .execute(&database.pool)
+        .await?;
+        assert!(
+            ask(&known, 55_000).await?.issued().is_some(),
+            "after {change}"
+        );
+        assert_eq!(
+            ask(&known, 55_000).await?,
+            IssuedCommand::Duplicate,
+            "after {change}"
+        );
+    }
+    database.close().await
+}
+
 /// #394: a pool's in-memory `/tmp` goes only to an agent whose backend declared that it can keep
 /// one. An older agent refuses a command with a field it doesn't know, so its runner is admitted
 /// all the same and its command has no trace of the setting. With the pool's option off, no agent

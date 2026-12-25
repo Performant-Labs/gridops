@@ -59,6 +59,7 @@ pub use enrollment::{
 pub use inventory::InventoryError;
 pub use queries::{HostLiveRead, QueryError, host_live_reads};
 
+pub(in crate::fleet) use commands::DELIVERY_MARGIN_MILLIS;
 use credentials::validate_secret_for_authentication;
 use enrollment::{ROTATION_OVERLAP_MILLIS, ROTATION_TTL_MILLIS, require_user};
 
