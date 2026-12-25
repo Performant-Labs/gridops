@@ -140,6 +140,9 @@ struct World {
     /// While set, a persistent runner in the built-in host's container has not
     /// registered itself yet, and one a machine starts never does.
     registers_late: AtomicBool,
+    /// The next time GitHub is asked for its runners, a persistent one registers
+    /// itself and its deletion renews the note just after GitHub has looked.
+    renews_the_note: AtomicBool,
     /// While set, GitHub answers every removal of a registration with `502`.
     github_removals_fail: AtomicBool,
     /// GitHub registers a runner, and its answer does not arrive.
@@ -205,6 +208,20 @@ impl World {
         if tokio::time::timeout(PASS_LIMIT / 2, saved).await.is_ok() {
             self.overtaken.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// See [`World::renews_the_note`].
+    async fn note_is_renewed(&self) -> Result<()> {
+        if !self.renews_the_note.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let (name,): (String,) = sqlx::query_as(
+            "UPDATE github_runner_cleanup SET updated_at=updated_at+1 RETURNING runner_name",
+        )
+        .fetch_one(&self.database)
+        .await?;
+        lock(&self.self_registered).push(name);
+        Ok(())
     }
 
     /// The manager is asked to remove `container`: see
@@ -544,6 +561,7 @@ async fn pass_on(
                 .into_iter()
                 .map(|(id, name)| json!({ "id": id, "name": name, "status": "offline", "busy": false }))
                 .collect::<Vec<_>>();
+            world.note_is_renewed().await?;
             return Ok(
                 axum::Json(json!({ "total_count": runners.len(), "runners": runners }))
                     .into_response(),
@@ -996,6 +1014,7 @@ async fn arm_with(
         connecting: Mutex::default(),
         registers_at_the_last_moment: AtomicBool::default(),
         registers_late: AtomicBool::default(),
+        renews_the_note: AtomicBool::default(),
         github_removals_fail: AtomicBool::default(),
         loses_the_answer: AtomicBool::default(),
         api: if with_the_api {
@@ -1306,6 +1325,34 @@ async fn a_container_that_stays_is_not_forgotten_before_its_runner_has_registere
     scene.pass().await?;
     assert_eq!(scene.left(&start), ONE_OF_EACH, "the set-up");
     world.manager.removal_fails.store(false, Ordering::SeqCst);
+    assert_clean(&[after_the_deletion(scene, &start).await?]);
+    Ok(())
+}
+
+/// A pass looks for the registration and GitHub finds none. Before its answer
+/// arrives, the runner registers itself and the deletion notes that somebody has
+/// to look again: that note must outlive the answer (#480).
+#[tokio::test]
+async fn a_note_renewed_while_github_answers_is_not_forgotten() -> Result<()> {
+    let scene = Scene::with_a_persistent_runner(What::Runner, During::ContainerStart).await?;
+    let world = Arc::clone(&scene.world);
+    world.registers_late.store(true, Ordering::SeqCst);
+    let start = scene.start().await?;
+    // As its deletion leaves it: noted, and not yet looked for again.
+    sqlx::query(
+        "INSERT OR IGNORE INTO github_runner_cleanup (id,installation_id,target_owner,runner_name,
+           next_attempt_at,created_at,updated_at)
+         SELECT r.id,p.installation_id,i.account_login,r.name,1,1,1 FROM runners r
+           JOIN runner_pools p ON p.id=r.pool_id JOIN installations i ON i.id=p.installation_id
+          WHERE r.id=?",
+    )
+    .bind(&start.runner)
+    .execute(&scene.app().database)
+    .await?;
+    world.renews_the_note.store(true, Ordering::SeqCst);
+    scene.pass().await?;
+    assert!(!world.renews_the_note.load(Ordering::SeqCst), "the set-up");
+    assert_eq!(world.ever_registered().len(), 1, "the set-up");
     assert_clean(&[after_the_deletion(scene, &start).await?]);
     Ok(())
 }

@@ -2342,6 +2342,23 @@ pub async fn platform_eligible(pool: &SqlitePool, profile_id: &str) -> Result<bo
     .await?)
 }
 
+/// Whether the platform's pool is first on the machines it shares (#461).
+///
+/// # Errors
+/// The read failed.
+pub async fn first_on_shared_machines(
+    pool: &SqlitePool,
+    profile_id: &str,
+) -> Result<bool, FleetError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pool_execution_profiles profile WHERE profile.id=?
+            AND json_extract(profile.config_json,'$.first_on_shared_machines')=1)",
+    )
+    .bind(profile_id)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// SQL: a machine for which `$takes_work` holds may run runners of the repository
 /// bound second for the platform bound first ([`repository_granted`]). What
 /// `$takes_work` binds comes after them.

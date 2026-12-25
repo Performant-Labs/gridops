@@ -29,6 +29,21 @@ async fn serve(app: Router) -> Result<String> {
 const HANGS: u16 = 0;
 const NO_TOKEN: u16 = 1;
 
+/// It says that it was asked, with [`ASKED`], and answers the status that is set then.
+const WAITS: u16 = 2;
+const ASKED: u16 = 3;
+
+/// The value of `answer` once it is `wanted`.
+async fn until(answer: &AtomicU16, wanted: impl Fn(u16) -> bool) -> u16 {
+    loop {
+        let status = answer.load(Ordering::SeqCst);
+        if wanted(status) {
+            return status;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 /// GitHub, which answers the status `answer` and `message` when asked to remove a runner.
 async fn github(answer: Arc<AtomicU16>, message: &'static str) -> Result<String> {
     let tokens = Arc::clone(&answer);
@@ -45,6 +60,7 @@ async fn github(answer: Arc<AtomicU16>, message: &'static str) -> Result<String>
                 }),
             )
             .fallback(move |method: Method| {
+                let answer = Arc::clone(&answer);
                 let status = if method == Method::DELETE {
                     answer.load(Ordering::SeqCst)
                 } else {
@@ -54,6 +70,12 @@ async fn github(answer: Arc<AtomicU16>, message: &'static str) -> Result<String>
                     if status == HANGS {
                         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
                     }
+                    let status = if status == WAITS {
+                        answer.store(ASKED, Ordering::SeqCst);
+                        until(&answer, |status| status != ASKED).await
+                    } else {
+                        status
+                    };
                     (
                         axum::http::StatusCode::from_u16(status)
                             .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
@@ -276,6 +298,57 @@ async fn a_removed_registration_and_an_order_end_a_runner() -> Result<()> {
             .await?;
         assert_eq!(world.left().await?, [("two".to_owned(), false)]);
         assert_eq!(world.containers_removed(), 1);
+    }
+    Ok(())
+}
+
+/// While GitHub removes the registration of a deleted runner, another process notes
+/// that somebody has to look for one again: that note outlives GitHub's answer. An
+/// older one is done with it (#480).
+#[tokio::test]
+async fn a_note_written_while_github_answers_a_deletion_is_not_forgotten() -> Result<()> {
+    const NOTE: &str = "INSERT INTO github_runner_cleanup (id,installation_id,target_owner,runner_name,next_attempt_at,created_at,updated_at)
+        VALUES ('one',1,'octo-org','one',?1,?1,?1) ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at";
+    for (before, during, left) in [
+        (Some(1_i64), None, None),
+        (None, Some(2_i64), Some(2_i64)),
+        (Some(1), Some(2), Some(2)),
+    ] {
+        let case = format!("noted before: {before:?}, during: {during:?}");
+        let world = World::new(WAITS, "").await?;
+        if let Some(at) = before {
+            sqlx::query(NOTE)
+                .bind(at)
+                .execute(&world.f.database)
+                .await?;
+        }
+        let meanwhile = async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                until(&world.answer, |status| status == ASKED),
+            )
+            .await?;
+            if let Some(at) = during {
+                sqlx::query(NOTE)
+                    .bind(at)
+                    .execute(&world.f.database)
+                    .await?;
+            }
+            world.answer.store(204, Ordering::SeqCst);
+            anyhow::Ok(())
+        };
+        let (deleted, renewed) = tokio::join!(
+            world.act("/api/v1/runners/one/action", json!({ "action": "delete" })),
+            meanwhile
+        );
+        renewed?;
+        deleted?;
+        let note: Option<i64> =
+            sqlx::query_scalar("SELECT updated_at FROM github_runner_cleanup WHERE id='one'")
+                .fetch_optional(&world.f.database)
+                .await?;
+        assert_eq!(note, left, "{case}");
+        assert_eq!(world.left().await?, [("two".to_owned(), false)], "{case}");
     }
     Ok(())
 }

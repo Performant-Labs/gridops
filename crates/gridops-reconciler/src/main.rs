@@ -262,6 +262,7 @@ struct PendingGitHubCleanup {
     github_runner_id: Option<i64>,
     runner_name: String,
     attempts: i64,
+    updated_at: i64,
 }
 
 /// The runner manager's runner list, opted in to a partial list: while a
@@ -812,15 +813,14 @@ async fn reconcile(app: &Reconciler) -> Result<()> {
         if pool.state == PROVIDER_UNAVAILABLE_STATE {
             end_provider_unavailable(&app.database, &mut pool).await?;
         }
-        // Boxed, since it is by far the largest part of the pass's future.
-        let pass = Box::pin(reconcile_pool(
+        let pass = early_pass::reconcile_and_ask_again(
             app,
             &pool,
             &view,
             provisioning_paused,
             builtin_enabled,
             PassKind::Normal,
-        ));
+        );
         if let Err(error) = pass.await {
             tracing::error!(pool_id = %pool.id, pool = %pool.name, error = ?error, "pool reconciliation failed");
             system_event(
@@ -1260,6 +1260,7 @@ async fn reconcile_pool(
     if !provisioning_blocked && !pool.paused {
         per_run::hold_platforms_without_machines(app, pool, builtin_enabled, &mut starting).await?;
         per_run::free_the_kept_place(app, pool, &starting).await?;
+        per_run::keep_the_order(app, pool, &starting).await?;
     }
     // The deferral this pass records, once, however many starts were refused.
     let mut refusal: Option<Refusal> = None;
@@ -2755,7 +2756,7 @@ async fn retry_github_runner_cleanup(app: &Reconciler) -> Result<()> {
     let now = now_millis();
     let pending = sqlx::query_as::<_, PendingGitHubCleanup>(
         r#"SELECT id,installation_id,target_owner,target_repository,github_runner_id,
-          runner_name,attempts FROM github_runner_cleanup
+          runner_name,attempts,updated_at FROM github_runner_cleanup
           WHERE next_attempt_at<=? ORDER BY next_attempt_at LIMIT 25"#,
     )
     .bind(now)
@@ -2794,10 +2795,17 @@ async fn retry_github_runner_cleanup(app: &Reconciler) -> Result<()> {
         .await;
         match result {
             Ok(()) => {
-                sqlx::query("DELETE FROM github_runner_cleanup WHERE id=?")
-                    .bind(&cleanup.id)
-                    .execute(&app.database)
-                    .await?;
+                // Renewed since it was read, it asks for another look: the runner may
+                // have registered itself after this one (#480).
+                let done =
+                    sqlx::query("DELETE FROM github_runner_cleanup WHERE id=? AND updated_at=?")
+                        .bind(&cleanup.id)
+                        .bind(cleanup.updated_at)
+                        .execute(&app.database)
+                        .await?;
+                if done.rows_affected() == 0 {
+                    continue;
+                }
                 system_audit(
                     app,
                     "runner.github_cleanup_completed",
@@ -3732,6 +3740,11 @@ async fn provision(
             .await?
             .map(|profile| (profile, true)),
     };
+    // Requests were withdrawn, and the pool is gone over once more: made now, a plain
+    // one would be in line before those of the runs (#472).
+    if run.is_none() && app.early.asks_again() {
+        return Ok(ProvisionAttempt::NoDemand);
+    }
     // A platform that a run before this start waits for gets no plain request, and
     // while any run waits, one that has its one such request waiting gets no
     // other: the runner is for another platform that is behind, or for none.

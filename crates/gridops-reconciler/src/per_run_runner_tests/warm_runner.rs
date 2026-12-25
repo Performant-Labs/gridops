@@ -286,3 +286,35 @@ async fn an_idle_runner_on_a_full_machine_still_leaves_when_another_pool_there_w
     );
     fleet.finish().await
 }
+
+/// The pool is full of warm plain runners, and two jobs of a run wait. Each gets the place of
+/// one of them, also when the pool has a request open for each job (#472), and the third stays.
+#[tokio::test]
+async fn two_warm_runners_make_way_for_the_two_jobs_of_a_run() -> Result<()> {
+    for first in [false, true] {
+        let (fleet, runners) = warm_fleet(3, 3, 3).await?;
+        let database = &fleet.setup.app.database;
+        sql(
+            database,
+            &format!(
+                r#"UPDATE pool_execution_profiles SET placement='machines',config_json='{{"first_on_shared_machines":{first}}}';
+                   UPDATE runner_pools SET min_count=0 WHERE id='pool-gh'"#
+            ),
+        )
+        .await?;
+        later(database, PAST_GRACE).await?;
+        seen_listening(&fleet.setup).await?;
+        sql(database, &waiting_run(100, 2, 3)).await?;
+        for _ in 0..8 {
+            super::mixed_pool::round(&fleet).await?;
+        }
+        let mut gone = 0;
+        for runner in &runners {
+            gone += i64::from(removed(database, runner).await?);
+        }
+        let placed = super::two_pools::placed_for_the_run(database).await?;
+        assert_eq!((placed, gone), (2, 2), "first: {first}");
+        fleet.finish().await?;
+    }
+    Ok(())
+}

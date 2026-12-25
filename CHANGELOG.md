@@ -109,11 +109,20 @@ Known problems in the current release are in the README's
   [First on shared machines](docs/fleet-api.md#first-on-shared-machines). (#461)
 - A pool that is first on shared machines also gets a place that comes free in
   the middle of a round. It went to an ordinary runner before. (#461)
+- A pool that is first on shared machines asks for a machine for each waiting job
+  of its runs at once, up to its free places, not for one at a time. One that also
+  uses the built-in host, or has several platforms, still asks for one at a time. (#472)
 - A pool's maximum can be automatic: the sum of the places on its active
   machines, which follows when a machine joins, drains or gets another budget.
   Off by default; `GET .../capacity` also shows the places per machine. No
   migration. Give such a pool a fixed maximum before a rollback. See
   [Automatic limit](docs/fleet-api.md#automatic-limit). (#461)
+- Fleet health and the pool's page warn when jobs wait while places on the
+  pool's machines have stood empty for two minutes, with the machine, how many
+  places, since when and why: the maximum is too low, refilling takes too long,
+  or the machine takes no runners. No migration. See
+  [Empty places while jobs wait](docs/fleet-api.md#empty-places-while-jobs-wait).
+  (#461)
 - **A machine can be renamed.** `PUT /api/v1/fleet/hosts/{host_id}/name`
   (`fleet:operate`) changes the name shown for a machine without a new
   enrollment, and nothing else about it: its jobs go on, its agent needs no
@@ -300,6 +309,14 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- A GitHub runner registration could stay for good when its runner registered
+  itself while GitHub was still answering that it knew none: the note to look
+  again was deleted together with the older one it had renewed. A note written
+  or renewed meanwhile now stays, and the reconciler looks again. (#480)
+- A reconciler pass takes less time when many jobs wait: which pools can run a
+  waiting job is worked out once for all jobs with the same labels and
+  repository, no longer for each job. In production 215 waiting jobs had two
+  such kinds; the query took 126 ms before and 5 ms after. No migration. (#486)
 - **An idle runner no longer loses a job because GitHub answered its removal with
   an error.** When a pool shrinks, changes, is paused or moves its runners, a runner
   goes only once GitHub removed its registration, which GitHub refuses while a job
