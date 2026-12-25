@@ -304,6 +304,10 @@ Known problems in the current release are in the README's
   itself while GitHub was still answering that it knew none: the note to look
   again was deleted together with the older one it had renewed. A note written
   or renewed meanwhile now stays, and the reconciler looks again. (#480)
+- A reconciler pass takes less time when many jobs wait: which pools can run a
+  waiting job is worked out once for all jobs with the same labels and
+  repository, no longer for each job. In production 215 waiting jobs had two
+  such kinds; the query took 126 ms before and 5 ms after. No migration. (#486)
 - **An idle runner no longer loses a job because GitHub answered its removal with
   an error.** When a pool shrinks, changes, is paused or moves its runners, a runner
   goes only once GitHub removed its registration, which GitHub refuses while a job

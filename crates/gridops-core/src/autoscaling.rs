@@ -1153,54 +1153,70 @@ async fn queued_job_candidates(
 /// [`queued_job_candidates`] for GitHub jobs, ordered as it orders them.
 /// `wj.status<>'completed'` changes no result: it lets `SQLite` read the open
 /// jobs from their own partial index instead of walking every job's.
+///
+/// Which pools can run a job depends only on its labels and its repository, and
+/// for a label of its own run on the run. Hundreds of waiting jobs share a few such
+/// kinds, so the pools are matched once for each kind (#486).
 async fn github_job_candidates(
     database: &SqlitePool,
     every_waiting_status: bool,
 ) -> Result<Vec<QueuedJobCandidate>, sqlx::Error> {
     let (cutoff, now) = platform_eligibility();
     let rows = sqlx::query(concat!(
-        r#"SELECT wj.id AS job_id,wj.created_at AS queued_at,candidate.id AS pool_id,candidate.provision_circuit_open AS circuit_open,
-          candidate.paused,candidate.autoscaling_enabled,
-          wj.run_id,wj.labels,wr.repository_id,wr.event='merge_group' AS merge_queue,candidate.per_run_runners,
-          -- With no time set the next attempt is due, as for the reconciler.
-          candidate.provision_circuit_open=1 AND COALESCE(candidate.provision_retry_at,0)>unixepoch()*1000 AS circuit_waits,
-          COALESCE((SELECT wait_minutes FROM runner_pool_priorities WHERE pool_id=candidate.id),10) AS wait_minutes,
-          EXISTS (SELECT 1 FROM ("#,
+        r#"WITH job AS MATERIALIZED (
+            SELECT wj.id,wj.created_at,wj.run_id,wj.labels,wr.repository_id,wr.event='merge_group' AS merge_queue,
+              CASE WHEN instr(lower(wj.labels),'--run-')>0 THEN wj.run_id ELSE 0 END AS own_run
+            FROM workflow_jobs wj JOIN workflow_runs wr ON wr.id=wj.run_id
+            WHERE wj.status<>'completed' AND (wj.status='queued' OR (? AND wj.status IN ('waiting','pending','requested')))
+              AND wr.status!='completed'
+          ), kind AS MATERIALIZED (
+            SELECT labels,repository_id,own_run,MIN(run_id) AS run_id FROM job GROUP BY labels,repository_id,own_run
+          ), served AS MATERIALIZED (
+            SELECT wj.labels,wj.repository_id,wj.own_run,candidate.id AS pool_id,
+              EXISTS (SELECT 1 FROM ("#,
         pool_platforms!(),
         r#") platform WHERE platform.eligible AND "#,
         github_platform_runs_job!(),
         r#") AS eligible
-          FROM workflow_jobs wj
-          JOIN workflow_runs wr ON wr.id=wj.run_id
-          JOIN repositories repo ON repo.id=wr.repository_id
-          JOIN runner_pools candidate ON (
-              EXISTS (SELECT 1 FROM runner_pool_repositories candidate_repo
-                WHERE candidate_repo.pool_id=candidate.id AND candidate_repo.repository_id=repo.id) OR
-              candidate.repository_id=repo.id OR
-              (candidate.scope='organization' AND candidate.installation_id=repo.installation_id)
-            ) AND EXISTS (
-              SELECT 1 FROM ("#,
+            FROM kind wj
+            JOIN repositories repo ON repo.id=wj.repository_id
+            JOIN runner_pools candidate ON (
+                EXISTS (SELECT 1 FROM runner_pool_repositories candidate_repo
+                  WHERE candidate_repo.pool_id=candidate.id AND candidate_repo.repository_id=repo.id) OR
+                candidate.repository_id=repo.id OR
+                (candidate.scope='organization' AND candidate.installation_id=repo.installation_id)
+              ) AND EXISTS (
+                SELECT 1 FROM ("#,
         pool_platforms!(),
         r#") platform
-              WHERE "#,
+                WHERE "#,
         github_platform_runs_job!(),
         r#"
-            )
-          WHERE wj.status<>'completed' AND (wj.status='queued' OR (? AND wj.status IN ('waiting','pending','requested')))
-            AND wr.status!='completed'
-          ORDER BY wj.created_at,wj.id,"#,
+              )
+          )
+          SELECT job.id AS job_id,job.created_at AS queued_at,candidate.id AS pool_id,candidate.provision_circuit_open AS circuit_open,
+          candidate.paused,candidate.autoscaling_enabled,
+          job.run_id,job.labels,job.repository_id,job.merge_queue,candidate.per_run_runners,
+          -- With no time set the next attempt is due, as for the reconciler.
+          candidate.provision_circuit_open=1 AND COALESCE(candidate.provision_retry_at,0)>unixepoch()*1000 AS circuit_waits,
+          COALESCE((SELECT wait_minutes FROM runner_pool_priorities WHERE pool_id=candidate.id),10) AS wait_minutes,
+          served.eligible
+          FROM job
+          JOIN served ON served.labels=job.labels AND served.repository_id=job.repository_id AND served.own_run=job.own_run
+          JOIN runner_pools candidate ON candidate.id=served.pool_id
+          ORDER BY job.created_at,job.id,"#,
         pool_choice_tier!("candidate"),
         r#",
             CASE WHEN candidate.scope='repository' THEN 0 ELSE 1 END,
             candidate.created_at,candidate.id"#
     ))
-    .bind(runner_arch_label())
-    .bind(cutoff)
-    .bind(now)
-    .bind(runner_arch_label())
-    .bind(cutoff)
-    .bind(now)
     .bind(every_waiting_status)
+    .bind(runner_arch_label())
+    .bind(cutoff)
+    .bind(now)
+    .bind(runner_arch_label())
+    .bind(cutoff)
+    .bind(now)
     .fetch_all(database)
     .await?;
     Ok(rows
@@ -3434,6 +3450,61 @@ mod tests {
             .execute(&database)
             .await?;
         assert!(waiting_job_ownership(&database).await?.is_empty());
+
+        database.close().await;
+        directory.close()?;
+        Ok(())
+    }
+
+    /// The pools are matched once for all jobs of a kind, so jobs that only look alike
+    /// must not share a match: the same label asks for another run's runner in another
+    /// run, and a repository's own pool serves no other repository (#486).
+    #[tokio::test]
+    async fn jobs_with_the_same_labels_are_matched_by_their_run_and_repository()
+    -> anyhow::Result<()> {
+        let job = |id: i64, run: i64, label: &str| {
+            format!(
+                "INSERT INTO workflow_jobs (id,run_id,name,status,labels,html_url,created_at,updated_at)
+                  VALUES ({id},{run},'job-{id}','queued','[\"{label}\"]','https://github.com/octo-org/gridops/actions/runs/{run}/job/{id}',{id},{id});"
+            )
+        };
+        let (directory, database) = ownership_fixture(&format!(
+            "INSERT INTO workflow_runs (id,repository_id,workflow_name,run_number,event,status,head_sha,html_url,github_created_at,github_updated_at,created_at,updated_at)
+              VALUES (21,10,'CI',2,'push','queued','abc','https://github.com/octo-org/gridops/actions/runs/21',1,1,1,1),
+                     (22,11,'CI',1,'push','queued','abc','https://github.com/octo-org/other/actions/runs/22',1,1,1,1);
+             {}{}{}{}{}{}{}{}",
+            org_pool("everyone", 1, 10),
+            repository_pool("own", 2, 10),
+            job(100, 20, "shared"),
+            job(101, 21, "shared"),
+            job(102, 22, "shared"),
+            job(103, 20, "shared--run-20"),
+            job(104, 21, "shared--run-20"),
+            job(105, 22, "shared--run-22"),
+        ))
+        .await?;
+
+        let matching = waiting_job_pools(&database)
+            .await?
+            .into_iter()
+            .map(|job| {
+                let pools = job.matching.into_iter().map(|(pool, _)| pool);
+                (job.job_id, pools.collect::<Vec<_>>())
+            })
+            .filter(|(_, pools)| !pools.is_empty())
+            .collect::<Vec<_>>();
+        let both = || vec!["own".to_owned(), "everyone".to_owned()];
+        let everyone = || vec!["everyone".to_owned()];
+        assert_eq!(
+            matching,
+            [
+                (100, both()),
+                (101, both()),
+                (102, everyone()),
+                (103, both()),
+                (105, everyone()),
+            ]
+        );
 
         database.close().await;
         directory.close()?;
