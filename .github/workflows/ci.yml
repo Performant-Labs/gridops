@@ -28,8 +28,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # #467: a push to master whose pull request passed on the very same files does not run the tests again; this job's summary names that run.
+  # Any doubt runs everything, and so does this job failing: its answer is then empty.
+  reuse:
+    name: Reuse the pull request's run
+    if: github.event_name == 'push'
+    # A few seconds of work, so it asks for the light pool, as the job `rust` does.
+    runs-on: ${{ vars.CI_RUNNER_LIGHT || 'self-hosted-linux' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.decide.outputs.skip }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        timeout-minutes: 3
+        with:
+          sparse-checkout: scripts
+
+      - name: Decide
+        id: decide
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/reuse-pr-run.mjs
+
   web:
     name: Web build, lint, and tests
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
     # Trusted runs use the self-hosted fleet; the rest use GitHub-hosted runners
     # (free for this public repo). Trusted: a push or dispatch (only
     # collaborators can trigger those), or a pull request from a branch of this
@@ -90,6 +119,9 @@ jobs:
 
       - name: Test the fleet health guard
         run: node --test scripts/fleet-health-guard.test.mjs
+
+      - name: Test the reuse of a pull request's run
+        run: node --test scripts/reuse-pr-run.test.mjs
 
   fleet-health-guard:
     name: Fleet health guard
@@ -152,6 +184,8 @@ jobs:
   # (scripts/rust-test-parts.mjs). As one job it took 55 minutes. The job `rust` below sums them up.
   rust-checks:
     name: Rust format and lint
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
     # The same runner rule as the web job, but the trusted label is
     # self-hosted-linux-fast: the Rust builds are too slow on the light pool (#134).
     # It takes about 8 minutes; a busy runner host can double that.
@@ -216,6 +250,8 @@ jobs:
 
   rust-tests:
     name: Rust tests (part ${{ matrix.part }} of 5)
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
     # One failing part must not hide what the others would find.
     strategy:
       fail-fast: false
@@ -293,11 +329,11 @@ jobs:
           case "$out" in *"+build.4242 (abcdef0)") ;; *) echo "the agent does not report the build number"; exit 1 ;; esac
 
   # The name the single job had: merge rules and people look for it. It passes only when every Rust job
-  # passed; one that failed, was cancelled, timed out or was skipped fails it.
+  # passed; one that failed, was cancelled, timed out or was skipped fails it. Only a push that reuses its pull request's run (#467) skips it.
   rust:
     name: Rust format, lint, and tests
-    needs: [rust-checks, rust-tests]
-    if: always()
+    needs: [reuse, rust-checks, rust-tests]
+    if: ${{ always() && needs.reuse.outputs.skip != 'true' }}
     # The same runner rule as the web job, but the trusted label is the light pool's: this job runs
     # one `echo`. `always()` also runs it after a new push cancelled the run, and the new run waits
     # for it, so it must not queue behind the builds.

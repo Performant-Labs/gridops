@@ -2821,7 +2821,7 @@
     "/api/v1/fleet/pools/{pool_id}/capacity": {
       "get": {
         "tags": ["fleet-read"],
-        "summary": "Pool runner counts (desired, min, max)",
+        "summary": "Pool runner counts (minCount, desiredCount, maxCount), whether the maximum is automatic, and the places per machine (machines: hostId, name, places)",
         "security": [{ "bearerAuth": ["fleet:read"] }, { "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/PoolId" }],
         "responses": {
@@ -2831,7 +2831,7 @@
       },
       "put": {
         "tags": ["fleet-operate"],
-        "summary": "Set pool runner counts",
+        "summary": "Set pool runner counts: minCount, desiredCount and either maxCount or automatic: true",
         "security": [{ "bearerAuth": ["fleet:operate"] }, { "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/PoolId" }],
         "requestBody": {

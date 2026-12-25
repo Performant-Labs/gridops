@@ -124,6 +124,10 @@ struct OperatorConfiguration {
     /// [`QUEUED_SCAN`] and the order of the pool loop read it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     first_on_shared_machines: bool,
+    /// The pool's limit is automatic (#461), written by [`super::limits`],
+    /// which alone reads it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    automatic_limit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -170,11 +174,26 @@ macro_rules! turn_after_millis {
 /// it is given up after [`super::targets::QUEUE_TIMEOUT_MILLIS`] and made anew.
 /// The limit is applied before that, so a first pool whose machines are away
 /// can't fill the slice. With no such pool in
-/// line the order is the one above. Binds now and the limit.
+/// line the order is the one above. `rank` says which of the three an intent is: 0 for a
+/// turn ahead of the first pools, 1 for theirs, 2 for the rest. Binds now and the limit;
+/// -1 is no limit.
 pub(crate) const QUEUED_SCAN: &str = concat!(
-    "SELECT * FROM (
+    "SELECT waits.*,
+            CASE WHEN is_first THEN 1
+                 WHEN MAX(is_first) OVER ()
+                  AND ROW_NUMBER() OVER (PARTITION BY pool_id,profile_id ORDER BY turn)=1
+                  AND NOT EXISTS (SELECT 1 FROM workload_intents placed
+                        WHERE placed.status='admitted' AND placed.pool_id=waits.pool_id
+                          AND placed.profile_id=waits.profile_id
+                          AND placed.created_at > ?1 - ",
+    turn_after_millis!(),
+    ") THEN 0
+                 ELSE 2 END AS rank
+       FROM (
          SELECT i.id,i.workload_id,i.generation,i.kind,i.pool_id,i.profile_id,i.target_id,
                 i.agent_run_id,i.expected_profile_revision,i.created_at,
+                (SELECT o.requested_by_user_id FROM fleet_operations o WHERE o.id=i.id
+                ) AS requested_by,
                 EXISTS (SELECT 1 FROM pool_execution_profiles first
                          WHERE first.id=i.profile_id
                            AND json_extract(first.config_json,'$.first_on_shared_machines')=1
@@ -204,17 +223,7 @@ pub(crate) const QUEUED_SCAN: &str = concat!(
     "
           ORDER BY turn,i.created_at,i.id
           LIMIT ?2) waits
-       ORDER BY CASE WHEN is_first THEN 1
-                     WHEN MAX(is_first) OVER ()
-                      AND ROW_NUMBER() OVER (PARTITION BY pool_id,profile_id ORDER BY turn)=1
-                      AND NOT EXISTS (SELECT 1 FROM workload_intents placed
-                            WHERE placed.status='admitted' AND placed.pool_id=waits.pool_id
-                              AND placed.profile_id=waits.profile_id
-                              AND placed.created_at > ?1 - ",
-    turn_after_millis!(),
-    ") THEN 0
-                     ELSE 2 END,
-                turn,created_at,id"
+       ORDER BY rank,turn,created_at,id"
 );
 
 /// The intent [`evaluate`] settles, with its operation. Binds the intent.
@@ -267,6 +276,10 @@ pub(crate) async fn run_slice(
             Some(AdmissionOutcome::Admitted) | None => {}
         }
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rank: i64 = row.get("rank");
+        if rank > 0 {
+            report.admitted += serve_ahead(&mut tx, controller, &operation_id, rank).await?;
+        }
         match admit_operation(&mut tx, controller, &operation_id).await? {
             AdmissionOutcome::Admitted => {
                 tx.commit().await?;
@@ -282,6 +295,54 @@ pub(crate) async fn run_slice(
     Ok(report)
 }
 
+/// Before `intent`, of the given rank in [`QUEUED_SCAN`], takes a place, gives the intents of a
+/// lower rank theirs: a turn that is due, then the pools that are first on shared machines.
+/// Returns how many got one. They had their try earlier in the slice, but a place that came
+/// free since would go to whichever intent is next (#461). Under the write lock of `intent`'s
+/// own admission none can come free in between. When `intent` finds no place, nothing is tried.
+async fn serve_ahead(
+    tx: &mut Transaction<'_, Sqlite>,
+    controller: &Principal,
+    intent: &str,
+    rank: i64,
+) -> Result<usize, FleetError> {
+    if evaluate(tx, controller, intent, Pass::Probe).await? != Some(AdmissionOutcome::Admitted) {
+        return Ok(0);
+    }
+    let waiting = sqlx::query(QUEUED_SCAN)
+        .bind(crate::now_millis())
+        .bind(-1_i64)
+        .fetch_all(&mut **tx)
+        .await?;
+    let mut admitted = 0;
+    // One that finds no place speaks for all that ask for the same in the same name.
+    let mut without_a_place = std::collections::HashSet::new();
+    for row in waiting {
+        if row.get::<i64, _>("rank") >= rank {
+            break;
+        }
+        let asks = (
+            row.get::<String, _>("profile_id"),
+            row.get::<Option<i64>, _>("expected_profile_revision"),
+            row.get::<String, _>("target_id"),
+            row.get::<String, _>("kind"),
+            row.get::<Option<String>, _>("agent_run_id"),
+            row.get::<Option<String>, _>("requested_by"),
+        );
+        if without_a_place.contains(&asks) {
+            continue;
+        }
+        match admit_operation(tx, controller, row.get("id")).await? {
+            AdmissionOutcome::Admitted => admitted += 1,
+            AdmissionOutcome::Queued => {
+                without_a_place.insert(asks);
+            }
+            AdmissionOutcome::Noop => {}
+        }
+    }
+    Ok(admitted)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdmissionOutcome {
     Admitted,
@@ -292,9 +353,9 @@ pub(crate) enum AdmissionOutcome {
 /// How [`evaluate`] treats what it would write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pass {
-    /// Inside a read transaction: write nothing. An intent that stays queued
-    /// for the reason it already has is settled; anything else answers
-    /// `None`, for a [`Pass::Write`] under `BEGIN IMMEDIATE`.
+    /// Write nothing. An intent that stays queued for the reason it already
+    /// has is settled, and one that finds a place answers `Admitted`; anything
+    /// else answers `None`, for a [`Pass::Write`] under `BEGIN IMMEDIATE`.
     Probe,
     /// Inside `BEGIN IMMEDIATE`: write what the intent's outcome needs.
     Write,
@@ -422,7 +483,7 @@ async fn evaluate(
             continue;
         }
         if pass == Pass::Probe {
-            return Ok(None);
+            return Ok(Some(AdmissionOutcome::Admitted));
         }
         let needed = run_needs_a_placed_runner(tx, &intent.workload_id).await?;
         if needed == Some(false) {
@@ -1203,6 +1264,13 @@ pub(crate) const MANAGED_RUNNER_COUNT: &str = "SELECT
           AND p.delayed_starts_excluded_at IS NOT NULL
           AND i.pool_id=?1 AND i.kind='ci_runner')";
 
+/// The pool's runners that never went through fleet admission: no placement and
+/// no intent. Binds the pool.
+const UNPLACED_RUNNER_COUNT: &str =
+    "SELECT COUNT(*) FROM runners r WHERE r.pool_id=? AND r.deleted_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM workload_placements p WHERE p.runner_id=r.id)
+          AND NOT EXISTS (SELECT 1 FROM workload_intents i WHERE i.workload_id=r.id)";
+
 async fn pool_has_capacity(
     tx: &mut Transaction<'_, Sqlite>,
     intent: &store::IntentRow,
@@ -1219,14 +1287,10 @@ async fn pool_has_capacity(
     else {
         return Err(FleetError::NotFound);
     };
-    let legacy: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM runners r WHERE r.pool_id=? AND r.deleted_at IS NULL
-          AND NOT EXISTS (SELECT 1 FROM workload_placements p WHERE p.runner_id=r.id)
-          AND NOT EXISTS (SELECT 1 FROM workload_intents i WHERE i.workload_id=r.id)",
-    )
-    .bind(&intent.pool_id)
-    .fetch_one(&mut **tx)
-    .await?;
+    let legacy: i64 = sqlx::query_scalar(UNPLACED_RUNNER_COUNT)
+        .bind(&intent.pool_id)
+        .fetch_one(&mut **tx)
+        .await?;
     let managed: i64 = sqlx::query_scalar(MANAGED_RUNNER_COUNT)
         .bind(&intent.pool_id)
         .fetch_one(&mut **tx)
