@@ -5055,6 +5055,12 @@ async fn delete_runner_resources(
     // names only that platform's cleanup.
     let (cleanup_key, cleanup_error, deferred_note) = match runner.ci_platform.as_str() {
         "github" => {
+            // As the note is before GitHub is asked: see where it is deleted.
+            let noted: Option<i64> =
+                sqlx::query_scalar("SELECT updated_at FROM github_runner_cleanup WHERE id=?")
+                    .bind(&runner.runner_id)
+                    .fetch_optional(&state.database)
+                    .await?;
             let github_cleanup = if removal == Removal::Ordered
                 || !may_have_a_job(&state.database, &runner.runner_id).await?
             {
@@ -5117,8 +5123,11 @@ async fn delete_runner_resources(
                 .execute(&state.database)
                 .await?;
             } else {
-                sqlx::query("DELETE FROM github_runner_cleanup WHERE id=?")
+                // One written or renewed since asks for another look: the runner may
+                // have registered itself after this one (#480).
+                sqlx::query("DELETE FROM github_runner_cleanup WHERE id=? AND updated_at=?")
                     .bind(&runner.runner_id)
+                    .bind(noted)
                     .execute(&state.database)
                     .await?;
             }

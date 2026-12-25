@@ -300,6 +300,10 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- A GitHub runner registration could stay for good when its runner registered
+  itself while GitHub was still answering that it knew none: the note to look
+  again was deleted together with the older one it had renewed. A note written
+  or renewed meanwhile now stays, and the reconciler looks again. (#480)
 - **An idle runner no longer loses a job because GitHub answered its removal with
   an error.** When a pool shrinks, changes, is paused or moves its runners, a runner
   goes only once GitHub removed its registration, which GitHub refuses while a job
