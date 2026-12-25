@@ -1588,6 +1588,21 @@ async fn the_eviction_adds_little_to_a_pass_on_a_large_database() -> Result<()> 
     };
     timed("12 idle runners, 3 pools, 140,000 jobs").await?;
     timed("again, a new pass").await?;
+    // Three were given up a moment ago.
+    for runner in &full.runners[..3] {
+        let machine = warm_runner::machine_of(&app.database, &runner.id).await?;
+        let count = app.sightings.given_up.snapshot().count();
+        assert!(app.sightings.given_up.note(
+            &runner.id,
+            "pool-gh",
+            &machine.unwrap_or_default(),
+            count
+        ));
+    }
+    timed("three given up").await?;
+    for runner in &full.runners[..3] {
+        app.sightings.given_up.forget(&runner.id);
+    }
     // No candidate: the runners connected a moment ago.
     for runner in &full.runners {
         full.online_for(runner, 0).await?;

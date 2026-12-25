@@ -172,6 +172,10 @@ pub(super) const LEFT_ON_THE_MACHINE: &str =
 /// CPU, memory and disk.
 type Amount = [i64; 3];
 
+/// A request in its turn, with the machines that could take it, by index, and how many of
+/// its own pool come before it.
+type InTurn<'a> = (&'a Waiting, Vec<usize>, usize);
+
 /// What the runners that were given up leave behind, as [`Coming::without_a_place`] counts it.
 #[derive(Debug, Default)]
 pub(super) struct Coming {
@@ -213,14 +217,47 @@ impl Coming {
         Ok(coming)
     }
 
-    /// Whether the place of a single runner that was given up on `machine`, with what is
-    /// free beside it, holds `needs`.
-    fn one_place_holds(&self, machine: &str, needs: Amount) -> bool {
+    /// How many single runners were given up on `machine` whose place, with what is free
+    /// beside it, holds `needs`.
+    fn places_that_hold(&self, machine: &str, needs: Amount) -> usize {
         self.one_by_one
             .iter()
             .filter(|(id, _)| id == machine)
             .flat_map(|(_, each)| each)
-            .any(|left| !left.is_empty() && left.iter().all(|domain| holds(domain, needs)))
+            .filter(|left| !left.is_empty() && left.iter().all(|domain| holds(domain, needs)))
+            .count()
+    }
+
+    /// Whether `asked` gets the place of a single runner, though each of `ahead` that fits
+    /// one on its machines takes one: there is one more that holds it, or one that holds
+    /// them all.
+    fn has_a_place_of_its_own(
+        &self,
+        (asked, on, _): &InTurn<'_>,
+        ahead: &[&InTurn<'_>],
+        machines: &[(String, Vec<Waiting>)],
+    ) -> bool {
+        let that_hold = |needs| -> usize {
+            on.iter()
+                .map(|index| self.places_that_hold(&machines[*index].0, needs))
+                .sum()
+        };
+        // One that no single place there holds takes none of them.
+        let there = ahead.iter().filter(|(other, others, _)| {
+            others.iter().any(|index| {
+                on.contains(index)
+                    && self.places_that_hold(&machines[*index].0, needs(&other.request)) > 0
+            })
+        });
+        let mut all = needs(&asked.request);
+        let mut before = 0;
+        for (other, ..) in there {
+            before += 1;
+            for (sum, needs) in all.iter_mut().zip(needs(&other.request)) {
+                *sum = sum.saturating_add(needs);
+            }
+        }
+        that_hold(needs(&asked.request)) > before || that_hold(all) > 0
     }
 
     /// Which of the start requests with a job behind them have no place that is free or on
@@ -231,9 +268,10 @@ impl Coming {
     /// tries before it, with a job or without, both when all the room comes back at once
     /// and when it comes one place at a time. Otherwise its job costs a warm runner more.
     /// One that needs the room of several runners never does: a smaller one behind it may
-    /// take each place as it comes back. It can still wait longer than for a runner of its
-    /// own when one before it whose pool is full gets a place there from a runner that
-    /// finishes elsewhere: that one is taken to need no room.
+    /// take each place as it comes back. It can still wait a few passes longer than for a
+    /// runner of its own when one before it whose pool is full gets a place there from a
+    /// runner that finishes elsewhere, which is taken to need no room, or when some places
+    /// come back one at a time and then several at once.
     pub(super) fn without_a_place(
         &self,
         order: &[InLine],
@@ -252,7 +290,7 @@ impl Coming {
     ) -> HashSet<String> {
         // How many of its own pool come before a request.
         let mut of_pool = HashMap::<&str, usize>::new();
-        let mut waiting = Vec::<(&Waiting, Vec<usize>, usize)>::new();
+        let mut waiting = Vec::<InTurn<'_>>::new();
         for InLine {
             id, pool_id: pool, ..
         } in order
@@ -272,7 +310,7 @@ impl Coming {
             *ahead += 1;
         }
         // One of a full pool needs the place of a runner of that pool as well as room.
-        let may_go = |(it, _, ahead): &(&Waiting, Vec<usize>, usize)| {
+        let may_go = |(it, _, ahead): &InTurn<'_>| {
             !it.request.waits_for_its_pool()
                 || self.places.get(&it.request.pool_id).copied().unwrap_or(0) > *ahead
         };
@@ -293,7 +331,7 @@ impl Coming {
                 })
                 .collect();
             let ahead: Vec<_> = waiting[..at].iter().filter(|other| may_go(other)).collect();
-            let fits_behind = |ahead: &[&(&Waiting, Vec<usize>, usize)]| {
+            let fits_behind = |ahead: &[&InTurn<'_>]| {
                 let mut left = left.clone();
                 for (it, on, _) in ahead {
                     take(&mut left, on, needs(&it.request));
@@ -304,12 +342,8 @@ impl Coming {
             // take what is left, mostly the worst for the one asked about.
             let mut fewest_first = ahead.clone();
             fewest_first.sort_by_key(|(_, on, _)| on.len());
-            let one_place_is_enough = asked
-                .1
-                .iter()
-                .any(|index| self.one_place_holds(&machines[*index].0, needs(&asked.0.request)));
-            if !one_place_is_enough
-                || !may_go(asked)
+            if !may_go(asked)
+                || !self.has_a_place_of_its_own(asked, &ahead, machines)
                 || !fits_behind(&ahead)
                 || !fits_behind(&fewest_first)
             {
@@ -558,6 +592,18 @@ mod tests {
             let one = unserved_with(&both, &[("m1", vec![1000, 2000])], 2, &cases);
             assert!(!one.contains(&"1".to_owned()), "{one:?}");
         }
+    }
+
+    /// Three places, 1000, 500 and 500. The first job takes the one that holds the second,
+    /// which the two small ones hold only together.
+    #[test]
+    fn a_place_that_goes_to_an_older_job_serves_no_other() {
+        let job = |id| (request(id, "a", 1000, false), true, &["m1"][..]);
+        let cases = [job("1"), job("2")];
+        let unserved = |each| unserved_with(&[("m1", 2000)], &[("m1", each)], 3, &cases);
+        assert_eq!(unserved(vec![1000, 500, 500]), ["2"]);
+        assert_eq!(unserved(vec![1000, 1000]), Vec::<String>::new());
+        assert_eq!(unserved(vec![2000]), Vec::<String>::new());
     }
 
     /// One that waits for a prepare elsewhere costs no runner, but may take the place.

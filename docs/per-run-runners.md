@@ -301,10 +301,11 @@ for the room only from that time on.
 A waiting job doesn't cost another idle runner while there is room for it on the way
 back (#437). That room counts for the requests in the order in which admission tries
 them. So a job behind another request, with a job or without, costs a runner of its
-own, also when that request could go to another machine. The pools take turns, so of
-two jobs of one pool the second is behind the first request of every other pool. So does one when something else
-took the room, or when the machine hasn't proved the first runner gone within five
-minutes. A job in a full pool can cost a second one when the room is on another machine.
+own, also when that request could go to another machine. So does one when something
+else took the room, or when the machine hasn't proved the first runner gone within five
+minutes. The pools take turns, so of two jobs of one pool the second is behind the first
+request of every other pool, also a younger one: two such jobs can cost three idle
+runners. A job in a full pool can cost a second one when the room is on another machine.
 
 A job whose runner needs the room of several is the exception: it costs an idle runner
 in each pass until it fits, as before. Places come back one at a time, and a smaller

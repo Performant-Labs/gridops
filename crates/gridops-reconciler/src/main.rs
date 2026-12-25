@@ -2026,7 +2026,7 @@ async fn claim_for_waiting_work(
             return Ok(per_run::Claim::Needed);
         }
     }
-    let served = requests_with_a_place_coming(connection, pool_id, a_run_waits).await?;
+    let served = requests_with_a_place_coming(connection, pool_id, a_run_waits, "[]").await?;
     let claimed = sqlx::query(CLAIM_IDLE_FLEET_RUNNER)
         .bind(now)
         .bind(runner)
@@ -2129,14 +2129,9 @@ async fn wanted_place(
         let a_run_waits = a_run_waits || a_run_start_waits(&mut connection, pool_id).await?;
         // The places of those noted are counted above, for whoever gets them: that may be
         // an older job of another pool, and not the run.
-        let others: i64 = sqlx::query_scalar(OTHER_PLACES_COMING_BACK)
-            .bind(pool_id)
-            .bind(given_up.runners()?)
-            .fetch_one(&mut *connection)
-            .await?;
-        let a_run_waits = a_run_waits && others > 0;
+        let noted = given_up.runners()?;
         serde_json::from_str(
-            &requests_with_a_place_coming(&mut connection, pool_id, a_run_waits).await?,
+            &requests_with_a_place_coming(&mut connection, pool_id, a_run_waits, &noted).await?,
         )?
     };
     unserved.retain(|request| !on_their_way.contains(request));
@@ -2287,7 +2282,7 @@ async fn idle_fleet_runners(
     let needed = runners_jobs_need(connection, pool_id, grace, shown).await?;
     let a_run_start_waits = a_run_start_waits(connection, pool_id).await?;
     let a_run_waits = a_run_waits || a_run_start_waits;
-    let served = requests_with_a_place_coming(connection, pool_id, a_run_waits).await?;
+    let served = requests_with_a_place_coming(connection, pool_id, a_run_waits, "[]").await?;
     let candidates = sqlx::query_as(IDLE_FLEET_RUNNERS)
         .bind(pool_id)
         .bind(grace)
@@ -2342,7 +2337,7 @@ async fn idle_other_fleet_runner(
 ) -> Result<Option<String>> {
     let (cutoff, heartbeat_now) = gridops_core::platform_eligibility();
     let a_run_waits = a_run_waits || a_run_start_waits(connection, pool_id).await?;
-    let served = requests_with_a_place_coming(connection, pool_id, a_run_waits).await?;
+    let served = requests_with_a_place_coming(connection, pool_id, a_run_waits, "[]").await?;
     Ok(sqlx::query_scalar(IDLE_OTHER_FLEET_RUNNER)
         .bind(pool_id)
         .bind(now - FLEET_IDLE_EVICTION_GRACE_MS)
@@ -2358,7 +2353,8 @@ async fn idle_other_fleet_runner(
 /// request. Another runner of the pool has left there, and its machine has still
 /// to prove it gone. Binds the pool, whether the pool is full and a place of it is
 /// coming back, and the heartbeat cutoff and now of
-/// [`fleet_authorized_backends!`](gridops_core::fleet_authorized_backends).
+/// [`fleet_authorized_backends!`](gridops_core::fleet_authorized_backends), then as `?5`
+/// the runners whose places don't count, a JSON array.
 const REQUESTS_WITH_A_PLACE_COMING: &str = concat!(
     "SELECT waiting.id FROM workload_intents waiting
       WHERE waiting.pool_id=? AND waiting.status='queued' AND (? OR EXISTS (",
@@ -2369,7 +2365,8 @@ const REQUESTS_WITH_A_PLACE_COMING: &str = concat!(
     gridops_core::unsettled_without_row!(
         "waiting.pool_id",
         concat!(
-            "left_over.host_id=b.host_id AND NOT ",
+            "left_over.host_id=b.host_id
+             AND left_over.workload_id NOT IN (SELECT value FROM json_each(?5)) AND NOT ",
             gridops_core::not_coming_back!()
         )
     ),
@@ -2378,14 +2375,9 @@ const REQUESTS_WITH_A_PLACE_COMING: &str = concat!(
 
 /// How many places of pool `?1` are on their way back, as
 /// [`PoolPlaces::coming_back`](gridops_core::PoolPlaces) counts them. Asked first:
-/// it reads no runner in service, and most of the time there is none.
+/// it reads no runner in service, and most of the time there is none. Without those of
+/// the runners `?2`, a JSON array.
 const PLACES_COMING_BACK: &str = concat!(
-    "SELECT ",
-    gridops_core::unsettled_without_row!("?1", concat!("NOT ", gridops_core::not_coming_back!()))
-);
-
-/// [`PLACES_COMING_BACK`] without those of the runners `?2`, a JSON array.
-const OTHER_PLACES_COMING_BACK: &str = concat!(
     "SELECT ",
     gridops_core::unsettled_without_row!(
         "?1",
@@ -2399,17 +2391,20 @@ const OTHER_PLACES_COMING_BACK: &str = concat!(
 /// Those requests, as a JSON array, for which no idle runner is given up now: one
 /// place costs one runner, for a plain request as for a run's (#409). Only while
 /// a run waits for the pool. Otherwise there are none here; what the runners given up
-/// for a job leave behind counts always ([`given_up`], #437).
+/// for a job leave behind counts always ([`given_up`], #437). The places of the runners
+/// `except`, a JSON array, don't count: who gets those is known already.
 async fn requests_with_a_place_coming(
     connection: &mut SqliteConnection,
     pool_id: &str,
     a_run_waits: bool,
+    except: &str,
 ) -> Result<String> {
     if !a_run_waits {
         return Ok("[]".to_owned());
     }
     let coming_back: i64 = sqlx::query_scalar(PLACES_COMING_BACK)
         .bind(pool_id)
+        .bind(except)
         .fetch_one(&mut *connection)
         .await?;
     if coming_back == 0 {
@@ -2423,6 +2418,7 @@ async fn requests_with_a_place_coming(
         .bind(places.for_a_run <= 0)
         .bind(cutoff)
         .bind(now)
+        .bind(except)
         .fetch_all(connection)
         .await?;
     Ok(serde_json::to_string(&requests)?)

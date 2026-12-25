@@ -161,33 +161,82 @@ async fn a_job_behind_an_older_request_gets_a_place_of_its_own() -> Result<()> {
 }
 
 /// A run of the warm runners' own pool waits behind an older job of another pool. The
-/// first place is that job's, so the run costs a runner of its own at once, though the
-/// place that comes back is one of the run's pool.
+/// first place is that job's, so the run has none coming, though the place that comes
+/// back is one of the run's pool. It has none either while a runner of the pool has just
+/// finished on another machine, which can't take the run. Asked about one runner: whether
+/// it is asked about at all takes another request of the pool with no place coming.
 #[tokio::test]
 async fn a_run_behind_an_older_job_does_not_wait_for_that_jobs_place() -> Result<()> {
-    let (fleet, runners) = jobs_of_another_pool(3, 1).await?;
-    let app = &fleet.setup.app;
-    let database = &app.database;
+    for finished_elsewhere in [false, true] {
+        let (mut fleet, runners) = jobs_of_another_pool(3, 1).await?;
+        sql(
+            &fleet.setup.app.database,
+            "UPDATE workload_intents SET created_at=created_at-600000 WHERE pool_id='pool-two' AND status='queued'",
+        )
+        .await?;
+        another_run(&fleet.setup.app.database, 100, 1).await?;
+        fleet.pass().await?;
+        if finished_elsewhere {
+            let second = fleet.add_machine(1, 1000).await?;
+            finished_on(&fleet.setup.app.database, &second.to_string(), &runners[0]).await?;
+        }
+        let app = &fleet.setup.app;
+        let database = &app.database;
+        assert_eq!(left(database, &runners).await?.len(), 2, "the setup");
+        assert_eq!(noted(app).len(), 1, "the setup: it went for a waiting job");
+        let coming_back: i64 = sqlx::query_scalar(crate::PLACES_COMING_BACK)
+            .bind("pool-gh")
+            .bind(app.sightings.given_up.snapshot().runners()?)
+            .fetch_one(database)
+            .await?;
+        assert_eq!(coming_back, i64::from(finished_elsewhere), "the setup");
+        let stays = left(database, &runners).await?[0];
+        let wanted = crate::wanted_place(
+            app,
+            "pool-gh",
+            &runners[stays],
+            true,
+            &mut crate::JobsRequests::new(),
+        )
+        .await?;
+        assert!(
+            wanted.is_some(),
+            "the run waits for the older job's place; a runner finished elsewhere: {finished_elsewhere}"
+        );
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
+/// A runner like `like` has finished on `machine`, which hasn't proved it gone and takes no
+/// new ones.
+async fn finished_on(database: &SqlitePool, machine: &str, like: &str) -> Result<()> {
     sql(
         database,
-        "UPDATE workload_intents SET created_at=created_at-600000 WHERE pool_id='pool-two' AND status='queued'",
+        &format!(
+            "UPDATE host_backends SET enabled=0 WHERE host_id='{machine}';
+             CREATE TEMP TABLE op AS SELECT * FROM fleet_operations
+               WHERE id=(SELECT intent_id FROM workload_placements WHERE workload_id='{like}');
+             CREATE TEMP TABLE asked AS SELECT * FROM workload_intents WHERE id=(SELECT id FROM op);
+             CREATE TEMP TABLE placed AS SELECT * FROM workload_placements WHERE workload_id='{like}';
+             UPDATE op SET id='elsewhere',idempotency_key='elsewhere';
+             UPDATE asked SET id='elsewhere',workload_id='finished';
+             UPDATE placed SET id='elsewhere',intent_id='elsewhere',workload_id='finished',runner_id=NULL,host_id='{machine}',
+               local_absence_proven_at=NULL,delayed_starts_excluded_at=NULL,
+               host_epoch=(SELECT epoch FROM fleet_hosts WHERE id='{machine}'),
+               backend_id=(SELECT id FROM host_backends WHERE host_id='{machine}' LIMIT 1);
+             CREATE TEMP TABLE row_of AS SELECT * FROM runners WHERE id='{like}';
+             UPDATE row_of SET id='finished',name='finished',github_runner_id=NULL,container_id=NULL,status='deleted',
+               updated_at=unixepoch()*1000,deleted_at=unixepoch()*1000;
+             INSERT INTO runners SELECT * FROM row_of;
+             DROP TABLE row_of;
+             INSERT INTO fleet_operations SELECT * FROM op;
+             INSERT INTO workload_intents SELECT * FROM asked;
+             INSERT INTO workload_placements SELECT * FROM placed;
+             DROP TABLE op; DROP TABLE asked; DROP TABLE placed;"
+        ),
     )
-    .await?;
-    another_run(database, 100, 1).await?;
-    fleet.pass().await?;
-    assert_eq!(left(database, &runners).await?.len(), 2, "the setup");
-    assert_eq!(noted(app).len(), 1, "the setup: it went for a waiting job");
-    let stays = left(database, &runners).await?[0];
-    let wanted = crate::wanted_place(
-        app,
-        "pool-gh",
-        &runners[stays],
-        true,
-        &mut crate::JobsRequests::new(),
-    )
-    .await?;
-    assert!(wanted.is_some(), "the run waits for the older job's place");
-    fleet.finish().await
+    .await
 }
 
 /// Once the machine has proved the runner gone, the room is the job's: no other
