@@ -1854,6 +1854,8 @@ async fn a_place_kept_and_on_its_way_back_is_taken_from_no_plain_request_twice()
         (0, 3, 1),
         "the setup: (free, on their way back, plain requests)"
     );
+    // Only then does the first run wait for its place, and not for the Mac.
+    a_slot_is_free(setup);
     fleet.pass().await?;
     let status: String = sqlx::query_scalar("SELECT status FROM workload_intents WHERE id=?")
         .bind(request)
