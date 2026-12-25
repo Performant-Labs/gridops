@@ -8,7 +8,7 @@ import { decide } from "./reuse-pr-run.mjs";
 
 const REPO = "o/r";
 const [MASTER, HEAD, MERGE] = ["a", "b", "c"].map((c) => c.repeat(40));
-const job = (name, conclusion = "success") => ({ name, status: "completed", conclusion });
+const job = (name, conclusion = "success") => ({ name, status: "completed", conclusion, labels: ["self-hosted-linux"] });
 const JOBS = [
   job("Web build, lint, and tests"), job("Fleet health guard"), job("Rust format and lint"),
   ...[1, 2, 3, 4, 5].map((n) => job(`Rust tests (part ${n} of 5)`)), job("Rust format, lint, and tests"),
@@ -16,9 +16,9 @@ const JOBS = [
 
 /** GitHub's answers for a pull request that was up to date with master when it was merged and passed. */
 function world(change = () => {}) {
-  const run = { id: 7, event: "pull_request", status: "completed", conclusion: "success", head_sha: HEAD, path: ".github/workflows/ci.yml", head_repository: { full_name: REPO }, html_url: "https://example.test/run/7" };
+  const run = { id: 7, event: "pull_request", status: "completed", conclusion: "success", created_at: "2026-12-24T10:00:00Z", head_sha: HEAD, path: ".github/workflows/ci.yml", head_repository: { full_name: REPO }, html_url: "https://example.test/run/7" };
   const w = {
-    [`/repos/${REPO}/git/commits/${MERGE}`]: { sha: MERGE, tree: { sha: "tree" }, parents: [{ sha: MASTER }, { sha: HEAD }] },
+    [`/repos/${REPO}/git/commits/${MERGE}`]: { sha: MERGE, committer: { date: "2026-12-24T11:00:00Z" }, tree: { sha: "tree" }, parents: [{ sha: MASTER }, { sha: HEAD }] },
     [`/repos/${REPO}/git/commits/${HEAD}`]: { sha: HEAD, tree: { sha: "tree" }, parents: [{ sha: MASTER }] },
     [`/repos/${REPO}/compare/${MASTER}...${HEAD}`]: { merge_base_commit: { sha: MASTER }, files: [{ filename: "crates/x.rs" }] },
     [`/repos/${REPO}/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${HEAD}&per_page=100`]: { total_count: 1, workflow_runs: [run] },
@@ -28,7 +28,7 @@ function world(change = () => {}) {
   return w;
 }
 const ask = (w, input = {}) => decide({
-  event: "push", ref: "refs/heads/master", repo: REPO, sha: MERGE, ...input,
+  event: "push", ref: "refs/heads/master", repo: REPO, sha: MERGE, push: { before: MASTER, forced: false }, ...input,
   api: async (path) => { if (!(path in w)) throw new Error(`no answer for ${path}`); return w[path]; },
 });
 const COMPARE = `/repos/${REPO}/compare/${MASTER}...${HEAD}`;
@@ -58,6 +58,13 @@ const doubts = {
   "a commit of a pull request that was not merged as this commit": [(w) => { squash(w); w[PULLS][0].merge_commit_sha = HEAD; }],
   "a squash into another branch": [(w) => { squash(w); w[PULLS][0].base.ref = "other"; }],
   "a squash of a branch behind master": [(w) => { squash(w); w[COMPARE].merge_base_commit.sha = "e".repeat(40); }],
+  "a force push": [undefined, { push: { before: MASTER, forced: true } }],
+  "a push of more than this one commit": [undefined, { push: { before: "f".repeat(40), forced: false } }],
+  "a push that says nothing about itself": [undefined, { push: {} }],
+  "a run from after the merge, of another pull request with the same commit": [(_, run) => { run.created_at = "2026-12-24T12:00:00Z"; }],
+  "a run without a time": [(_, run) => { delete run.created_at; }],
+  "a merge without a time": [(w) => { delete w[`/repos/${REPO}/git/commits/${MERGE}`].committer; }],
+  "a run on GitHub's own runners": [(w) => { w[RUN_JOBS].jobs.find((j) => j.name === "Rust tests (part 2 of 5)").labels = ["ubuntu-latest"]; }],
   "a merge of three": [(w) => { w[`/repos/${REPO}/git/commits/${MERGE}`].parents.push({ sha: "d".repeat(40) }); }],
   "another tree": [(w) => { w[`/repos/${REPO}/git/commits/${HEAD}`].tree.sha = "other"; }],
   "a tree that is missing on both sides": [(w) => { delete w[`/repos/${REPO}/git/commits/${HEAD}`].tree.sha; delete w[`/repos/${REPO}/git/commits/${MERGE}`].tree.sha; }],
