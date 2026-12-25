@@ -715,7 +715,7 @@ impl QuickInspects {
 /// The placements whose end (their runner's cleanup, or the finish of a
 /// cleaned one) is under way in this process: the pass and [`end_worker`] both
 /// do that work, and two of them on one placement would issue its cleanup
-/// twice. The cleanup's key allows one a minute, and the runner row's update
+/// twice. A placement has one open cleanup at a time, and the runner row's update
 /// counts the exit once, but the claim keeps the second caller from doing
 /// either. Like [`StartClaim`].
 static ENDING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -1483,7 +1483,7 @@ pub(super) async fn end_and_clean(
             gitlab_lifecycle::fleet_runner_exited(app, placement, exited).await?;
         }
     }
-    // Issued, a duplicate of this minute's, or refused (logged and
+    // Issued, a duplicate of an open one, or refused (logged and
     // counted inside); the next pass issues it again either way.
     Ok(placement::issue_command(
         &app.database,
@@ -1557,7 +1557,7 @@ async fn finish(app: &Reconciler, placement: &Placement) -> Result<bool> {
                 AgentOperation::Cleanup { expected_resource } => Some(expected_resource.clone()),
                 _ => None,
             };
-            // Issued, a duplicate of this minute's, or refused (logged and
+            // Issued, a duplicate of an open one, or refused (logged and
             // counted inside); the next pass issues it again either way.
             let answer = placement::issue_command(
                 &app.database,

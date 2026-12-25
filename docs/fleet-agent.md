@@ -2180,7 +2180,8 @@ takes no new work.
   gone or proven never to have existed, and the placement then settles like
   any cleaned one. While the runtime can't tell (Docker isn't answering yet,
   for example), the agent says so, nothing is released, and the placement
-  stays uncertain and listed; GridOps sends the cleanup again a minute later.
+  stays uncertain and listed; GridOps sends the cleanup again within about a
+  minute.
   Native runners are looked up the same way. Tart VMs, and an agent that
   reaches its runtimes through the privileged helper socket
   (`GRIDOPS_AGENT_HELPER_SOCKET`), can't look a runner up: a placement there

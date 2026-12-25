@@ -23,6 +23,7 @@ use super::{
         outcomes::{AgentCommandResult, CommandOutcome, DiagnosticCode, SuccessEvidence},
         primitives::{IdempotencyKey, ProtocolVersion, WireTimestamp},
     },
+    registry::DELIVERY_MARGIN_MILLIS,
 };
 use crate::Vault;
 
@@ -713,9 +714,10 @@ impl std::fmt::Display for IssueRefusal {
 pub enum IssuedCommand {
     /// The command was issued.
     Issued(CommandId),
-    /// A command with this idempotency key already exists. This is benign:
-    /// the reconciler re-issues a cleanup or inspect with the same key all
-    /// through its time bucket.
+    /// A command with this idempotency key already exists, or, for a cleanup
+    /// (of either form), the placement has one its machine can still carry
+    /// out. This is benign: the reconciler re-issues a cleanup or inspect on
+    /// every pass, with the same key all through its time bucket.
     Duplicate,
     /// Nothing was issued, for this reason. The refusal was logged and
     /// counted on the host (`fleet_hosts.refused_command_count`).
@@ -748,11 +750,18 @@ impl IssuedCommand {
 /// ([`crate::fleet_host_takes_new_work!`]), checked in this transaction so a
 /// placement going uncertain can't race it. A refusal is logged and counted
 /// on the host in the same transaction; a duplicate idempotency key is
-/// neither. A cleanup (of either form) is withheld, as neither, while an open
-/// job names the placement's runner ([`IssuedCommand::Withheld`], #421): this
-/// is the one place the reconciler's pass and any faster worker meet it. It is
-/// not withheld once the placement's last inspect reported the runner gone:
-/// nothing is left to kill.
+/// neither.
+///
+/// A placement has one cleanup (of either form) at a time: while its machine can
+/// still carry one out, another is a duplicate whatever its key. The key is the
+/// minute, so without this a cleanup that waited while the minute changed was sent
+/// twice. One that got lost on its way can't be told from one under way, so it is
+/// asked for again once its deadline has passed.
+///
+/// A cleanup is withheld, as neither, while an open job names the placement's
+/// runner ([`IssuedCommand::Withheld`], #421): this is the one place the
+/// reconciler's pass and any faster worker meet it. It is not withheld once the
+/// placement's last inspect reported the runner gone: nothing is left to kill.
 pub async fn issue_command(
     pool: &SqlitePool,
     placement: PlacementId,
@@ -836,6 +845,19 @@ pub async fn issue_command(
         Ok(row) => row,
         Err(refusal) => return refuse(tx, placement, kind, refusal).await,
     };
+    if matches!(
+        operation,
+        AgentOperation::Cleanup { .. } | AgentOperation::CleanupPlacement
+    ) && sqlx::query_scalar::<_, bool>(OPEN_CLEANUP_OF_PLACEMENT)
+        .bind(placement.to_string())
+        .bind(now)
+        .bind(now + DELIVERY_MARGIN_MILLIS)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        tx.rollback().await?;
+        return Ok(IssuedCommand::Duplicate);
+    }
     let command_id =
         CommandId::try_new(Uuid::new_v4()).map_err(|_| FleetError::Invariant("command ID"))?;
     let deadline = now + ttl_ms;
@@ -905,6 +927,25 @@ pub async fn issue_command(
         IssuedCommand::Duplicate
     })
 }
+
+/// SQL: whether placement `?1` has a cleanup (of either form) that its machine
+/// can still carry out now (`?2`): open, before its deadline, and sealed to the
+/// authority the machine holds, since the agent refuses any other. One not yet
+/// handed out must be due after `?3`, or it never will be
+/// ([`DELIVERY_MARGIN_MILLIS`]). The epoch is the envelope's: for a placement from
+/// an earlier epoch the row keeps the placement's.
+///
+/// Read through an index led by the placement: a few commands, or some thousand
+/// where the machine keeps failing one cleanup a minute for days.
+pub const OPEN_CLEANUP_OF_PLACEMENT: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM host_commands c JOIN fleet_hosts h ON h.id=c.host_id
+      WHERE c.placement_id=?1 AND c.kind='cleanup' AND ",
+    open_command!("c"),
+    "   AND c.deadline_at>CASE c.state WHEN 'pending' THEN ?3 ELSE ?2 END
+        AND json_extract(c.payload_json,'$.host_epoch')=h.epoch
+        AND json_extract(c.payload_json,'$.authority_session_id')=h.agent_session_id
+        AND json_extract(c.payload_json,'$.control_plane_incarnation')=h.authority_incarnation)"
+);
 
 /// SQL: whether an open job names the runner of placement `?1`
 /// ([`crate::open_job_names_runner!`]). The runner's row is the placement's
