@@ -1379,8 +1379,8 @@ struct InLine {
 /// when a plain job has waited long. With one request at a time the next start asks in its
 /// turn; here those behind it asked already (#472). A run keeps one request
 /// before a plain job if it is the first in line: with one at a time it would have that too,
-/// unless a machine took one since the turns changed. The plain job waits for one more place
-/// then.
+/// unless a machine took one since the turns changed. The plain job then
+/// usually waits for one more place.
 pub(super) async fn keep_the_order(
     app: &Reconciler,
     pool: &Pool,
