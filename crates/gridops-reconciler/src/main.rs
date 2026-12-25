@@ -1259,6 +1259,7 @@ async fn reconcile_pool(
     if !provisioning_blocked && !pool.paused {
         per_run::hold_platforms_without_machines(app, pool, builtin_enabled, &mut starting).await?;
         per_run::free_the_kept_place(app, pool, &starting).await?;
+        per_run::keep_the_order(app, pool, &starting).await?;
     }
     // The deferral this pass records, once, however many starts were refused.
     let mut refusal: Option<Refusal> = None;
@@ -3738,6 +3739,7 @@ async fn provision(
     if run.is_none()
         && let Some((profile, _)) = chosen
     {
+        per_run::keep_the_turn(app, pool, &profile.id, starting).await?;
         let asked = per_run::platforms_asked(app, pool, starting).await?;
         let has_its_request = |profile: &gridops_core::fleet::targets::Profile| {
             let (placement, host) = platform_placement(pool, builtin_enabled, profile);

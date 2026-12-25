@@ -41,6 +41,83 @@ async fn merge_run(fleet: &Fleet, id: i64, jobs: i64, minutes: i64) -> Result<()
     .await
 }
 
+/// The merge pool serves repositories 10 and 11, and the machine may serve both.
+async fn of_two_repositories(fleet: &Fleet) -> Result<()> {
+    use gridops_core::fleet::{CiTarget, ExternalId, targets};
+    sql(
+        database(fleet),
+        "UPDATE runner_pools SET scope='repository',repository_id=10 WHERE id='pool-first';
+         INSERT INTO runner_pool_repositories (pool_id,repository_id,created_at)
+           VALUES ('pool-first',10,1),('pool-first',11,2);",
+    )
+    .await?;
+    for repository in [10, 11] {
+        let target = targets::ensure_target(
+            database(fleet),
+            &CiTarget::GithubRepository {
+                installation_id: ExternalId::new(1)?,
+                repository_id: ExternalId::new(repository)?,
+            },
+        )
+        .await?;
+        targets::link_pool_target(database(fleet), "pool-first", &target).await?;
+        sql(
+            database(fleet),
+            &format!(
+                "INSERT OR IGNORE INTO host_target_grants (host_id,target_id,allow_schedule,allow_docker_socket,revision)
+                   SELECT id,'{target}',1,1,1 FROM fleet_hosts;
+                 INSERT OR IGNORE INTO profile_ci_targets (profile_id,target_id,enabled)
+                   SELECT id,'{target}',1 FROM pool_execution_profiles WHERE pool_id='pool-first';"
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// The merge pool has a second platform, arm64, on the same machine.
+async fn add_arm64(fleet: &Fleet) -> Result<()> {
+    sql(
+        database(fleet),
+        &format!(
+            "INSERT INTO pool_execution_profiles (id,pool_id,name,revision,enabled,runtime_kind,execution_os,architecture,mode,
+                 requires_docker_socket,all_authorized_hosts,image,labels_json,cpu_millis,memory_mib,disk_bytes,placement,config_json,created_at,updated_at)
+               SELECT 'c1000000-0000-4000-8000-000000000004',pool_id,'arm64',revision,enabled,runtime_kind,execution_os,'arm64',mode,
+                 requires_docker_socket,all_authorized_hosts,image,labels_json,cpu_millis,memory_mib,disk_bytes,placement,config_json,3,3
+                 FROM pool_execution_profiles WHERE pool_id='pool-first';
+             INSERT INTO profile_ci_targets (profile_id,target_id,enabled)
+               SELECT 'c1000000-0000-4000-8000-000000000004',target_id,1 FROM profile_ci_targets LIMIT 1;
+             INSERT INTO host_backends (id,host_id,domain_id,runtime_kind,execution_os,architecture,readiness,enabled,
+                 capabilities_json,last_probed_at,probe_epoch,probe_session_id,probe_boot_id,probe_incarnation,created_at,updated_at)
+               SELECT 'b3000000-0000-4000-8000-000000000004',host_id,domain_id,runtime_kind,execution_os,'arm64',readiness,enabled,
+                 json_set(capabilities_json,'$.architecture','arm64'),last_probed_at,probe_epoch,probe_session_id,
+                 probe_boot_id,probe_incarnation,created_at,updated_at
+                 FROM host_backends WHERE host_id='{HOST}'"
+        ),
+    )
+    .await
+}
+
+/// The runs of the requests in the merge pool's line, the first first; `None` for a plain one.
+async fn line(fleet: &Fleet) -> Result<Vec<Option<i64>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT r.target_run_id FROM workload_intents i JOIN runners r ON r.id=i.workload_id
+          WHERE i.pool_id='pool-first' AND i.status='queued' ORDER BY i.created_at,i.id",
+    )
+    .fetch_all(database(fleet))
+    .await?)
+}
+
+/// The same for those a machine took, in the order it took them.
+async fn placed(fleet: &Fleet) -> Result<Vec<Option<i64>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT r.target_run_id FROM workload_placements p JOIN runners r ON r.id=p.workload_id
+          WHERE r.pool_id='pool-first' ORDER BY p.rowid",
+    )
+    .fetch_all(database(fleet))
+    .await?)
+}
+
 /// The runs of the merge pool's requests with this status, in the order they were made or,
 /// once a machine took them, placed.
 async fn runs(fleet: &Fleet, status: &str) -> Result<Vec<i64>> {
@@ -167,25 +244,7 @@ async fn no_more_requests_wait_than_the_pool_has_places() -> Result<()> {
 #[tokio::test]
 async fn a_younger_run_on_another_platform_holds_no_older_one_back() -> Result<()> {
     let (fleet, _runners) = full_machine(true, 0, 4).await?;
-    sql(
-        database(&fleet),
-        &format!(
-            "INSERT INTO pool_execution_profiles (id,pool_id,name,revision,enabled,runtime_kind,execution_os,architecture,mode,
-                 requires_docker_socket,all_authorized_hosts,image,labels_json,cpu_millis,memory_mib,disk_bytes,placement,config_json,created_at,updated_at)
-               SELECT 'c1000000-0000-4000-8000-000000000004',pool_id,'arm64',revision,enabled,runtime_kind,execution_os,'arm64',mode,
-                 requires_docker_socket,all_authorized_hosts,image,labels_json,cpu_millis,memory_mib,disk_bytes,placement,config_json,3,3
-                 FROM pool_execution_profiles WHERE pool_id='pool-first';
-             INSERT INTO profile_ci_targets (profile_id,target_id,enabled)
-               SELECT 'c1000000-0000-4000-8000-000000000004',target_id,1 FROM profile_ci_targets LIMIT 1;
-             INSERT INTO host_backends (id,host_id,domain_id,runtime_kind,execution_os,architecture,readiness,enabled,
-                 capabilities_json,last_probed_at,probe_epoch,probe_session_id,probe_boot_id,probe_incarnation,created_at,updated_at)
-               SELECT 'b3000000-0000-4000-8000-000000000004',host_id,domain_id,runtime_kind,execution_os,'arm64',readiness,enabled,
-                 json_set(capabilities_json,'$.architecture','arm64'),last_probed_at,probe_epoch,probe_session_id,
-                 probe_boot_id,probe_incarnation,created_at,updated_at
-                 FROM host_backends WHERE host_id='{HOST}'"
-        ),
-    )
-    .await?;
+    add_arm64(&fleet).await?;
     for (id, jobs, minutes, platform) in [(301, 4, 1, "arm64"), (300, 3, 9, "x64")] {
         let label = format!("first--run-{id}\",\"{platform}");
         let jobs: String = (0..jobs)
@@ -201,64 +260,18 @@ async fn a_younger_run_on_another_platform_holds_no_older_one_back() -> Result<(
     fleet.finish().await
 }
 
-/// A plain job behind a run with two jobs is not asked for while both wait: a machine that
-/// may not serve the run would take it, and the place in the pool that the run needs.
-#[tokio::test]
-async fn a_plain_job_is_asked_for_after_the_run_before_it() -> Result<()> {
-    let (fleet, runners) = full_machine(true, 0, 5).await?;
-    merge_run(&fleet, 300, 2, 9).await?;
-    plain_job(&fleet, 400, 1, "first").await?;
-    for _ in 0..2 {
-        fleet.pass().await?;
-        assert_eq!(both(&fleet).await?, [(3, 0), (0, 2)]);
-        round(&fleet).await?;
-        assert_eq!(both(&fleet).await?, [(3, 0), (0, 2)], "after a round");
-    }
-    assert_eq!(runs(&fleet, "queued").await?, [300, 300]);
-    for (runner, job) in runners.iter().zip(1..) {
-        ends(&fleet, runner, job).await?;
-    }
-    fleet.pass().await?;
-    assert_eq!(both(&fleet).await?, [(3, 0), (3, 0)]);
-    fleet.finish().await
-}
-
 /// The younger run is in a repository that goes first in the pool. All requests wait, and
 /// still the older run gets its runners first.
 #[tokio::test]
 async fn a_repositorys_priority_puts_no_younger_run_first() -> Result<()> {
-    use gridops_core::fleet::{CiTarget, ExternalId, targets};
     let (fleet, runners) = full_machine(true, 0, 5).await?;
+    of_two_repositories(&fleet).await?;
     sql(
         database(&fleet),
-        "UPDATE runner_pools SET scope='repository',repository_id=10 WHERE id='pool-first';
-         INSERT INTO runner_pool_repositories (pool_id,repository_id,created_at)
-           VALUES ('pool-first',10,1),('pool-first',11,2);
-         INSERT INTO runner_pool_priority_repositories (pool_id,repository_id,created_at)
-           VALUES ('pool-first',11,1);",
+        "INSERT INTO runner_pool_priority_repositories (pool_id,repository_id,created_at)
+           VALUES ('pool-first',11,1)",
     )
     .await?;
-    for repository in [10, 11] {
-        let target = targets::ensure_target(
-            database(&fleet),
-            &CiTarget::GithubRepository {
-                installation_id: ExternalId::new(1)?,
-                repository_id: ExternalId::new(repository)?,
-            },
-        )
-        .await?;
-        targets::link_pool_target(database(&fleet), "pool-first", &target).await?;
-        sql(
-            database(&fleet),
-            &format!(
-                "INSERT OR IGNORE INTO host_target_grants (host_id,target_id,allow_schedule,allow_docker_socket,revision)
-                   SELECT id,'{target}',1,1,1 FROM fleet_hosts;
-                 INSERT OR IGNORE INTO profile_ci_targets (profile_id,target_id,enabled)
-                   SELECT id,'{target}',1 FROM pool_execution_profiles WHERE pool_id='pool-first';"
-            ),
-        )
-        .await?;
-    }
     merge_run(&fleet, 300, 2, 9).await?;
     merge_run(&fleet, 301, 2, 5).await?;
     sql(
@@ -275,4 +288,153 @@ async fn a_repositorys_priority_puts_no_younger_run_first() -> Result<()> {
     }
     assert_eq!(runs(&fleet, "admitted").await?, [300, 300, 301]);
     fleet.finish().await
+}
+
+/// Run 300 waits longest and has a request for each of its jobs, run 301 after it. Then the
+/// old job of run 300 is over and its other one is newer than that of run 301, which goes
+/// first now, as in a pool with one request at a time.
+#[tokio::test]
+async fn a_run_whose_next_job_is_newer_goes_behind_the_other() -> Result<()> {
+    for early in [false, true] {
+        let (fleet, runners) = full_machine(true, 0, 5).await?;
+        merge_run(&fleet, 300, 1, 9).await?;
+        let label = "first--run-300";
+        let next = job(3001, 300, 1, label) + &job(3002, 300, 1, label);
+        sql(database(&fleet), &next).await?;
+        merge_run(&fleet, 301, 1, 5).await?;
+        fleet.pass().await?;
+        assert_eq!(
+            line(&fleet).await?,
+            [Some(300), Some(300), Some(300), Some(301)]
+        );
+        sql(
+            database(&fleet),
+            "UPDATE workflow_jobs SET status='completed',conclusion='success' WHERE id=3000",
+        )
+        .await?;
+        if early {
+            round(&fleet).await?;
+        } else {
+            fleet.pass().await?;
+        }
+        let sorted = [Some(301), Some(300), Some(300)];
+        assert_eq!(line(&fleet).await?, sorted, "early: {early}");
+        let made = "SELECT COUNT(*) FROM workload_intents WHERE pool_id='pool-first'";
+        let before: i64 = sqlx::query_scalar(made).fetch_one(database(&fleet)).await?;
+        fleet.pass().await?;
+        round(&fleet).await?;
+        assert_eq!(line(&fleet).await?, sorted, "it stays so");
+        let after: i64 = sqlx::query_scalar(made).fetch_one(database(&fleet)).await?;
+        assert_eq!(after, before, "none is made again");
+        ends(&fleet, &runners[0], 1).await?;
+        assert_eq!(placed(&fleet).await?, [Some(301)]);
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
+/// Both platforms can run the jobs, so one request waits at a time, as without the setting:
+/// a request ties its job to a platform, and the other may have a place first.
+#[tokio::test]
+async fn a_run_for_any_platform_has_one_request_at_a_time() -> Result<()> {
+    for first in [false, true] {
+        let (fleet, runners) = full_machine(first, 0, 5).await?;
+        add_arm64(&fleet).await?;
+        merge_run(&fleet, 300, 4, 1).await?;
+        for _ in 0..2 {
+            fleet.pass().await?;
+            assert_eq!(both(&fleet).await?, [(3, 0), (0, 1)], "first: {first}");
+        }
+        ends(&fleet, &runners[0], 1).await?;
+        fleet.pass().await?;
+        assert_eq!(both(&fleet).await?, [(2, 0), (1, 1)], "first: {first}");
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
+/// A plain job behind a run with two jobs, and a younger run behind it. In a pool of an
+/// organization all are in line in their turn. In one of repositories a machine may not be
+/// allowed to serve the run, and would take the plain job's request first: that job and the
+/// younger run are asked for when no more than one request of the older run waits.
+#[tokio::test]
+async fn a_plain_job_and_the_run_behind_it_keep_their_turns() -> Result<()> {
+    for repositories in [false, true] {
+        let (fleet, runners) = full_machine(true, 0, 5).await?;
+        if repositories {
+            of_two_repositories(&fleet).await?;
+        }
+        for (id, jobs, minutes) in [(300, 2, 8), (301, 1, 2)] {
+            let label = format!("first--run-{id}");
+            let jobs: String = (0..jobs)
+                .map(|index| job(id * 10 + index, id, minutes, &label))
+                .collect();
+            sql(
+                database(&fleet),
+                &(run(id, "pull_request", "topic") + &jobs),
+            )
+            .await?;
+        }
+        plain_job(&fleet, 400, 5, "first").await?;
+        let (first, all) = (
+            [Some(300), Some(300)],
+            [Some(300), Some(300), None, Some(301)],
+        );
+        for _ in 0..2 {
+            fleet.pass().await?;
+            round(&fleet).await?;
+            let expected = if repositories { &first[..] } else { &all[..] };
+            assert_eq!(
+                line(&fleet).await?,
+                expected,
+                "repositories: {repositories}"
+            );
+        }
+        for (runner, job) in runners.iter().zip(1..) {
+            ends(&fleet, runner, job).await?;
+        }
+        fleet.pass().await?;
+        assert_eq!(
+            placed(&fleet).await?,
+            all[..3],
+            "repositories: {repositories}"
+        );
+        assert_eq!(
+            line(&fleet).await?,
+            all[3..],
+            "repositories: {repositories}"
+        );
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
+/// How long a pass takes while no machine has room: `cargo test -- --ignored --nocapture
+/// pass_time`. Forty jobs of merge runs and sixty ordinary ones wait.
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn pass_time_with_many_open_requests() -> Result<()> {
+    for first in [false, true] {
+        let (fleet, _runners) = full_machine(first, 60, 50).await?;
+        sql(
+            database(&fleet),
+            "UPDATE runner_pools SET max_count=100 WHERE id='pool-gh'",
+        )
+        .await?;
+        for id in 300..305 {
+            merge_run(&fleet, id, 8, 305 - id).await?;
+        }
+        for pass in 1..=3 {
+            fleet.fresh().await?;
+            let started = std::time::Instant::now();
+            fleet.pass().await?;
+            println!(
+                "first: {first}, pass {pass}: {:?}, {:?}",
+                started.elapsed(),
+                both(&fleet).await?
+            );
+        }
+        fleet.finish().await?;
+    }
+    Ok(())
 }
