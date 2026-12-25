@@ -157,8 +157,7 @@ async fn a_place_that_came_free_costs_no_second_runner_unless_it_is_taken() -> R
             .await?;
         }
         let mut counts = Vec::new();
-        // Three minutes apart: the first place counts no longer by then only since it is
-        // free, and that of a second runner still does.
+        // Both within the five minutes that a place counts.
         for _ in 0..2 {
             seen_listening(&fleet.setup).await?;
             fleet.pass().await?;
@@ -169,6 +168,102 @@ async fn a_place_that_came_free_costs_no_second_runner_unless_it_is_taken() -> R
         fleet.finish().await?;
     }
     Ok(())
+}
+
+/// The machines that runners were given up on whose places still count.
+async fn noted(app: &Reconciler) -> Result<Vec<String>> {
+    Ok(crate::given_up::Coming::load(app).await?.machines())
+}
+
+/// Two machines, each full of two warm runners, could take a job that needs the room
+/// of two. Both go on the same machine, and none on the other.
+#[tokio::test]
+async fn a_job_that_needs_more_room_gets_it_on_one_machine() -> Result<()> {
+    let (mut fleet, mut runners) = full(Full::Machine, 2).await?;
+    fleet.add_machine(1, 2000).await?;
+    let database = &fleet.setup.app.database;
+    sql(
+        database,
+        "UPDATE runner_pools SET min_count=4,desired_count=4 WHERE id='pool-gh'",
+    )
+    .await?;
+    for _ in 0..2 {
+        runners.push(fleet.running().await?.0);
+    }
+    later(database, 5).await?;
+    sql(
+        database,
+        "UPDATE runner_pools SET min_count=5,desired_count=5 WHERE id='pool-gh'",
+    )
+    .await?;
+    a_job_of_another_pool_waits(database).await?;
+    sql(
+        database,
+        "UPDATE pool_execution_profiles SET cpu_millis=2000 WHERE pool_id='pool-two'",
+    )
+    .await?;
+    github_shows(&fleet.setup, "online", false).await?;
+    fleet.pass().await?;
+    seen_listening(&fleet.setup).await?;
+    let mut counts = Vec::new();
+    for _ in 0..4 {
+        fleet.pass().await?;
+        counts.push(left(database, &runners).await?.len());
+        the_clock_moves(1).await;
+    }
+    assert_eq!(counts, [3, 2, 2, 2], "warm runners after each pass");
+    assert_eq!(noted(&fleet.setup.app).await?.len(), 1, "machines");
+    fleet.finish().await
+}
+
+/// A machine that is too small for the job's runner loses none for it.
+#[tokio::test]
+async fn a_job_too_large_for_the_machine_costs_no_runner_there() -> Result<()> {
+    let (fleet, runners) = jobs_of_another_pool(2, 1).await?;
+    let database = &fleet.setup.app.database;
+    sql(
+        database,
+        "UPDATE pool_execution_profiles SET cpu_millis=3000 WHERE pool_id='pool-two'",
+    )
+    .await?;
+    for _ in 0..2 {
+        fleet.pass().await?;
+        the_clock_moves(1).await;
+    }
+    assert_eq!(left(database, &runners).await?, [0, 1]);
+    fleet.finish().await
+}
+
+/// What is left on a machine is read from the runners given up, not from all the
+/// placements the machine ever had.
+#[tokio::test]
+async fn the_read_of_what_is_left_walks_no_history() -> Result<()> {
+    let (fleet, _) = full(Full::Machine, 1).await?;
+    let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN QUERY PLAN {}",
+        crate::given_up::LEFT_ON_THE_MACHINE
+    )))
+    .fetch_all(&fleet.setup.app.database)
+    .await?
+    .iter()
+    .map(|row| row.get("detail"))
+    .collect();
+    for index in [
+        "(workload_id=?)",
+        "capacity_allocations_domain_idx (domain_id=? AND state=?)",
+    ] {
+        assert!(
+            plan.iter().any(|step| step.contains(index)),
+            "{index}: {plan:#?}"
+        );
+    }
+    assert!(
+        !plan.iter().any(|step| step.contains("SCAN capacity")
+            || step.contains("SCAN p")
+            || step.contains("workload_placements_host_idx")),
+        "{plan:#?}"
+    );
+    fleet.finish().await
 }
 
 /// The place comes free between two steps of a pass, after admission and before a
@@ -200,6 +295,12 @@ async fn a_place_that_comes_free_in_the_middle_of_a_pass_is_the_jobs() -> Result
         )
         .await?;
         assert_eq!(wanted.is_some(), taken, "the room is taken: {taken}");
+        assert_eq!(noted(app).await?.len(), 1, "before admission");
+        // GitHub is asked about the same runner once a minute at most.
+        the_clock_moves(2).await;
+        fleet.pass().await?;
+        // A place that was given out counts no longer; that of a second runner does.
+        assert_eq!(noted(app).await?.len(), usize::from(taken));
         fleet.finish().await?;
     }
     Ok(())

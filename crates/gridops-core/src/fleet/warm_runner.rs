@@ -53,6 +53,7 @@ pub async fn machine_of(pool: &SqlitePool, runner_id: &str) -> Result<Option<Str
 /// The start requests, of any pool, that a machine `host_id` could take once it
 /// has room: queued, for a CI runner, whose platform selects it and which it
 /// authorizes. Left out are those that another runner's place would not help: one
+/// too large for the whole machine, one
 /// that waits only because a machine with room already prepares as many runners
 /// as it may, or because every machine that could take it keeps failing starts.
 ///
@@ -73,7 +74,10 @@ pub async fn queued_requests_on(
         crate::fleet_authorized_backends!("i.profile_id"),
         " AND ",
         crate::fleet_profile_selects_host!("p", "b"),
-        " AND b.host_id=?) ORDER BY i.pool_id,i.created_at"
+        " AND b.host_id=? AND EXISTS (SELECT 1 FROM host_resource_domains whole
+                    WHERE whole.id=b.domain_id AND whole.host_id=b.host_id AND whole.cpu_millis>=p.cpu_millis
+                      AND whole.memory_mib>=p.memory_mib AND whole.disk_bytes>=p.disk_bytes))
+          ORDER BY i.pool_id,i.created_at"
     ))
     .bind(now - 45_000)
     .bind(now)

@@ -1906,10 +1906,23 @@ async fn evict_idle_fleet_runner(
     };
     // Those asked about longest ago first, so that each has its turn: a warm
     // runner no job wants the place of stays, however often it is asked about.
-    // Behind them those GitHub did not remove when they had been chosen (#452).
+    // Behind them those GitHub did not remove when they had been chosen (#452). Before
+    // the others those on a machine that a runner was given up on already: a job that
+    // needs the room of several gets it on one machine (#437).
+    let coming = given_up::Coming::load(app).await?;
+    let mut elsewhere = HashSet::new();
+    if !coming.machines().is_empty() {
+        for (id, _) in &candidates {
+            let machine = warm_runner::machine_of(&app.database, id).await?;
+            if !machine.is_some_and(|machine| coming.is_on(&machine)) {
+                elsewhere.insert(id.clone());
+            }
+        }
+    }
     candidates.sort_by_key(|(id, _)| {
         (
             app.sightings.removals.failed_at(id),
+            elsewhere.contains(id),
             app.sightings.last_asked(id),
         )
     });
@@ -2087,14 +2100,17 @@ async fn wanted_place(
     let mut coming = given_up::Coming::load(app).await?;
     let mut served = HashSet::new();
     for other in coming.machines() {
-        let on_it = with_a_job_on(app, pool_id, &other, requests).await?;
+        let on_it = with_a_job_on(app, &other, requests).await?;
         coming.holds(&other, on_it.iter(), &mut served);
     }
-    let on_machine = with_a_job_on(app, pool_id, &machine, requests).await?;
-    if on_machine
-        .iter()
-        .all(|request| served.contains(&request.id))
-    {
+    let mut unserved = Vec::new();
+    for request in with_a_job_on(app, &machine, requests).await? {
+        let this_pool_helps = request.pool_id == pool_id || !request.waits_for_its_pool();
+        if this_pool_helps && !served.contains(&request.id) {
+            unserved.push(request.id.clone());
+        }
+    }
+    if unserved.is_empty() {
         return Ok(None);
     }
     let on_their_way: Vec<String> = {
@@ -2104,24 +2120,28 @@ async fn wanted_place(
             &requests_with_a_place_coming(&mut connection, pool_id, a_run_waits).await?,
         )?
     };
-    let wanted = on_machine
-        .iter()
-        .any(|request| !served.contains(&request.id) && !on_their_way.contains(&request.id));
-    Ok(wanted.then_some((machine, coming.count)))
+    unserved.retain(|request| !on_their_way.contains(request));
+    // A machine may have taken it since the requests were read, while GitHub was asked.
+    let still_waits: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM json_each(?) asked
+                          JOIN workload_intents request ON request.id=asked.value
+                         WHERE request.status='queued')",
+    )
+    .bind(serde_json::to_string(&unserved)?)
+    .fetch_one(&app.database)
+    .await?;
+    Ok(still_waits.then_some((machine, coming.count)))
 }
 
-/// The start requests with a job behind them that `machine` could take, but for those
-/// that no runner of `pool_id` helps. Each pool's demand is read once per pass of the
-/// reconciler ([`demands::PassDemands`]).
+/// The start requests with a job behind them that `machine` could take. Each pool's
+/// demand is read once per pass of the reconciler ([`demands::PassDemands`]).
 async fn with_a_job_on<'a>(
     app: &Reconciler,
-    pool_id: &str,
     machine: &str,
     requests: &'a mut JobsRequests,
 ) -> Result<&'a [warm_runner::QueuedRequest]> {
     if !requests.contains_key(machine) {
         let mut queued = warm_runner::queued_requests_on(&app.database, machine).await?;
-        queued.retain(|request| request.pool_id == pool_id || !request.waits_for_its_pool());
         let mut asked = HashSet::new();
         let mut with_a_job = HashSet::new();
         for request in &queued {

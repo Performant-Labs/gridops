@@ -292,9 +292,9 @@ another, and the runner's own pool has a request waiting too: a pool that has al
 runners it wants makes no room for others.
 
 A waiting job costs as many idle runners as its own runner needs room for, mostly one
-(#437). No other goes for it while that room is on its way back or free, unless
-something else takes the room, or the machine hasn't proved the first runner gone
-within five minutes. The room is not reserved: another request that fits can take it
+(#437). No other goes for it while that room is on its way back, and until the
+machines had a chance to give it out, unless something else takes the room, or the
+machine hasn't proved the first runner gone within five minutes. The room is not reserved: another request that fits can take it
 first, so a job that needs the room of several runners may wait longer on a machine
 where smaller requests wait too.
 
@@ -390,10 +390,9 @@ Four limits are accepted. The last one also holds in a single pool:
   how their last starts went: that is judged for each machine when a runner is
   placed. To judge it for every queued job as well would change how each pool's
   jobs are shared out.
-- **One job can cost a warm runner in both pools,** when each has one on a full
-  machine and both are idle for long enough before the first place is free. No pool
-  looks at the warm runners of another. No job waits longer for it, and a pool's
-  minimum comes back when there is room.
+- **One job can cost two warm runners,** when it has a start request in both pools:
+  each request counts as a job of its own. Both runners can be of the same pool. No job
+  waits longer for it, and a pool's minimum comes back when there is room.
 - **A run's next job can cost a warm runner although a place is about to come
   back.** In a full pool, a runner that has finished its job but is not cleaned up
   yet covers no other job, and its place doesn't count as coming back. The time
