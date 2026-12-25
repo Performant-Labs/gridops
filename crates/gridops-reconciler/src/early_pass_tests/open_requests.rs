@@ -222,3 +222,57 @@ async fn a_plain_job_is_asked_for_after_the_run_before_it() -> Result<()> {
     assert_eq!(both(&fleet).await?, [(3, 0), (3, 0)]);
     fleet.finish().await
 }
+
+/// The younger run is in a repository that goes first in the pool. All requests wait, and
+/// still the older run gets its runners first.
+#[tokio::test]
+async fn a_repositorys_priority_puts_no_younger_run_first() -> Result<()> {
+    use gridops_core::fleet::{CiTarget, ExternalId, targets};
+    let (fleet, runners) = full_machine(true, 0, 5).await?;
+    sql(
+        database(&fleet),
+        "UPDATE runner_pools SET scope='repository',repository_id=10 WHERE id='pool-first';
+         INSERT INTO runner_pool_repositories (pool_id,repository_id,created_at)
+           VALUES ('pool-first',10,1),('pool-first',11,2);
+         INSERT INTO runner_pool_priority_repositories (pool_id,repository_id,created_at)
+           VALUES ('pool-first',11,1);",
+    )
+    .await?;
+    for repository in [10, 11] {
+        let target = targets::ensure_target(
+            database(&fleet),
+            &CiTarget::GithubRepository {
+                installation_id: ExternalId::new(1)?,
+                repository_id: ExternalId::new(repository)?,
+            },
+        )
+        .await?;
+        targets::link_pool_target(database(&fleet), "pool-first", &target).await?;
+        sql(
+            database(&fleet),
+            &format!(
+                "INSERT OR IGNORE INTO host_target_grants (host_id,target_id,allow_schedule,allow_docker_socket,revision)
+                   SELECT id,'{target}',1,1,1 FROM fleet_hosts;
+                 INSERT OR IGNORE INTO profile_ci_targets (profile_id,target_id,enabled)
+                   SELECT id,'{target}',1 FROM pool_execution_profiles WHERE pool_id='pool-first';"
+            ),
+        )
+        .await?;
+    }
+    merge_run(&fleet, 300, 2, 9).await?;
+    merge_run(&fleet, 301, 2, 5).await?;
+    sql(
+        database(&fleet),
+        "UPDATE workflow_runs SET repository_id=11 WHERE id=301",
+    )
+    .await?;
+    fleet.pass().await?;
+    let mut open = runs(&fleet, "queued").await?;
+    open.sort_unstable();
+    assert_eq!(open, [300, 300, 301, 301], "the setup");
+    for (runner, job) in runners.iter().zip(1..) {
+        ends(&fleet, runner, job).await?;
+    }
+    assert_eq!(runs(&fleet, "admitted").await?, [300, 300, 301]);
+    fleet.finish().await
+}
