@@ -251,7 +251,9 @@ async fn lock_time_with_many_requests_of_the_first_pool() -> Result<()> {
         let served =
             crate::fleet::admission::serve_ahead(&mut tx, &Principal::Reconciler, &ordinary, 2)
                 .await?;
-        println!("{waiting} waiting: {:?}", started.elapsed());
+        let took = started.elapsed();
+        println!("{waiting} waiting: {took:?}");
+        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
         assert_eq!(served, 0);
         tx.rollback().await?;
         database.close().await?;

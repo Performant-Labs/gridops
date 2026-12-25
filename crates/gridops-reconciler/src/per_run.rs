@@ -1347,7 +1347,9 @@ async fn an_earlier_run_waits(
 /// The platforms the pool asks for no further plain runner now: those a run with
 /// an earlier turn than this start waits for, and while a run waits at all,
 /// those that have a plain request waiting. More than one per platform would
-/// only be withdrawn for the run's own start.
+/// only be withdrawn for the run's own start. Also those where two requests of runs with an
+/// earlier turn wait, as in a pool that is first on shared machines (#472): in any other
+/// pool the second run or job waits for the first request, which holds the platform.
 pub(super) async fn platforms_asked(
     app: &Reconciler,
     pool: &Pool,
@@ -1362,6 +1364,22 @@ pub(super) async fn platforms_asked(
     if a_run_waits(app, pool, starting).await? {
         let queued = queued_plain_starts(app, pool).await?;
         asked.extend(queued.into_iter().map(|(_, platform, _)| platform));
+        let runs: Vec<(String, String)> = sqlx::query_as(
+            "SELECT request.profile_id,request.workload_id FROM workload_intents request
+               JOIN runners asking ON asking.id=request.workload_id
+              WHERE request.status='queued' AND request.pool_id=?
+                AND asking.target_run_id IS NOT NULL",
+        )
+        .bind(&pool.id)
+        .fetch_all(&app.database)
+        .await?;
+        let mut one_waits = HashSet::new();
+        for (platform, runner) in runs {
+            let earlier = after(starting.demand, &runner).is_none_or(|after| after <= starting.at);
+            if earlier && !one_waits.insert(platform.clone()) {
+                asked.insert(platform);
+            }
+        }
     }
     Ok(asked)
 }

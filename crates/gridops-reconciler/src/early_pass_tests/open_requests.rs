@@ -200,3 +200,25 @@ async fn a_younger_run_on_another_platform_holds_no_older_one_back() -> Result<(
     assert_eq!(open, [300, 300, 300, 301, 301, 301, 301]);
     fleet.finish().await
 }
+
+/// A plain job behind a run with two jobs is not asked for while both wait: a machine that
+/// may not serve the run would take it, and the place in the pool that the run needs.
+#[tokio::test]
+async fn a_plain_job_is_asked_for_after_the_run_before_it() -> Result<()> {
+    let (fleet, runners) = full_machine(true, 0, 5).await?;
+    merge_run(&fleet, 300, 2, 9).await?;
+    plain_job(&fleet, 400, 1, "first").await?;
+    for _ in 0..2 {
+        fleet.pass().await?;
+        assert_eq!(both(&fleet).await?, [(3, 0), (0, 2)]);
+        round(&fleet).await?;
+        assert_eq!(both(&fleet).await?, [(3, 0), (0, 2)], "after a round");
+    }
+    assert_eq!(runs(&fleet, "queued").await?, [300, 300]);
+    for (runner, job) in runners.iter().zip(1..) {
+        ends(&fleet, runner, job).await?;
+    }
+    fleet.pass().await?;
+    assert_eq!(both(&fleet).await?, [(3, 0), (3, 0)]);
+    fleet.finish().await
+}
