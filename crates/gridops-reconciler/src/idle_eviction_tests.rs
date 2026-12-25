@@ -11,6 +11,7 @@
 //! `tokio`'s, which is what the reconciler measures "listening since" on.
 
 mod unanswered_runners;
+mod unconfirmed_removals;
 
 use super::*;
 use gitlab_lifecycle_tests::Fleet;

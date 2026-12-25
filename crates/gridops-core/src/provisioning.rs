@@ -397,6 +397,71 @@ pub async fn remove_registration_now(
     Ok(id)
 }
 
+/// What became of the registration of a runner that is to go only without a job.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Deregistered {
+    /// GitHub has it no more, so the runner has no job and gets none; its id, if
+    /// there was one.
+    Gone(Option<i64>),
+    HasAJob,
+}
+
+/// Removes the registration of a runner that must not lose a job (#452). GitHub
+/// refuses that while one runs. An error says nothing about the runner. Nor does a
+/// 404 alone: GitHub also answers so for what the app may not see, so its list of
+/// runners has to lack the runner too.
+pub async fn deregister_idle(
+    github: &crate::GitHubClient,
+    token: &str,
+    registration: &UnwantedRegistration<'_>,
+) -> anyhow::Result<Deregistered> {
+    let owner = registration.owner;
+    let target = match registration.repository {
+        Some(repository) => crate::RunnerTarget::Repository { owner, repository },
+        None => crate::RunnerTarget::Organization {
+            organization: owner,
+        },
+    };
+    let name = registration.runner_name;
+    let id = match registration.github_runner_id {
+        Some(id) => id,
+        None => match github.runner_by_name(target, token, name).await? {
+            Some(runner) => runner.id,
+            None => return Ok(Deregistered::Gone(None)),
+        },
+    };
+    match github.remove_runner_for_certain(target, token, id).await {
+        Ok(crate::RunnerRemoval::Removed) => Ok(Deregistered::Gone(Some(id))),
+        Ok(crate::RunnerRemoval::HasAJob) => Ok(Deregistered::HasAJob),
+        Err(error)
+            if error
+                .downcast_ref::<crate::GitHubRefused>()
+                .is_some_and(|refused| refused.status == reqwest::StatusCode::NOT_FOUND)
+                && github.runner_by_name(target, token, name).await?.is_none() =>
+        {
+            Ok(Deregistered::Gone(Some(id)))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the runner may have a job that nobody has told `GridOps` of (#452): it
+/// is in service, and has a container or a place on a machine.
+pub async fn may_have_a_job(
+    database: &sqlx::SqlitePool,
+    runner_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM runners
+           WHERE id=? AND deleted_at IS NULL AND status<>'failed'
+             AND (container_id IS NOT NULL
+                  OR EXISTS (SELECT 1 FROM workload_placements WHERE workload_id=runners.id)))",
+    )
+    .bind(runner_id)
+    .fetch_one(database)
+    .await
+}
+
 /// Has the reconciler remove a registration: it does so at the start of its next
 /// pass, and tries again until GitHub has removed it or doesn't know it. So a
 /// removal outlives the process that asked for it.
