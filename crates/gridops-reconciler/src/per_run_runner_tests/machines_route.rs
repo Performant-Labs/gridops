@@ -77,37 +77,12 @@ impl Queue {
     /// The pool serves repositories 10 and 11, each with runners of its own, and
     /// the warm ones are repository 10's.
     async fn of_two_repositories(&self) -> Result<()> {
-        use gridops_core::fleet::{CiTarget, ExternalId, targets};
-        let database = self.database();
+        of_two_repositories(self.database()).await?;
         sql(
-            database,
-            "UPDATE runner_pools SET scope='repository',repository_id=10 WHERE id='pool-gh';
-             INSERT INTO runner_pool_repositories (pool_id,repository_id,created_at) VALUES ('pool-gh',10,1),('pool-gh',11,2);
-             UPDATE runners SET target_repository_id=10 WHERE pool_id='pool-gh';",
+            self.database(),
+            "UPDATE runners SET target_repository_id=10 WHERE pool_id='pool-gh'",
         )
-        .await?;
-        for repository in [10, 11] {
-            let target = targets::ensure_target(
-                database,
-                &CiTarget::GithubRepository {
-                    installation_id: ExternalId::new(1)?,
-                    repository_id: ExternalId::new(repository)?,
-                },
-            )
-            .await?;
-            targets::link_pool_target(database, "pool-gh", &target).await?;
-            sql(
-                database,
-                &format!(
-                    "INSERT OR IGNORE INTO host_target_grants (host_id,target_id,allow_schedule,allow_docker_socket,revision)
-                       SELECT id,'{target}',1,1,1 FROM fleet_hosts;
-                     INSERT OR IGNORE INTO profile_ci_targets (profile_id,target_id,enabled)
-                       SELECT id,'{target}',1 FROM pool_execution_profiles WHERE pool_id='pool-gh';"
-                ),
-            )
-            .await?;
-        }
-        Ok(())
+        .await
     }
 
     /// A pass; then the machines do what they were asked. They prove a runner gone
@@ -267,6 +242,40 @@ impl Queue {
             )
         }))
     }
+}
+
+/// `pool-gh` serves repositories 10 and 11, each with runners of its own, and every
+/// machine there is may serve both.
+pub(super) async fn of_two_repositories(database: &SqlitePool) -> Result<()> {
+    use gridops_core::fleet::{CiTarget, ExternalId, targets};
+    sql(
+        database,
+        "UPDATE runner_pools SET scope='repository',repository_id=10 WHERE id='pool-gh';
+         INSERT INTO runner_pool_repositories (pool_id,repository_id,created_at) VALUES ('pool-gh',10,1),('pool-gh',11,2);",
+    )
+    .await?;
+    for repository in [10, 11] {
+        let target = targets::ensure_target(
+            database,
+            &CiTarget::GithubRepository {
+                installation_id: ExternalId::new(1)?,
+                repository_id: ExternalId::new(repository)?,
+            },
+        )
+        .await?;
+        targets::link_pool_target(database, "pool-gh", &target).await?;
+        sql(
+            database,
+            &format!(
+                "INSERT OR IGNORE INTO host_target_grants (host_id,target_id,allow_schedule,allow_docker_socket,revision)
+                   SELECT id,'{target}',1,1,1 FROM fleet_hosts;
+                 INSERT OR IGNORE INTO profile_ci_targets (profile_id,target_id,enabled)
+                   SELECT id,'{target}',1 FROM pool_execution_profiles WHERE pool_id='pool-gh';"
+            ),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// What a runner for `job` is registered for: its run, whose number times ten the

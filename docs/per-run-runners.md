@@ -258,10 +258,13 @@ of the other.
 - **Warm runners can be swapped for the same kind of runner** when the pool has a
   minimum above 0: while a run's runner holds the machine's room, each start for
   the minimum can cost another warm runner.
-- **A younger plain job can start before a run** in a pool of repositories, when
-  its repository is prioritised or has an older job waiting. Such a pool can also
-  hold back its plain jobs behind a run whose repository no machine is allowed to
-  serve.
+- **A younger plain job can start before a run** in a pool of repositories if no
+  machine of the platform may serve the run's repository: that run holds nothing back
+  there. If one may, but is full or away, the run keeps its turn, and younger plain
+  jobs wait too, also for the platform's other machines.
+- **A run can wait for a full machine while another platform has room** in a pool of
+  repositories: GridOps picks the platform with the most room, and also counts the room
+  of machines that may not serve the run's repository.
 
 **A pool on fleet machines only whose `queueScaleFactor` is above 1.** While older
 plain jobs stay queued that nobody takes, a full pool can swap its idle runners for

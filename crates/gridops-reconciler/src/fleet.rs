@@ -197,10 +197,15 @@ pub(super) fn profiles_for(pool: &Pool, profiles: &[Profile], labels: &[String])
     serving
 }
 
-/// The platform a runner for one run should use; see [`targets::run_platform`].
+/// The platform a runner for one run should use; see [`targets::run_platform`]. In a
+/// pool of repositories one that can start it now: a machine that takes work may serve
+/// the run's repository, or the built-in host runs the platform and needs no grant.
+/// If there is none, one that may serve it later. With more room another platform would
+/// be chosen every time, for nothing (#437).
 pub(super) async fn run_profile<'a>(
     app: &Reconciler,
     pool: &Pool,
+    builtin_enabled: bool,
     profiles: &'a [Profile],
     run: &RunTarget,
 ) -> Result<Option<&'a Profile>> {
@@ -209,7 +214,27 @@ pub(super) async fn run_profile<'a>(
         return Ok(None);
     }
     let configured = serde_json::from_str::<Vec<String>>(&pool.labels).unwrap_or_default();
-    Ok(targets::run_platform(&app.database, &pool.id, &configured, profiles, run).await?)
+    if pool.scope != "repository" {
+        return Ok(
+            targets::run_platform(&app.database, &pool.id, &configured, profiles, run).await?,
+        );
+    }
+    let (mut serving, mut later) = (Vec::new(), Vec::new());
+    for profile in profiles {
+        let (placement, host) = super::platform_placement(pool, builtin_enabled, profile);
+        if (host && placement != targets::Placement::Machines)
+            || targets::repository_served_now(&app.database, &profile.id, run.repository_id).await?
+        {
+            serving.push(profile.clone());
+        } else if per_run::may_be_served(app, pool, &profile.id, run.repository_id).await? {
+            later.push(profile.clone());
+        }
+    }
+    if serving.is_empty() {
+        serving = later;
+    }
+    let chosen = targets::run_platform(&app.database, &pool.id, &configured, &serving, run).await?;
+    Ok(chosen.and_then(|chosen| profiles.iter().find(|profile| profile.id == chosen.id)))
 }
 
 /// The repository with queued jobs counted for this platform (see
@@ -287,11 +312,14 @@ pub(super) async fn machine_ready(
     profile: &Profile,
     run: Option<&RunTarget>,
 ) -> Result<bool> {
-    Ok(
-        targets::machine_ready(&app.database, &pool.id, &profile.id).await?
-            // What [`provision`] asks for a run's runner.
-            && (run.is_none() || targets::platform_eligible(&app.database, &profile.id).await?),
-    )
+    if !targets::machine_ready(&app.database, &pool.id, &profile.id).await? {
+        return Ok(false);
+    }
+    match run {
+        // What [`provision`] asks for a run's runner.
+        Some(run) => per_run::may_ask_for_a_machine(app, pool, &profile.id, run).await,
+        None => Ok(true),
+    }
 }
 
 /// Records a fleet runner: only if the pool may still get one (#402, and its
