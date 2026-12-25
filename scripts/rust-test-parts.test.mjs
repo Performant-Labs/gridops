@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { commands, partNames, parts, problems, sliceFilters, sliceProblems, slices, testPrograms, workspacePackages } from "./rust-test-parts.mjs";
+import { commands, partNames, parts, problems, runAll, sliceFilters, sliceProblems, slices, testPrograms, workspacePackages } from "./rust-test-parts.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const packages = workspacePackages();
@@ -68,6 +68,15 @@ describe("the slices of a program", () => {
   it("pass the words of the earlier slices as skipped ones", () => {
     assert.deepEqual([...sliceFilters("p", { p: [["a"], ["b", "c"]] }).values()], [["a"], ["b", "c", "--skip", "a"], ["--skip", "a", "--skip", "b", "--skip", "c"]]);
     assert.deepEqual([...sliceFilters(program).keys()], partNames(program));
+  });
+
+  it("all run when a part holds more than one, also after one that fails, and the part then fails", () => {
+    const ran = [];
+    const step = (name, status) => () => (ran.push(name), status);
+    assert.equal(runAll([step("a", 0), step("b", 101), step("c", 1), step("d", 0)]), 101);
+    assert.deepEqual(ran, ["a", "b", "c", "d"]);
+    assert.equal(runAll([step("e", 0)]), 0);
+    assert.equal(runAll([]), 0);
   });
 
   it("a test in no slice, in two, unknown to the program, or an empty slice is a problem", () => {

@@ -25,7 +25,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
  */
 export const slices = {
   "bin gridops-reconciler": [
-    ["::place_kept::", "::plain_behind_runs::", "::queued_jobs::", "::silent_machines::", "::who_stays::", "idle_eviction_tests::"],
+    ["::place_kept::", "::queued_jobs::", "::silent_machines::", "idle_eviction_tests::"],
     ["per_run_", "delete_during_start_tests::"],
   ],
 };
@@ -41,9 +41,10 @@ const SLICE_THREADS = 2;
  * and grouped by crate, so that a part compiles as little as it can.
  */
 export const parts = {
-  // The reconciler takes parts 1, 4 and 5, cut so that each takes about as long (from the run of 2026-12-24 on e4e28c56). After part 5,
-  // CI runs its delete_during_start_tests once more with the real API (#412).
-  1: ["bin gridops-reconciler rest"],
+  // The reconciler takes parts 1 and 4, cut so that each takes about as long (from the runs of 2026-12-25). Every part that holds a slice of
+  // it builds the whole program, which takes as long as the slice's tests, so two slices share part 1. After part 4, CI runs its
+  // delete_during_start_tests once more with the real API (#412).
+  1: ["bin gridops-reconciler rest", "bin gridops-reconciler 1"],
   // about 660 s: gridops-api, and the test files of gridops-core
   2: [
     "bin gridops-api" /* 120 */,
@@ -113,8 +114,7 @@ export const parts = {
     "doc gridops_core",
     "doc gridops_host_agent",
   ],
-  4: ["bin gridops-reconciler 1"],
-  5: ["bin gridops-reconciler 2"],
+  4: ["bin gridops-reconciler 2"],
 };
 
 /** The names a program has in `parts`: its own, or one for each of its slices. */
@@ -229,6 +229,11 @@ function runSlice(program, slice) {
   return spawnSync("cargo", args, { cwd: root, stdio: "inherit" }).status ?? 1;
 }
 
+/** Runs every step, also after one that failed, so that no slice hides what the next would find. Returns the first exit code that is not 0. */
+export function runAll(steps) {
+  return steps.map((step) => step()).find((status) => status !== 0) ?? 0;
+}
+
 function main([command, part]) {
   const packages = workspacePackages();
   const programs = testPrograms(packages);
@@ -240,10 +245,8 @@ function main([command, part]) {
   }
   if (command === "run" && Object.hasOwn(parts, part ?? "")) {
     const cut = Object.keys(slices).flatMap((program) => partNames(program).map((slice) => ({ program, slice }))).filter(({ slice }) => parts[part].includes(slice));
-    for (const { program, slice } of cut) {
-      const status = runSlice(program, slice);
-      if (status !== 0) return status;
-    }
+    const failed = runAll(cut.map(({ program, slice }) => () => runSlice(program, slice)));
+    if (failed !== 0) return failed;
     for (const args of commands(parts[part].filter((name) => !cut.some(({ slice }) => slice === name)), packages)) {
       console.log(`cargo ${args.join(" ")}`);
       const ran = spawnSync("cargo", args, { cwd: root, stdio: "inherit" });

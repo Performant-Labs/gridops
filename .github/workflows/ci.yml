@@ -180,7 +180,7 @@ jobs:
           GUARD_SCRIPT: ${{ steps.base-guard.outputs.script }}
         run: node "$GUARD_SCRIPT"
 
-  # The Rust job runs as six jobs at the same time: these checks, and the tests in five parts
+  # The Rust job runs as five jobs at the same time: these checks, and the tests in four parts
   # (scripts/rust-test-parts.mjs). As one job it took 55 minutes. The job `rust` below sums them up.
   rust-checks:
     name: Rust format and lint
@@ -249,16 +249,16 @@ jobs:
         run: sh scripts/test-check-temp-leaks.sh
 
   rust-tests:
-    name: Rust tests (part ${{ matrix.part }} of 5)
+    name: Rust tests (part ${{ matrix.part }} of 4)
     needs: reuse
     if: ${{ !cancelled() && needs.reuse.outputs.skip != 'true' }}
     # One failing part must not hide what the others would find.
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5]
+        part: [1, 2, 3, 4]
     runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.TRUSTED_CI_AUTHORS || '[]'), github.event.pull_request.user.login))) && 'self-hosted-linux-fast' || 'ubuntu-latest' }}
-    # A part should take 25 to 30 minutes. A slow runner host needs much longer: one cut a part
+    # A part should take 15 to 25 minutes. A slow runner host needs much longer: one cut a part
     # off at 50 minutes with every test passed (PR #462, 2026-12-24).
     timeout-minutes: 75
     # A fresh checkout builds everything once, so incremental compilation only
@@ -312,11 +312,11 @@ jobs:
 
       # #412: above, the tests of a deletion during a start delete with the reconciler's own code. Here
       # they run once more with the real API deleting, and with them the one that can't do without it.
-      # Part 5 has built and run them already, so only the API is left to compile. Naming a test beside it
+      # Part 4 has built and run them already, so only the API is left to compile. Naming a test beside it
       # makes cargo choose the features of a test build: without one it leaves out those that only tests
       # ask for (tokio/test-util), and compiles tokio and all that uses it a second time.
       - name: Test deletions during a start with the real API
-        if: matrix.part == 5
+        if: matrix.part == 4
         run: |
           cargo build --workspace --locked --bin gridops-api --test cleanup_withheld_plan
           export GRIDOPS_TEST_API_BIN="$PWD/target/debug/gridops-api"
