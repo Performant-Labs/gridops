@@ -1377,8 +1377,10 @@ struct InLine {
 /// has one open for each job of its runs, and has them made again in their turn. The turns
 /// change when a run's oldest job starts and its next ones are newer than another run's, or
 /// when a plain job has waited long. With one request at a time the next start asks in its
-/// turn; here those behind it asked already (#472). As there, a run keeps one
-/// request before a plain job if it is the first in line.
+/// turn; here those behind it asked already (#472). A run keeps one request
+/// before a plain job if it is the first in line: with one at a time it would have that too,
+/// unless a machine took one since the turns changed. The plain job waits for one more place
+/// then.
 pub(super) async fn keep_the_order(
     app: &Reconciler,
     pool: &Pool,

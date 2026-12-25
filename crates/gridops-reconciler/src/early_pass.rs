@@ -70,6 +70,11 @@ impl EarlyPass {
         self.again.store(true, Ordering::Relaxed);
     }
 
+    /// Whether requests were withdrawn, so that the pool is gone over once more.
+    pub(super) fn asks_again(&self) -> bool {
+        self.again.load(Ordering::Relaxed)
+    }
+
     /// Held by the pool loop of a pass, and by a round, from before it reads the
     /// pools to its end.
     pub(super) async fn gate(&self) -> MutexGuard<'_, ()> {

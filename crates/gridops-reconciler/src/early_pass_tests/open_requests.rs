@@ -525,6 +525,39 @@ async fn a_run_of_a_priority_repository_waits_behind_an_older_plain_job() -> Res
     Ok(())
 }
 
+/// An older run comes while a younger one has two requests, and a plain job waits behind both.
+/// The younger run's requests are withdrawn and made again. The plain job never gets in line
+/// in between.
+#[tokio::test]
+async fn no_plain_job_gets_in_line_while_requests_are_made_again() -> Result<()> {
+    for early in [false, true] {
+        let (fleet, _runners) = full_machine(true, 0, 5).await?;
+        merge_run(&fleet, 301, 2, 2).await?;
+        plain_job(&fleet, 400, 1, "first").await?;
+        fleet.pass().await?;
+        assert_eq!(line(&fleet).await?, [Some(301), Some(301)], "the setup");
+        merge_run(&fleet, 300, 1, 9).await?;
+        if early {
+            round(&fleet).await?;
+        } else {
+            fleet.pass().await?;
+        }
+        assert_eq!(
+            line(&fleet).await?,
+            [Some(300), Some(301), Some(301)],
+            "early: {early}"
+        );
+        let plain: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM runners WHERE pool_id='pool-first' AND target_run_id IS NULL",
+        )
+        .fetch_one(database(&fleet))
+        .await?;
+        assert_eq!(plain, 0, "early: {early}");
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
 /// How long the pass takes that asks for the jobs of merge runs, and the next one, while no
 /// machine has room and sixty ordinary jobs wait: `cargo test -- --ignored --nocapture
 /// pass_time`.

@@ -127,8 +127,9 @@ afterwards. A pool that is
 the built-in host has one request waiting for each job of its runs instead, up to its
 free places, if it has one platform only. So places that come free between two passes
 don't go to other pools. While a plain job of the pool has an
-earlier turn than a run, that run has one at a time, as elsewhere. When the turns change,
-the requests that are too early are withdrawn and made again in their turn. A request that can't be served, because the pool was paused, has no
+earlier turn than a run, that run asks for one at a time, as elsewhere. When the turns
+change, the next pass or early round withdraws the requests that are too early and makes
+them again in their turn. A request that can't be served, because the pool was paused, has no
 room left for a run or its machines went offline, is withdrawn at once. While a
 run waits, for a place or for a machine, the pool also has at most one new plain
 start request waiting per platform. On a platform that runs on machines only, no

@@ -3732,6 +3732,11 @@ async fn provision(
             .await?
             .map(|profile| (profile, true)),
     };
+    // Requests were withdrawn, and the pool is gone over once more: made now, a plain
+    // one would be in line before those of the runs (#472).
+    if run.is_none() && app.early.asks_again() {
+        return Ok(ProvisionAttempt::NoDemand);
+    }
     // A platform that a run before this start waits for gets no plain request, and
     // while any run waits, one that has its one such request waiting gets no
     // other: the runner is for another platform that is behind, or for none.
