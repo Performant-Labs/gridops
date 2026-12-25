@@ -1464,7 +1464,7 @@ async fn only_the_requests_a_runners_machine_could_take_count() -> Result<()> {
             &format!(
                 "INSERT INTO fleet_events (id,host_id,kind,detail_json,created_at)
                    VALUES ('failure-{failure}','{machine}','placement_failed','{{\"reason\":\"start_deadline_expired\"}}',{})",
-                now_millis() - 1000
+                now_millis()
             ),
         )
         .await?;

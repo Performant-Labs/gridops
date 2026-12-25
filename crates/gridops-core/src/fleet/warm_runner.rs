@@ -39,23 +39,42 @@ impl QueuedRequest {
     pub fn waits_for_its_pool(&self) -> bool {
         self.reason.as_deref() == Some("pool_capacity_exhausted")
     }
+
+    /// Whether it waits only because a machine with room already prepares as many
+    /// runners as it may.
+    #[must_use]
+    pub fn waits_for_a_prepare(&self) -> bool {
+        self.reason.as_deref() == Some("machines_busy_preparing")
+    }
 }
 
-/// Every start request that waits, with its pool, in the order in which admission
-/// tries them.
+/// A start request in the order in which admission tries them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InLine {
+    pub id: String,
+    pub pool_id: String,
+    pub created_at: i64,
+    /// Which part of the order it is in: every request of a lower one goes first.
+    pub rank: i64,
+}
+
+/// Every start request that waits, in the order in which admission tries them.
 ///
 /// # Errors
 /// The read failed.
-pub async fn admission_order(
-    connection: &mut SqliteConnection,
-) -> Result<Vec<(String, String)>, FleetError> {
+pub async fn admission_order(connection: &mut SqliteConnection) -> Result<Vec<InLine>, FleetError> {
     Ok(sqlx::query(super::admission::QUEUED_SCAN)
         .bind(crate::now_millis())
         .bind(-1_i64)
         .fetch_all(connection)
         .await?
         .iter()
-        .map(|row| (row.get("id"), row.get("pool_id")))
+        .map(|row| InLine {
+            id: row.get("id"),
+            pool_id: row.get("pool_id"),
+            created_at: row.get("created_at"),
+            rank: row.get("rank"),
+        })
         .collect())
 }
 
@@ -76,9 +95,10 @@ pub async fn machine_of(pool: &SqlitePool, runner_id: &str) -> Result<Option<Str
 /// has room: queued, for a CI runner, whose platform selects it and which it
 /// authorizes for the request's own target. None while the machine takes no new
 /// runners because its starts keep failing ([`super::start_health`]). Left out are
-/// those that another runner's place would not help: one too large for the whole
-/// machine, one that waits only because a machine with room already prepares as many runners
-/// as it may, or because every machine that could take it keeps failing starts.
+/// those too large for the whole machine, and those that wait because every machine
+/// that could take them keeps failing starts. One that
+/// [waits for a prepare](QueuedRequest::waits_for_a_prepare) is not helped by another
+/// runner's place, but may take it.
 ///
 /// # Errors
 /// The read failed.
@@ -102,7 +122,7 @@ pub async fn queued_requests_on(
            FROM workload_intents i JOIN runner_pools rp ON rp.id=i.pool_id
            JOIN pool_execution_profiles platform ON platform.id=i.profile_id
           WHERE i.status='queued' AND i.kind='ci_runner'
-            AND COALESCE(i.reason_code,'') NOT IN ('machines_busy_preparing','machines_failing_starts') AND EXISTS (",
+            AND COALESCE(i.reason_code,'') !='machines_failing_starts' AND EXISTS (",
         crate::fleet_authorized_backends!("i.profile_id"),
         " AND ",
         crate::fleet_profile_selects_host!("p", "b"),

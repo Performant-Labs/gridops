@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-use gridops_core::fleet::warm_runner::QueuedRequest;
+use gridops_core::fleet::warm_runner::{InLine, QueuedRequest};
 use sqlx::SqliteConnection;
 use tokio::time::Instant;
 
@@ -62,13 +62,10 @@ impl GivenUpRunners {
         (noted.runners.clone(), noted.count)
     }
 
-    /// The machines a runner was given up on.
-    pub(super) fn machines(&self) -> Vec<String> {
-        let (all, _) = self.all();
-        let mut machines: Vec<_> = all.into_iter().map(|given_up| given_up.machine).collect();
-        machines.sort_unstable();
-        machines.dedup();
-        machines
+    /// What counts now.
+    pub(super) fn snapshot(&self) -> Snapshot {
+        let (runners, count) = self.all();
+        Snapshot { runners, count }
     }
 
     /// Notes that `runner` of `pool` on `machine` goes for a job that has no place
@@ -94,6 +91,38 @@ impl GivenUpRunners {
         self.noted()
             .runners
             .retain(|given_up| given_up.runner != runner);
+    }
+}
+
+/// The runners given up as of one moment. The machines, their room and the count have to
+/// come from the same one: a runner noted in between would go unseen.
+pub(super) struct Snapshot {
+    runners: Vec<GivenUp>,
+    count: u64,
+}
+
+impl Snapshot {
+    pub(super) const fn is_empty(&self) -> bool {
+        self.runners.is_empty()
+    }
+
+    /// For [`GivenUpRunners::note`].
+    pub(super) const fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// The machines a runner was given up on.
+    pub(super) fn machines(&self) -> Vec<String> {
+        let mut machines: Vec<_> = self.runners.iter().map(|it| it.machine.clone()).collect();
+        machines.sort_unstable();
+        machines.dedup();
+        machines
+    }
+
+    /// The runners, as a JSON array.
+    pub(super) fn runners(&self) -> Result<String> {
+        let runners: Vec<&str> = self.runners.iter().map(|it| it.runner.as_str()).collect();
+        Ok(serde_json::to_string(&runners)?)
     }
 }
 
@@ -150,22 +179,16 @@ pub(super) struct Coming {
     machines: Vec<(String, Vec<Amount>)>,
     /// How many runners of each pool were given up.
     places: HashMap<String, usize>,
-    /// For [`GivenUpRunners::note`].
-    pub(super) count: u64,
 }
 
 impl Coming {
     pub(super) async fn load(
-        given_up: &GivenUpRunners,
+        given_up: &Snapshot,
         connection: &mut SqliteConnection,
     ) -> Result<Self> {
-        let (all, count) = given_up.all();
-        let mut coming = Self {
-            count,
-            ..Self::default()
-        };
+        let mut coming = Self::default();
         let mut machines = Vec::<(String, Vec<&str>)>::new();
-        for given_up in &all {
+        for given_up in &given_up.runners {
             *coming.places.entry(given_up.pool.clone()).or_default() += 1;
             match machines
                 .iter_mut()
@@ -192,22 +215,37 @@ impl Coming {
 
     /// Which of the start requests with a job behind them have no place that is free or on
     /// its way on one of `machines`, whose requests these are. `order` is that of admission
-    /// ([`warm_runner::admission_order`]).
+    /// ([`warm_runner::admission_order`](gridops_core::fleet::warm_runner::admission_order)).
     ///
-    /// One counts as served only if the room holds it as well as every request admission
-    /// tries before it, with a job or without, whichever of the machines those take. In
-    /// doubt it is not, and then its job costs a warm runner more. One before it whose own
-    /// pool is full and gets no place is taken to need no room: it can still take some
-    /// when a runner of its pool elsewhere finishes, and then the job costs another.
+    /// One counts as served only if the room holds it as well as the requests admission
+    /// tries before it, with a job or without, both when all the room comes back at once
+    /// and when it comes one place at a time. Otherwise its job costs a warm runner more.
+    /// It can still wait longer than for a runner of its own when it needs the room of
+    /// several, or when one before it whose pool is full gets a place there from a runner
+    /// that finishes elsewhere: that one is taken to need no room.
     pub(super) fn without_a_place(
         &self,
-        order: &[(String, String)],
+        order: &[InLine],
+        machines: &[(String, Vec<Waiting>)],
+    ) -> HashSet<String> {
+        let mut unserved = self.unserved_in(order, machines);
+        unserved.extend(self.unserved_in(&one_at_a_time(order), machines));
+        unserved
+    }
+
+    /// [`Self::without_a_place`] when admission tries the requests in `order`.
+    fn unserved_in(
+        &self,
+        order: &[InLine],
         machines: &[(String, Vec<Waiting>)],
     ) -> HashSet<String> {
         // How many of its own pool come before a request.
         let mut of_pool = HashMap::<&str, usize>::new();
         let mut waiting = Vec::<(&Waiting, Vec<usize>, usize)>::new();
-        for (id, pool) in order {
+        for InLine {
+            id, pool_id: pool, ..
+        } in order
+        {
             let mut on = Vec::new();
             let mut found = None;
             for (index, (_, requests)) in machines.iter().enumerate() {
@@ -263,7 +301,26 @@ impl Coming {
     }
 }
 
-/// A start request, and whether a job waits behind it.
+/// The order in which the requests of `order` get places that come free one at a time:
+/// the pools take turns anew for each of them, so the oldest of those that are first in
+/// their pools is next.
+fn one_at_a_time(order: &[InLine]) -> Vec<InLine> {
+    let mut left: Vec<&InLine> = order.iter().collect();
+    let mut next = Vec::with_capacity(order.len());
+    while !left.is_empty() {
+        let mut pools = HashSet::new();
+        let first = left
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| pools.insert(&it.pool_id))
+            .min_by_key(|(_, it)| (it.rank, it.created_at, &it.id))
+            .map_or(0, |(at, _)| at);
+        next.push(left.remove(first).clone());
+    }
+    next
+}
+
+/// A start request, and whether a job waits behind it that a place would help.
 #[derive(Clone, Debug)]
 pub(super) struct Waiting {
     pub(super) request: QueuedRequest,
@@ -299,7 +356,10 @@ pub(super) fn waiting(queued: Vec<QueuedRequest>, with_a_job: &HashSet<String>) 
                 *jobs -= 1;
                 for_a_job = true;
             }
-            Waiting { request, for_a_job }
+            Waiting {
+                for_a_job: for_a_job && !request.waits_for_a_prepare(),
+                request,
+            }
         })
         .collect()
 }
@@ -377,11 +437,16 @@ mod tests {
                 .map(|(machine, cpu)| ((*machine).to_owned(), vec![[*cpu, 100, 0]]))
                 .collect(),
             places: HashMap::from([("a".to_owned(), places)]),
-            count: 0,
         };
         let order: Vec<_> = cases
             .iter()
-            .map(|(request, ..)| (request.id.clone(), request.pool_id.clone()))
+            .zip(0..)
+            .map(|((request, ..), created_at)| InLine {
+                id: request.id.clone(),
+                pool_id: request.pool_id.clone(),
+                created_at,
+                rank: 0,
+            })
             .collect();
         let with_a_job = cases
             .iter()
@@ -401,6 +466,38 @@ mod tests {
             .collect();
         unserved.sort_unstable();
         unserved
+    }
+
+    /// A place that comes back first goes to the first request of pool `b`. Its second is
+    /// then older than that of `c`, and gets the next.
+    #[test]
+    fn places_that_come_back_one_at_a_time_go_to_the_oldest_first_of_a_pool() {
+        let in_line = |id: &str, pool: &str, created_at, rank| InLine {
+            id: id.to_owned(),
+            pool_id: pool.to_owned(),
+            created_at,
+            rank,
+        };
+        let order = [
+            in_line("first-pools", "d", 9, 0),
+            in_line("b1", "b", 0, 1),
+            in_line("c1", "c", 2, 1),
+            in_line("b2", "b", 1, 1),
+        ];
+        let ids: Vec<_> = one_at_a_time(&order).into_iter().map(|it| it.id).collect();
+        assert_eq!(ids, ["first-pools", "b1", "b2", "c1"]);
+    }
+
+    /// One that waits for a prepare elsewhere costs no runner, but may take the place.
+    #[test]
+    fn a_request_that_waits_for_a_prepare_is_ahead_but_costs_no_runner() {
+        let mut preparing = request("1", "a", 1000, false);
+        preparing.reason = Some("machines_busy_preparing".to_owned());
+        let cases = [
+            (preparing, true, &["m1"][..]),
+            (request("2", "b", 1000, false), true, &["m1"][..]),
+        ];
+        assert_eq!(unserved(&[("m1", 1000)], 1, &cases), ["2"]);
     }
 
     #[test]

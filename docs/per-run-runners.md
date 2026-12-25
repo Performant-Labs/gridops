@@ -255,13 +255,6 @@ of the other.
 
 **A pool of repositories** (#437):
 
-- **A younger plain job can start before a run** in a pool of repositories, when
-  its repository is prioritised or has an older job waiting. Such a pool can also
-  hold back its plain jobs behind a run whose repository no machine is allowed to
-  serve.
-- **Warm runners can be swapped for the same kind of runner** when the pool has a
-  minimum above 0: while a run's runner holds the machine's room, each start for
-  the minimum can cost another warm runner.
 - **A younger plain job can start before a run** in a pool of repositories if no
   machine of the platform may serve the run's repository: that run holds nothing back
   there. If one may, but is full or away, the run keeps its turn, and younger plain
@@ -296,19 +289,24 @@ One thing changes for a pool that serves no per-run label too:
   runner checks it, so two reconcilers, or a pass and an action in the web app,
   can't both take the last place. An action that comes too late answers `409`.
 
-Everything else is as it was. In particular an idle GitHub runner that is online gives way on a machine
-when a request waits there for a job that the runner can't take, of its own pool or
-another, and the runner's own pool has a request waiting too: a pool that has all the
-runners it wants makes no room for others.
+Everything else is as it was. In particular an idle GitHub runner on a machine, one that
+is online, gives way when a request waits there for a job that the runner can't take, of
+its own pool or another, and the runner's own pool has a request waiting too: a pool
+that has all the runners it wants makes no room for others. It doesn't give way for a
+request that the machine can't take: one that is too large for it, or whose repository
+or organization it may not serve. Nor does it while the machine takes no new runners
+because its starts keep failing, up to 15 minutes, so a job that then goes there waits
+for the room only from that time on.
 
 A waiting job doesn't cost another idle runner while there is room for it on the way
-back (#437). That room counts for the requests in the order in which they get it, so a
-job behind an older request, with a job or without, costs a runner of its own, also when
-that request could go to another machine. So does
-one when something else took the room, or when the machine hasn't proved the first
-runner gone within five minutes. A job whose runner needs the room of several costs at
-least that many. It can cost more when several machines could take it, since one can go
-on each, or when its pool is full and the room is on another machine.
+back (#437). That room counts for the requests in the order in which admission tries
+them. So a job behind another request, with a job or without, costs a runner of its
+own, also when that request could go to another machine. The pools take turns, so of
+two jobs of one pool the second is behind the first request of every other pool. So does one when something else
+took the room, or when the machine hasn't proved the first runner gone within five
+minutes. A job whose runner needs the room of several costs at least that many. It can
+cost more when several machines could take it, since one can go on each, or when its
+pool is full and the room is on another machine.
 
 ## Runners on machines that say nothing
 

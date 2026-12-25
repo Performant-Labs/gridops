@@ -2089,22 +2089,32 @@ async fn wanted_place(
     if !on_it.iter().any(|it| it.for_a_job) {
         return Ok(None);
     }
-    let mut machines = vec![(machine.clone(), on_it.clone())];
-    for other in app.sightings.given_up.machines() {
-        if other != machine {
-            let on_other = waiting_on(app, &other, requests).await?.to_vec();
-            machines.push((other, on_other));
+    // Once, and before all that is read below.
+    let given_up = app.sightings.given_up.snapshot();
+    let mut unserved: HashSet<String> = if given_up.is_empty() {
+        on_it
+            .iter()
+            .filter(|it| it.for_a_job)
+            .map(|it| it.request.id.clone())
+            .collect()
+    } else {
+        let mut machines = vec![(machine.clone(), on_it.clone())];
+        for other in given_up.machines() {
+            if other != machine {
+                let on_other = waiting_on(app, &other, requests).await?.to_vec();
+                machines.push((other, on_other));
+            }
         }
-    }
-    // By name, so that the answer is the same whichever runner is asked about.
-    machines.sort_by(|(a, _), (b, _)| a.cmp(b));
-    // The room and who waits for it as of one moment: a request that a machine took
-    // since `requests` was read is in the one no more, nor its room in the other.
-    let mut read = app.database.begin().await?;
-    let coming = given_up::Coming::load(&app.sightings.given_up, &mut read).await?;
-    let order = warm_runner::admission_order(&mut read).await?;
-    drop(read);
-    let mut unserved = coming.without_a_place(&order, &machines);
+        // By name, so that the answer is the same whichever runner is asked about.
+        machines.sort_by(|(a, _), (b, _)| a.cmp(b));
+        // The room and who waits for it as of one moment: a request that a machine took
+        // since `requests` was read is in the one no more, nor its room in the other.
+        let mut read = app.database.begin().await?;
+        let coming = given_up::Coming::load(&given_up, &mut read).await?;
+        let order = warm_runner::admission_order(&mut read).await?;
+        drop(read);
+        coming.without_a_place(&order, &machines)
+    };
     unserved.retain(|id| {
         on_it.iter().any(|it| {
             it.request.id == *id
@@ -2117,6 +2127,14 @@ async fn wanted_place(
     let on_their_way: Vec<String> = {
         let mut connection = app.database.acquire().await?;
         let a_run_waits = a_run_waits || a_run_start_waits(&mut connection, pool_id).await?;
+        // The places of those noted are counted above, for whoever gets them: that may be
+        // an older job of another pool, and not the run.
+        let others: i64 = sqlx::query_scalar(OTHER_PLACES_COMING_BACK)
+            .bind(pool_id)
+            .bind(given_up.runners()?)
+            .fetch_one(&mut *connection)
+            .await?;
+        let a_run_waits = a_run_waits && others > 0;
         serde_json::from_str(
             &requests_with_a_place_coming(&mut connection, pool_id, a_run_waits).await?,
         )?
@@ -2131,7 +2149,7 @@ async fn wanted_place(
     .bind(serde_json::to_string(&unserved)?)
     .fetch_one(&app.database)
     .await?;
-    Ok(still_waits.then_some((machine, coming.count)))
+    Ok(still_waits.then_some((machine, given_up.count())))
 }
 
 /// The start requests that `machine` could take, and whether a job waits behind each.
@@ -2364,6 +2382,18 @@ const REQUESTS_WITH_A_PLACE_COMING: &str = concat!(
 const PLACES_COMING_BACK: &str = concat!(
     "SELECT ",
     gridops_core::unsettled_without_row!("?1", concat!("NOT ", gridops_core::not_coming_back!()))
+);
+
+/// [`PLACES_COMING_BACK`] without those of the runners `?2`, a JSON array.
+const OTHER_PLACES_COMING_BACK: &str = concat!(
+    "SELECT ",
+    gridops_core::unsettled_without_row!(
+        "?1",
+        concat!(
+            "left_over.workload_id NOT IN (SELECT value FROM json_each(?2)) AND NOT ",
+            gridops_core::not_coming_back!()
+        )
+    )
 );
 
 /// Those requests, as a JSON array, for which no idle runner is given up now: one

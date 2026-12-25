@@ -112,13 +112,15 @@ async fn places_come_free(fleet: &Fleet) -> Result<()> {
 }
 
 /// The same with no run waiting, but jobs of another pool that the warm runners
-/// cannot take: each costs one of them, and no more while its place is on its way
+/// cannot take: each costs one of them, and no more while its room is on its way
 /// (#437). Before, one went in each pass. The request for the minimum alone, with no
 /// job behind it, costs none (`warm_runner`, #405).
 #[tokio::test]
 async fn without_a_run_each_waiting_job_costs_one_warm_runner() -> Result<()> {
-    for (jobs, expected) in [(1, [2, 2, 2, 2]), (2, [2, 1, 1, 1])] {
-        let (fleet, runners) = jobs_of_another_pool(3, jobs).await?;
+    // The pools take turns: of three places the second goes to the request for the minimum
+    // of the warm runners' own pool, and the third to the second job.
+    for (jobs, expected) in [(1, [3, 3, 3, 3]), (2, [3, 2, 1, 1])] {
+        let (fleet, runners) = jobs_of_another_pool(4, jobs).await?;
         // At most two minutes apart, so within the time a place may take.
         fleet.pass().await?;
         let mut counts = vec![left(&fleet.setup.app.database, &runners).await?.len()];
@@ -158,6 +160,36 @@ async fn a_job_behind_an_older_request_gets_a_place_of_its_own() -> Result<()> {
     fleet.finish().await
 }
 
+/// A run of the warm runners' own pool waits behind an older job of another pool. The
+/// first place is that job's, so the run costs a runner of its own at once, though the
+/// place that comes back is one of the run's pool.
+#[tokio::test]
+async fn a_run_behind_an_older_job_does_not_wait_for_that_jobs_place() -> Result<()> {
+    let (fleet, runners) = jobs_of_another_pool(3, 1).await?;
+    let app = &fleet.setup.app;
+    let database = &app.database;
+    sql(
+        database,
+        "UPDATE workload_intents SET created_at=created_at-600000 WHERE pool_id='pool-two' AND status='queued'",
+    )
+    .await?;
+    another_run(database, 100, 1).await?;
+    fleet.pass().await?;
+    assert_eq!(left(database, &runners).await?.len(), 2, "the setup");
+    assert_eq!(noted(app).len(), 1, "the setup: it went for a waiting job");
+    let stays = left(database, &runners).await?[0];
+    let wanted = crate::wanted_place(
+        app,
+        "pool-gh",
+        &runners[stays],
+        true,
+        &mut crate::JobsRequests::new(),
+    )
+    .await?;
+    assert!(wanted.is_some(), "the run waits for the older job's place");
+    fleet.finish().await
+}
+
 /// Once the machine has proved the runner gone, the room is the job's: no other
 /// runner goes before admission has given it out. If something else takes the room,
 /// the job costs the next runner.
@@ -194,7 +226,7 @@ async fn a_place_that_came_free_costs_no_second_runner_unless_it_is_taken() -> R
 
 /// The machines that runners were given up on whose places still count.
 fn noted(app: &Reconciler) -> Vec<String> {
-    app.sightings.given_up.machines()
+    app.sightings.given_up.snapshot().machines()
 }
 
 /// A machine that is too small for the job's runner loses none for it.
@@ -272,7 +304,7 @@ async fn a_place_that_comes_free_in_the_middle_of_a_pass_is_the_jobs() -> Result
             "pool-gh",
             &runners[1],
             false,
-            &mut crate::JobsRequests::default(),
+            &mut crate::JobsRequests::new(),
         )
         .await?;
         assert_eq!(wanted.is_some(), taken, "the room is taken: {taken}");
