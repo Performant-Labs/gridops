@@ -3625,7 +3625,7 @@ async fn provision(
         None => fleet::choose_profile(app, pool, profiles)
             .await?
             .map(|(profile, behind)| (profile, behind || for_a_job.is_some())),
-        Some(run) => fleet::run_profile(app, pool, profiles, run)
+        Some(run) => fleet::run_profile(app, pool, builtin_enabled, profiles, run)
             .await?
             .map(|profile| (profile, true)),
     };
@@ -3764,7 +3764,8 @@ async fn run_start(
         }
     };
     let profiles = fleet::profiles(app, &pool.id).await?;
-    let Some(profile) = fleet::run_profile(app, pool, &profiles, run).await? else {
+    let Some(profile) = fleet::run_profile(app, pool, builtin_enabled, &profiles, run).await?
+    else {
         return Ok(if machines_only(&profiles) {
             RunStart::Impossible
         } else {
