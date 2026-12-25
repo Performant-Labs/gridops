@@ -263,12 +263,15 @@ jobs:
     timeout-minutes: 75
     # A fresh checkout builds everything once, so incremental compilation only
     # adds writes it never reuses, and full debug info is most of what lands in
-    # target/. Line tables keep test backtraces' file and line. Together they
+    # target/. Together they
     # cut the job's disk writes on a runner host whose disk is shared by every
     # runner on it (#358).
+    # The test programs leave out debug data: it was up to half of target/, and every program holds
+    # its own copy. A panic still names its file and line; a backtrace may name only functions.
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_DEV_STRIP: debuginfo
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
