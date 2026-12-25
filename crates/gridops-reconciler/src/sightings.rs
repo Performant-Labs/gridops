@@ -71,6 +71,8 @@ pub(super) struct Sightings {
     pub(super) unanswered: super::unanswered::Clocks,
     /// Which removals it has not confirmed (#452).
     pub(super) removals: super::removals::Removals,
+    /// Which runners were given up for a waiting job (#437).
+    pub(super) given_up: super::given_up::GivenUpRunners,
 }
 
 impl Sightings {
