@@ -368,6 +368,57 @@ async fn a_run_with_two_jobs_keeps_its_request_until_both_have_a_runner() -> Res
     fleet.finish().await
 }
 
+/// Both pools are first on shared machines, so each has a request for each of the three jobs
+/// that it has a place for (#472). They get three runners, whichever pool's machine has
+/// room, and no request is left.
+#[tokio::test]
+async fn a_run_with_several_requests_in_two_pools_gets_a_runner_for_each_job() -> Result<()> {
+    for order in [[HOST, OTHER_HOST], [OTHER_HOST, HOST]] {
+        let fleet = two_pools(3).await?;
+        let database = &fleet.setup.app.database;
+        room(database, HOST, 0).await?;
+        sql(
+            database,
+            r#"UPDATE runner_pools SET max_count=3 WHERE id='pool-gh';
+               UPDATE pool_execution_profiles SET config_json='{"first_on_shared_machines":true}';
+               UPDATE fleet_hosts SET max_pending_prepares=5"#,
+        )
+        .await?;
+        let paused = async |paused: bool| {
+            let state = format!(
+                "UPDATE runner_pools SET paused={},state='idle' WHERE id='pool-gh'",
+                i64::from(paused)
+            );
+            sql(database, &state).await
+        };
+        paused(true).await?;
+        pass_with(&fleet, 0).await?;
+        paused(false).await?;
+        pass_with(&fleet, 0).await?;
+        assert_eq!(
+            (
+                waiting_in_the_first(database).await?.len(),
+                waiting_in_the_other(database).await?.len()
+            ),
+            (3, 3),
+            "{order:?}, the setup: requests (in the first pool, in the other)"
+        );
+        for (host, runners) in order.into_iter().zip([2, 5]) {
+            room(database, host, runners).await?;
+            for _ in 0..3 {
+                pass_with(&fleet, 0).await?;
+                assert!(placed_for_the_run(database).await? <= 3, "{order:?}");
+            }
+            let placed = placed_for_the_run(database).await?;
+            assert_eq!(placed, 3.min(runners), "{order:?}, room on {host}");
+        }
+        let left = "SELECT COUNT(*) FROM workload_intents WHERE status='queued'";
+        assert_eq!(number(database, left).await?, 0, "{order:?}: requests left");
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
 /// Copies the start request `request` and its runner to `pool`.
 pub(super) async fn same_request_in(
     database: &SqlitePool,
