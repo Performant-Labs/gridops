@@ -102,3 +102,8 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.memchr]
 opt-level = 3
+
+# The same for the arithmetic of RSA (#468): most tests with a fake GitHub App make a
+# 2048-bit key, and unoptimized that alone takes seconds of processor time in each.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
