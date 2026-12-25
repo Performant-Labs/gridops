@@ -1906,7 +1906,8 @@ pub async fn platform_eligible(pool: &SqlitePool, profile_id: &str) -> Result<bo
 /// runner of repository `repository_id`, so that it takes one as soon as it can. Any
 /// machine that is not retired counts, also one that is full, silent, paused or has
 /// its backend off: when it is back, the run whose turn it is goes first. A run in a
-/// pool of repositories for which there is none waits for nothing there (#437).
+/// pool of repositories for which there is none waits for nothing there (#437). A
+/// grant from an earlier installation of the app is none.
 ///
 /// # Errors
 /// The read failed.
@@ -1921,8 +1922,9 @@ pub async fn repository_granted(
                                 AND b.architecture=p.architecture
             JOIN fleet_hosts h ON h.id=b.host_id
             JOIN host_target_grants g ON g.host_id=h.id AND g.allow_schedule=1 AND g.revoked_at IS NULL
-            JOIN fleet_ci_targets t ON t.id=g.target_id
-           WHERE p.id=? AND t.repository_id=? AND h.lifecycle_state!='retired'
+            JOIN fleet_ci_targets t ON t.id=g.target_id AND t.retired_at IS NULL
+            JOIN repositories r ON r.id=t.repository_id AND r.installation_id=t.installation_id
+           WHERE p.id=? AND r.id=? AND h.lifecycle_state!='retired'
              AND (p.runtime_kind!='native_process' OR g.allow_native=1)
              AND (p.requires_docker_socket=0 OR g.allow_docker_socket=1)
              AND (p.requires_interactive=0 OR g.allow_interactive=1) AND ",

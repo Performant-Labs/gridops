@@ -913,7 +913,7 @@ pub(super) async fn clean_up(
 /// turn comes when an administrator grants a machine its repository (#437). A run that
 /// one may serve keeps its turn for as long as that takes. An
 /// organization's runs all have one target, which the platform's own check covers.
-async fn may_be_served(
+pub(super) async fn may_be_served(
     app: &Reconciler,
     pool: &Pool,
     platform: &str,
@@ -1058,12 +1058,13 @@ pub(super) async fn hold_platforms_without_machines(
     if runs.is_empty() {
         return Ok(());
     }
+    // An open platform with whether the built-in host runs it too, which needs no grant.
     let (mut dark, mut open) = (Vec::new(), Vec::new());
     for profile in fleet::profiles(app, &pool.id).await? {
         let (placement, host) = platform_placement(pool, builtin_enabled, &profile);
         let host = host && placement != targets::Placement::Machines;
         if host || targets::platform_eligible(&app.database, &profile.id).await? {
-            open.push(profile);
+            open.push((profile, host));
         } else {
             dark.push(profile);
         }
@@ -1080,10 +1081,17 @@ pub(super) async fn hold_platforms_without_machines(
     for platform in &dark {
         let mut withdrawn = HashSet::<&str>::new();
         for (run, first, behind) in &runs {
-            if serves(platform, run)
-                && !open.iter().any(|profile| serves(profile, run))
-                && may_be_served(app, pool, &platform.id, run.repository_id).await?
+            if !serves(platform, run)
+                || !may_be_served(app, pool, &platform.id, run.repository_id).await?
             {
+                continue;
+            }
+            let mut starts_elsewhere = false;
+            for (profile, host) in &open {
+                starts_elsewhere |= serves(profile, run)
+                    && (*host || may_be_served(app, pool, &profile.id, run.repository_id).await?);
+            }
+            if !starts_elsewhere {
                 starting.hold(&platform.id, *first);
                 withdrawn.extend(behind);
             }

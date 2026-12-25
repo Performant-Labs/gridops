@@ -238,6 +238,14 @@ async fn a_machine_that_may_serve_a_repository_counts_also_when_it_can_not_now()
             false,
         ),
         (
+            "granted only for an earlier installation of the app",
+            "INSERT INTO installations (id,account_id,account_login,account_type,target_type,repository_selection,created_at,updated_at)
+               SELECT 77,account_id+1000,account_login,account_type,target_type,repository_selection,1,1 FROM installations LIMIT 1;
+             UPDATE repositories SET installation_id=77"
+                .to_owned(),
+            false,
+        ),
+        (
             "granted no runners",
             "UPDATE host_target_grants SET allow_schedule=0".to_owned(),
             false,

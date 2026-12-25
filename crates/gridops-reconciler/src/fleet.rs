@@ -209,7 +209,23 @@ pub(super) async fn run_profile<'a>(
         return Ok(None);
     }
     let configured = serde_json::from_str::<Vec<String>>(&pool.labels).unwrap_or_default();
-    Ok(targets::run_platform(&app.database, &pool.id, &configured, profiles, run).await?)
+    if pool.scope != "repository" {
+        return Ok(
+            targets::run_platform(&app.database, &pool.id, &configured, profiles, run).await?,
+        );
+    }
+    // Only one that may serve the run's repository, or can start runners without a
+    // machine: with more room another would be chosen every time, for nothing (#437).
+    let mut serving = Vec::with_capacity(profiles.len());
+    for profile in profiles {
+        if profile.input.placement != targets::Placement::Machines
+            || per_run::may_be_served(app, pool, &profile.id, run.repository_id).await?
+        {
+            serving.push(profile.clone());
+        }
+    }
+    let chosen = targets::run_platform(&app.database, &pool.id, &configured, &serving, run).await?;
+    Ok(chosen.and_then(|chosen| profiles.iter().find(|profile| profile.id == chosen.id)))
 }
 
 /// The repository with queued jobs counted for this platform (see

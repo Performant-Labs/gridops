@@ -237,6 +237,14 @@ pub(crate) const INTENT_TO_ADMIT: &str = concat!(
           WHERE i.id=?"
 );
 
+/// An intent for one run that found no room so far in a slice.
+struct RunWaiting {
+    pool: String,
+    platform: String,
+    made_at: i64,
+    operation: String,
+}
+
 pub(crate) async fn run_slice(
     pool: &SqlitePool,
     controller: &Principal,
@@ -260,9 +268,7 @@ pub(crate) async fn run_slice(
         scanned: rows.len(),
         ..SliceReport::default()
     };
-    // The intents for a run that found no room so far, each with its pool, its
-    // platform and when it was made.
-    let mut runs_waiting = Vec::<(String, String, i64, String)>::new();
+    let mut runs_waiting = Vec::<RunWaiting>::new();
     for row in rows {
         let operation_id: String = row.get("id");
         let (pool_id, profile_id): (String, String) = (row.get("pool_id"), row.get("profile_id"));
@@ -276,7 +282,12 @@ pub(crate) async fn run_slice(
             Some(AdmissionOutcome::Queued) => {
                 report.queued += 1;
                 if for_a_run {
-                    runs_waiting.push((pool_id, profile_id, created_at, operation_id));
+                    runs_waiting.push(RunWaiting {
+                        pool: pool_id,
+                        platform: profile_id,
+                        made_at: created_at,
+                        operation: operation_id,
+                    });
                 }
                 continue;
             }
@@ -286,16 +297,28 @@ pub(crate) async fn run_slice(
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         // Room may have come free since a run before this one found none, and it is
         // that run's: it is asked again under the same write lock, so this intent
-        // gets only what the run can't use (#437).
-        for (runs_pool, platform, made_at, run) in &runs_waiting {
-            let goes_first =
-                *runs_pool == pool_id && *platform == profile_id && *made_at < created_at;
-            if goes_first
-                && admit_operation(&mut tx, controller, run).await? == AdmissionOutcome::Admitted
-            {
-                report.queued -= 1;
-                report.admitted += 1;
+        // gets only what the run can't use (#437). Only if this one would get a place:
+        // most have a new reason to note, no more.
+        let is_ahead = |run: &RunWaiting| {
+            run.pool == pool_id && run.platform == profile_id && run.made_at < created_at
+        };
+        if runs_waiting.iter().any(is_ahead)
+            && evaluate(&mut tx, controller, &operation_id, Pass::Probe).await?
+                == Some(AdmissionOutcome::Admitted)
+        {
+            let (ahead, mut still_waiting): (Vec<_>, Vec<_>) =
+                runs_waiting.into_iter().partition(is_ahead);
+            for run in ahead {
+                match admit_operation(&mut tx, controller, &run.operation).await? {
+                    AdmissionOutcome::Admitted => {
+                        report.queued -= 1;
+                        report.admitted += 1;
+                    }
+                    AdmissionOutcome::Noop => report.queued -= 1,
+                    AdmissionOutcome::Queued => still_waiting.push(run),
+                }
             }
+            runs_waiting = still_waiting;
         }
         match admit_operation(&mut tx, controller, &operation_id).await? {
             AdmissionOutcome::Admitted => {
@@ -306,7 +329,12 @@ pub(crate) async fn run_slice(
                 tx.commit().await?;
                 report.queued += 1;
                 if for_a_run {
-                    runs_waiting.push((pool_id, profile_id, created_at, operation_id));
+                    runs_waiting.push(RunWaiting {
+                        pool: pool_id,
+                        platform: profile_id,
+                        made_at: created_at,
+                        operation: operation_id,
+                    });
                 }
             }
             AdmissionOutcome::Noop => tx.commit().await?,
@@ -326,8 +354,10 @@ pub(crate) enum AdmissionOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pass {
     /// Inside a read transaction: write nothing. An intent that stays queued
-    /// for the reason it already has is settled; anything else answers
-    /// `None`, for a [`Pass::Write`] under `BEGIN IMMEDIATE`.
+    /// for the reason it already has is settled, and one that a machine could
+    /// take now answers `Admitted`, though a [`Pass::Write`] may still withdraw
+    /// it. Anything else answers `None`. Both need a [`Pass::Write`] under
+    /// `BEGIN IMMEDIATE`.
     Probe,
     /// Inside `BEGIN IMMEDIATE`: write what the intent's outcome needs.
     Write,
@@ -455,7 +485,7 @@ async fn evaluate(
             continue;
         }
         if pass == Pass::Probe {
-            return Ok(None);
+            return Ok(Some(AdmissionOutcome::Admitted));
         }
         let needed = run_needs_a_placed_runner(tx, &intent.workload_id).await?;
         if needed == Some(false) {

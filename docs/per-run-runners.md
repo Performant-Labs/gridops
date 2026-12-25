@@ -258,10 +258,9 @@ of the other.
 - **Warm runners can be swapped for the same kind of runner** when the pool has a
   minimum above 0: while a run's runner holds the machine's room, each start for
   the minimum can cost another warm runner.
-- **A younger plain job can start before a run** in a pool of repositories, when
-  its repository is prioritised or has an older job waiting. Such a pool can also
-  hold back its plain jobs behind a run whose repository no machine is allowed to
-  serve.
+- **A younger plain job can start before a run** in a pool of repositories, on a
+  machine that is not allowed to serve the run's repository: the run holds back only
+  what it can use. The pool's next free place is the run's again.
 
 **A pool on fleet machines only whose `queueScaleFactor` is above 1.** While older
 plain jobs stay queued that nobody takes, a full pool can swap its idle runners for

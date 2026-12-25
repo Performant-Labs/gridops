@@ -353,6 +353,33 @@ async fn a_run_no_machine_may_serve_holds_back_no_plain_job() -> Result<()> {
     Ok(())
 }
 
+/// Two platforms run the run's job, and only the machine of one may serve its
+/// repository. The run gets its runner there, though the other has as much room.
+#[tokio::test]
+async fn a_run_goes_to_the_platform_that_may_serve_its_repository() -> Result<()> {
+    for may_serve in [HOST, super::blocked_starts::SECOND_HOST] {
+        let fleet = two_repositories("").await?;
+        let database = &fleet.setup.app.database;
+        add_platform(database, false, 8000).await?;
+        for host in [HOST, super::blocked_starts::SECOND_HOST] {
+            grant(database, host, host == may_serve).await?;
+        }
+        sql(database, &in_repository_11(100, &waiting_run(100, 1, 5))).await?;
+        for _ in 0..2 {
+            fleet.pass().await?;
+        }
+        let machines: Vec<String> = sqlx::query_scalar(
+            "SELECT p.host_id FROM workload_placements p JOIN runners r ON r.id=p.workload_id
+              WHERE r.target_run_id=100",
+        )
+        .fetch_all(database)
+        .await?;
+        assert_eq!(machines, [may_serve]);
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
 /// The machine loses the run's repository while the run's request waits. The
 /// request goes, and the plain jobs behind the run get theirs.
 #[tokio::test]
