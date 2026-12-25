@@ -261,6 +261,7 @@ struct PendingGitHubCleanup {
     github_runner_id: Option<i64>,
     runner_name: String,
     attempts: i64,
+    updated_at: i64,
 }
 
 /// The runner manager's runner list, opted in to a partial list: while a
@@ -2652,7 +2653,7 @@ async fn retry_github_runner_cleanup(app: &Reconciler) -> Result<()> {
     let now = now_millis();
     let pending = sqlx::query_as::<_, PendingGitHubCleanup>(
         r#"SELECT id,installation_id,target_owner,target_repository,github_runner_id,
-          runner_name,attempts FROM github_runner_cleanup
+          runner_name,attempts,updated_at FROM github_runner_cleanup
           WHERE next_attempt_at<=? ORDER BY next_attempt_at LIMIT 25"#,
     )
     .bind(now)
@@ -2691,10 +2692,17 @@ async fn retry_github_runner_cleanup(app: &Reconciler) -> Result<()> {
         .await;
         match result {
             Ok(()) => {
-                sqlx::query("DELETE FROM github_runner_cleanup WHERE id=?")
-                    .bind(&cleanup.id)
-                    .execute(&app.database)
-                    .await?;
+                // Renewed since it was read, it asks for another look: the runner may
+                // have registered itself after this one (#480).
+                let done =
+                    sqlx::query("DELETE FROM github_runner_cleanup WHERE id=? AND updated_at=?")
+                        .bind(&cleanup.id)
+                        .bind(cleanup.updated_at)
+                        .execute(&app.database)
+                        .await?;
+                if done.rows_affected() == 0 {
+                    continue;
+                }
                 system_audit(
                     app,
                     "runner.github_cleanup_completed",
