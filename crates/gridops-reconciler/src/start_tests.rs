@@ -7,7 +7,7 @@ use super::*;
 use gridops_core::{connect_database_path, gitlab::fake::FakeGitLab};
 use rsa::pkcs1::{EncodeRsaPrivateKey as _, LineEnding};
 use std::sync::{
-    Mutex,
+    Mutex, PoisonError,
     atomic::{AtomicBool, AtomicU64},
 };
 use tokio::sync::Semaphore;
@@ -952,6 +952,21 @@ pub(crate) struct Setup {
     directory: tempfile::TempDir,
 }
 
+/// A private key for the stand-in GitHub App, the same for every test of the
+/// program: making one takes a test build 0.2 s of processor time.
+pub(crate) fn app_key() -> Result<String> {
+    static KEY: Mutex<Option<String>> = Mutex::new(None);
+    let mut key = KEY.lock().unwrap_or_else(PoisonError::into_inner);
+    if key.is_none() {
+        *key = Some(
+            rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)?
+                .to_pkcs1_pem(LineEnding::LF)?
+                .to_string(),
+        );
+    }
+    key.clone().context("the key was just made")
+}
+
 impl Setup {
     /// A Tart pool (`pool-mac`, visited first) and a Docker pool
     /// (`pool-linux`), each wanting one runner, plus the pools in `extra`
@@ -969,8 +984,7 @@ impl Setup {
             .with_manager(reqwest::Url::parse(&manager_url)?, "manager-token")
             .with_log_directory(directory.join("logs"));
         let vault = Vault::new([0; 32], b"reconciler-test".to_vec());
-        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)?;
-        let key = key.to_pkcs1_pem(LineEnding::LF)?.to_string();
+        let key = app_key()?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             r#"
             INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES ('{builtin}','true',1);

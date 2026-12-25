@@ -36,6 +36,12 @@ pub async fn connect_database(config: &Config) -> Result<SqlitePool> {
 }
 
 pub async fn connect_database_path(path: &Path) -> Result<SqlitePool> {
+    #[cfg(any(test, feature = "test-support"))]
+    prepared::lay_down(path).await?;
+    open(path).await
+}
+
+async fn open(path: &Path) -> Result<SqlitePool> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).context("failed to create database directory")?;
     }
@@ -63,6 +69,42 @@ pub async fn connect_database_path(path: &Path) -> Result<SqlitePool> {
         .await
         .context("failed to migrate GridOps database")?;
     Ok(pool)
+}
+
+/// Test builds only: a new database starts as a copy of one that this process
+/// migrated before. Applying every migration takes 0.4 s of processor time in
+/// a test build, and nearly every test opens a new database. [`open`] still
+/// checks the copy's migrations, and applies any that is missing.
+#[cfg(any(test, feature = "test-support"))]
+mod prepared {
+    use std::path::Path;
+
+    use anyhow::{Context as _, Result};
+    use tokio::sync::Mutex;
+
+    /// The database's bytes, once there is one. Held while a file is made, so
+    /// that nobody opens one that is half written.
+    static DATABASE: Mutex<Option<Vec<u8>>> = Mutex::const_new(None);
+
+    /// Puts the copy at `path`, unless a file is there. The first call makes
+    /// the database the ordinary way, at its own `path`, and keeps its bytes.
+    pub(super) async fn lay_down(path: &Path) -> Result<()> {
+        let mut database = DATABASE.lock().await;
+        if path.exists() {
+            return Ok(());
+        }
+        if let Some(bytes) = database.as_ref() {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).context("failed to create database directory")?;
+            }
+            std::fs::write(path, bytes).context("failed to copy the prepared database")?;
+        } else {
+            // Closing the last connection moves the write-ahead log into the file.
+            super::open(path).await?.close().await;
+            *database = Some(std::fs::read(path).context("failed to read the prepared database")?);
+        }
+        Ok(())
+    }
 }
 
 async fn adopt_legacy_drizzle_schema(pool: &SqlitePool) -> Result<()> {
@@ -344,6 +386,98 @@ mod tests {
     use super::*;
     use sqlx::{Connection as _, Executor as _, SqliteConnection};
 
+    /// Everything in a database: its settings, its schema and every row.
+    /// When a migration ran, how long it took, and the time it wrote into a
+    /// setting are not compared.
+    async fn contents(pool: &SqlitePool) -> Result<Vec<String>> {
+        let mut found = Vec::new();
+        for setting in [
+            "application_id",
+            "auto_vacuum",
+            "encoding",
+            "journal_mode",
+            "page_size",
+            "user_version",
+        ] {
+            let value: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT CAST({setting} AS TEXT) FROM pragma_{setting}"
+            )))
+            .fetch_one(pool)
+            .await?;
+            found.push(format!("{setting}={value}"));
+        }
+        let schema: Vec<String> = sqlx::query_scalar(
+            "SELECT type||' '||name||' '||rootpage||' '||COALESCE(sql,'') FROM sqlite_master ORDER BY type,name",
+        )
+        .fetch_all(pool)
+        .await?;
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type='table' AND sql NOT LIKE 'CREATE VIRTUAL%' ORDER BY name",
+        )
+        .fetch_all(pool)
+        .await?;
+        for table in tables {
+            let columns: String = sqlx::query_scalar(
+                r#"SELECT group_concat('quote("'||name||'")', '||''|''||') FROM pragma_table_info(?)
+                    WHERE name NOT IN ('installed_on','execution_time')
+                      AND NOT (? = 'settings' AND name='updated_at')"#,
+            )
+            .bind(&table)
+            .bind(&table)
+            .fetch_one(pool)
+            .await?;
+            let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                r#"SELECT {columns} FROM "{table}" ORDER BY 1"#
+            )))
+            .fetch_all(pool)
+            .await?;
+            found.extend(rows.into_iter().map(|row| format!("{table}: {row}")));
+        }
+        found.extend(schema);
+        Ok(found)
+    }
+
+    /// Tests open a copy of a database this process migrated once, so the copy
+    /// must be what the migrations make.
+    #[tokio::test]
+    async fn a_new_database_in_a_test_is_a_copy_equal_to_a_migrated_one() -> Result<()> {
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-db-test-")
+            .tempdir()?;
+        let migrated = open(&directory.path().join("migrated.sqlite")).await?;
+        let expected = contents(&migrated).await?;
+        assert!(expected.len() > 200, "{} entries", expected.len());
+        let ran = "SELECT group_concat(installed_on||' '||execution_time) FROM _sqlx_migrations";
+        let mut runs = Vec::new();
+        for name in ["one.sqlite", "new/folder/two.sqlite"] {
+            let pool = connect_database_path(&directory.path().join(name)).await?;
+            let found = contents(&pool).await?;
+            for (found, expected) in found.iter().zip(&expected) {
+                assert_eq!(found, expected, "{name}");
+            }
+            assert_eq!(found.len(), expected.len(), "{name}");
+            runs.push(
+                sqlx::query_scalar::<_, String>(ran)
+                    .fetch_one(&pool)
+                    .await?,
+            );
+            // What one database gets is in no other.
+            sqlx::query("INSERT INTO settings (key,value,updated_at) VALUES ('copied','1',1)")
+                .execute(&pool)
+                .await?;
+            pool.close().await;
+        }
+        assert_eq!(runs[0], runs[1], "the migrations ran once for both");
+        let again = connect_database_path(&directory.path().join("one.sqlite")).await?;
+        let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settings WHERE key='copied'")
+            .fetch_one(&again)
+            .await?;
+        assert_eq!(kept, 1, "a database that exists is opened, not replaced");
+        again.close().await;
+        migrated.close().await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn fresh_database_applies_every_migration() -> Result<()> {
         let directory_temp = tempfile::Builder::new()
@@ -351,7 +485,7 @@ mod tests {
             .tempdir()?;
         let directory = directory_temp.path().to_path_buf();
         let path = directory.join("gridops.sqlite");
-        let pool = connect_database_path(&path).await?;
+        let pool = open(&path).await?;
         let tables = sqlx::query(
             "SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != '_sqlx_migrations'",
         )

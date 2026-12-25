@@ -47,7 +47,6 @@ use gridops_core::cache_gate::{StoredFinding, Unscanned, check, concerns};
 use gridops_core::connect_database_path;
 use gridops_core::fleet_health::Concern;
 use gridops_core::fleet_health::testdata::{self, SeededFleet};
-use rsa::pkcs1::{EncodeRsaPrivateKey as _, LineEnding};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -662,9 +661,7 @@ impl Harness {
         let url = serve(github.clone()).await?;
         let config = Config::from_env()?.with_github_api_url(reqwest::Url::parse(&url)?);
         let vault = Vault::new([0; 32], b"reconciler-test".to_vec());
-        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)?
-            .to_pkcs1_pem(LineEnding::LF)?
-            .to_string();
+        let key = crate::start_tests::app_key()?;
         if credential {
             for (name, value) in [("github.app_id", APP_ID), ("github.app_private_key", &key)] {
                 sqlx::query("INSERT INTO runtime_secrets (key,value,updated_at) VALUES (?,?,1)")

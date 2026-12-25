@@ -24,7 +24,7 @@
 //! request instead: without it, only the reconciler's version of a runner's
 //! deletion is tested. One test can't do without the API and is ignored for
 //! that reason. CI runs these tests both ways, that one included the second
-//! time (part 1 of the Rust tests). The API's own tests delete runners during
+//! time (part 4 of the Rust tests). The API's own tests delete runners during
 //! its own starts too (`fleet_http/delete_during_start.rs`).
 
 use std::{
