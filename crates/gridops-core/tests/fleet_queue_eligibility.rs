@@ -991,7 +991,7 @@ async fn a_runner_that_had_its_job_is_no_longer_its_runs() -> Result<()> {
     queue.job_of(99, Some(20)).await?;
     queue
         .sql("UPDATE runners SET ephemeral=1,last_job_id=99 WHERE busy=0;
-              UPDATE workflow_jobs SET status='completed',runner_name=(SELECT name FROM runners WHERE busy=0) WHERE id=99;")
+              UPDATE workflow_jobs SET status='completed',completed_at=unixepoch()*1000,runner_name=(SELECT name FROM runners WHERE busy=0) WHERE id=99;")
         .await?;
     queue.job_of(100, Some(21)).await?;
     queue.job_of(101, Some(20)).await?;
@@ -1013,10 +1013,16 @@ async fn a_runner_that_had_its_job_is_no_longer_its_runs() -> Result<()> {
     queue
         .sql(&format!(
             "UPDATE fleet_hosts SET lifecycle_state='active' WHERE id='{HOST_I}';
-             UPDATE workflow_jobs SET status='in_progress' WHERE id=99;"
+             UPDATE workflow_jobs SET status='in_progress',completed_at=NULL WHERE id=99;"
         ))
         .await?;
     assert_eq!(queue.scaler_owners().await?, elsewhere, "it has its job");
+
+    // Its job ended long ago and the machine still hasn't given the place back.
+    queue
+        .sql("UPDATE workflow_jobs SET status='completed',completed_at=unixepoch()*1000-660000 WHERE id=99;")
+        .await?;
+    assert_eq!(queue.scaler_owners().await?, elsewhere, "stuck");
     queue.close().await
 }
 
@@ -1071,6 +1077,41 @@ async fn the_smaller_platform_on_a_shared_machine_decides_the_room() -> Result<(
     assert_eq!(queue.demand().await?, (4, 2));
     assert_eq!(pools_over_their_machines(&queue.db).await?, []);
     queue.close().await
+}
+
+/// A large platform that runs on two machines and a small one on one of them: the large
+/// one doesn't take the machine on which the small one has more places.
+#[tokio::test]
+async fn a_large_platform_leaves_the_small_one_its_machine() -> Result<()> {
+    let large = "31600000-0000-4000-8000-0000000000a2";
+    for shared in [HOST_I, HOST_E] {
+        let mut sql = overflow_pools();
+        sql.push_str(&platform(
+            large,
+            "linux-host-i",
+            "native_process",
+            "linux",
+            "x64",
+            "target-gh",
+        ));
+        write!(
+            sql,
+            "UPDATE pool_execution_profiles SET cpu_millis=8000 WHERE id='{PINNED_PROFILE}';
+             UPDATE pool_execution_profiles SET cpu_millis=16000 WHERE id='{large}';
+             UPDATE profile_host_selectors SET host_id='{shared}' WHERE profile_id='{PINNED_PROFILE}';
+             INSERT INTO profile_host_selectors (profile_id,kind,host_id)
+               VALUES ('{large}','host','{HOST_I}'),('{large}','host','{HOST_E}');
+             INSERT INTO host_backends (id,host_id,domain_id,runtime_kind,execution_os,architecture,readiness,enabled,created_at,updated_at)
+               VALUES ('{HOST_I}-native','{HOST_I}','{HOST_I}-root','native_process','linux','x64','ready',1,1,1),
+                      ('{HOST_E}-native','{HOST_E}','{HOST_E}-root','native_process','linux','x64','ready',1,1,1);
+             UPDATE host_target_grants SET allow_native=1;"
+        )?;
+        let queue = Queue::new(&sql).await?;
+        queue.linux_jobs(6).await?;
+        assert_eq!(queue.demand().await?, (3, 3), "small ones on {shared}");
+        queue.close().await?;
+    }
+    Ok(())
 }
 
 /// A machine has no room for a platform that needs the Docker socket, or a desktop

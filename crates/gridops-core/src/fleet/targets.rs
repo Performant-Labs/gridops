@@ -1887,8 +1887,13 @@ impl Room {
         else {
             return;
         };
+        self.occupy(index, &backend);
+    }
+
+    /// Takes one runner's room of platform `index` on this backend.
+    fn occupy(&mut self, index: usize, backend: &(String, String)) {
         let request = self.request[index];
-        for domain in self.path(&backend) {
+        for domain in self.path(backend) {
             if let Some(free) = self.free.get_mut(&domain) {
                 for axis in 0..3 {
                     free[axis] -= request[axis];
@@ -1897,19 +1902,26 @@ impl Room {
         }
     }
 
-    /// Takes room for up to `limit` runners, of the platform with the most places, and
+    /// Takes room for up to `limit` runners, each where a platform has the most places on
+    /// one machine, as the automatic maximum counts, and
     /// says for how many there was: platforms that share a machine share its room.
     fn fill(&mut self, limit: i64) -> i64 {
         let mut placed = 0;
         while placed < limit {
-            let roomiest = (0..self.backends.len())
-                .map(|index| (self.slots(index), index))
-                .max()
-                .filter(|(slots, _)| *slots > 0);
-            let Some((_, index)) = roomiest else {
+            let room = &*self;
+            let roomiest = (0..room.backends.len())
+                .flat_map(|index| {
+                    room.backends[index]
+                        .iter()
+                        .map(move |backend| (room.fits(index, backend), index, backend))
+                })
+                .max_by_key(|(fits, ..)| *fits)
+                .filter(|(fits, ..)| *fits > 0);
+            let Some((_, index, backend)) = roomiest else {
                 break;
             };
-            self.take(index);
+            let backend = backend.clone();
+            self.occupy(index, &backend);
             placed += 1;
         }
         placed
@@ -2131,7 +2143,7 @@ async fn pinned_pools(connection: &mut SqliteConnection) -> Result<Vec<PinnedPoo
 /// room for runs, and [`PinnedMachines::started`] says whose it is. One from before its
 /// machine started anew is none, as in the pool's room under its maximum. Once a runner
 /// has had its only job, its place is coming back and is anybody's, if the machine may
-/// take a new runner.
+/// take a new runner. That is no longer waited for ten minutes after the job's end.
 ///
 /// A job of a run is also served by the place of a plain runner without a job, which
 /// makes way for it (#409), if the machine may take a new one and GitHub answers about
@@ -2174,7 +2186,12 @@ pub(crate) async fn pinned_rooms(
         " AND (runner.target_run_id IS NULL OR NOT ",
         crate::runner_out_of_sight!("runner"),
         ") AND NOT EXISTS (SELECT 1 FROM workflow_jobs its_job WHERE its_job.run_id=runner.target_run_id
-                             AND its_job.runner_name=runner.name AND its_job.status='in_progress')"
+                             AND its_job.runner_name=runner.name AND its_job.status='in_progress')
+            AND NOT (runner.ephemeral=1 AND runner.last_job_id IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM workflow_jobs had WHERE had.id=runner.last_job_id
+                 AND had.completed_at>unixepoch()*1000-",
+        crate::queue_timeout_millis!(),
+        "))"
     ))
     .bind(now - 45_000)
     .fetch_all(&mut *read)
