@@ -835,6 +835,87 @@ async fn a_pass_and_a_round_bring_an_automatic_limit_up_to_date() -> Result<()> 
     fleet.finish().await
 }
 
+/// The automatic limit of `pool-gh` as it is stored, and how many runners each of its
+/// machines holds.
+async fn limit_and_held(fleet: &Fleet, other: &str) -> Result<(i64, i64, i64)> {
+    let held = |host: &str| {
+        format!(
+            "SELECT COUNT(DISTINCT p.id) FROM workload_placements p JOIN capacity_allocations a ON a.placement_id=p.id
+              WHERE p.host_id='{host}' AND a.state!='released'"
+        )
+    };
+    Ok((
+        number(
+            fleet,
+            "SELECT max_count FROM runner_pools WHERE id='pool-gh'",
+        )
+        .await?,
+        number(fleet, &held(HOST)).await?,
+        number(fleet, &held(other)).await?,
+    ))
+}
+
+/// #492: two machines with two places each, all with a job, and one drains. A place that
+/// comes free on the other one gets its next runner at once, and the limit falls only as the
+/// draining machine empties.
+#[tokio::test]
+async fn a_draining_machine_costs_the_other_machines_no_place() -> Result<()> {
+    let (mut fleet, mut runners) = fleet_with(2, 10).await?;
+    room(&fleet, 2).await?;
+    let other = fleet.add_machine(1, 2_500).await?.to_string();
+    sql(
+        database(&fleet),
+        "UPDATE runner_pools SET min_count=4,desired_count=4 WHERE id='pool-gh';
+         UPDATE fleet_hosts SET max_pending_prepares=5",
+    )
+    .await?;
+    for _ in 0..2 {
+        runners.push(fleet.running().await?);
+    }
+    sql(
+        database(&fleet),
+        "UPDATE runners SET status='busy',busy=1;
+         UPDATE runner_pools SET min_count=0 WHERE id='pool-gh';
+         UPDATE pool_execution_profiles SET config_json=json_set(config_json,'$.automatic_limit',json('true')) WHERE pool_id='pool-gh'",
+    )
+    .await?;
+    for id in 1..=6 {
+        plain_job(&fleet, 100 + id, 5, LABEL).await?;
+    }
+    fleet.pass().await?;
+    assert_eq!(limit_and_held(&fleet, &other).await?, (4, 2, 2));
+
+    sql(
+        database(&fleet),
+        &format!("UPDATE fleet_hosts SET lifecycle_state='draining' WHERE id='{other}'"),
+    )
+    .await?;
+    fleet.pass().await?;
+    assert_eq!(
+        limit_and_held(&fleet, &other).await?,
+        (4, 2, 2),
+        "its runners still run"
+    );
+    ends(&fleet, &runners[0], 1).await?;
+    assert_eq!(limit_and_held(&fleet, &other).await?.1, 1, "one place free");
+    fleet.pass().await?;
+    assert_eq!(
+        limit_and_held(&fleet, &other).await?,
+        (4, 2, 2),
+        "the free place has its next runner"
+    );
+    for (ended, limit) in [(2, 3), (3, 2)] {
+        ends(&fleet, &runners[ended], ended as i64 + 1).await?;
+        fleet.pass().await?;
+        assert_eq!(
+            limit_and_held(&fleet, &other).await?,
+            (limit, 2, limit - 2),
+            "the draining machine gets no other runner"
+        );
+    }
+    fleet.finish().await
+}
+
 /// Merges wait all the time, and the ordinary pool got no place for an hour. Its
 /// requests are given up after ten minutes and made anew, and still the next place is
 /// its own; the one after that is the merges' again.
