@@ -429,6 +429,21 @@ pub async fn pool_room_for_runs(database: &SqlitePool, pool_id: &str) -> Result<
     .unwrap_or_default())
 }
 
+/// SQL: whether the pool `$pool` is first on the machines it shares (#461): its
+/// `firstOnSharedMachines`, which every save writes to all its current profiles.
+/// The pool loop goes over such pools first, since a request is placed as soon as
+/// it is made. Binds nothing.
+#[macro_export]
+macro_rules! pool_is_first_on_shared_machines {
+    ($pool:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM pool_execution_profiles first WHERE first.pool_id=",
+            $pool,
+            " AND first.archived_at IS NULL AND json_extract(first.config_json,'$.first_on_shared_machines')=1)"
+        )
+    };
+}
+
 /// SQL: the "Choose first" / "Choose last" tier (#310) of `runner_pools` row
 /// `$alias`: 0 for a first-marked pool, 1 for an unmarked one, 2 for a
 /// last-marked one. Every query that picks among compatible pools sorts by it

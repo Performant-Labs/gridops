@@ -358,6 +358,12 @@ pub struct FleetSettingsInput {
     /// memory has no room for it. Applies to runners placed after the save.
     #[serde(default)]
     pub in_memory_tmp: Option<bool>,
+    /// Whether the pool's waiting runners get a place that comes free on a
+    /// machine before those of the other pools there (#461). Left out, the
+    /// pool keeps its setting (off for a new pool). Applies at once, also to
+    /// runners that wait already.
+    #[serde(default)]
+    pub first_on_shared_machines: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -391,6 +397,9 @@ pub struct FleetSettings {
     pub exclusive_labels: bool,
     /// Whether the pool's Docker runners keep `/tmp` in memory.
     pub in_memory_tmp: bool,
+    /// Whether the pool's waiting runners come first on the machines it
+    /// shares with other pools.
+    pub first_on_shared_machines: bool,
 }
 
 /// The pool's current (not archived) profiles, oldest first.
@@ -482,7 +491,22 @@ pub async fn pool_fleet(
         host_ids,
         exclusive_labels,
         in_memory_tmp: pool_in_memory_tmp(pool, pool_id).await?,
+        first_on_shared_machines: pool_is_first(pool, pool_id).await?,
     }))
+}
+
+/// Whether the pool is first on the machines it shares (#461).
+async fn pool_is_first(
+    executor: impl SqliteExecutor<'_>,
+    pool_id: &str,
+) -> Result<bool, FleetError> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT ",
+        crate::pool_is_first_on_shared_machines!("?")
+    ))
+    .bind(pool_id)
+    .fetch_one(executor)
+    .await?)
 }
 
 /// Whether the pool's current profiles keep a runner's `/tmp` in memory
@@ -729,6 +753,10 @@ pub async fn save_pool_fleet(
     if in_memory_tmp && !in_memory_tmp_fits(IN_MEMORY_TMP_MIB, u64::from(input.memory_mib)) {
         return Err(FleetError::InvalidRequest(NO_ROOM_FOR_IN_MEMORY_TMP));
     }
+    let first = match input.first_on_shared_machines {
+        Some(first) => first,
+        None => pool_is_first(&mut *tx, pool_id).await?,
+    };
     let mode = serde_value(&input.mode)?;
     let disk = i64::try_from(input.disk_bytes).map_err(|_| FleetError::InvalidRequest("disk"))?;
     let mut kept = Vec::new();
@@ -854,6 +882,20 @@ pub async fn save_pool_fleet(
         .execute(&mut *tx)
         .await?;
     }
+    // Apart from the platforms above, and without a new revision: it changes no
+    // runner, and the requests that wait name the revision they were made for.
+    sqlx::query(
+        "UPDATE pool_execution_profiles SET updated_at=?1,
+           config_json=CASE WHEN ?2 THEN json_set(config_json,'$.first_on_shared_machines',json('true'))
+                            ELSE json_remove(config_json,'$.first_on_shared_machines') END
+         WHERE pool_id=?3 AND archived_at IS NULL
+           AND COALESCE(json_extract(config_json,'$.first_on_shared_machines'),0) IS NOT ?2",
+    )
+    .bind(now)
+    .bind(first)
+    .bind(pool_id)
+    .execute(&mut *tx)
+    .await?;
     match input.exclusive_labels {
         Some(true) => {
             sqlx::query("INSERT OR IGNORE INTO runner_pool_exclusive_labels (pool_id) VALUES (?)")

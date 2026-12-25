@@ -997,13 +997,16 @@ macro_rules! pool_query {
     };
 }
 
-/// Every pool, in the order a pass reconciles them: "Choose first" pools,
+/// Every pool, in the order a pass reconciles them: pools that are first on
+/// shared machines (#461) before the others; among each, "Choose first" pools,
 /// then unmarked, then "Choose last" (#310), each oldest first, so a pass
 /// raises the pools that should take work before their overflow.
 async fn load_pools(database: &SqlitePool) -> Result<Vec<Pool>> {
     Ok(sqlx::query_as::<_, Pool>(concat!(
         pool_query!(),
         " ORDER BY ",
+        gridops_core::pool_is_first_on_shared_machines!("p.id"),
+        " DESC,",
         gridops_core::pool_choice_tier!("p"),
         ",p.created_at,p.id"
     ))

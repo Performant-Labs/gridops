@@ -978,6 +978,47 @@ of the built-in host. See
 [In-memory `/tmp`](fleet-agent.md#in-memory-tmp) for what it means on the
 machine and what to do before a rollback.
 
+## First on shared machines
+
+Pools that share a machine take turns for a place that comes free there: every
+pool's first waiting runner comes before any pool's second, the oldest first. A
+short merge job can so wait behind long pull request jobs. One pool, such as
+the one for merge queue runs, can go first instead.
+
+`PUT /api/v1/fleet/pools/{pool_id}/profile` takes an optional boolean
+`firstOnSharedMachines` (default off):
+
+- **left out**: the pool keeps its setting. The web form sends none;
+- **`true`**: on every fleet machine the pool may use, its waiting runners are
+  placed before those of the pools that have it off. Several pools may have it
+  on; they take turns among themselves;
+- **`false`**: the pool takes turns with the others. With no pool on, the order
+  is the one above.
+
+`GET` (and the `PUT` response) returns it as `firstOnSharedMachines`, and the
+audit entry `fleet.pool.profile_saved` records it. It applies at once, also to
+runners that wait already, and replaces no runner. Send each platform with the
+`id` that `GET` shows: one without an `id` is saved as a new platform, and the
+runners that wait for the old one are asked for again.
+
+- Nothing that runs is stopped, and an idle runner of another pool keeps its
+  place.
+- No place is held empty. When the pool has nothing waiting, is at its maximum
+  or needs more room than came free, the other pools get the place.
+- The other pools don't starve: the pool takes no more than its own maximum, and
+  a platform of another pool that got no place for an hour gets the next one that
+  suits it, one runner before the pool's.
+- A pool that starts on the built-in host too, or whose circuit is open, is served
+  by the full pass only. While it is short of runners, the pools after it leave
+  its machines to that pass, so they may wait for the next one.
+- Within a pool the order stays as it was.
+- It does not decide which pool a job counts against; that is
+  [choose first and choose last](#choose-first-and-choose-last-pools).
+
+Before a rollback to a GridOps from before this setting, switch it off on every
+pool. An older version does not know the stored setting and places no runner for
+a pool that has it on.
+
 ## Choose-first and choose-last pools
 
 When several pools can run the same job (they serve its repository and carry

@@ -86,6 +86,8 @@ export const profileSchema = profileInputSchema.extend({
   exclusiveLabels: z.boolean().default(false),
   // In-memory /tmp (#394); a server from before it sends none.
   inMemoryTmp: z.boolean().default(false),
+  // First on shared machines (#461); a server from before it sends none.
+  firstOnSharedMachines: z.boolean().default(false),
 });
 export const profileResultSchema = z.strictObject({ item: profileSchema.nullable() });
 export const savedProfileResultSchema = z.strictObject({ item: profileSchema });

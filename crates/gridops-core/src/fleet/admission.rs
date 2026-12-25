@@ -120,6 +120,10 @@ struct OperatorConfiguration {
     /// [`super::targets::save_pool_fleet`] and absent when it is off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     in_memory_tmp: bool,
+    /// The pool's `firstOnSharedMachines` (#461), written the same way. Only
+    /// [`QUEUED_SCAN`] and the order of the pool loop read it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    first_on_shared_machines: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -143,16 +147,38 @@ macro_rules! runner_is_gone {
 }
 pub(super) use runner_is_gone;
 
+/// How long a platform of another pool goes without a place before its next
+/// request is tried ahead of a pool that is first on shared machines (#461).
+macro_rules! turn_after_millis {
+    () => {
+        "3600000"
+    };
+}
+
 /// The queued intents a slice looks at, in the order it tries them. Pools take
 /// turns: every pool's first waiting intent comes before any pool's second, so
 /// one busy pool can't starve the others. Within a pool, intents for a
 /// prioritised repository, or for one with a job queued longer than the pool's
 /// priority window, go first. An intent whose runner is gone is left out before
 /// the turns are given: such intents filled every slice of a pool, and its new
-/// ones were never looked at (#295). Binds now and the limit.
+/// ones were never looked at (#295).
+///
+/// Of the intents found that way, those of a pool that is first on shared
+/// machines (#461) are tried before the others, whatever their age. So that no
+/// pool starves, one intent goes ahead of them for each profile of another pool
+/// that had none admitted in the last hour. An intent's own age can't tell that:
+/// it is given up after [`super::targets::QUEUE_TIMEOUT_MILLIS`] and made anew.
+/// The limit is applied before that, so a first pool whose machines are away
+/// can't fill the slice. With no such pool in
+/// line the order is the one above. Binds now and the limit.
 pub(crate) const QUEUED_SCAN: &str = concat!(
-    "SELECT i.id,i.workload_id,i.generation,i.kind,i.pool_id,i.profile_id,i.target_id,
-                i.agent_run_id,i.expected_profile_revision,
+    "SELECT * FROM (
+         SELECT i.id,i.workload_id,i.generation,i.kind,i.pool_id,i.profile_id,i.target_id,
+                i.agent_run_id,i.expected_profile_revision,i.created_at,
+                EXISTS (SELECT 1 FROM pool_execution_profiles first
+                         WHERE first.id=i.profile_id
+                           AND json_extract(first.config_json,'$.first_on_shared_machines')=1
+                ) AS is_first,
                 ROW_NUMBER() OVER (
                   PARTITION BY i.pool_id
                   ORDER BY CASE WHEN EXISTS (
@@ -166,7 +192,7 @@ pub(crate) const QUEUED_SCAN: &str = concat!(
                          AND wr.status IN ('requested','queued','pending','waiting','in_progress')
                         JOIN workflow_jobs wj ON wj.run_id=wr.id AND wj.status='queued'
                        WHERE t.id=i.target_id
-                         AND wj.created_at <= ? - 60000*COALESCE(
+                         AND wj.created_at <= ?1 - 60000*COALESCE(
                            (SELECT wait_minutes FROM runner_pool_priorities WHERE pool_id=i.pool_id),10)
                     ) THEN 0 ELSE 1 END,i.created_at,i.id
                 ) AS turn
@@ -177,7 +203,18 @@ pub(crate) const QUEUED_SCAN: &str = concat!(
     runner_is_gone!(),
     "
           ORDER BY turn,i.created_at,i.id
-          LIMIT ?"
+          LIMIT ?2) waits
+       ORDER BY CASE WHEN is_first THEN 1
+                     WHEN MAX(is_first) OVER ()
+                      AND ROW_NUMBER() OVER (PARTITION BY pool_id,profile_id ORDER BY turn)=1
+                      AND NOT EXISTS (SELECT 1 FROM workload_intents placed
+                            WHERE placed.status='admitted' AND placed.pool_id=waits.pool_id
+                              AND placed.profile_id=waits.profile_id
+                              AND placed.created_at > ?1 - ",
+    turn_after_millis!(),
+    ") THEN 0
+                     ELSE 2 END,
+                turn,created_at,id"
 );
 
 /// The intent [`evaluate`] settles, with its operation. Binds the intent.

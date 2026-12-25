@@ -45,6 +45,8 @@ mod compat;
 mod delete_during_start;
 #[path = "fleet_http/disk_alerts.rs"]
 mod disk_alerts;
+#[path = "fleet_http/first_on_shared_machines.rs"]
+mod first_on_shared_machines;
 #[path = "fleet_http/host_delete.rs"]
 mod host_delete;
 #[path = "fleet_http/in_memory_tmp.rs"]
