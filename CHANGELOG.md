@@ -107,6 +107,8 @@ Known problems in the current release are in the README's
   no place for an hour gets the next one. No migration and no agent change. Switch it off before a
   rollback. See
   [First on shared machines](docs/fleet-api.md#first-on-shared-machines). (#461)
+- A pool that is first on shared machines also gets a place that comes free in
+  the middle of a round. It went to an ordinary runner before. (#461)
 - A pool's maximum can be automatic: the sum of the places on its active
   machines, which follows when a machine joins, drains or gets another budget.
   Off by default; `GET .../capacity` also shows the places per machine. No

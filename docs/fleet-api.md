@@ -1063,6 +1063,9 @@ runners that wait for the old one are asked for again.
 
 - Nothing that runs is stopped, and an idle runner of another pool keeps its
   place.
+- A place that comes free while GridOps goes through the waiting runners goes to
+  the pool too: its waiting runners are tried again right before one of another
+  pool takes a place.
 - No place is held empty. When the pool has nothing waiting, is at its maximum
   or needs more room than came free, the other pools get the place.
 - The other pools don't starve: the pool takes no more than its own maximum, and

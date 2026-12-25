@@ -4776,8 +4776,13 @@ async fn requests_of_runners_that_are_gone_are_cancelled_and_no_others() -> Resu
     database.close().await
 }
 
+#[path = "admission_turns_tests.rs"]
+mod turns_tests;
+
 #[path = "admission_lock_tests.rs"]
 mod lock_tests;
+#[path = "admission_shared_tests.rs"]
+mod shared_tests;
 
 /// Nearly every runner row is a deleted one, and the pool's count runs inside
 /// admission's write transaction.
