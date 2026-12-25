@@ -242,7 +242,7 @@ async fn a_request_whose_place_is_coming_back_wants_no_other_runners_place() -> 
         "the setup: the run's request still waits for the machine: {on_machine:?}"
     );
     assert!(
-        request_that_wants_its_place(
+        wanted_place(
             app,
             "pool-gh",
             &runners[stays],

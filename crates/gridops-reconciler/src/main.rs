@@ -729,8 +729,18 @@ async fn reconcile(app: &Reconciler) -> Result<()> {
     if let Err(error) = gitlab_lifecycle::maybe_sweep(app).await {
         tracing::warn!(error = ?error, "GitLab orphaned runner sweep failed");
     }
-    if let Err(error) = fleet::tick(app).await {
-        tracing::warn!(error = ?error, "fleet reconciliation pass failed");
+    let free_again = given_up::free_again(app).await.unwrap_or_else(|error| {
+        tracing::warn!(error = ?error, "could not read whether the places of given up runners are free");
+        Vec::new()
+    });
+    match fleet::tick(app).await {
+        // What of their room is left is as free as any other from here on.
+        Ok(()) => {
+            for runner in free_again {
+                app.sightings.given_up.forget(&runner);
+            }
+        }
+        Err(error) => tracing::warn!(error = ?error, "fleet reconciliation pass failed"),
     }
     fleet_health_passes(&app.database).await;
     let provisioning_paused = setting_bool(&app.database, "provisioningPaused", false).await;
@@ -1853,7 +1863,7 @@ impl Lookups {
 /// a machine indefinitely.
 ///
 /// A GitHub runner that listens is only given up for a job that waits behind a
-/// start request ([`request_that_wants_its_place`]), and that it cannot take
+/// start request ([`wanted_place`]), and that it cannot take
 /// itself: a job it could take keeps it (#405). A request with no job behind it is
 /// the pool's own replacement of a runner that finished: giving up a warm runner
 /// for it only gets a cold one of the same kind. One that is offline for good is
@@ -1920,17 +1930,13 @@ async fn evict_idle_fleet_runner(
             GivesUp::Nothing => continue,
             GivesUp::ADeadRunner => {}
             GivesUp::AWarmRunner => {
-                match request_that_wants_its_place(
-                    app,
-                    &pool.id,
-                    &runner.id,
-                    a_run_waits,
-                    &mut requests,
-                )
-                .await
-                {
+                match wanted_place(app, &pool.id, &runner.id, a_run_waits, &mut requests).await {
                     // Another pass may have given one up for it just now.
-                    Ok(Some(request)) if app.sightings.given_up.note(&request, &runner.id) => {}
+                    Ok(Some((machine, count)))
+                        if app
+                            .sightings
+                            .given_up
+                            .note(&runner.id, &pool.id, &machine, count) => {}
                     Ok(_) => continue,
                     Err(error) => {
                         tracing::warn!(runner_id = %runner.id, error = ?error, "could not read whether a job waits for an idle runner's place; keeping it");
@@ -1946,17 +1952,18 @@ async fn evict_idle_fleet_runner(
                 delete_runner(app, view, pool, runner).await
             }
             Ok(per_run::Claim::Needed) => {
-                app.sightings.given_up.stays(&runner.id);
+                app.sightings.given_up.forget(&runner.id);
                 continue;
             }
             Ok(per_run::Claim::Refused) => {
-                app.sightings.given_up.stays(&runner.id);
+                app.sightings.given_up.forget(&runner.id);
                 return Ok(false);
             }
             Err(error) => Err(error),
         };
-        if !matches!(gone, Ok(true)) {
-            app.sightings.given_up.stays(&runner.id);
+        // It may have failed only once the runner was gone, and then its place comes.
+        if !matches!(gone, Ok(true)) && in_service(app, &runner.id).await.unwrap_or(true) {
+            app.sightings.given_up.forget(&runner.id);
         }
         if matches!(gone, Ok(false)) {
             per_run::release(app, runner).await?;
@@ -1965,6 +1972,16 @@ async fn evict_idle_fleet_runner(
     }
     lookups.look_at(app, pool, &kept).await?;
     Ok(false)
+}
+
+/// Whether the runner has not been removed.
+async fn in_service(app: &Reconciler, runner: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM runners WHERE id=? AND deleted_at IS NULL)",
+    )
+    .bind(runner)
+    .fetch_one(&app.database)
+    .await?)
 }
 
 /// Claims `runner` for its removal ([`CLAIM_IDLE_FLEET_RUNNER`]), if it can.
@@ -2045,73 +2062,93 @@ async fn a_run_start_waits(connection: &mut SqliteConnection, pool_id: &str) -> 
         .is_some())
 }
 
-/// The queued start request with a job behind it that would be served on the place of
-/// the idle runner `runner_id` of `pool_id`: a request of any pool that could be
-/// placed on the runner's machine. That the runner cannot take the job itself is
-/// known already: else it would be none of [`idle_fleet_runners`]. A request that
-/// waits because its own pool is full is helped only by a runner of that pool. One
-/// that a runner was given up for just now needs no other ([`given_up`], #437), nor
-/// does one of this pool whose place is on its way back while a run waits
-/// ([`requests_with_a_place_coming`]).
-/// What is in `requests` (by machine) is read once per pass of the eviction, and each
-/// pool's demand once per pass of the reconciler ([`demands::PassDemands`]).
-async fn request_that_wants_its_place(
+/// The queued start requests with a job behind them that a machine could take, by
+/// machine. Read once per eviction of a pool.
+type JobsRequests = std::collections::HashMap<String, Vec<warm_runner::QueuedRequest>>;
+
+/// The machine of the idle runner `runner_id` of `pool_id`, if a job waits there that
+/// would be served on its place: one behind a start request of any pool that the
+/// machine could take. With it comes the count for [`given_up::GivenUpRunners::note`].
+/// That the runner cannot take the job itself is known already: else it would be none
+/// of [`idle_fleet_runners`]. A request that waits because its own pool is full is
+/// helped only by a runner of that pool. One that gets the room of a runner given up
+/// already needs no other ([`given_up`], #437), nor does one of this pool whose place
+/// is on its way back while a run waits ([`requests_with_a_place_coming`]).
+async fn wanted_place(
     app: &Reconciler,
     pool_id: &str,
     runner_id: &str,
     a_run_waits: bool,
-    requests: &mut std::collections::HashMap<String, Vec<warm_runner::QueuedRequest>>,
-) -> Result<Option<String>> {
+    requests: &mut JobsRequests,
+) -> Result<Option<(String, u64)>> {
     let Some(machine) = warm_runner::machine_of(&app.database, runner_id).await? else {
         return Ok(None);
     };
-    if !requests.contains_key(&machine) {
-        let mut queued = warm_runner::queued_requests_on(&app.database, &machine).await?;
-        let served: Vec<String> = {
-            let mut connection = app.database.acquire().await?;
-            let a_run_waits = a_run_waits || a_run_start_waits(&mut connection, pool_id).await?;
-            serde_json::from_str(
-                &requests_with_a_place_coming(&mut connection, pool_id, a_run_waits).await?,
-            )?
-        };
-        let given_up_for = given_up::served(app).await?;
-        queued.retain(|request| {
-            !served.contains(&request.id)
-                && !given_up_for.contains(&request.id)
-                && (request.pool_id == pool_id
-                    || request.reason.as_deref() != Some("pool_capacity_exhausted"))
-        });
-        requests.insert(machine.clone(), queued);
+    let mut coming = given_up::Coming::load(app).await?;
+    let mut served = HashSet::new();
+    for other in coming.machines() {
+        let on_it = with_a_job_on(app, pool_id, &other, requests).await?;
+        coming.holds(&other, on_it.iter(), &mut served);
     }
-    let on_machine = &requests[&machine];
-    let mut asked = std::collections::HashSet::new();
-    for request in on_machine {
-        if !asked.insert(&request.pool_id) {
-            continue;
-        }
-        let demand = app
-            .demands
-            .of(
-                &app.database,
-                &request.pool_id,
-                request.queue_scale_factor,
-                &app.sightings.last_shown(),
-            )
-            .await?;
-        let with_a_job = demand
-            .queued_starts
-            .iter()
-            .filter(|start| start.for_a_job)
-            .find_map(|start| {
-                on_machine.iter().find(|queued| {
-                    queued.pool_id == request.pool_id && queued.runner == start.runner
-                })
-            });
-        if let Some(queued) = with_a_job {
-            return Ok(Some(queued.id.clone()));
-        }
+    let on_machine = with_a_job_on(app, pool_id, &machine, requests).await?;
+    if on_machine
+        .iter()
+        .all(|request| served.contains(&request.id))
+    {
+        return Ok(None);
     }
-    Ok(None)
+    let on_their_way: Vec<String> = {
+        let mut connection = app.database.acquire().await?;
+        let a_run_waits = a_run_waits || a_run_start_waits(&mut connection, pool_id).await?;
+        serde_json::from_str(
+            &requests_with_a_place_coming(&mut connection, pool_id, a_run_waits).await?,
+        )?
+    };
+    let wanted = on_machine
+        .iter()
+        .any(|request| !served.contains(&request.id) && !on_their_way.contains(&request.id));
+    Ok(wanted.then_some((machine, coming.count)))
+}
+
+/// The start requests with a job behind them that `machine` could take, but for those
+/// that no runner of `pool_id` helps. Each pool's demand is read once per pass of the
+/// reconciler ([`demands::PassDemands`]).
+async fn with_a_job_on<'a>(
+    app: &Reconciler,
+    pool_id: &str,
+    machine: &str,
+    requests: &'a mut JobsRequests,
+) -> Result<&'a [warm_runner::QueuedRequest]> {
+    if !requests.contains_key(machine) {
+        let mut queued = warm_runner::queued_requests_on(&app.database, machine).await?;
+        queued.retain(|request| request.pool_id == pool_id || !request.waits_for_its_pool());
+        let mut asked = HashSet::new();
+        let mut with_a_job = HashSet::new();
+        for request in &queued {
+            if !asked.insert(&request.pool_id) {
+                continue;
+            }
+            let demand = app
+                .demands
+                .of(
+                    &app.database,
+                    &request.pool_id,
+                    request.queue_scale_factor,
+                    &app.sightings.last_shown(),
+                )
+                .await?;
+            with_a_job.extend(
+                demand
+                    .queued_starts
+                    .iter()
+                    .filter(|start| start.for_a_job)
+                    .map(|start| start.runner.clone()),
+            );
+        }
+        queued.retain(|request| with_a_job.contains(&request.runner));
+        requests.insert(machine.to_owned(), queued);
+    }
+    Ok(&requests[machine])
 }
 
 /// Whether GitHub's word lets waiting work take the place of `runner`, running
@@ -2311,8 +2348,8 @@ const PLACES_COMING_BACK: &str = concat!(
 
 /// Those requests, as a JSON array, for which no idle runner is given up now: one
 /// place costs one runner, for a plain request as for a run's (#409). Only while
-/// a run waits for the pool. Otherwise there are none, and a runner may go in each
-/// pass for work that waits, as it always could (#405).
+/// a run waits for the pool. Otherwise there are none here; what the runners given up
+/// for a job leave behind counts always ([`given_up`], #437).
 async fn requests_with_a_place_coming(
     connection: &mut SqliteConnection,
     pool_id: &str,

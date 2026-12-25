@@ -296,8 +296,9 @@ Known problems in the current release are in the README's
 - **A waiting job costs one warm runner, not one in each pass.** On a full machine a
   job that the idle runners there can't take used to cost one of them every pass
   until the first place was free, so a pool could lose all its warm runners for one
-  job. GridOps now remembers which request it gave a runner up for. After a restart a
-  request may cost one more. No migration. (#437)
+  job. GridOps now counts the room that is on its way back. A job whose runner needs
+  more room than one runner frees costs as many as it needs. After a restart a job may
+  cost one more. No migration. (#437)
 - **An idle runner that GitHub gives no answer about no longer holds up a waiting
   run without a limit.** After 5 minutes of errors about one runner the pool's
   Events show a warning; after 10 its place no longer counts as room for a run,

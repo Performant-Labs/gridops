@@ -157,16 +157,104 @@ async fn a_place_that_came_free_costs_no_second_runner_unless_it_is_taken() -> R
             .await?;
         }
         let mut counts = Vec::new();
-        for _ in 0..3 {
+        // Three minutes apart: the first place counts no longer by then only since it is
+        // free, and that of a second runner still does.
+        for _ in 0..2 {
             seen_listening(&fleet.setup).await?;
             fleet.pass().await?;
             counts.push(left(database, &runners).await?.len());
         }
-        let expected = if taken { [2, 1, 1] } else { [2, 2, 2] };
+        let expected = if taken { [1; 2] } else { [2; 2] };
         assert_eq!(counts, expected, "the room is taken: {taken}");
         fleet.finish().await?;
     }
     Ok(())
+}
+
+/// The place comes free between two steps of a pass, after admission and before a
+/// runner is given up. The job costs no other one then: the next pass gives it the
+/// room. If something else has it already, the job costs another at once.
+#[tokio::test]
+async fn a_place_that_comes_free_in_the_middle_of_a_pass_is_the_jobs() -> Result<()> {
+    for taken in [false, true] {
+        let (fleet, runners) = jobs_of_another_pool(3, 1).await?;
+        let app = &fleet.setup.app;
+        for _ in 0..2 {
+            fleet.pass().await?;
+        }
+        assert_eq!(left(&app.database, &runners).await?, [1, 2], "the setup");
+        places_come_free(&fleet).await?;
+        if taken {
+            sql(
+                &app.database,
+                "UPDATE host_resource_domains SET cpu_millis=cpu_millis-1000",
+            )
+            .await?;
+        }
+        let wanted = crate::wanted_place(
+            app,
+            "pool-gh",
+            &runners[1],
+            false,
+            &mut std::collections::HashMap::new(),
+        )
+        .await?;
+        assert_eq!(wanted.is_some(), taken, "the room is taken: {taken}");
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
+/// The job's pool asks for one runner more after the first warm runner went, and the
+/// job now counts for that newer request. It still is one job (#437).
+#[tokio::test]
+async fn a_newer_request_of_the_jobs_pool_costs_no_second_runner() -> Result<()> {
+    let (fleet, runners) = jobs_of_another_pool(3, 1).await?;
+    let database = &fleet.setup.app.database;
+    fleet.pass().await?;
+    let mut counts = vec![left(database, &runners).await?.len()];
+    sql(
+        database,
+        "UPDATE runner_pools SET min_count=2,desired_count=2,max_count=MAX(max_count,2) WHERE id='pool-two'",
+    )
+    .await?;
+    for _ in 1..4 {
+        the_clock_moves(1).await;
+        fleet.pass().await?;
+        counts.push(left(database, &runners).await?.len());
+    }
+    assert_eq!(
+        number(
+            database,
+            "SELECT COUNT(*) FROM workload_intents WHERE pool_id='pool-two' AND status='queued'"
+        )
+        .await?,
+        2,
+        "the setup: a second request"
+    );
+    assert_eq!(counts, [2; 4], "warm runners after each pass");
+    fleet.finish().await
+}
+
+/// A job whose runner needs the room of two costs two warm runners, and not a third.
+#[tokio::test]
+async fn a_job_that_needs_more_room_costs_as_many_runners_as_it_needs() -> Result<()> {
+    let (fleet, runners) = jobs_of_another_pool(3, 1).await?;
+    let database = &fleet.setup.app.database;
+    sql(
+        database,
+        "UPDATE pool_execution_profiles SET cpu_millis=2000 WHERE pool_id='pool-two'",
+    )
+    .await?;
+    fleet.pass().await?;
+    let mut counts = vec![left(database, &runners).await?.len()];
+    for _ in 1..4 {
+        the_clock_moves(1).await;
+        fleet.pass().await?;
+        counts.push(left(database, &runners).await?.len());
+    }
+    assert_eq!(counts, [2, 1, 1, 1], "warm runners after each pass");
+    fleet.finish().await
 }
 
 /// A place the machine doesn't give back holds the job up for five minutes only.
@@ -184,7 +272,7 @@ async fn a_place_that_does_not_come_back_costs_another_runner_after_five_minutes
 }
 
 /// A runner that stays after all, since GitHub doesn't confirm that it has no job
-/// (#452), served nothing: the next one goes for the job.
+/// (#452), leaves no place: the next one goes for the job, in the next pass.
 #[tokio::test]
 async fn a_runner_that_stays_does_not_count_as_given_up() -> Result<()> {
     let (fleet, runners) = jobs_of_another_pool(2, 1).await?;
@@ -203,10 +291,10 @@ async fn a_runner_that_stays_does_not_count_as_given_up() -> Result<()> {
             format!("/orgs/octo-org/actions/runners/{github}"),
             (500, json!({ "message": "It broke" })),
         );
-    for _ in 0..3 {
-        fleet.pass().await?;
-        seen_listening(&fleet.setup).await?;
-    }
+    fleet.pass().await?;
+    assert_eq!(left(database, &runners).await?, [0, 1], "the setup");
+    seen_listening(&fleet.setup).await?;
+    fleet.pass().await?;
     assert_eq!(left(database, &runners).await?, [0]);
     fleet.finish().await
 }

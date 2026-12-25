@@ -288,9 +288,15 @@ One thing changes for a pool that serves no per-run label too:
 
 Everything else is as it was. In particular an idle runner on a machine gives way
 when a request waits there for a job that the runner can't take, of its own pool or
-another. Each such request costs one runner: no other goes for it until the machine
-has proved the first one gone and the request had its chance at the room, or five
-minutes are over (#437).
+another, and the runner's own pool has a request waiting too: a pool that has all the
+runners it wants makes no room for others.
+
+A waiting job costs as many idle runners as its own runner needs room for, mostly one
+(#437). No other goes for it while that room is on its way back or free, unless
+something else takes the room, or the machine hasn't proved the first runner gone
+within five minutes. The room is not reserved: another request that fits can take it
+first, so a job that needs the room of several runners may wait longer on a machine
+where smaller requests wait too.
 
 ## Runners on machines that say nothing
 

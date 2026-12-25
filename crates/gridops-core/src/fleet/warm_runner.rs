@@ -22,6 +22,19 @@ pub struct QueuedRequest {
     pub queue_scale_factor: i64,
     /// Why it waits, as admission last recorded it.
     pub reason: Option<String>,
+    /// What its runner reserves on a machine.
+    pub cpu_millis: i64,
+    pub memory_mib: i64,
+    pub disk_bytes: i64,
+}
+
+impl QueuedRequest {
+    /// Whether it waits since its own pool is full: then only the place of a runner of
+    /// that pool helps.
+    #[must_use]
+    pub fn waits_for_its_pool(&self) -> bool {
+        self.reason.as_deref() == Some("pool_capacity_exhausted")
+    }
 }
 
 /// The machine the runner `runner_id` is placed on now.
@@ -51,8 +64,10 @@ pub async fn queued_requests_on(
 ) -> Result<Vec<QueuedRequest>, FleetError> {
     let now = crate::now_millis();
     Ok(sqlx::query_as(concat!(
-        "SELECT i.id,i.workload_id AS runner,i.pool_id,rp.queue_scale_factor,i.reason_code AS reason
+        "SELECT i.id,i.workload_id AS runner,i.pool_id,rp.queue_scale_factor,i.reason_code AS reason,
+                platform.cpu_millis,platform.memory_mib,platform.disk_bytes
            FROM workload_intents i JOIN runner_pools rp ON rp.id=i.pool_id
+           JOIN pool_execution_profiles platform ON platform.id=i.profile_id
           WHERE i.status='queued' AND i.kind='ci_runner'
             AND COALESCE(i.reason_code,'') NOT IN ('machines_busy_preparing','machines_failing_starts') AND EXISTS (",
         crate::fleet_authorized_backends!("i.profile_id"),
