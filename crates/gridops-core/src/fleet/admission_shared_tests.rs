@@ -99,16 +99,11 @@ async fn placed(database: &Database) -> Result<Vec<String>> {
     .await?)
 }
 
-/// The merge pool's request is tried first and finds the machine full; the fixture's runner
-/// ends right then, before the slice comes to the ordinary request.
-#[tokio::test]
-async fn a_place_freed_in_the_middle_of_a_slice_goes_to_the_first_pool() -> Result<()> {
-    let database = full_machine(1000).await?;
-    ask(&database, "ordinary", "legacy-pool", PROFILE).await?;
-    ask(&database, "merge", "merges", MERGES).await?;
+/// Ends the fixture's runner at the moment a request of `pool` finds the machine full.
+async fn ends_when_refused(database: &Database, pool: &str) -> Result<()> {
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE TRIGGER ends AFTER UPDATE OF reason_code ON workload_intents
-           WHEN NEW.pool_id='merges' AND NEW.reason_code IS NOT NULL BEGIN
+           WHEN NEW.pool_id='{pool}' AND NEW.reason_code IS NOT NULL BEGIN
            UPDATE workload_placements SET local_absence_proven_at=1,delayed_starts_excluded_at=1,state='cleaned'
             WHERE id='{FIXTURE_PLACEMENT}' AND state!='cleaned';
            UPDATE capacity_allocations SET state='released',released_at=1
@@ -117,6 +112,17 @@ async fn a_place_freed_in_the_middle_of_a_slice_goes_to_the_first_pool() -> Resu
     )))
     .execute(&database.pool)
     .await?;
+    Ok(())
+}
+
+/// The merge pool's request is tried first and finds the machine full; the fixture's runner
+/// ends right then, before the slice comes to the ordinary request.
+#[tokio::test]
+async fn a_place_freed_in_the_middle_of_a_slice_goes_to_the_first_pool() -> Result<()> {
+    let database = full_machine(1000).await?;
+    ask(&database, "ordinary", "legacy-pool", PROFILE).await?;
+    ask(&database, "merge", "merges", MERGES).await?;
+    ends_when_refused(&database, "merges").await?;
     assert_eq!(slice(&database, 100).await?, 1);
     assert_eq!(placed(&database).await?, ["merges"]);
     assert_eq!(
@@ -165,5 +171,49 @@ async fn a_turn_and_a_place_too_small_for_the_first_pool_go_to_the_others() -> R
         ["legacy-pool"],
         "too small for a merge"
     );
+    database.close().await
+}
+
+/// A platform that had no place for an hour keeps its turn when the place comes free after its
+/// try: neither the merge pool's request nor an ordinary one takes it.
+#[tokio::test]
+async fn a_turn_that_is_due_gets_a_place_freed_in_the_middle_of_a_slice() -> Result<()> {
+    for refused in ["others", "merges"] {
+        let database = full_machine(1000).await?;
+        ask(&database, "ordinary", "legacy-pool", PROFILE).await?;
+        ask(&database, "merge", "merges", MERGES).await?;
+        ask(&database, "other", "others", OTHERS).await?;
+        ends_when_refused(&database, refused).await?;
+        assert_eq!(slice(&database, 100).await?, 1);
+        assert_eq!(
+            placed(&database).await?,
+            ["others"],
+            "freed after {refused}"
+        );
+        database.close().await?;
+    }
+    Ok(())
+}
+
+/// A merge request made for an older version of the platform finds no place. It doesn't speak
+/// for the newer request behind it.
+#[tokio::test]
+async fn an_outdated_request_hides_no_newer_one() -> Result<()> {
+    let database = full_machine(1000).await?;
+    ask(&database, "ordinary", "legacy-pool", PROFILE).await?;
+    ask(&database, "outdated", "merges", MERGES).await?;
+    sqlx::query("UPDATE workload_intents SET expected_profile_revision=9 WHERE pool_id='merges'")
+        .execute(&database.pool)
+        .await?;
+    ask(&database, "merge", "merges", MERGES).await?;
+    settle_fixture_placement(&database).await?;
+    assert_eq!(slice(&database, 1).await?, 1);
+    let revision: i64 = sqlx::query_scalar(
+        "SELECT expected_profile_revision FROM workload_intents
+          WHERE pool_id='merges' AND status='admitted'",
+    )
+    .fetch_one(&database.pool)
+    .await?;
+    assert_eq!(revision, 1);
     database.close().await
 }
