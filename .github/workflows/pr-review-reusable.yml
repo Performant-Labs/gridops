@@ -19,6 +19,10 @@ name: PR-Agent Spec Review (reusable)
 # Fourth LOCAL PATCH (same PR): the status step posts nothing when "Refuse untrusted
 # triggers" failed, so a refused run is not reported as a crash. Drop all four once
 # playbook's reusable does the same.
+#
+# Copied by hand from playbook on 2026-12-25 (playbook#1066, commit 0ccda313), not a local
+# patch: a review that the model provider refused is tried again. The rest of the file is
+# still at the commit above.
 # Called by each project's .github/workflows/pr-review.yml via:
 #   uses: Performant-Labs/playbook/.github/workflows/pr-review-reusable.yml@main
 #   secrets:
@@ -691,6 +695,7 @@ jobs:
           steps.gate.outputs.should_skip != 'true' &&
           steps.cfg.outputs.backend == 'api' &&
           steps.labels.outputs.high_stakes != 'true'
+        timeout-minutes: 65  # under the job's limit, so the status check still says that the review failed
         continue-on-error: true
         uses: qodo-ai/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b  # v0.50.0
         env:
@@ -710,6 +715,9 @@ jobs:
           # and fell back. Host-only key (config_security.py), so a caller's .pr_agent.toml cannot change it.
           CONFIG.AI_TIMEOUT: "600"
           CONFIG.FALLBACK_MODELS: ${{ steps.cfg.outputs.fallback_models }}
+          # Tries again on a call z.ai refuses (HTTP 429, 5xx), on each model, with a random, growing wait of up to 20 s
+          # between them: about a minute in all. PR-Agent's default, 4, gave up within seconds. 10 is the most it takes.
+          CONFIG.NUM_RETRIES: "10"
           # Appends PR-Agent's "Agent run details" section (model that answered, "(fallback)" when a
           # fallback model did) to each comment it posts; "Report model used" reads it.
           CONFIG.OUTPUT_RUN_DETAILS: "true"
@@ -734,6 +742,7 @@ jobs:
           steps.gate.outputs.should_skip != 'true' &&
           steps.cfg.outputs.backend == 'api' &&
           steps.labels.outputs.high_stakes == 'true'
+        timeout-minutes: 65  # under the job's limit, so the status check still says that the review failed
         continue-on-error: true
         uses: qodo-ai/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b  # v0.50.0
         env:
@@ -752,6 +761,9 @@ jobs:
           # Same fallback chain as the default step. Without it PR-Agent used its own default
           # fallback_models (an OpenAI model id), which the z.ai endpoint rejects.
           CONFIG.FALLBACK_MODELS: ${{ steps.cfg.outputs.fallback_models }}
+          # Tries again on a call z.ai refuses (HTTP 429, 5xx), on each model, with a random, growing wait of up to 20 s
+          # between them: about a minute in all. PR-Agent's default, 4, gave up within seconds. 10 is the most it takes.
+          CONFIG.NUM_RETRIES: "10"
           CONFIG.OUTPUT_RUN_DETAILS: "true"
           GITHUB_ACTION_CONFIG.PR_ACTIONS: '["opened","reopened","ready_for_review","review_requested","synchronize"]'
           GITHUB_ACTION_CONFIG.AUTO_REVIEW: "true"
@@ -764,6 +776,92 @@ jobs:
           # overrides a caller's .pr_agent.toml, so set it in .agents/pr-review.yml.
           CONFIG.REPO_CONTEXT_FILES: ${{ steps.cfg.outputs.repo_context_files }}
           CONFIG.REPO_CONTEXT_MAX_LINES: ${{ steps.cfg.outputs.repo_context_max_lines }}
+
+      # ── The review once more ─────────────────────────────────────────────────
+      # z.ai refuses a call ("Rate limit reached for requests") while about six reviews run at once, and goes on refusing
+      # until one of them ends, minutes later. So a pull request's review that failed and left no score is run again, twice
+      # at most, after a random wait. Without a score after that, the status check below fails, as for any failed review:
+      # it is never a clean pass, and one /review comment starts it all again. Not for the Claude CLI backend, nor for a comment other than /review, which has no score.
+      - name: Wait before a second try of the review
+        id: again-1
+        if: |
+          !cancelled() &&
+          steps.gate.outputs.should_skip != 'true' &&
+          (steps.review-default.outcome == 'failure' || steps.review-highstakes.outcome == 'failure') &&
+          (github.event_name != 'issue_comment' || startsWith(github.event.comment.body, '/review'))
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUM: ${{ github.event.pull_request.number || github.event.issue.number }}
+          RUN_START: ${{ steps.runstart.outputs.run_start }}
+          WAIT_SECONDS: "60"
+        run: &again-run |
+          # A failed step may still have posted the review (only /improve failed, say): then there is nothing to repeat.
+          # Comments that cannot be read count as no review: a second review does no harm, a missing one does.
+          SCORED=$(gh api --paginate "repos/$REPO/issues/$PR_NUM/comments" --jq '.[]' 2>/dev/null \
+            | jq -s --arg since "$RUN_START" '[.[] | select(.user.login=="github-actions[bot]") | select(.updated_at >= $since)
+                | select(.body | contains("Reviewer Guide")) | select(.body | test("<strong>Score</strong>[^0-9]{0,20}[0-9]"))] | length' 2>/dev/null || true)
+          if [[ "${SCORED:-0}" -gt 0 ]]; then
+            echo "The review has its score: no other try"
+            echo "again=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Refusals take minutes. What took longer was a stalling model. With this limit, the longest wait (6 minutes) and the
+          # 30 minutes a later try may take, the job ends before its own limit, and the status check still runs.
+          AGE=$(jq -n --arg start "$RUN_START" 'now - ($start | fromdateiso8601) | floor')
+          if [[ "$AGE" -gt 1200 ]]; then
+            echo "::warning::The review failed after $((AGE / 60)) minutes: too late for another try in this job"
+            echo "again=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          PAUSE=$((WAIT_SECONDS + RANDOM % (WAIT_SECONDS / 2)))
+          echo "::warning::The review failed and left no score. Trying again in $PAUSE s"
+          sleep "$PAUSE"
+          echo "again=true" >> "$GITHUB_OUTPUT"
+      - name: PR-Agent review (second try)
+        id: review-again-1
+        if: ${{ !cancelled() && steps.again-1.outputs.again == 'true' }}
+        timeout-minutes: 30
+        continue-on-error: true
+        uses: qodo-ai/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b  # v0.50.0
+        env: &again-review-env
+          OPENAI.KEY: ${{ secrets.ZAI_API_KEY }}
+          OPENAI.API_BASE: https://api.z.ai/api/coding/paas/v4
+          ANTHROPIC_API_KEY: ${{ steps.labels.outputs.high_stakes == 'true' && secrets.ANTHROPIC_API_KEY || '' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONFIG.MODEL: ${{ steps.labels.outputs.high_stakes == 'true' && steps.cfg.outputs.hs_model || steps.cfg.outputs.model }}
+          CONFIG.CUSTOM_MODEL_MAX_TOKENS: ${{ steps.cfg.outputs.max_tokens }}
+          CONFIG.MAX_MODEL_TOKENS: ${{ steps.cfg.outputs.max_tokens }}
+          CONFIG.MAX_OUTPUT_TOKENS: ${{ steps.cfg.outputs.output_tokens }}
+          CONFIG.AI_TIMEOUT: "600"
+          CONFIG.FALLBACK_MODELS: ${{ steps.cfg.outputs.fallback_models }}
+          CONFIG.NUM_RETRIES: "10"
+          CONFIG.OUTPUT_RUN_DETAILS: "true"
+          GITHUB_ACTION_CONFIG.PR_ACTIONS: '["opened","reopened","ready_for_review","review_requested","synchronize"]'
+          GITHUB_ACTION_CONFIG.AUTO_REVIEW: "true"
+          GITHUB_ACTION_CONFIG.AUTO_IMPROVE: ${{ steps.cfg.outputs.auto_improve }}
+          PR_REVIEWER.REQUIRE_TICKET_ANALYSIS_REVIEW: "true"
+          PR_REVIEWER.REQUIRE_SCORE_REVIEW: "true"
+          PR_REVIEWER.NUM_MAX_FINDINGS: ${{ steps.cfg.outputs.num_max_findings }}
+          CONFIG.REPO_CONTEXT_FILES: ${{ steps.cfg.outputs.repo_context_files }}
+          CONFIG.REPO_CONTEXT_MAX_LINES: ${{ steps.cfg.outputs.repo_context_max_lines }}
+      - name: Wait before a third try of the review
+        id: again-2
+        if: ${{ !cancelled() && steps.review-again-1.outcome == 'failure' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUM: ${{ github.event.pull_request.number || github.event.issue.number }}
+          RUN_START: ${{ steps.runstart.outputs.run_start }}
+          WAIT_SECONDS: "240"
+        run: *again-run
+      - name: PR-Agent review (third try)
+        id: review-again-2
+        if: ${{ !cancelled() && steps.again-2.outputs.again == 'true' }}
+        timeout-minutes: 30
+        continue-on-error: true
+        uses: qodo-ai/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b  # v0.50.0
+        env: *again-review-env
 
       # ── Shared PR-comments fetch ─────────────────────────────────────────────
       # Label, banner, and status-check below all need "the full, paginated
@@ -782,7 +880,7 @@ jobs:
       # so this step can't require review success either; it uses the same
       # `!cancelled() && should_skip != 'true'` as "Record run-start anchor".
       #
-      # Position: must run AFTER both PR-Agent review steps, since the comment
+      # Position: must run AFTER every PR-Agent review step, since the comment
       # being searched for is the one THIS run's review step just posted — a
       # fetch placed before the review steps would never see it.
       #
@@ -937,7 +1035,8 @@ jobs:
           !cancelled() &&
           steps.gate.outputs.should_skip != 'true' &&
           steps.cfg.outputs.score_labels == 'true' &&
-          (steps.review-default.outcome == 'success' || steps.review-highstakes.outcome == 'success' || steps.review-cli.outcome == 'success')
+          (steps.review-default.outcome == 'success' || steps.review-highstakes.outcome == 'success' || steps.review-cli.outcome == 'success' ||
+           steps.review-again-1.outcome == 'success' || steps.review-again-2.outcome == 'success')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -984,7 +1083,8 @@ jobs:
           !cancelled() &&
           steps.gate.outputs.should_skip != 'true' &&
           steps.cfg.outputs.score_banner == 'true' &&
-          (steps.review-default.outcome == 'success' || steps.review-highstakes.outcome == 'success' || steps.review-cli.outcome == 'success')
+          (steps.review-default.outcome == 'success' || steps.review-highstakes.outcome == 'success' || steps.review-cli.outcome == 'success' ||
+           steps.review-again-1.outcome == 'success' || steps.review-again-2.outcome == 'success')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
@@ -1225,7 +1325,8 @@ jobs:
         if: |
           !cancelled() &&
           steps.gate.outputs.should_skip != 'true' &&
-          (steps.review-default.outcome == 'success' || steps.review-highstakes.outcome == 'success' || steps.review-cli.outcome == 'success')
+          (steps.review-default.outcome == 'success' || steps.review-highstakes.outcome == 'success' || steps.review-cli.outcome == 'success' ||
+           steps.review-again-1.outcome == 'success' || steps.review-again-2.outcome == 'success')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_START: ${{ steps.runstart.outputs.run_start }}
