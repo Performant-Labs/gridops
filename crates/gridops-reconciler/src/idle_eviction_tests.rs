@@ -1526,7 +1526,9 @@ async fn the_eviction_adds_little_to_a_pass_on_a_large_database() -> Result<()> 
         let mut wanted = 0;
         for (id, _) in &candidates {
             wanted += i32::from(
-                a_waiting_job_wants_its_place(app, "pool-gh", id, false, &mut requests).await?,
+                request_that_wants_its_place(app, "pool-gh", id, false, &mut requests)
+                    .await?
+                    .is_some(),
             );
         }
         eprintln!(

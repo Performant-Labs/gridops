@@ -242,14 +242,15 @@ async fn a_request_whose_place_is_coming_back_wants_no_other_runners_place() -> 
         "the setup: the run's request still waits for the machine: {on_machine:?}"
     );
     assert!(
-        !a_waiting_job_wants_its_place(
+        request_that_wants_its_place(
             app,
             "pool-gh",
             &runners[stays],
             true,
             &mut std::collections::HashMap::new()
         )
-        .await?,
+        .await?
+        .is_none(),
         "a second warm runner for one place"
     );
     fleet.finish().await
