@@ -1168,3 +1168,94 @@ mod lost_running {
         Ok(())
     }
 }
+
+async fn plan(database: &sqlx::SqlitePool, statement: &str) -> Result<Vec<String>> {
+    Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN QUERY PLAN {statement}"
+    )))
+    .fetch_all(database)
+    .await?
+    .iter()
+    .map(|row| sqlx::Row::get(row, "detail"))
+    .collect())
+}
+
+/// An hour after its last write, the output of an ended placement is closed;
+/// every other stream stays open.
+#[tokio::test]
+async fn only_the_old_output_of_an_ended_placement_is_closed() -> Result<()> {
+    let h = Harness::new().await?;
+    let (old, recent) = (now_millis() - 7_200_000, now_millis());
+    // (stream, its placement's state, last written)
+    let mut streams = Vec::new();
+    for state in ["stopped", "cleaned", "failed", "running", "draining"] {
+        streams.push((format!("old-{state}"), Some(state), old));
+    }
+    streams.push(("recent-stopped".to_owned(), Some("stopped"), recent));
+    streams.push(("old-without-placement".to_owned(), None, old));
+    for (stream, state, written) in &streams {
+        sqlx::query(
+            "INSERT INTO log_streams (id,source,path,complete,created_at,updated_at)
+             VALUES (?1,'runner',?1,0,?2,?2)",
+        )
+        .bind(stream)
+        .bind(written)
+        .execute(&h.app.database)
+        .await?;
+        let Some(state) = state else { continue };
+        let runner = h.placement(state, "offline").await?;
+        sqlx::query(
+            "INSERT INTO fleet_output_streams (placement_id,log_stream_id)
+             SELECT id,? FROM workload_placements WHERE runner_id IS NULL AND workload_id=?",
+        )
+        .bind(stream)
+        .bind(&runner)
+        .execute(&h.app.database)
+        .await?;
+    }
+
+    cleanup_retention(&h.app).await?;
+
+    let closed: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM log_streams WHERE complete=1 ORDER BY id")
+            .fetch_all(&h.app.database)
+            .await?;
+    assert_eq!(closed, ["old-cleaned", "old-failed", "old-stopped"]);
+    Ok(())
+}
+
+/// Few streams are open and most placements have ended: the cleanup starts
+/// from the open streams, not from the placement history.
+#[tokio::test]
+async fn closing_abandoned_output_starts_from_the_open_streams() -> Result<()> {
+    let h = Harness::new().await?;
+    let plan = plan(&h.app.database, CLOSE_ABANDONED_OUTPUT).await?;
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("INDEX log_streams_incomplete_idx (updated_at<?)")),
+        "{plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|step| step.starts_with("LIST SUBQUERY") || step.starts_with("SCAN ")),
+        "{plan:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_reconcilers_runner_lists_read_only_live_runners() -> Result<()> {
+    let h = Harness::new().await?;
+    for (statement, index) in [
+        (POOL_RUNNERS, "INDEX runners_live_pool_idx (pool_id=?)"),
+        (LIVE_RUNNER_IDS, "INDEX runners_live_pool_idx"),
+    ] {
+        let plan = plan(&h.app.database, statement).await?;
+        assert!(
+            plan.iter().any(|step| step.contains(index)),
+            "{statement}: {plan:?}"
+        );
+    }
+    Ok(())
+}

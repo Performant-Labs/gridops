@@ -1207,6 +1207,13 @@ pub(crate) const MANAGED_RUNNER_COUNT: &str = "SELECT
           AND p.delayed_starts_excluded_at IS NOT NULL
           AND i.pool_id=?1 AND i.kind='ci_runner')";
 
+/// The pool's runners that never went through fleet admission: no placement and
+/// no intent. Binds the pool.
+const UNPLACED_RUNNER_COUNT: &str =
+    "SELECT COUNT(*) FROM runners r WHERE r.pool_id=? AND r.deleted_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM workload_placements p WHERE p.runner_id=r.id)
+          AND NOT EXISTS (SELECT 1 FROM workload_intents i WHERE i.workload_id=r.id)";
+
 async fn pool_has_capacity(
     tx: &mut Transaction<'_, Sqlite>,
     intent: &store::IntentRow,
@@ -1223,14 +1230,10 @@ async fn pool_has_capacity(
     else {
         return Err(FleetError::NotFound);
     };
-    let legacy: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM runners r WHERE r.pool_id=? AND r.deleted_at IS NULL
-          AND NOT EXISTS (SELECT 1 FROM workload_placements p WHERE p.runner_id=r.id)
-          AND NOT EXISTS (SELECT 1 FROM workload_intents i WHERE i.workload_id=r.id)",
-    )
-    .bind(&intent.pool_id)
-    .fetch_one(&mut **tx)
-    .await?;
+    let legacy: i64 = sqlx::query_scalar(UNPLACED_RUNNER_COUNT)
+        .bind(&intent.pool_id)
+        .fetch_one(&mut **tx)
+        .await?;
     let managed: i64 = sqlx::query_scalar(MANAGED_RUNNER_COUNT)
         .bind(&intent.pool_id)
         .fetch_one(&mut **tx)
