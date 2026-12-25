@@ -206,6 +206,23 @@ async fn a_job_with_a_runner_on_its_way_needs_no_place() -> Result<()> {
         None,
         "its runner is being started"
     );
+    // Recorded as starting too, but no machine has taken it: the places are empty for it.
+    f.run(&format!(
+        "INSERT INTO workload_intents (id,workload_id,generation,kind,pool_id,profile_id,target_id,expected_profile_revision,status,created_at,updated_at)
+           SELECT 'i1','r1',1,'ci_runner',pool_id,id,'{}',1,'queued',1,1 FROM pool_execution_profiles WHERE pool_id='{}' LIMIT 1",
+        f.seeded.target_id, f.seeded.pool_id
+    ))
+    .await?;
+    assert!(f.warning_at(NOW).await?.is_some(), "it waits for a machine");
+    f.run(
+        "UPDATE workload_intents SET status='cancelled';
+         UPDATE runners SET status='online',ephemeral=1,last_job_id=7 WHERE id='r1'",
+    )
+    .await?;
+    assert!(f.warning_at(NOW).await?.is_some(), "it has had its job");
+    f.run("UPDATE runners SET last_job_id=NULL WHERE id='r1'")
+        .await?;
+    assert_eq!(f.warning_at(NOW).await?, None, "it is ready for one");
     let second = JobSeed::queued(2, "lint", NOW - 3 * MINUTE);
     testdata::insert_jobs(&f.db, &f.seeded, &[second]).await?;
     let warning = f.warning_at(NOW).await?.context("the second has none")?;
@@ -240,5 +257,12 @@ async fn paused_starts_and_a_machine_that_was_away_are_not_a_slow_refill() -> Re
         "{}",
         warning.detail
     );
+    // Resumed a minute ago: the time of the pause is no slow refill.
+    f.run(&format!(
+        "UPDATE settings SET value='false',updated_at={} WHERE key='provisioningPaused'",
+        NOW - MINUTE
+    ))
+    .await?;
+    assert_eq!(f.warning_at(NOW).await?, None, "just resumed");
     f.close().await
 }

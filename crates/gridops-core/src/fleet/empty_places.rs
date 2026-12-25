@@ -173,7 +173,9 @@ pub async fn empty_places(
     Ok(found)
 }
 
-/// The pool's runners that have no job yet: being started, or just ready for one.
+/// The pool's runners that have no job yet: being started, or just ready for one. Not one that
+/// still waits for a machine: that is what the empty places are for. Nor a single-use runner
+/// that has had its job and is about to go.
 async fn runners_on_their_way(
     tx: &mut sqlx::SqliteConnection,
     pool_id: &str,
@@ -185,6 +187,8 @@ async fn runners_on_their_way(
                     AND i.pool_id=?1 AND i.kind='ci_runner')
               + (SELECT COUNT(*) FROM runners r
                   WHERE r.pool_id=?1 AND r.deleted_at IS NULL AND r.status IN ('starting','online','idle')
+                    AND NOT (r.ephemeral=1 AND r.last_job_id IS NOT NULL)
+                    AND NOT EXISTS (SELECT 1 FROM workload_intents i WHERE i.workload_id=r.id AND i.status='queued')
                     AND NOT EXISTS (SELECT 1 FROM workload_placements w WHERE w.runner_id=r.id
                                      AND w.state IN ('reserved','preparing','registering','starting')))",
     )
@@ -202,8 +206,9 @@ async fn here_since(
     now: i64,
 ) -> Result<i64, FleetError> {
     let samples: Vec<i64> = sqlx::query_scalar(
-        "SELECT observed_at FROM host_samples
-          WHERE host_id=? AND observed_at>=? AND observed_at<=? ORDER BY observed_at DESC",
+        // By the server's clock: a machine's own may be wrong.
+        "SELECT received_at FROM host_samples
+          WHERE host_id=? AND received_at>=? AND received_at<=? ORDER BY received_at DESC",
     )
     .bind(host_id)
     .bind(from)
@@ -245,6 +250,13 @@ async fn last_change(
     .bind(pool_id)
     .fetch_one(&mut *tx)
     .await?;
+    // New runners were paused until then, or someone saved the settings.
+    let resumed: Option<i64> = sqlx::query_scalar(
+        "SELECT updated_at FROM settings WHERE key='provisioningPaused' AND value='false'",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    last = last.max(resumed.unwrap_or_default());
     let hosts: BTreeSet<&str> = backends
         .iter()
         .map(|backend| backend.host_id.as_str())
