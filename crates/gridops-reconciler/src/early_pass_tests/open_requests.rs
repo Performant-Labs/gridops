@@ -558,6 +558,30 @@ async fn no_plain_job_gets_in_line_while_requests_are_made_again() -> Result<()>
     Ok(())
 }
 
+/// A pool that also starts runners on the built-in host, here for macOS, has one request
+/// open. The same pool on machines only has one for each job.
+#[tokio::test]
+async fn a_pool_that_uses_the_built_in_host_has_one_request_at_a_time() -> Result<()> {
+    for (placement, open) in [("machines_first", 1), ("machines", 3)] {
+        let (fleet, _runners) = full_machine(true, 0, 5).await?;
+        sql(
+            database(&fleet),
+            &format!(
+                "UPDATE runner_pools SET providers='[\"tart\"]',tart_image='base' WHERE id='pool-first';
+                 UPDATE pool_execution_profiles SET placement='{placement}' WHERE pool_id='pool-first'"
+            ),
+        )
+        .await?;
+        merge_run(&fleet, 300, 3, 1).await?;
+        for _ in 0..2 {
+            fleet.pass().await?;
+            assert_eq!(both(&fleet).await?[1], (0, open), "{placement}");
+        }
+        fleet.finish().await?;
+    }
+    Ok(())
+}
+
 /// How long the pass takes that asks for the jobs of merge runs, and the next one, while no
 /// machine has room and sixty ordinary jobs wait: `cargo test -- --ignored --nocapture
 /// pass_time`.
