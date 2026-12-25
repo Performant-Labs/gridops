@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     boundary::{FleetJson, FleetPath, FleetUser, FleetWriteUser, Operate, Read},
+    empty_places::{self, WaitingBesideEmptyPlaces},
     error::{FleetApiError, RequestContext},
     query_boundary::FleetQuery,
 };
@@ -148,17 +149,37 @@ pub(super) struct Capacity {
     machines: Vec<limits::MachinePlaces>,
 }
 
+/// [`Capacity`] as it is read: also whether jobs wait while places stand empty (#461).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CapacityRead {
+    #[serde(flatten)]
+    capacity: Capacity,
+    /// `null` when it can't be read now, so it is unknown.
+    empty_places: Option<WaitingBesideEmptyPlaces>,
+}
+
 pub(super) async fn capacity(
     State(state): State<AppState>,
     context: RequestContext,
     user: FleetUser<Read>,
     FleetPath(path): FleetPath<PoolPath>,
-) -> Result<Json<Capacity>, FleetApiError> {
+) -> Result<Json<CapacityRead>, FleetApiError> {
     require_admin(&state, &context, user.principal()).await?;
-    read_capacity(&state, &context, &path.pool_id)
+    let capacity = read_capacity(&state, &context, &path.pool_id)
         .await?
-        .map(Json)
-        .ok_or_else(|| context.error(ErrorCode::NotFound))
+        .ok_or_else(|| context.error(ErrorCode::NotFound))?;
+    let now = gridops_core::now_millis();
+    let empty_places = empty_places::of_pool(&state.database, &path.pool_id, now)
+        .await
+        .inspect_err(
+            |error| tracing::warn!(pool_id = %path.pool_id, %error, "could not read the pool's empty places"),
+        )
+        .ok();
+    Ok(Json(CapacityRead {
+        capacity,
+        empty_places,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -190,7 +211,7 @@ pub(super) async fn save_capacity(
     let database_down = |_| context.error(ErrorCode::DependencyUnavailable);
     if !(0 <= body.min
         && body.min <= body.desired
-        && body.desired <= body.max.unwrap_or(limits::MAX_POOL_RUNNERS)
+        && body.desired <= body.max.unwrap_or(limits::MAX_AUTOMATIC)
         && body.max.unwrap_or(0) <= limits::MAX_POOL_RUNNERS
         && body.automatic == body.max.is_none())
     {

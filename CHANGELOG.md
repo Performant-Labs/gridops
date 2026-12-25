@@ -114,6 +114,12 @@ Known problems in the current release are in the README's
   Off by default; `GET .../capacity` also shows the places per machine. No
   migration. Give such a pool a fixed maximum before a rollback. See
   [Automatic limit](docs/fleet-api.md#automatic-limit). (#461)
+- Fleet health and the pool's page warn when jobs wait while places on the
+  pool's machines have stood empty for two minutes, with the machine, how many
+  places, since when and why: the maximum is too low, refilling takes too long,
+  or the machine takes no runners. No migration. See
+  [Empty places while jobs wait](docs/fleet-api.md#empty-places-while-jobs-wait).
+  (#461)
 - **A machine can be renamed.** `PUT /api/v1/fleet/hosts/{host_id}/name`
   (`fleet:operate`) changes the name shown for a machine without a new
   enrollment, and nothing else about it: its jobs go on, its agent needs no

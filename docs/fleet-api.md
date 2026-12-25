@@ -1031,8 +1031,41 @@ shows which:
   counts those against the same maximum, so give it a fixed one.
 - The desired count stays when the maximum falls below it, and applies again
   once the machines are back.
-- The pool's form still sends a maximum. For an automatic pool it is replaced
-  at once.
+- The pool's form still sends a maximum. For an automatic pool it is ignored.
+
+### Empty places while jobs wait
+
+The same `GET` has `emptyPlaces`, for pools with a fixed maximum too:
+
+    {"waitingJobs": 11,
+     "machines": [{"hostId": "...", "name": "one", "places": 4,
+                   "since": 1766613420000, "cause": "limit_too_low"}]}
+
+A machine is listed when at least one of its places has stood empty for two
+minutes while a job of the pool lacked only a runner. `places` is how many were
+empty all through the last two minutes, `since` when that began: at most an hour
+ago, and never before the oldest waiting job or the last change someone made to
+the pool or its machines. Fleet health has the same as the concern
+`empty-places:<pool>`. `emptyPlaces` is `null` when it could not be read, which
+is not the same as no empty places.
+
+Runners that are being started, or are ready and have no job yet, count for the
+oldest waiting jobs, so `machines` stays empty while every job has one on its
+way. A machine that was away counts from its return. The end of pressure has no
+such record: right after it, `since` can reach back into the time under pressure.
+
+| `cause` | Meaning |
+| --- | --- |
+| `limit_too_low` | The pool is at its maximum, or one runner per machine short of it |
+| `slow_refill` | None of the other causes, but the places are not filled fast enough |
+| `provisioning_paused` | New runners are paused for all pools in Settings |
+| `not_active` | The machine is paused, draining or in maintenance |
+| `no_heartbeat` | No heartbeat for 45 seconds |
+| `unconfirmed_runner` | A runner on it couldn't be confirmed, so it takes no new ones |
+| `failed_starts` | Too many runner starts failed there |
+| `not_ready` | It is under pressure or quarantined, its inventory or authority is out of date, or its runtime isn't ready |
+
+### Rollback
 
 Before a rollback to a GridOps from before this setting, give every such pool a
 fixed maximum. An older version does not know the stored setting and places no
@@ -1069,8 +1102,9 @@ runners that wait for the old one are asked for again.
 - No place is held empty. When the pool has nothing waiting, is at its maximum
   or needs more room than came free, the other pools get the place.
 - The other pools don't starve: the pool takes no more than its own maximum, and
-  a platform of another pool that got no place for an hour gets the next one that
-  suits it, one runner before the pool's.
+  a platform of another pool that got no place for about 50 to 60 minutes gets
+  the next one that suits it. That turn is one try, for the platform's oldest
+  request; a start that fails uses it up too.
 - A pool that starts on the built-in host too, or whose circuit is open, is served
   by the full pass only. While it is short of runners, the pools after it leave
   its machines to that pass, so they may wait for the next one.

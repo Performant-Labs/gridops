@@ -39,7 +39,13 @@ pub(super) struct WaitingJob {
     /// when no pool has it.
     pub labels: Vec<String>,
     pub created_at: i64,
+    /// It is `queued` and has no runner's name: only a runner is missing. `started_at` says
+    /// nothing here, GitHub sets it on jobs that still wait.
+    pub needs_runner: bool,
 }
+
+/// Each pool's jobs that lack only a runner, by when they began to wait.
+pub(crate) type PoolWaits = HashMap<String, Vec<i64>>;
 
 /// A pool the viewer can see, with the labels a job can ask it for.
 #[derive(Debug, Clone)]
@@ -124,6 +130,8 @@ pub(crate) struct QueueBreakdown {
     pub unmatched: i64,
     /// Waiting and manual jobs by the pool they are under.
     pub by_pool: HashMap<String, i64>,
+    /// The jobs an autoscaling pool only lacks a runner for, by pool.
+    pub runnable: PoolWaits,
     pub oldest_waiting_millis: Option<i64>,
     /// The job that has waited `oldest_waiting_millis`.
     pub oldest_waiting_job: Option<i64>,
@@ -225,6 +233,13 @@ pub(super) fn split_queue(
         if let Some(pool) = serving.get(&job.id) {
             breakdown.waiting += 1;
             *breakdown.by_pool.entry(pool.clone()).or_default() += 1;
+            if job.needs_runner {
+                breakdown
+                    .runnable
+                    .entry(pool.clone())
+                    .or_default()
+                    .push(job.created_at);
+            }
             let age = now.saturating_sub(job.created_at);
             if breakdown.oldest_waiting_millis < Some(age) {
                 breakdown.oldest_waiting_millis = Some(age);
@@ -314,6 +329,7 @@ fn waiting_job(row: &SqliteRow) -> WaitingJob {
         )
         .pool_labels,
         created_at: row.get::<i64, _>("created_at"),
+        needs_runner: row.get("needs_runner"),
     }
 }
 
@@ -350,7 +366,7 @@ pub(super) async fn queue_breakdown(
     now: i64,
 ) -> ApiResult<QueueBreakdown> {
     let job_rows = sqlx::query(concat!(
-        "SELECT wj.id,wj.run_id,wj.labels,wj.created_at ",
+        "SELECT wj.id,wj.run_id,wj.labels,wj.created_at,wj.status='queued' AND COALESCE(wj.runner_name,'')='' AS needs_runner ",
         visible_queued_jobs!()
     ))
     .bind(&user.id)
@@ -381,7 +397,7 @@ pub(crate) async fn fleet_queue_breakdown(
     now: i64,
 ) -> ApiResult<FleetQueueBreakdown> {
     let job_rows = sqlx::query(concat!(
-        "SELECT wj.id,wj.run_id,wj.labels,wj.created_at,wj.category ",
+        "SELECT wj.id,wj.run_id,wj.labels,wj.created_at,wj.category,wj.status='queued' AND COALESCE(wj.runner_name,'')='' AS needs_runner ",
         fleet_queued_jobs!()
     ))
     .fetch_all(database)
@@ -414,6 +430,7 @@ mod tests {
             id,
             labels: labels.iter().map(|label| (*label).to_owned()).collect(),
             created_at,
+            needs_runner: true,
         }
     }
 

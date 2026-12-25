@@ -127,6 +127,11 @@ export const poolCapacitySchema = z.object({
   // A server from before the automatic limit sends neither.
   automatic: z.boolean().default(false),
   machines: z.array(z.object({ hostId: fleetIdSchema, name: z.string(), places: z.number().int().nonnegative() })).default([]),
+  // null: it couldn't be read, so it is unknown.
+  emptyPlaces: z.object({
+    waitingJobs: z.number().int().nonnegative(),
+    machines: z.array(z.object({ hostId: fleetIdSchema, name: z.string(), places: z.number().int().positive(), since: safeInteger, cause: z.string() })),
+  }).nullish(),
 });
 export type PoolCapacity = z.infer<typeof poolCapacitySchema>;
 export type QueuedRunner = z.infer<typeof queuedRunnerSchema>;

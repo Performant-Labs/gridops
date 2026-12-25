@@ -654,7 +654,7 @@ async fn reject(
 /// updating, backoff, blocked) don't hold work back: the pass that raises a
 /// pool to scaling is the one asking for this runner, and backoff and blocked
 /// track failures on the built-in host, not on machines.
-async fn pool_refusal(
+pub(super) async fn pool_refusal(
     tx: &mut Transaction<'_, Sqlite>,
     pool_id: &str,
 ) -> Result<Option<&'static str>, FleetError> {
@@ -1350,18 +1350,25 @@ async fn pool_has_capacity(
     else {
         return Err(FleetError::NotFound);
     };
+    Ok(pool_runner_count(tx, &intent.pool_id).await? < max_count)
+}
+
+/// The pool's runners that count against its maximum.
+pub(super) async fn pool_runner_count(
+    connection: &mut sqlx::SqliteConnection,
+    pool_id: &str,
+) -> Result<i64, FleetError> {
     let legacy: i64 = sqlx::query_scalar(UNPLACED_RUNNER_COUNT)
-        .bind(&intent.pool_id)
-        .fetch_one(&mut **tx)
+        .bind(pool_id)
+        .fetch_one(&mut *connection)
         .await?;
     let managed: i64 = sqlx::query_scalar(MANAGED_RUNNER_COUNT)
-        .bind(&intent.pool_id)
-        .fetch_one(&mut **tx)
+        .bind(pool_id)
+        .fetch_one(connection)
         .await?;
-    Ok(legacy
+    legacy
         .checked_add(managed)
-        .ok_or(FleetError::Invariant("pool count overflow"))?
-        < max_count)
+        .ok_or(FleetError::Invariant("pool count overflow"))
 }
 
 /// Whether the machine already holds as many runners prepared but not yet

@@ -119,7 +119,7 @@ pub(crate) use pool_deletion::PoolDeletions;
 pub use pool_deletion::delete_runner_pool;
 // #201's `collect_live` reads it (D-3(b)).
 #[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use self::overview_queue::fleet_queue_breakdown;
+pub(crate) use self::overview_queue::{PoolWaits, fleet_queue_breakdown};
 // #197 (D-3(b)): the fleet-wide queue breakdown #201 reads.
 #[cfg(test)]
 mod fleet_queue_tests;
@@ -1880,6 +1880,15 @@ pub async fn update_runner_pool(
         },
     )
     .map_err(|message| ApiError::BadRequest(message.into()))?;
+    // An automatic limit is not the form's to set (#461), as long as the pool runs on machines.
+    let max_count = if gridops_core::fleet::limits::is_kept_automatic(&mut *transaction, &pool_id)
+        .await
+        .map_err(|error| ApiError::Internal(error.into()))?
+    {
+        pool.max_count.max(input.min_count).max(1)
+    } else {
+        input.max_count
+    };
     let result = sqlx::query(
         r#"UPDATE runner_pools SET installation_id=?,name=?,mode=?,provider=?,providers=?,labels=?,image=?,docker_image=?,tart_image=?,macos_runtime=?,desired_count=?,min_count=?,
           max_count=?,cpu_limit=?,memory_limit_mb=?,ephemeral=?,runner_group_id=?,run_untagged=?,
@@ -1902,7 +1911,7 @@ pub async fn update_runner_pool(
     .bind(&macos_runtime)
     .bind(input.desired_count)
     .bind(input.min_count)
-    .bind(input.max_count)
+    .bind(max_count)
     .bind(input.cpu_limit)
     .bind(input.memory_limit_mb)
     .bind(input.mode == "ephemeral")
