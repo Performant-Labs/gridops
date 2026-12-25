@@ -202,10 +202,21 @@ async fn an_outdated_request_hides_no_newer_one() -> Result<()> {
     let database = full_machine(1000).await?;
     ask(&database, "ordinary", "legacy-pool", PROFILE).await?;
     ask(&database, "outdated", "merges", MERGES).await?;
-    sqlx::query("UPDATE workload_intents SET expected_profile_revision=9 WHERE pool_id='merges'")
+    sqlx::query("UPDATE pool_execution_profiles SET revision=2 WHERE id=?")
+        .bind(MERGES)
         .execute(&database.pool)
         .await?;
-    ask(&database, "merge", "merges", MERGES).await?;
+    let mut newer = request_for(
+        "merge",
+        &Uuid::new_v4().to_string(),
+        "merges",
+        MERGES,
+        TARGET,
+    )?;
+    newer.expected_profile_revision = Some(2);
+    FleetService::new(database.pool.clone())
+        .submit_intent(&principal(), newer)
+        .await?;
     settle_fixture_placement(&database).await?;
     assert_eq!(slice(&database, 1).await?, 1);
     let revision: i64 = sqlx::query_scalar(
@@ -214,6 +225,6 @@ async fn an_outdated_request_hides_no_newer_one() -> Result<()> {
     )
     .fetch_one(&database.pool)
     .await?;
-    assert_eq!(revision, 1);
+    assert_eq!(revision, 2);
     database.close().await
 }
