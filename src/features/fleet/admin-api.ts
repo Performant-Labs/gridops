@@ -9,7 +9,7 @@ import { fleetIdempotencyKeySchema } from "./registry-contracts";
 import {
   backendEnabledRequestSchema, budgetRequestSchema, deletedHostSchema, budgetResultSchema, type BudgetRequest, fleetPoolIdSchema, grantPolicySchema, hostGrantListSchema, fleetTargetListSchema, lifecycleRequestSchema,
   profileInputSchema, profileResultSchema, savedProfileResultSchema,
-  type GrantPolicy, type HostLifecycle, type ProfileInput, type WorkloadWindow, fleetWorkloadSchema, poolQueueSchema, agentLogListSchema, repairResultSchema, startGateLiftResultSchema, unconfirmedListSchema,
+  type GrantPolicy, type HostLifecycle, type ProfileInput, type WorkloadWindow, fleetWorkloadSchema, poolCapacitySchema, poolQueueSchema, agentLogListSchema, repairResultSchema, startGateLiftResultSchema, unconfirmedListSchema,
   apiTokenListSchema, apiTokenResultSchema, createApiTokenRequestSchema, createApiTokenResultSchema, type CreateApiTokenRequest } from "./admin-contracts";
 
 type Options = { signal?: AbortSignal; body?: unknown; key?: string; method?: "GET" | "POST" | "PUT" | "DELETE" };
@@ -85,6 +85,8 @@ export const listTargets = (signal?: AbortSignal) =>
   request("/api/v1/fleet/targets", fleetTargetListSchema, { signal });
 export const getFleetWorkload = (window: WorkloadWindow, signal?: AbortSignal) =>
   request(`/api/v1/fleet/workload?window=${window}`, fleetWorkloadSchema, { signal });
+export const getPoolCapacity = (poolId: string, signal?: AbortSignal) =>
+  request(`${profilePath(poolId).replace(/\/profile$/, "")}/capacity`, poolCapacitySchema, { signal });
 export const getPoolQueue = (poolId: string, signal?: AbortSignal) =>
   request(`${profilePath(poolId).replace(/\/profile$/, "")}/queue`, poolQueueSchema, { signal });
 export const getPoolProfile = (poolId: string, signal?: AbortSignal) =>

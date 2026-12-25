@@ -9,6 +9,7 @@ use axum::{
 };
 use gridops_core::fleet::{
     Architecture, CiTargetId, ExecutionOs, Generation, HostId, NonNilUuid, PlacementId, Revision,
+    limits,
     protocol::{
         browser::{BoundedItems, ErrorCode},
         primitives::{BrowserCounter, IdempotencyKey, Sha256Digest, WireTimestamp},
@@ -361,10 +362,11 @@ pub(super) async fn lifecycle(
 ) -> Result<Response, FleetApiError> {
     let expected_revision = Revision::new(body.expected_revision.get())
         .map_err(|_| context.error(ErrorCode::InvalidRequest))?;
-    RegistryService::new(state.database, state.vault)
+    RegistryService::new(state.database.clone(), state.vault)
         .set_host_lifecycle(user.principal(), host_id, expected_revision, body.lifecycle)
         .await
         .map_err(|error| context.registry_error(&error))?;
+    limits::refresh_after_a_change(&state.database).await;
     Ok(StatusCode::OK.into_response())
 }
 
@@ -535,7 +537,7 @@ pub(super) async fn set_budget(
     FleetPath(host_id): FleetPath<HostId>,
     FleetJson(body): FleetJson<BudgetBody>,
 ) -> Result<Json<BudgetReceipt>, FleetApiError> {
-    let budget = RegistryService::new(state.database, state.vault)
+    let budget = RegistryService::new(state.database.clone(), state.vault)
         .set_host_budget(
             user.principal(),
             host_id,
@@ -548,6 +550,7 @@ pub(super) async fn set_budget(
         )
         .await
         .map_err(|error| context.registry_error(&error))?;
+    limits::refresh_after_a_change(&state.database).await;
     Ok(Json(BudgetReceipt { budget }))
 }
 
@@ -625,10 +628,11 @@ pub(super) async fn retire(
     let policy = gridops_core::fleet::registry::RetirePolicy {
         token_min_offline_millis: state.config.token_retire_min_offline_millis(),
     };
-    RegistryService::new(state.database, state.vault)
+    RegistryService::new(state.database.clone(), state.vault)
         .retire_host_with_policy(user.principal(), host_id, expected_revision, policy)
         .await
         .map_err(|error| context.registry_error(&error))?;
+    limits::refresh_after_a_change(&state.database).await;
     Ok(StatusCode::OK.into_response())
 }
 

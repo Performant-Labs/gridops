@@ -1,0 +1,243 @@
+//! A pool's automatic limit (#461): as many runners as its active machines have places for.
+//!
+//! `runner_pools.max_count` stays the limit everything reads. For a pool with the switch on,
+//! [`refresh`] writes the number there: after each change of a machine or of the pool, and at
+//! the start of every pass and early round.
+
+use sqlx::{FromRow, SqliteConnection, SqliteExecutor, SqlitePool};
+use std::collections::HashMap;
+
+use super::FleetError;
+
+/// The most runners one pool can be set to run at once.
+pub const MAX_POOL_RUNNERS: i64 = 256;
+
+/// SQL: whether the pool `$pool` sets its limit itself. Binds nothing.
+macro_rules! limit_is_automatic {
+    ($pool:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM pool_execution_profiles automatic WHERE automatic.pool_id=",
+            $pool,
+            " AND automatic.archived_at IS NULL AND json_extract(automatic.config_json,'$.automatic_limit')=1)"
+        )
+    };
+}
+
+/// A machine a pool may use, and how many of the pool's runners its budget has places for.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct MachinePlaces {
+    pub host_id: String,
+    pub name: String,
+    pub places: i64,
+}
+
+/// A platform's backend on a machine, and what one runner of the platform reserves.
+#[derive(FromRow)]
+struct Backend {
+    host_id: String,
+    name: String,
+    domain_id: String,
+    cpu_millis: i64,
+    memory_mib: i64,
+    disk_bytes: i64,
+}
+
+#[derive(FromRow)]
+struct Domain {
+    id: String,
+    parent_domain_id: Option<String>,
+    cpu_millis: i64,
+    memory_mib: i64,
+    disk_bytes: i64,
+}
+
+/// Whether the pool's limit is automatic.
+pub async fn is_automatic(
+    executor: impl SqliteExecutor<'_>,
+    pool_id: &str,
+) -> Result<bool, FleetError> {
+    Ok(
+        sqlx::query_scalar(concat!("SELECT ", limit_is_automatic!("?")))
+            .bind(pool_id)
+            .fetch_one(executor)
+            .await?,
+    )
+}
+
+/// The active machines the pool may use, by name, with their places: the smallest of budget
+/// divided by reservation over CPU, memory and disk, of the backend's resource domain and of
+/// those above it. What runs there now, a heartbeat that is late and pressure don't count, so
+/// they don't move the limit. Machines shared with other pools count in full: placement keeps
+/// all pools together within the budget.
+pub async fn machine_places(
+    connection: &mut SqliteConnection,
+    pool_id: &str,
+) -> Result<Vec<MachinePlaces>, FleetError> {
+    let backends: Vec<Backend> = sqlx::query_as(concat!(
+        "SELECT DISTINCT h.id AS host_id,h.name,b.domain_id,p.cpu_millis,p.memory_mib,p.disk_bytes
+           FROM pool_execution_profiles p
+           JOIN host_backends b ON b.runtime_kind=p.runtime_kind AND b.execution_os=p.execution_os
+                               AND b.architecture=p.architecture AND b.enabled=1
+           JOIN fleet_hosts h ON h.id=b.host_id
+           JOIN profile_ci_targets pt ON pt.profile_id=p.id AND pt.enabled=1 AND pt.revoked_at IS NULL
+           JOIN host_target_grants g ON g.host_id=h.id AND g.target_id=pt.target_id
+                                    AND g.allow_schedule=1 AND g.revoked_at IS NULL
+          WHERE p.pool_id=? AND p.enabled=1 AND p.archived_at IS NULL
+            AND h.enrollment_state='approved' AND h.lifecycle_state='active'
+            AND (p.runtime_kind!='native_process' OR g.allow_native=1) AND ",
+        crate::fleet_profile_selects_host!("p", "b"),
+        " ORDER BY h.name,h.id"
+    ))
+    .bind(pool_id)
+    .fetch_all(&mut *connection)
+    .await?;
+    let mut machines: Vec<MachinePlaces> = Vec::new();
+    let mut domains: HashMap<String, Domain> = HashMap::new();
+    for backend in backends {
+        if machines
+            .last()
+            .is_none_or(|last| last.host_id != backend.host_id)
+        {
+            domains = sqlx::query_as::<_, Domain>(
+                "SELECT id,parent_domain_id,cpu_millis,memory_mib,disk_bytes
+                   FROM host_resource_domains WHERE host_id=?",
+            )
+            .bind(&backend.host_id)
+            .fetch_all(&mut *connection)
+            .await?
+            .into_iter()
+            .map(|domain| (domain.id.clone(), domain))
+            .collect();
+            machines.push(MachinePlaces {
+                host_id: backend.host_id.clone(),
+                name: backend.name.clone(),
+                places: 0,
+            });
+        }
+        // Several platforms on one machine draw on the same budget: the roomiest counts.
+        if let Some(machine) = machines.last_mut() {
+            machine.places = machine.places.max(places(&domains, &backend));
+        }
+    }
+    Ok(machines)
+}
+
+/// How many runners of the backend's platform fit its domain and each domain above it.
+fn places(domains: &HashMap<String, Domain>, backend: &Backend) -> i64 {
+    let mut fewest = MAX_POOL_RUNNERS;
+    let mut next = Some(&backend.domain_id);
+    // A domain has at most all the others above it: a circle in the data ends here.
+    for _ in 0..domains.len() {
+        let Some(domain) = next.and_then(|id| domains.get(id)) else {
+            break;
+        };
+        for (budget, reserved) in [
+            (domain.cpu_millis, backend.cpu_millis),
+            (domain.memory_mib, backend.memory_mib),
+            (domain.disk_bytes, backend.disk_bytes),
+        ] {
+            if reserved > 0 {
+                fewest = fewest.min(budget.max(0) / reserved);
+            }
+        }
+        next = domain.parent_domain_id.as_ref();
+    }
+    if domains.contains_key(&backend.domain_id) {
+        fewest
+    } else {
+        0
+    }
+}
+
+/// The limit these machines give a pool that keeps `min` runners: never below that, nor below
+/// one, since a pool's counts must stay in order while all its machines are away.
+#[must_use]
+pub fn automatic_limit(machines: &[MachinePlaces], min: i64) -> i64 {
+    machines
+        .iter()
+        .map(|machine| machine.places)
+        .fold(0, i64::saturating_add)
+        .min(MAX_POOL_RUNNERS)
+        .max(min)
+        .max(1)
+}
+
+/// Switches the pool's automatic limit, for all its current platforms. Raises no revision: the
+/// requests that wait name the revision they were made for, and it changes no runner. Returns
+/// whether the pool has a fleet platform to keep the setting.
+pub async fn set_automatic(
+    connection: &mut SqliteConnection,
+    pool_id: &str,
+    automatic: bool,
+    now: i64,
+) -> Result<bool, FleetError> {
+    sqlx::query(
+        "UPDATE pool_execution_profiles SET updated_at=?1,
+           config_json=CASE WHEN ?2 THEN json_set(config_json,'$.automatic_limit',json('true'))
+                            ELSE json_remove(config_json,'$.automatic_limit') END
+         WHERE pool_id=?3 AND archived_at IS NULL
+           AND COALESCE(json_extract(config_json,'$.automatic_limit'),0) IS NOT ?2",
+    )
+    .bind(now)
+    .bind(automatic)
+    .bind(pool_id)
+    .execute(&mut *connection)
+    .await?;
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pool_execution_profiles
+                         WHERE pool_id=? AND archived_at IS NULL AND enabled=1)",
+    )
+    .bind(pool_id)
+    .fetch_one(&mut *connection)
+    .await?)
+}
+
+/// Brings the limit of every pool that sets it itself up to date, and returns how many changed.
+/// A pool whose fleet platforms are off keeps its number. The desired count stays: whoever uses
+/// it keeps it within the limit.
+pub async fn refresh(pool: &SqlitePool) -> Result<usize, FleetError> {
+    let pools: Vec<(String, String, i64, i64)> = sqlx::query_as(concat!(
+        "SELECT p.id,p.name,p.min_count,p.max_count FROM runner_pools p
+          WHERE p.state!='deleting' AND ",
+        limit_is_automatic!("p.id"),
+        " AND EXISTS (SELECT 1 FROM pool_execution_profiles running
+                       WHERE running.pool_id=p.id AND running.archived_at IS NULL AND running.enabled=1)"
+    ))
+    .fetch_all(pool)
+    .await?;
+    let mut changed = 0;
+    for (id, name, min, max) in pools {
+        let mut connection = pool.acquire().await?;
+        let limit = automatic_limit(&machine_places(&mut connection, &id).await?, min);
+        if limit == max {
+            continue;
+        }
+        // Not over a number someone has set meanwhile, nor on a pool made fixed.
+        let saved = sqlx::query(concat!(
+            "UPDATE runner_pools SET max_count=?1,updated_at=?2
+              WHERE id=?3 AND min_count=?4 AND max_count=?5 AND ",
+            limit_is_automatic!("runner_pools.id")
+        ))
+        .bind(limit)
+        .bind(crate::now_millis())
+        .bind(&id)
+        .bind(min)
+        .bind(max)
+        .execute(&mut *connection)
+        .await?;
+        if saved.rows_affected() > 0 {
+            changed += 1;
+            tracing::info!(pool_id = %id, pool = %name, from = max, to = limit, "the pool's automatic limit follows its machines");
+        }
+    }
+    Ok(changed)
+}
+
+/// [`refresh`] after a change that is saved already: a failure is logged, and the next pass
+/// does it.
+pub async fn refresh_after_a_change(pool: &SqlitePool) {
+    if let Err(error) = refresh(pool).await {
+        tracing::warn!(error = ?error, "could not bring the pools' automatic limits up to date; the next pass does");
+    }
+}

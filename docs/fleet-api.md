@@ -36,7 +36,7 @@ bot-driven automation.
 | GET | `/api/v1/fleet/health` | browser, `fleet:read` | Fleet health over a window (`1h`, `24h`, `7d`), administrators only |
 | GET | `/api/v1/fleet/pools/{pool_id}/profile` | browser, `fleet:read` | Pool fleet execution profile |
 | GET | `/api/v1/fleet/pools/{pool_id}/queue` | browser, `fleet:read` | Queued runners and blocked hosts |
-| GET | `/api/v1/fleet/pools/{pool_id}/capacity` | browser, `fleet:read` | The pool's minimum, desired and maximum runner counts; the desired count is of plain runners only ([per-run runners](#per-run-runners) come on top, within the maximum) |
+| GET | `/api/v1/fleet/pools/{pool_id}/capacity` | browser, `fleet:read` | The pool's minimum, desired and maximum runner counts, whether the maximum is [automatic](#automatic-limit), and the places per machine; the desired count is of plain runners only ([per-run runners](#per-run-runners) come on top, within the maximum) |
 | POST | `/api/v1/fleet/enrollments` | browser, `fleet:enroll` | Issue a single-use enrollment code |
 | GET | `/api/v1/fleet/enrollments/{enrollment_id}` | browser, `fleet:enroll` | Enrollment status |
 | POST | `/api/v1/fleet/enrollments/{enrollment_id}/revoke` | browser, `fleet:enroll` | Revoke an unused code |
@@ -49,7 +49,7 @@ bot-driven automation.
 | POST | `/api/v1/fleet/hosts/{host_id}/backends/{backend_id}/enabled` | browser, `fleet:operate` | Turn a runtime on or off |
 | POST | `/api/v1/fleet/hosts/{host_id}/grants/{target_id}` | browser, `fleet:operate` | Set a target grant |
 | PUT | `/api/v1/fleet/pools/{pool_id}/profile` | browser, `fleet:operate` | Save the pool's fleet execution profile, and the machines it is pinned to (see [Pinning a pool to machines](#pinning-a-pool-to-machines)) |
-| PUT | `/api/v1/fleet/pools/{pool_id}/capacity` | browser, `fleet:operate` | Set the pool's runner counts; runners above the new count finish their job and are not replaced |
+| PUT | `/api/v1/fleet/pools/{pool_id}/capacity` | browser, `fleet:operate` | Set the pool's runner counts, with a fixed or an [automatic](#automatic-limit) maximum; runners above the new count finish their job and are not replaced |
 | POST | `/api/v1/fleet/api-tokens` | browser (admin, cookie only) | Create an API token |
 | GET | `/api/v1/fleet/api-tokens` | browser (cookie only) | List own API tokens |
 | POST | `/api/v1/fleet/api-tokens/{token_id}/revoke` | browser (cookie only) | Revoke an API token |
@@ -977,6 +977,39 @@ start with `/tmp` on disk, and so do native and Tart runners and the runners
 of the built-in host. See
 [In-memory `/tmp`](fleet-agent.md#in-memory-tmp) for what it means on the
 machine and what to do before a rollback.
+
+## Automatic limit
+
+A pool's maximum can be a number someone sets, or GridOps can keep it equal to
+the places on the pool's machines. `GET /api/v1/fleet/pools/{pool_id}/capacity`
+shows which:
+
+    {"minCount": 0, "desiredCount": 1, "maxCount": 20, "automatic": true,
+     "machines": [{"hostId": "...", "name": "one", "places": 10},
+                  {"hostId": "...", "name": "two", "places": 10}]}
+
+`PUT` on the same path takes either `maxCount` (a fixed maximum, as before) or
+`"automatic": true` without `maxCount`. A pool needs a fleet platform for it.
+
+- A machine's places are the smallest of its budget divided by what one runner
+  of the pool reserves, rounded down, over CPU, memory and disk. A reservation
+  of 0 does not count.
+- `machines` holds the active machines the pool may use. One that is paused,
+  draining, in maintenance or retired is not in it.
+- The maximum follows at once when a machine changes its state or budget and
+  when the pool's profile is saved, and within one pass after any other change.
+- A late heartbeat, pressure on a machine and the runners it has now don't
+  change it.
+- Pools that share a machine each count all its places. Together they never
+  take more than its budget.
+- It is never below the pool's minimum, nor below 1, also while no machine is
+  active, and never above 256.
+- The pool's form still sends a maximum. For an automatic pool it is replaced
+  within one pass.
+
+Before a rollback to a GridOps from before this setting, give every such pool a
+fixed maximum. An older version does not know the stored setting and places no
+runner for a pool that has it on.
 
 ## First on shared machines
 

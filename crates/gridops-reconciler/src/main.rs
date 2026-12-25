@@ -770,6 +770,7 @@ async fn reconcile(app: &Reconciler) -> Result<()> {
     }
     // From here to the end of the loop no early round runs (#426).
     let gate = app.early.gate().await;
+    gridops_core::fleet::limits::refresh_after_a_change(&app.database).await;
     let pools = load_pools(&app.database).await?;
     if let Err(error) = record_provider_changes(app, &view, &pools).await {
         tracing::warn!(error = ?error, "could not record a change in runner provider availability");
