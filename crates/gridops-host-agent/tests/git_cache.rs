@@ -6731,14 +6731,37 @@ async fn grow(run: &Run, repository: &Repository, seed: u64, bytes: u64) -> Resu
 }
 
 /// The memory the files under `memory` take, in whole pages as the kernel
-/// counts it.
+/// counts it, a file with several names once.
 fn held(memory: &Path) -> Result<u64> {
+    let mut counted = HashSet::new();
     Ok(walk(memory)?
         .0
         .iter()
         .filter_map(|file| fs::metadata(file).ok())
+        .filter(|metadata| counted.insert((metadata.dev(), metadata.ino())))
         .map(|metadata| metadata.blocks() * 512)
         .sum())
+}
+
+/// #488: git gives a finished pack its final name before it takes the
+/// temporary one away, and a pack under both names is held once.
+#[test]
+fn a_file_with_two_names_is_held_once() -> Result<()> {
+    let memory = tempfile::Builder::new()
+        .prefix("gridops-git-cache-held-")
+        .tempdir()?;
+    let pack = memory.path().join("tmp_pack");
+    fs::write(&pack, vec![1; 64 * 1024])?;
+    let one_name = held(memory.path())?;
+    ensure!(one_name > 0, "the file takes no memory");
+    fs::hard_link(&pack, memory.path().join("pack-final.pack"))?;
+    let two_names = held(memory.path())?;
+    ensure!(
+        two_names == one_name,
+        "{one_name} bytes under two names were counted as {two_names}"
+    );
+    memory.close()?;
+    Ok(())
 }
 
 /// The repositories under `memory`: the copies the cache keeps there.
