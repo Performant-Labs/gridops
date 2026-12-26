@@ -1430,8 +1430,14 @@ async fn the_page_matches_the_oracle_on_the_seeded_fleet() -> Result<()> {
     // page. The one job it took with it is an infrastructure failure, the two
     // others are not.
     let host_f = scenario.id("host-f")?;
-    assert!(keys.contains(&format!("host-set-aside:{host_f}")), "{keys:?}");
-    assert!(!keys.contains(&format!("host-offline:{host_f}")), "{keys:?}");
+    assert!(
+        keys.contains(&format!("host-set-aside:{host_f}")),
+        "{keys:?}"
+    );
+    assert!(
+        !keys.contains(&format!("host-offline:{host_f}")),
+        "{keys:?}"
+    );
     assert_eq!(component(host(day, &host_f)?, "availability"), 100);
     let lost: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT SUM(job_count),SUM(infra_failure_count) FROM fleet_health_hourly WHERE host_id=?",
