@@ -799,7 +799,7 @@ mod tests {
         let (directory, db, fleet) = database("backfill-gitlab-path").await?;
         let host_i = fleet.host("host-i")?.id.clone();
         let now = now_millis();
-        add_rule(&db, 5, "deploy", "repository", "^acme/app$", now).await?;
+        add_rule(&db, 4, "deploy", "repository", "^acme/app$", now).await?;
         let mut job = JobSeed::completed(
             9,
             "notify slack",
@@ -849,7 +849,7 @@ mod tests {
         let (directory, db, fleet) = database("backfill-path-grace").await?;
         let host_i = fleet.host("host-i")?.id.clone();
         let now = now_millis();
-        add_rule(&db, 5, "deploy", "repository", "^team/", now).await?;
+        add_rule(&db, 4, "deploy", "repository", "^team/", now).await?;
         let seed = |id: i64, name: &str| {
             let mut job = JobSeed::completed(
                 id,
