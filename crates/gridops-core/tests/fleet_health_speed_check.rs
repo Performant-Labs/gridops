@@ -81,6 +81,10 @@ async fn a_long_write_transaction_fails_the_check() -> Result<()> {
         error.to_lowercase().contains("write transaction"),
         "the failure names the write transaction: {error}"
     );
+    assert!(
+        error.contains("ms by the clock: ") && error.contains("read from the disk: "),
+        "and says what its time was made of: {error}"
+    );
     close(directory, pool).await
 }
 

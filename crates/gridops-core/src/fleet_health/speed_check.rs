@@ -375,6 +375,36 @@ impl Mark {
         let writes = writes_blocked().saturating_sub(self.writes_blocked);
         busy(elapsed.saturating_sub(writes), self.times(&[]).into_iter())
     }
+
+    /// On the marked worker thread: what `elapsed` since the mark was made of,
+    /// for a message: the time alone does not say why a write that takes 7 ms
+    /// took 90 on a loaded CI machine (#487). Blocked time that is not taken off
+    /// is counted as the work's.
+    fn parts_on_worker(&self, elapsed: Duration) -> String {
+        let writes = writes_blocked().saturating_sub(self.writes_blocked);
+        let blocked = self.worker_blocked(elapsed);
+        let (worked, waited) = self.times(&[]).iter().fold(
+            (Duration::ZERO, Duration::ZERO),
+            |(worked, waited), (then, now)| {
+                (
+                    worked.saturating_add(now.cpu.saturating_sub(then.cpu)),
+                    waited.saturating_add(now.waited.saturating_sub(then.waited)),
+                )
+            },
+        );
+        let read = self.read_from_disk().map_or_else(
+            || "unknown".to_owned(),
+            |bytes| format!("{} KiB", bytes / 1024),
+        );
+        format!(
+            "{} ms by the clock: {} ms on a CPU, {} ms waiting for one, its worker blocked for {} ms, {} ms of that in writes and taken off; read from the disk: {read}",
+            elapsed.as_millis(),
+            worked.as_millis(),
+            waited.as_millis(),
+            blocked.as_millis(),
+            writes.as_millis(),
+        )
+    }
 }
 
 /// The time a thread spent neither running nor waiting for a CPU, out of
@@ -567,13 +597,15 @@ impl WriteTimer {
     fn ended(&self, outcome: &str) {
         on_worker(&self.state);
         if let Some(started) = self.first_write().take() {
-            let held = started.busy_on_worker(started.at.elapsed());
+            let elapsed = started.at.elapsed();
+            let held = started.busy_on_worker(elapsed);
             if held > WRITE_LOCK_LIMIT {
                 self.state.record_found(Found {
                     text: format!(
-                        "a write transaction held the write lock {} ms, less waits for the machine (over {} ms), before its {outcome}",
+                        "a write transaction held the write lock {} ms, less waits for the machine (over {} ms), before its {outcome} ({})",
                         held.as_millis(),
-                        WRITE_LOCK_LIMIT.as_millis()
+                        WRITE_LOCK_LIMIT.as_millis(),
+                        started.parts_on_worker(elapsed)
                     ),
                     held: Some(held),
                 });
