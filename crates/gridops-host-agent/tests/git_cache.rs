@@ -2938,7 +2938,15 @@ async fn a_refresh_that_stalls_is_given_up_and_the_fetch_passed_through() -> Res
         return Ok(());
     };
     let captured = Captured::start()?;
-    let fixture = fixture_with(run, |config| config.with_stall_limit(STALL_LIMIT)).await?;
+    // The refresh is tried three times, and each of them stalls: with the
+    // default waits of 2 s and 8 s between them, the cache alone would take
+    // most of `SOON`.
+    let fixture = fixture_with(run, |config| {
+        config
+            .with_stall_limit(STALL_LIMIT)
+            .with_retry_waits(QUICK_RETRIES.to_vec())
+    })
+    .await?;
     let sha = fixture.commits[1].clone();
     // GitHub holds the cache's refresh and sends nothing, and the test never
     // lets it go: only the stall limit can end it within `SOON`, since the
