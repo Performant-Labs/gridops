@@ -639,14 +639,14 @@ measured, from Linux's `/proc/<thread>/schedstat` for the connection's worker th
 thread that called `check`:
 
 - a statement, from its first progress callback or row change to sqlx's log line for it, is the
-  CPU time those two threads used, plus the worker's time blocked in the kernel when the statement
-  read from the disk (a scan on a cold database waits for its own pages): what the statement did,
-  whatever else the host was doing;
+  CPU time those two threads used, plus the worker's time blocked in the kernel, up to 1 ms for
+  each 4 KiB page the statement read from the disk (a scan on a cold database waits for its own
+  pages): what the statement did, whatever else the host was doing;
 - a write transaction is wall-clock time less the time those two threads spent runnable and
   waiting for a CPU (`run_delay`), less the time the worker spent blocked in the kernel inside
-  statements that return no rows and read nothing from the disk (a write's disk I/O, which a busy
-  disk stretches; a scan's reads from a cold database, such as a copy of production's, still count), and
-  never less than the CPU time the two used.
+  statements that return no rows, except for up to 1 ms for each page they read from the disk (a
+  busy disk stretches a write's disk I/O; a scan's reads from a cold database, such as a copy of
+  production's, still count), and never less than the CPU time the two used.
 
 A full scan counts in full in both: it holds the lock as long on a busy host as on an idle one. A
 transaction still counts the caller's work between statements, a lock held while the caller sleeps
@@ -661,7 +661,9 @@ threads waiting for a CPU at once both have their waits taken off (the CPU-time 
 a check whose work runs its statements from other threads (a multi-thread runtime moving the
 task) keeps those threads' waits; CPU time itself still grows when the host slows the CPU (a busy
 hyperthread sibling, a lower clock); where there is no `schedstat` (macOS) the timings are
-wall-clock time, as before.
+wall-clock time, as before. A known gap (#487): inside a statement a wait for the disk can't be
+told from any other wait, so a statement that sleeps and reads little passes, and so does a scan
+of few pages on a disk that takes longer than 1 ms a page.
 
 That slower CPU still failed the 50 ms limit in CI (#487: 52 to 68 ms on two machines, all three
 attempts, for what takes about 20 ms on others). A CI container may use 1.5 processors, which Rust
