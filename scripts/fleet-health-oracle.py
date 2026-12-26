@@ -271,26 +271,30 @@ class Oracle:
 
     def aside(self, row):
         """The stretches [start, end) of the machine's life in which someone
-        had set it aside on purpose (#196), from its lifecycle events. An
-        approval leaves a machine paused until its first event. The state the
+        had set it aside on purpose (#196), from its events. An approval
+        leaves a machine paused; a quarantine is no choice. The state the
         last event left it in holds until now, unless it is quarantined or
         otherwise no longer in it; a retired machine ended in it."""
         out_of_work = ("draining", "paused", "maintenance")
-        changes = [
-            (event["created_at"], json.loads(event["detail_json"]).get("lifecycle") in out_of_work)
-            for event in self.q(
-                """SELECT created_at,detail_json FROM fleet_events
-                    WHERE host_id=? AND kind='fleet.host.lifecycle_changed' AND created_at<?
-                    ORDER BY created_at,cursor""",
-                row["id"],
-                self.now,
-            )
-        ]
+        after = {
+            "fleet.host.approved": True,
+            "fleet.observation.session_conflict": False,
+            "fleet.credential.revoked": False,
+        }
+        changes = []
+        for event in self.q(
+            "SELECT created_at,kind,detail_json FROM fleet_events WHERE host_id=? AND created_at<? ORDER BY created_at,cursor",
+            row["id"],
+            self.now,
+        ):
+            if event["kind"] == "fleet.host.lifecycle_changed":
+                changes.append((event["created_at"], json.loads(event["detail_json"]).get("lifecycle") in out_of_work))
+            elif event["kind"] in after:
+                changes.append((event["created_at"], after[event["kind"]]))
         state = row["lifecycle_state"]
         still = state == "retired" or (state in out_of_work and row["integrity_state"] != "quarantined")
-        # Before a machine's first event it waited for its activation; only a
-        # machine that joined during the window is known to have no earlier one.
-        if row["created_at"] >= self.first and (changes or still):
+        # Before a machine's first event it waited for its activation.
+        if changes or still:
             changes.insert(0, (row["created_at"], True))
         ends = [at for at, _ in changes[1:]] + [self.now if still else None]
         return [(at, end) for (at, out), end in zip(changes, ends) if out and end is not None]
@@ -430,7 +434,9 @@ class Oracle:
 
     def lost(self, job, host_id):
         """Whether the machine sent no sample for five minutes or more while
-        the job ran (its last six hours). Without any sample nobody knows."""
+        the job ran (its last six hours), a silence that lasted into the
+        run's last 15 minutes and in which another machine reported (or it was
+        GridOps that heard nobody). Without any sample nobody knows."""
         if job["started_at"] is None:
             return False
         end = job["completed_at"]
@@ -443,7 +449,17 @@ class Oracle:
         if not times:
             return False
         marks = sorted([start, end] + times)
-        return max(after - before for before, after in zip(marks, marks[1:])) >= 5 * MINUTE
+        return any(
+            after - before >= 5 * MINUTE
+            and after >= end - 15 * MINUTE
+            and self.q(
+                "SELECT 1 FROM host_samples WHERE host_id<>? AND observed_at>=? AND observed_at<? LIMIT 1",
+                host_id,
+                before + MINUTE,
+                before + 4 * MINUTE,
+            )
+            for before, after in zip(marks, marks[1:])
+        )
 
     def fact(self, job, placement, success, failed):
         managed = placement is not None and placement["host_id"] is not None and placement["pool_id"] is not None
@@ -763,8 +779,9 @@ class Oracle:
             count = 0
             for index in range(hours):
                 hour = self.first + index * HOUR
-                waiting = sum(1 for job in jobs if job["hour"] == hour and job["wait"] >= 60_000)
-                finished = sum(1 for job in jobs if job["hour"] == hour)
+                ours = [job for job in jobs if job["hour"] == hour and job["pool"] != UNMANAGED]
+                waiting = sum(1 for job in ours if job["wait"] >= 60_000)
+                finished = len(ours)
                 if waiting == 0 or waiting * 10 < finished:
                     continue
                 used = budget = 0.0
@@ -894,16 +911,16 @@ class Oracle:
             avail = minutes / covered_minutes if timed and covered_minutes > 0 else None
             # Its busy share is held against the waits of the pools it ran jobs
             # of, wherever those jobs ran.
-            pools = {job["pool"] for job in jobs if job["host"] == host["id"]}
+            pools = {job["pool"] for job in own_jobs}
             waits = [0] * 9
             for job in jobs:
-                if job["pool"] in pools:
+                if job["pool"] in pools and self.timed_hour(host, job["hour"]):
                     waits[bucket(job["wait"])] += 1
             own_queue = rnd(linear_lower(percentile(waits, 0.9), 60_000.0, 600_000.0)) if sum(waits) >= 20 else None
             deducts = own_queue is not None and own_queue < 100
             away = covered_seconds == 0 and host["aside"]
             ran_none = budgeted and covered_seconds > 0 and not own_jobs
-            whole = "someone set this machine aside for the whole window"
+            whole = "someone set this machine aside in every hour of the window"
             parts = [
                 self.component(
                     "availability",

@@ -18,7 +18,7 @@ use super::machines::Life;
 use super::{
     CombinedScore, DiskHeadroom, FleetHealthInputs, HISTOGRAM_BUCKETS,
     HISTOGRAM_LOWER_BOUNDS_MILLIS, HOUR_MILLIS, HealthTargets, Histogram, HostInfo, HourlyHostRow,
-    HourlyJobRow, RetiredHost, ScoreComponent, ScoredFleet, ScoredHost,
+    HourlyJobRow, RetiredHost, RollupHost, ScoreComponent, ScoredFleet, ScoredHost,
 };
 
 /// A gibibyte, the unit the disk floors read in.
@@ -724,21 +724,24 @@ fn fleet_online_share(inputs: &FleetHealthInputs, rows: &[&HourlyHostRow]) -> Op
     (budget > 0.0).then(|| online / budget)
 }
 
-/// The queue-wait score of the pools machine `host_id` ran jobs of in the
-/// window, from every wait in those pools, wherever the job ran (#196): what
+/// The queue-wait score of the pools `host` ran jobs of in the hours that
+/// count for it ([`Machine::counts_hour`]), from every wait in those pools in
+/// those hours, wherever the job ran (#196): what
 /// its busy share is held against. A wait in a pool it does not serve says
 /// nothing about it. `None` when it ran no managed job, or its pools
 /// completed under `min_jobs`.
-pub(super) fn own_queue_score(inputs: &FleetHealthInputs, host_id: &str) -> Option<u8> {
+pub(super) fn own_queue_score(inputs: &FleetHealthInputs, host: &HostInfo) -> Option<u8> {
+    let machine = Machine::page(host);
     let start = inputs.now - inputs.window.millis();
     let jobs = || {
         inputs
             .hourly
             .iter()
             .filter(|row| row.hour >= start && row.hour < inputs.now)
+            .filter(|row| machine.counts_hour(row.hour))
     };
     let pools: BTreeSet<&str> = jobs()
-        .filter(|row| row.host.as_str() == host_id)
+        .filter(|row| row.host.as_str() == host.id)
         .map(|row| row.pool_id.as_str())
         .collect();
     let mut wait: Histogram = [0; HISTOGRAM_BUCKETS];
@@ -763,16 +766,17 @@ fn ceil_div(value: i64, by: i64) -> i64 {
 }
 
 /// The share of an hour's jobs that waited a minute or more from which the
-/// hour counts as one where jobs waited: its p90 wait is over a minute, the
-/// queue-wait component's own target.
+/// hour counts as one where jobs waited: over it, the hour's p90 wait is over
+/// a minute, the queue-wait component's own target.
 const WAITING_SHARE: f64 = 0.10;
 
 /// The share of the window's hours in which jobs waited over a minute while
 /// the fleet's sampled machines sat under half their sampled CPU budget: the
 /// page's machines and those retired during the window, each only in the
 /// hours that count for it ([`Machine::counts_hour`]). Jobs waited when at
-/// least [`WAITING_SHARE`] of the hour's did: a single late job in a busy hour
-/// is not idle capacity (#196).
+/// least [`WAITING_SHARE`] of the hour's own jobs did (not `unmanaged` ones,
+/// which run elsewhere): a single late job in a busy hour is not idle
+/// capacity (#196).
 fn capacity_misfit(
     inputs: &FleetHealthInputs,
     jobs: &[&HourlyJobRow],
@@ -786,9 +790,11 @@ fn capacity_misfit(
     for index in 0..hours {
         let hour = first + index * HOUR_MILLIS;
         counted += 1;
-        let waiting: u64 = jobs
-            .iter()
-            .filter(|row| row.hour == hour)
+        let own = || {
+            jobs.iter()
+                .filter(|row| row.hour == hour && row.host != RollupHost::Unmanaged)
+        };
+        let waiting: u64 = own()
             .map(|row| {
                 row.wait_histogram
                     .iter()
@@ -798,9 +804,7 @@ fn capacity_misfit(
                     .sum::<u64>()
             })
             .sum();
-        let completed: u64 = jobs
-            .iter()
-            .filter(|row| row.hour == hour)
+        let completed: u64 = own()
             .map(|row| row.wait_histogram.iter().sum::<u64>())
             .sum();
         if waiting == 0 || (waiting as f64) < completed as f64 * WAITING_SHARE {
@@ -828,9 +832,10 @@ fn capacity_misfit(
     (counted > 0).then(|| f64::from(misfit) / f64::from(counted))
 }
 
-/// Why a machine set aside for all of the window has no availability and no
+/// Why a machine set aside in every hour of the window has no availability and no
 /// busy share.
-const SET_ASIDE: &str = "Not enough data: someone set this machine aside for the whole window.";
+const SET_ASIDE: &str =
+    "Not enough data: someone set this machine aside in every hour of the window.";
 
 /// Why a machine that ran no job has no busy share.
 const RAN_NONE: &str = "Not enough data: this machine ran no jobs in the window.";
@@ -956,7 +961,7 @@ pub fn score_fleet(inputs: &FleetHealthInputs) -> ScoredFleet {
                 measure_host_headroom(disk, memory, targets),
                 measure_host_busy_share(
                     busy.filter(|_| !ran_none),
-                    own_queue_score(inputs, &host.id),
+                    own_queue_score(inputs, host),
                     targets,
                 ),
             ];
@@ -1710,9 +1715,9 @@ mod tests {
         assert_eq!(part(&offline.components, "availability"), Ok(Some(0)));
         assert_eq!(
             offline.components[0].deduction.as_deref(),
-            // Only availability and busy share have data: 25 of 35 is 71.4
-            // of the score, all of it lost (#257).
-            Some("Online 0.0% of the window against a 100% target: \u{2212}71.")
+            // Only availability has data, so all of the score is lost (#257);
+            // it ran no job, so it has no busy share (#196).
+            Some("Online 0.0% of the window against a 100% target: \u{2212}100.")
         );
         // No rows at all is still not enough data.
         let silent = &scored.hosts[1];
@@ -1816,7 +1821,14 @@ mod tests {
             HealthWindow::Day,
             T,
             vec![info("a", 4_000, 10_000, None)],
-            Vec::new(),
+            vec![job_row(
+                T - HOUR_MILLIS,
+                "a",
+                JobCategory::Test,
+                (1, 1, 0),
+                1.0,
+                [0; HISTOGRAM_BUCKETS],
+            )],
             rows,
         ));
         let host = &scored.hosts[0];
@@ -2196,5 +2208,75 @@ mod tests {
         assert_eq!(headroom(&host), Ok(Some(0)), "never observed: the budget");
         host.memory_total_mib = Some(2_000);
         assert_eq!(headroom(&host), Ok(Some(100)), "65 %");
+    }
+
+    /// A pool that waited only while the machine was drained says nothing
+    /// about it: held against the hours it was in use, its pool never waited.
+    #[test]
+    fn a_wait_while_the_machine_was_set_aside_does_not_make_it_idle() {
+        let mut late = [0; HISTOGRAM_BUCKETS];
+        late[8] = 40;
+        let mut quick = [0; HISTOGRAM_BUCKETS];
+        quick[0] = 40;
+        let jobs = |back: i64, waits| {
+            job_row(
+                T - back * HOUR_MILLIS,
+                "a",
+                JobCategory::Test,
+                (40, 40, 0),
+                0.0,
+                waits,
+            )
+        };
+        let mut host = info("a", 4_000, 1_000, None);
+        let inputs = |host: &HostInfo| {
+            window_inputs(
+                HealthWindow::Day,
+                T,
+                vec![host.clone()],
+                vec![jobs(8, late), jobs(2, quick)],
+                rows_back("a", 24, |_| false),
+            )
+        };
+        assert_eq!(own_queue_score(&inputs(&host), &host), Some(0));
+        host.set_aside = vec![(T - 20 * HOUR_MILLIS, T - 4 * HOUR_MILLIS)];
+        assert_eq!(own_queue_score(&inputs(&host), &host), Some(100));
+    }
+
+    /// Jobs GridOps did not run neither wait for its capacity nor hide that
+    /// its own did.
+    #[test]
+    fn capacity_fit_counts_only_the_fleet_s_own_jobs() {
+        let mut late = [0; HISTOGRAM_BUCKETS];
+        late[3] = 50;
+        let mut elsewhere = job_row(
+            T - HOUR_MILLIS,
+            "a",
+            JobCategory::Test,
+            (900, 900, 0),
+            0.0,
+            {
+                let mut quick = [0; HISTOGRAM_BUCKETS];
+                quick[0] = 900;
+                quick
+            },
+        );
+        elsewhere.host = RollupHost::Unmanaged;
+        let own = job_row(
+            T - HOUR_MILLIS,
+            "a",
+            JobCategory::Test,
+            (50, 50, 0),
+            0.0,
+            late,
+        );
+        let scored = score_fleet(&window_inputs(
+            HealthWindow::Day,
+            T,
+            vec![info("a", 4_000, 1_000, None)],
+            vec![elsewhere, own],
+            rows_back("a", 24, |_| false),
+        ));
+        assert_eq!(part(&scored.components, "capacity-fit"), Ok(Some(83)));
     }
 }

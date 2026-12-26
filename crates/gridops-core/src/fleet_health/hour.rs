@@ -188,14 +188,20 @@ pub async fn job_hour(
 const SILENT_MILLIS: i64 = 5 * MINUTE;
 /// The part of a job's run, up to its end, whose samples are read.
 const LOST_RUN_MILLIS: i64 = 6 * HOUR_MILLIS;
+/// The platform gives up on a job whose runner is gone within this time of
+/// losing it, so an earlier silence did not end the job.
+const LOST_NOTICED_MILLIS: i64 = 15 * MINUTE;
 
 /// Marks the failed jobs whose machine went silent for [`SILENT_MILLIS`]
 /// during their run as infrastructure failures (#196): a power cut or a lost
 /// network ends a job as `failure` on the platform, while its placement is
 /// `cleaned` once the machine is back, so the placement's state alone says
-/// nothing. A job that failed on its own in such a run counts too. A job
-/// whose run has no sample at all is not marked: its samples are past their
-/// retention. One bounded read per failed job on `host_samples_host_time_idx`.
+/// nothing. Only a silence that lasted into the run's last
+/// [`LOST_NOTICED_MILLIS`] can have ended the job, and only one during which
+/// another machine reported: when none did, GridOps was the one not
+/// listening. A job whose run has no sample at all is not marked: its samples
+/// are past their retention. Bounded reads per failed job on
+/// `host_samples_host_time_idx`.
 async fn mark_lost_with_their_machine(db: &SqlitePool, facts: &mut [JobFact]) -> Result<()> {
     for fact in facts.iter_mut().filter(|fact| fact.failed) {
         let (Some(host), Some(started)) = (fact.host_id.as_ref(), fact.started_at) else {
@@ -214,21 +220,41 @@ async fn mark_lost_with_their_machine(db: &SqlitePool, facts: &mut [JobFact]) ->
         .bind(fact.completed_at)
         .fetch_all(db)
         .await?;
-        fact.infra_failure |= went_silent(&samples, from, fact.completed_at);
+        for silent_from in silences(&samples, from, fact.completed_at) {
+            // Its first minutes, less the first: the others of a fleet that
+            // came back together report at the end of theirs.
+            let others: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM fleet_hosts other WHERE other.id<>?1 AND EXISTS(
+                   SELECT 1 FROM host_samples s
+                    WHERE s.host_id=other.id AND s.observed_at>=?2 AND s.observed_at<?3))",
+            )
+            .bind(host)
+            .bind(silent_from + MINUTE)
+            .bind(silent_from + SILENT_MILLIS - MINUTE)
+            .fetch_one(db)
+            .await?;
+            fact.infra_failure |= others;
+        }
     }
     Ok(())
 }
 
-/// Whether the ascending `samples` of `[from, to]` leave a stretch of
-/// [`SILENT_MILLIS`] or more without one. Never without any sample.
-fn went_silent(samples: &[i64], from: i64, to: i64) -> bool {
+/// Where the ascending `samples` of `[from, to]` leave a stretch of
+/// [`SILENT_MILLIS`] or more without one that lasted into the last
+/// [`LOST_NOTICED_MILLIS`]. None without any sample.
+fn silences(samples: &[i64], from: i64, to: i64) -> Vec<i64> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
     let mut last = from;
-    !samples.is_empty()
-        && samples.iter().chain([&to]).any(|&at| {
-            let silent = at - last >= SILENT_MILLIS;
-            last = at;
-            silent
-        })
+    let mut found = Vec::new();
+    for &at in samples.iter().chain([&to]) {
+        if at - last >= SILENT_MILLIS && at >= to - LOST_NOTICED_MILLIS {
+            found.push(last);
+        }
+        last = at;
+    }
+    found
 }
 
 /// Folds one job into the hour's rows: its machine from the placement (none
@@ -645,15 +671,75 @@ mod tests {
     /// A whole hour.
     const NOW: i64 = 1_800_000_000_000;
 
-    /// #196: silent for 5 minutes or more inside the run, its ends included.
+    /// #196: silent for 5 minutes or more at the end of the run, or until
+    /// shortly before it.
     #[test]
-    fn a_machine_went_silent_when_a_run_has_five_minutes_without_a_sample() {
+    fn a_silence_counts_from_five_minutes_and_near_the_run_s_end() {
         let m = MINUTE;
-        assert!(!went_silent(&[m, 5 * m, 9 * m], 0, 13 * m));
-        assert!(went_silent(&[m, 6 * m], 0, 7 * m), "inside");
-        assert!(went_silent(&[m, 2 * m], 0, 7 * m), "never came back");
-        assert!(went_silent(&[5 * m], 0, 6 * m), "from the start");
-        assert!(!went_silent(&[], 0, 60 * m), "no samples kept");
+        assert_eq!(silences(&[m, 5 * m, 9 * m], 0, 13 * m), []);
+        assert_eq!(silences(&[m, 6 * m], 0, 7 * m), [m], "back before the end");
+        assert_eq!(silences(&[m, 2 * m], 0, 7 * m), [2 * m], "never came back");
+        assert_eq!(silences(&[5 * m], 0, 6 * m), [0], "from the start");
+        assert_eq!(silences(&[], 0, 60 * m), [], "no samples kept");
+        let mut long = vec![m];
+        long.extend((6..60).map(|minute| minute * m));
+        assert_eq!(silences(&long, 0, 60 * m), [], "the job went on for long");
+    }
+
+    /// #196: the machine lost its power while the others reported; a silence
+    /// of the whole fleet is GridOps not listening, and no machine's fault.
+    #[tokio::test]
+    async fn a_job_is_lost_with_its_machine_only_while_another_one_reports() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let db = crate::connect_database_path(&directory.path().join("lost.sqlite")).await?;
+        let end = NOW + 20 * MINUTE;
+        let lost = || JobFact {
+            category: None,
+            success: false,
+            failed: true,
+            infra_failure: false,
+            host_id: Some("gone".to_owned()),
+            pool_id: Some("pool".to_owned()),
+            cpu_millis: None,
+            created_at: NOW,
+            started_at: Some(NOW),
+            completed_at: end,
+        };
+        let sample = async |host: &str, minute: i64| {
+            sqlx::query(
+                "INSERT INTO host_samples (host_id,host_epoch,observed_at,received_at,coverage)
+                 VALUES (?1,1,?2,?2,'complete')",
+            )
+            .bind(host)
+            .bind(NOW + minute * MINUTE)
+            .execute(&db)
+            .await
+        };
+        for host in ["gone", "other"] {
+            sqlx::query(
+                "INSERT INTO fleet_hosts (id,name,host_os,architecture,enrollment_state,lifecycle_state,integrity_state,created_at,updated_at)
+                 VALUES (?1,?1,'linux','x64','approved','active','verified',1,1)",
+            )
+            .bind(host)
+            .execute(&db)
+            .await?;
+            for minute in 0..=8 {
+                sample(host, minute).await?;
+            }
+        }
+        let mut facts = [lost()];
+        mark_lost_with_their_machine(&db, &mut facts).await?;
+        assert!(!facts[0].infra_failure, "nobody was heard");
+
+        sample("other", 10).await?;
+        let mut passed = lost();
+        passed.failed = false;
+        let mut facts = [lost(), passed];
+        mark_lost_with_their_machine(&db, &mut facts).await?;
+        assert!(facts[0].infra_failure, "only its own machine was silent");
+        assert!(!facts[1].infra_failure, "a job that did not fail");
+        db.close().await;
+        Ok(())
     }
 
     #[test]

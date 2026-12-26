@@ -183,6 +183,28 @@ async fn a_machine_set_aside_on_purpose_is_shown_and_is_no_fault() -> Result<()>
     assert_readable(offline);
     assert!(aside(&host_j)?.detail.ends_with("It is online."));
 
+    // A drain lets its job finish; silent now, it lost it.
+    let job = JobSeed::running(
+        1,
+        "unit tests",
+        Some(&host_j),
+        NOW - 3 * MINUTE,
+        NOW - 2 * MINUTE,
+    );
+    testdata::insert_jobs(&seeded.db, &seeded.fleet, &[job]).await?;
+    sqlx::query("DELETE FROM host_samples WHERE host_id=?")
+        .bind(&host_j)
+        .execute(&seeded.db)
+        .await?;
+    let concerns = seeded.concerns().await?;
+    let lost = find(&concerns, &format!("host-set-aside:{host_j}")).context("set aside")?;
+    assert_eq!(lost.severity, Severity::Warning);
+    assert!(
+        lost.detail.ends_with("1 job was still running on it."),
+        "{}",
+        lost.detail
+    );
+
     sqlx::query(
         "UPDATE fleet_hosts SET lifecycle_state='paused',integrity_state='quarantined' WHERE id=?",
     )

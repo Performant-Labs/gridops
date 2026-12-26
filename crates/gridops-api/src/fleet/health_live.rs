@@ -183,6 +183,7 @@ pub(crate) async fn collect_live(
                 .entry(JobCategory::FixAgent)
                 .or_insert(0) += fix_runs;
         }
+        let running_jobs: u32 = running_by_category.values().sum();
         for (category, jobs) in &running_by_category {
             *fleet_running.entry(*category).or_insert(0) += *jobs;
         }
@@ -308,7 +309,8 @@ pub(crate) async fn collect_live(
         if let Some(state) = set_aside.get(&id) {
             // `host-set-aside`: someone took it out on purpose (#196). It is
             // no fault, but the page says so, with its last contact, so a
-            // machine that broke since is not out of sight.
+            // machine that broke since is not out of sight. A drain lets
+            // running jobs finish, so one that went off with some is a fault.
             let contact = match (recent, last_seen_at) {
                 (Some(_), _) => "It is online.".to_owned(),
                 (None, Some(at)) => format!(
@@ -317,12 +319,21 @@ pub(crate) async fn collect_live(
                 ),
                 (None, None) => "It is offline: it has never sent a sample.".to_owned(),
             };
+            let lost = match running_jobs {
+                jobs if jobs == 0 || recent.is_some() => String::new(),
+                1 => " 1 job was still running on it.".to_owned(),
+                jobs => format!(" {jobs} jobs were still running on it."),
+            };
             concerns.push(Concern {
                 key: format!("host-set-aside:{id}"),
-                severity: Severity::Info,
+                severity: if recent.is_none() && running_jobs > 0 {
+                    Severity::Warning
+                } else {
+                    Severity::Info
+                },
                 title: format!("{name} is set aside ({state})"),
                 detail: format!(
-                    "Someone set it aside on purpose, so it takes no new jobs and that time is not scored. {contact}"
+                    "Someone set it aside on purpose, so it takes no new jobs, and its availability and busy share leave that time out. {contact}{lost}"
                 ),
                 subject: ConcernSubject::Host(id.clone()),
                 link: Some(machine.clone()),

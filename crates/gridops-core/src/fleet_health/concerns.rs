@@ -210,10 +210,12 @@ pub fn windowed(inputs: &FleetHealthInputs, scored: &ScoredFleet) -> Vec<Concern
         }
     }
     for host in &scored.hosts {
-        concerns.extend(host_idle_while_queued(
-            host,
-            own_queue_score(inputs, &host.host_id),
-        ));
+        let own_queue = inputs
+            .hosts
+            .iter()
+            .find(|info| info.id == host.host_id)
+            .and_then(|info| own_queue_score(inputs, info));
+        concerns.extend(host_idle_while_queued(host, own_queue));
     }
     let start = inputs.now - inputs.window.millis();
     let window: Vec<&HourlyJobRow> = inputs

@@ -2747,7 +2747,7 @@
                       "key": "host-idle-while-queued:3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e02",
                       "severity": "warning",
                       "title": "Host-J is idle while jobs wait",
-                      "detail": "Host-J was busy 20% of its CPU budget while the fleet's queue wait scored 61.",
+                      "detail": "Host-J was busy 20% of its CPU budget while its pools' queue wait scored 61.",
                       "subject": {
                         "kind": "host",
                         "id": "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e02"
@@ -2759,7 +2759,7 @@
                       "key": "host-idle-while-queued:3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e04",
                       "severity": "warning",
                       "title": "host-e is idle while jobs wait",
-                      "detail": "host-e was busy 25% of its CPU budget while the fleet's queue wait scored 61.",
+                      "detail": "host-e was busy 25% of its CPU budget while its pools' queue wait scored 61.",
                       "subject": {
                         "kind": "host",
                         "id": "3f6c1d2e-8a41-4b7c-9e05-1a2b3c4d5e04"

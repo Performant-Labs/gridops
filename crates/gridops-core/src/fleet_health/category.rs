@@ -97,20 +97,20 @@ pub fn default_rules() -> Vec<CategoryRule> {
 }
 
 /// The fifth default rule (#196), after the seeded ones: the reviews, scans,
-/// planning and gating jobs around the tests, which were almost half of a
-/// real fleet's jobs and all `other`.
+/// planning and gating jobs around the tests, which
+/// were all `other`.
 const GATES: &str = "review|scan|secret|detect|classify|plan|preflight|pre-flight|licen[cs]e|guard|gate|quality|readiness|required|queue|reuse|wait for|report";
 
 /// Adds the fifth default rule to a database that still has exactly the four
 /// migration 0050 seeded, untouched (a saved list has the time it was saved,
-/// the seed has 1). A list an administrator saved is never changed, not even
+/// the seed has 0). A list an administrator saved is never changed, not even
 /// one saved with those four. Data only, so an older version runs on it.
 ///
 /// # Errors
 /// The read or the write failed.
 pub async fn add_missing_default(conn: &mut SqliteConnection, now: i64) -> anyhow::Result<bool> {
     let seeded: bool =
-        sqlx::query_scalar("SELECT COUNT(*)=4 AND MAX(updated_at)=1 FROM job_category_rules")
+        sqlx::query_scalar("SELECT COUNT(*)=4 AND MAX(updated_at)=0 FROM job_category_rules")
             .fetch_one(&mut *conn)
             .await?;
     if !seeded || load_rules(conn).await? != default_rules() {
@@ -119,7 +119,7 @@ pub async fn add_missing_default(conn: &mut SqliteConnection, now: i64) -> anyho
     let added = sqlx::query(
         "INSERT INTO job_category_rules (position,category,field,pattern,created_at,updated_at)
          SELECT 4,'check','job_name',?1,?2,?2
-          WHERE (SELECT COUNT(*)=4 AND MAX(updated_at)=1 FROM job_category_rules)",
+          WHERE (SELECT COUNT(*)=4 AND MAX(updated_at)=0 FROM job_category_rules)",
     )
     .bind(GATES)
     .bind(now)
@@ -268,10 +268,10 @@ mod tests {
         assert!(!add_missing_default(&mut conn, 60).await?, "once");
         let classifier = compile(&load_rules(&mut conn).await?);
         for (job, category) in [
-            ("pr-review / pr-agent", JobCategory::Check),
+            ("review / automatic", JobCategory::Check),
             ("ci / Secret scan (gitleaks)", JobCategory::Check),
             ("Unit tests (shard 1/2)", JobCategory::Test),
-            ("Release held pull requests", JobCategory::Deploy),
+            ("Release gate", JobCategory::Deploy),
             ("notify", JobCategory::Other),
         ] {
             assert_eq!(classifier.classify(job, None, None, &[]), category, "{job}");

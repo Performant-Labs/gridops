@@ -29,9 +29,9 @@
 //!
 //! A machine **set aside on purpose** (#196) is one someone drained, paused or
 //! put in maintenance ([`fleet_machine_set_aside!`]). It stays on the page,
-//! but the time is not scored: [`set_aside`] reads when from the
-//! `fleet.host.lifecycle_changed` events. A quarantine also pauses a machine;
-//! GridOps did that because something is wrong, so it is never "on purpose".
+//! but its availability and busy share leave that time out: [`set_aside`]
+//! reads when from its events. A quarantine also pauses a machine; the server
+//! did that because something is wrong, so it is never "on purpose".
 //!
 //! The SQL rules are macros expanding to string literals, so a query keeps
 //! them in one `concat!` and stays a static string: each takes the
@@ -129,11 +129,12 @@ macro_rules! fleet_machine_set_aside {
 }
 
 /// When machine `host_id` was set aside on purpose in `[from, to)`, oldest
-/// first, from its `fleet.host.lifecycle_changed` events: the last one before
-/// `from`, and every one since (`fleet_events_host_kind_time_idx`). A machine
-/// created in the range is set aside until its first event: an approval leaves
-/// it paused until someone activates it. A machine set aside by its last event
-/// but not `aside_now` (it was quarantined since) is not set aside from it on.
+/// first, from its events: the last one before `from`, and every one since
+/// (`fleet_events_host_kind_time_idx`). A lifecycle change says so itself; an
+/// approval leaves the machine paused until someone activates it; a session
+/// conflict or a revoked credential quarantines it, which is a fault. Before
+/// its first event of all a machine waits for its activation too. One set
+/// aside by its last event but not `aside_now` is not set aside from it on.
 ///
 /// # Errors
 /// The read failed.
@@ -146,11 +147,18 @@ pub async fn set_aside(
     to: i64,
 ) -> sqlx::Result<Vec<(i64, i64)>> {
     let events: Vec<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT created_at,json_extract(detail_json,'$.lifecycle') FROM fleet_events
-          WHERE host_id=?1 AND kind='fleet.host.lifecycle_changed' AND created_at<?3
-            AND created_at>=COALESCE((SELECT MAX(before.created_at) FROM fleet_events before
-                  WHERE before.host_id=?1 AND before.kind='fleet.host.lifecycle_changed'
-                    AND before.created_at<=?2),?2)
+        "WITH changes AS (
+           SELECT created_at,cursor,
+                  CASE kind WHEN 'fleet.host.lifecycle_changed'
+                              THEN json_extract(detail_json,'$.lifecycle')
+                            WHEN 'fleet.host.approved' THEN 'paused'
+                            ELSE 'quarantined' END AS lifecycle
+             FROM fleet_events
+            WHERE host_id=?1 AND created_at<?3
+              AND kind IN ('fleet.host.lifecycle_changed','fleet.host.approved',
+                           'fleet.observation.session_conflict','fleet.credential.revoked'))
+         SELECT created_at,lifecycle FROM changes
+          WHERE created_at>=COALESCE((SELECT MAX(created_at) FROM changes WHERE created_at<=?2),?2)
           ORDER BY created_at,cursor",
     )
     .bind(host_id)
@@ -180,8 +188,10 @@ fn aside_spans(
     to: i64,
 ) -> Vec<(i64, i64)> {
     let mut spans = Vec::new();
-    let mut since =
-        (created_at >= from && (aside_now || !changes.is_empty())).then_some(created_at);
+    // No change at or before `from`: it had not been activated yet. A machine
+    // in use without any event says nothing about when it was.
+    let waiting = changes.first().map_or(aside_now, |&(at, _)| at > from);
+    let mut since = waiting.then_some(created_at);
     for &(at, aside) in changes {
         match (since, aside) {
             (None, true) => since = Some(at),
@@ -283,7 +293,11 @@ mod tests {
             "drained before the window, back, and drained again until now"
         );
         assert_eq!(
-            spans(&[(120, true), (130, true), (140, false)], 1, false),
+            spans(
+                &[(90, false), (120, true), (130, true), (140, false)],
+                1,
+                false
+            ),
             [(120, 140)],
             "drained, then in maintenance: one span"
         );
@@ -292,11 +306,17 @@ mod tests {
             [(110, 130)],
             "approved, then activated"
         );
+        assert_eq!(
+            spans(&[(130, false)], 1, false),
+            [(100, 130)],
+            "created before the window, activated in it"
+        );
+        assert_eq!(spans(&[], 1, true), [(100, 200)], "never activated");
         assert_eq!(spans(&[], 110, true), [(110, 200)], "not activated yet");
         assert_eq!(
-            spans(&[(150, true)], 1, false),
+            spans(&[(90, false), (150, true)], 1, false),
             [],
-            "quarantined since: a fault, not a choice"
+            "no longer set aside, and no event says since when"
         );
     }
 
@@ -320,7 +340,11 @@ mod tests {
             ("h", "fleet.host.lifecycle_changed", T + 10, "active"),
             ("h", "fleet.host.lifecycle_changed", T + 20, "maintenance"),
             ("h", "fleet.host.renamed", T + 25, "active"),
-            ("other", "fleet.host.lifecycle_changed", T + 30, "active"),
+            ("other", "fleet.host.lifecycle_changed", T - 30, "active"),
+            ("other", "fleet.host.lifecycle_changed", T + 10, "draining"),
+            ("other", "fleet.observation.session_conflict", T + 20, ""),
+            ("other", "fleet.host.approved", T + 40, ""),
+            ("other", "fleet.host.lifecycle_changed", T + 50, "active"),
         ]
         .into_iter()
         .enumerate()
@@ -340,7 +364,11 @@ mod tests {
             set_aside(&db, "h", 1, true, T, T + 100).await?,
             [(T, T + 10), (T + 20, T + 100)]
         );
-        assert_eq!(set_aside(&db, "other", 1, false, T, T + 100).await?, []);
+        assert_eq!(
+            set_aside(&db, "other", 1, false, T, T + 100).await?,
+            [(T + 10, T + 20), (T + 40, T + 50)],
+            "drained, quarantined (a fault), approved again, activated"
+        );
         Ok(())
     }
 

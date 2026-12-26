@@ -25,6 +25,7 @@ correction.
 - [Retention](#retention)
 - [Testing: the speed check and the synthetic week](#testing-the-speed-check-and-the-synthetic-week)
 - [Ownership and the guard](#ownership-and-the-guard)
+- [Calibration](#calibration)
 - [Decisions](#decisions)
 
 ## How the parts fit
@@ -107,14 +108,15 @@ must never read it as a machine that went offline.
 
 **Set aside on purpose (#196).** A machine someone drained, paused or put in maintenance
 (`fleet_machine_set_aside!`) stays on the page, and that time is no fault. When it was set aside is
-read from its `fleet.host.lifecycle_changed` events (`machines::set_aside`); between its approval
-and its first activation a new machine is set aside too. A quarantined machine is not: GridOps
-paused it because something is wrong. An hourly row says how many of its minutes were online, not
+read from its events (`machines::set_aside`): `fleet.host.lifecycle_changed`, and
+`fleet.host.approved`, which leaves it paused until its first activation. A quarantined machine is
+not set aside: GridOps paused it because something is wrong, so a `fleet.observation.session_conflict`
+or `fleet.credential.revoked` event ends the time set aside. An hourly row says how many of its minutes were online, not
 which, so an hour in which the machine was set aside for any part is left out whole. Hours left
 out count neither in the machine's availability and busy share nor, for it, in the fleet's
 availability and capacity fit; its starts, jobs, speed and headroom count as ever. An outage
 before the drain still counts. A machine set aside for the whole window has no availability and
-no busy share ("someone set this machine aside for the whole window").
+no busy share ("someone set this machine aside in every hour of the window").
 
 ## Job categories
 
@@ -140,8 +142,7 @@ The defaults, seeded by migration `0050`:
 
 A fifth default (#196) follows them, `check` on `job_name`:
 `review|scan|secret|detect|classify|plan|preflight|pre-flight|licen[cs]e|guard|gate|quality|readiness|required|queue|reuse|wait for|report`.
-In a month of a real fleet 45 % of the jobs were `other`, most of them reviews, scans and the
-jobs that plan or gate the tests; with it 10 % are. The backfill pass adds it (no migration, so
+Without it reviews, scans and the jobs that plan or gate the tests are all `other`. The backfill pass adds it (no migration, so
 an older version runs on the same database) to a list that is still exactly the seeded four and
 was never saved; a list an administrator saved is theirs.
 
@@ -331,7 +332,7 @@ still sum to 100). A score with no component left is `null`.
 
 **Rounding (#239).** Components are combined from their unrounded scores, and only the final
 score is rounded. Each component on the wire carries its own rounded score. The busy-share gate
-(the fleet's queue-wait component under 100) and the concern bands read the rounded component
+(its pools' queue wait scoring under 100) and the concern bands read the rounded component
 score.
 
 **The covered time (#239).** The window's rows are whole hours, from `ceil_hour(now − W)` to
@@ -351,10 +352,10 @@ score.
   the machine ran jobs of waited (#196): the queue-wait score of those pools' jobs, wherever they
   ran, is under 100. A long wait in a pool the machine does not serve says nothing about it. A
   machine that ran no job in the window has no busy share; places that stand empty while jobs of
-  the pool wait are the live `empty-places` concern's.
+  the pool wait are the live `empty-places` concern's, which leaves no trace once they are over.
 - Capacity fit counts the ended hours from `ceil_hour(now − W)` (the hour in progress is not yet
   one of them), as before. An hour is a misfit when at least 10 % of its jobs waited at least 1 min
-  (the 1–2 min bucket and up; its p90 is then over the queue-wait target) while the CPU used p50 of the machines with a sample that hour, summed,
+  (the 1–2 min bucket and up; over 10 % its p90 is over the queue-wait target), `unmanaged` jobs aside, while the CPU used p50 of the machines with a sample that hour, summed,
   was under half of those same machines' CPU budgets; an hour with no sampled machine is not a
   misfit. The machines are the page's and those retired during the window, each only in the
   hours its span reaches.
@@ -390,8 +391,11 @@ one reconcile interval (30 s by default), or the catch-up after downtime, a few 
 | `busy-share` | Busy share | 10 | CPU-seconds reserved ÷ (CPU budget × its covered time); deducts only while its pools' queue wait has a score under 100 (without one, or at 100, it scores 100) | ≥ 50% | 0% |
 
 **An infrastructure failure** (#196) is a job whose placement is `failed` or `uncertain`, or a job
-that ended as a failure on a machine that sent no sample for 5 minutes or more while it ran (its
-last 6 hours; a run with no sample at all is not judged). A machine that loses its power or its
+that ended as a failure on a machine that sent no sample for 5 minutes or more while it ran. The
+silence must have lasted into the run's last 15 minutes, or it did not end the job, and another
+machine must have reported during it, or it was GridOps that was not listening. The last 6 hours
+of the run are read, and a run with no sample at all is not judged. An hour rolled up before #196
+keeps its old count until it is rolled up again. A machine that loses its power or its
 network ends its jobs as ordinary failures on the platform, and its placements end `cleaned` once
 it is back, so the placement alone never showed them.
 
@@ -444,7 +448,7 @@ enough data never raises one.
 | Key | Severity | When |
 |---|---|---|
 | `host-offline:<host>` | critical | a fleet machine (not retired, #262) with a CPU budget above 0 has no `host_samples` row in the last 5 minutes, and nobody set it aside on purpose; `since` is its last sample |
-| `host-set-aside:<host>` | info | someone drained or paused the machine or put it in maintenance (#196, [Fleet machines](#fleet-machines)). `detail` says whether it is online, and when not, how long ago its last contact was, so a machine that broke since stays in view; no `since` |
+| `host-set-aside:<host>` | info | someone drained or paused the machine or put it in maintenance (#196, [Fleet machines](#fleet-machines)); warning when it is offline and jobs were still running on it, which a drain lets finish. `detail` says whether it is online, and when not, how long ago its last contact was, so a machine that broke since stays in view; no `since` |
 | `start-gate:<host>` | warning | `start_health::start_gate` sets the machine aside from new placements |
 | `start-failures:<host>` | warning from 25 %, critical from 50 % | at least 3 start failures in the last hour (as the machine's live stats count them, below) that are at least 25 % of its starts in the hour. The denominator counts only the placements issued a `start_runner` command in the hour (`host_commands_host_kind_issued_idx`, as the machine rollup counts `start_attempts`): a failure before any start command (`prepare_deadline_expired`), or of a start issued before the hour, adds to the failures and not to the starts. So the starts are clamped to at least the failures, and the share is at most 100 % ("host-i failed 4 of 4 runner starts" for 4 such failures and 1 start). Title "Host-J failed 9 of 24 runner starts in the last hour"; links to the machine's row (`/fleet/health#machine-<host>`); `since` is the oldest of those failures (#253) |
 | `undelivered-commands:<host>` | warning | at least one command expired on the machine's queue before its agent could be handed it in the last hour: a `fleet.command.undelivered` event (#318), read for the machine through `fleet_events_host_kind_time_idx` as the start failures are. The agent runs one command at a time, so a queue that does not clear starves the commands at its back. Title "host-i: 3 commands expired before delivery in the last hour"; `detail` counts them by kind (start, prepare, inspect, …); links to the machine's page (`/fleet/machines/<host>`); `since` is the oldest of them. One that expired because GridOps itself was restarting (`server_restarted: true`) is left out (#493) |
@@ -791,16 +795,13 @@ every `mod` line is in a #197 file; frontend issues add theirs as
 
 ## Calibration
 
-The targets were checked in #196 against a month of a real fleet (2026-11-23 to 2026-12-26, about
-110,000 jobs, 460 to 13,500 a day).
+The targets were checked in #196 against a month of a real fleet, day by day.
 
-- **The numbers in the score table stayed.** The p90 queue wait of a day ranged from 9 s to 16 min
-  and the 24 h score from 35 to 97. The three busiest days, with a p90 between 10 and 16 min,
-  averaged 48 to 53; the two days with the shortest waits, a p90 of 9 s and 24 s, 82 and 89.
+- **The numbers in the score table stayed.** The days with the longest waits and the outages had
+  the lowest scores, and the quiet days the highest.
 - **What counts changed,** where a rule blamed the wrong thing: time set aside on purpose, the busy
   share against other pools' waits, memory against the runners' budget, single late jobs as idle
-  capacity (13 of 24 hours on a day whose p90 was 82 s), and jobs lost with their machine, which
-  never counted (0 in the month, though about 60 were lost in one week).
+  capacity, and jobs lost with their machine, which never counted.
 
 ## Decisions
 
