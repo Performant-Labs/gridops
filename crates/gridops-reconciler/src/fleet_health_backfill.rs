@@ -738,7 +738,7 @@ mod tests {
         .await?;
         run_pass(&db, now).await?;
         assert_eq!(workflow_category(&db, 1).await?.as_deref(), Some("other"));
-        add_rule(&db, 4, "deploy", "job_name", "notify", now).await?;
+        add_rule(&db, 5, "deploy", "job_name", "notify", now).await?;
         run_pass(&db, now + 2 * MINUTE).await?;
         assert_eq!(
             workflow_category(&db, 1).await?.as_deref(),
@@ -764,7 +764,7 @@ mod tests {
         let host_i = fleet.host("host-i")?.id.clone();
         let now = now_millis();
         run_pass(&db, now).await?;
-        add_rule(&db, 4, "deploy", "job_name", "notify", now).await?;
+        add_rule(&db, 5, "deploy", "job_name", "notify", now).await?;
         let applied = now + 2 * MINUTE;
         run_pass(&db, applied).await?;
         // A stale writer: completed just now, stored under the old rules.
@@ -799,7 +799,7 @@ mod tests {
         let (directory, db, fleet) = database("backfill-gitlab-path").await?;
         let host_i = fleet.host("host-i")?.id.clone();
         let now = now_millis();
-        add_rule(&db, 4, "deploy", "repository", "^acme/app$", now).await?;
+        add_rule(&db, 5, "deploy", "repository", "^acme/app$", now).await?;
         let mut job = JobSeed::completed(
             9,
             "notify slack",
@@ -849,7 +849,7 @@ mod tests {
         let (directory, db, fleet) = database("backfill-path-grace").await?;
         let host_i = fleet.host("host-i")?.id.clone();
         let now = now_millis();
-        add_rule(&db, 4, "deploy", "repository", "^team/", now).await?;
+        add_rule(&db, 5, "deploy", "repository", "^team/", now).await?;
         let seed = |id: i64, name: &str| {
             let mut job = JobSeed::completed(
                 id,

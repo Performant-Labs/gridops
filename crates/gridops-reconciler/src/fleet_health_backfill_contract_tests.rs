@@ -230,7 +230,7 @@ async fn a_rule_change_reclassifies_the_last_7_days_and_lists_their_hours() -> R
     // A new rule: notifications are deploys now.
     sqlx::query(
         "INSERT INTO job_category_rules (position,category,field,pattern,created_at,updated_at)
-         VALUES (4,'deploy','job_name','notify',?,?)",
+         VALUES (5,'deploy','job_name','notify',?,?)",
     )
     .bind(now)
     .bind(now)
