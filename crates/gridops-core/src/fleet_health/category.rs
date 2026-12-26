@@ -96,6 +96,38 @@ pub fn default_rules() -> Vec<CategoryRule> {
     .collect()
 }
 
+/// The fifth default rule (#196), after the seeded ones: the reviews, scans,
+/// planning and gating jobs around the tests, which were almost half of a
+/// real fleet's jobs and all `other`.
+const GATES: &str = "review|scan|secret|detect|classify|plan|preflight|pre-flight|licen[cs]e|guard|gate|quality|readiness|required|queue|reuse|wait for|report";
+
+/// Adds the fifth default rule to a database that still has exactly the four
+/// migration 0050 seeded, untouched (a saved list has the time it was saved,
+/// the seed has 1). A list an administrator saved is never changed, not even
+/// one saved with those four. Data only, so an older version runs on it.
+///
+/// # Errors
+/// The read or the write failed.
+pub async fn add_missing_default(conn: &mut SqliteConnection, now: i64) -> anyhow::Result<bool> {
+    let seeded: bool =
+        sqlx::query_scalar("SELECT COUNT(*)=4 AND MAX(updated_at)=1 FROM job_category_rules")
+            .fetch_one(&mut *conn)
+            .await?;
+    if !seeded || load_rules(conn).await? != default_rules() {
+        return Ok(false);
+    }
+    let added = sqlx::query(
+        "INSERT INTO job_category_rules (position,category,field,pattern,created_at,updated_at)
+         SELECT 4,'check','job_name',?1,?2,?2
+          WHERE (SELECT COUNT(*)=4 AND MAX(updated_at)=1 FROM job_category_rules)",
+    )
+    .bind(GATES)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(added.rows_affected() == 1)
+}
+
 fn build(pattern: &str) -> Result<Regex, regex::Error> {
     RegexBuilder::new(pattern)
         .case_insensitive(true)
@@ -216,4 +248,45 @@ pub async fn load_rules(conn: &mut SqliteConnection) -> anyhow::Result<Vec<Categ
             })
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+
+    use super::*;
+    use crate::connect_database_path;
+
+    #[tokio::test]
+    async fn the_fifth_default_joins_the_untouched_seed_once_and_no_saved_list() -> Result<()> {
+        let directory = tempfile::Builder::new()
+            .prefix("gridops-rules-")
+            .tempdir()?;
+        let db = connect_database_path(&directory.path().join("db.sqlite")).await?;
+        let mut conn = db.acquire().await?;
+        assert!(add_missing_default(&mut conn, 50).await?);
+        assert!(!add_missing_default(&mut conn, 60).await?, "once");
+        let classifier = compile(&load_rules(&mut conn).await?);
+        for (job, category) in [
+            ("pr-review / pr-agent", JobCategory::Check),
+            ("ci / Secret scan (gitleaks)", JobCategory::Check),
+            ("Unit tests (shard 1/2)", JobCategory::Test),
+            ("Release held pull requests", JobCategory::Deploy),
+            ("notify", JobCategory::Other),
+        ] {
+            assert_eq!(classifier.classify(job, None, None, &[]), category, "{job}");
+        }
+        // The same four, saved by an administrator: theirs.
+        sqlx::query("DELETE FROM job_category_rules WHERE position=4")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("UPDATE job_category_rules SET updated_at=70")
+            .execute(&mut *conn)
+            .await?;
+        assert!(!add_missing_default(&mut conn, 80).await?);
+        drop(conn);
+        db.close().await;
+        directory.close()?;
+        Ok(())
+    }
 }

@@ -27,11 +27,19 @@
 //! approved, not deleted, and existed when the job completed
 //! ([`fleet_machine_existed_at!`]).
 //!
+//! A machine **set aside on purpose** (#196) is one someone drained, paused or
+//! put in maintenance ([`fleet_machine_set_aside!`]). It stays on the page,
+//! but the time is not scored: [`set_aside`] reads when from the
+//! `fleet.host.lifecycle_changed` events. A quarantine also pauses a machine;
+//! GridOps did that because something is wrong, so it is never "on purpose".
+//!
 //! The SQL rules are macros expanding to string literals, so a query keeps
 //! them in one `concat!` and stays a static string: each takes the
 //! `fleet_hosts` alias, and [`fleet_machine_overlaps!`] and
 //! [`fleet_machine_existed_at!`] SQL expressions (binds or columns) for the
 //! time.
+
+use sqlx::SqlitePool;
 
 use super::{HOUR_MILLIS, HostInfo, RetiredHost};
 
@@ -105,6 +113,95 @@ macro_rules! fleet_machine_existed_at {
     };
 }
 
+/// SQL: someone set `fleet_hosts` row `$alias` aside on purpose: it is
+/// drained, paused or in maintenance, and not quarantined.
+#[macro_export]
+macro_rules! fleet_machine_set_aside {
+    ($alias:literal) => {
+        concat!(
+            "(",
+            $alias,
+            ".lifecycle_state IN ('draining','paused','maintenance') AND ",
+            $alias,
+            ".integrity_state!='quarantined')"
+        )
+    };
+}
+
+/// When machine `host_id` was set aside on purpose in `[from, to)`, oldest
+/// first, from its `fleet.host.lifecycle_changed` events: the last one before
+/// `from`, and every one since (`fleet_events_host_kind_time_idx`). A machine
+/// created in the range is set aside until its first event: an approval leaves
+/// it paused until someone activates it. A machine set aside by its last event
+/// but not `aside_now` (it was quarantined since) is not set aside from it on.
+///
+/// # Errors
+/// The read failed.
+pub async fn set_aside(
+    db: &SqlitePool,
+    host_id: &str,
+    created_at: i64,
+    aside_now: bool,
+    from: i64,
+    to: i64,
+) -> sqlx::Result<Vec<(i64, i64)>> {
+    let events: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT created_at,json_extract(detail_json,'$.lifecycle') FROM fleet_events
+          WHERE host_id=?1 AND kind='fleet.host.lifecycle_changed' AND created_at<?3
+            AND created_at>=COALESCE((SELECT MAX(before.created_at) FROM fleet_events before
+                  WHERE before.host_id=?1 AND before.kind='fleet.host.lifecycle_changed'
+                    AND before.created_at<=?2),?2)
+          ORDER BY created_at,cursor",
+    )
+    .bind(host_id)
+    .bind(from)
+    .bind(to)
+    .fetch_all(db)
+    .await?;
+    let changes: Vec<(i64, bool)> = events
+        .into_iter()
+        .map(|(at, lifecycle)| {
+            let aside = matches!(
+                lifecycle.as_deref(),
+                Some("draining" | "paused" | "maintenance")
+            );
+            (at, aside)
+        })
+        .collect();
+    Ok(aside_spans(&changes, created_at, aside_now, from, to))
+}
+
+/// The spans of [`set_aside`], from the changes `(at, set aside)` in order.
+fn aside_spans(
+    changes: &[(i64, bool)],
+    created_at: i64,
+    aside_now: bool,
+    from: i64,
+    to: i64,
+) -> Vec<(i64, i64)> {
+    let mut spans = Vec::new();
+    let mut since =
+        (created_at >= from && (aside_now || !changes.is_empty())).then_some(created_at);
+    for &(at, aside) in changes {
+        match (since, aside) {
+            (None, true) => since = Some(at),
+            (Some(start), false) => {
+                spans.push((start, at));
+                since = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = since.filter(|_| aside_now) {
+        spans.push((start, to));
+    }
+    spans.retain_mut(|span| {
+        *span = (span.0.max(from), span.1.min(to));
+        span.0 < span.1
+    });
+    spans
+}
+
 /// When a machine lived: from `created_at` until `retired_at`, each `None`
 /// for no bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,7 +259,7 @@ mod tests {
 
     use anyhow::Result;
 
-    use super::{HOUR_MILLIS, Life};
+    use super::{HOUR_MILLIS, Life, aside_spans, set_aside};
     use crate::connect_database_path;
 
     const T: i64 = 1_800_000_000_000;
@@ -172,6 +269,79 @@ mod tests {
             created_at,
             retired_at,
         }
+    }
+
+    #[test]
+    fn a_machine_is_set_aside_from_each_drain_to_the_next_activation() {
+        let spans = |changes: &[(i64, bool)], created, aside_now| {
+            aside_spans(changes, created, aside_now, 100, 200)
+        };
+        assert_eq!(spans(&[], 1, false), [], "never touched");
+        assert_eq!(
+            spans(&[(50, true), (120, false), (150, true)], 1, true),
+            [(100, 120), (150, 200)],
+            "drained before the window, back, and drained again until now"
+        );
+        assert_eq!(
+            spans(&[(120, true), (130, true), (140, false)], 1, false),
+            [(120, 140)],
+            "drained, then in maintenance: one span"
+        );
+        assert_eq!(
+            spans(&[(130, false)], 110, false),
+            [(110, 130)],
+            "approved, then activated"
+        );
+        assert_eq!(spans(&[], 110, true), [(110, 200)], "not activated yet");
+        assert_eq!(
+            spans(&[(150, true)], 1, false),
+            [],
+            "quarantined since: a fault, not a choice"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_aside_reads_the_machine_s_own_lifecycle_events() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = connect_database_path(&dir.path().join("aside.sqlite")).await?;
+        for id in ["h", "other"] {
+            sqlx::query(
+                "INSERT INTO fleet_hosts (id,name,host_os,architecture,enrollment_state,lifecycle_state,integrity_state,created_at,updated_at)
+                 VALUES (?,?,'linux','x64','approved','active','verified',1,1)",
+            )
+            .bind(id)
+            .bind(id)
+            .execute(&db)
+            .await?;
+        }
+        for (n, (host, kind, at, lifecycle)) in [
+            ("h", "fleet.host.lifecycle_changed", T - 9, "active"),
+            ("h", "fleet.host.lifecycle_changed", T - 5, "draining"),
+            ("h", "fleet.host.lifecycle_changed", T + 10, "active"),
+            ("h", "fleet.host.lifecycle_changed", T + 20, "maintenance"),
+            ("h", "fleet.host.renamed", T + 25, "active"),
+            ("other", "fleet.host.lifecycle_changed", T + 30, "active"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sqlx::query(
+                "INSERT INTO fleet_events (id,host_id,kind,detail_json,created_at) VALUES (?,?,?,?,?)",
+            )
+            .bind(format!("e-{n}"))
+            .bind(host)
+            .bind(kind)
+            .bind(format!(r#"{{"lifecycle":"{lifecycle}"}}"#))
+            .bind(at)
+            .execute(&db)
+            .await?;
+        }
+        assert_eq!(
+            set_aside(&db, "h", 1, true, T, T + 100).await?,
+            [(T, T + 10), (T + 20, T + 100)]
+        );
+        assert_eq!(set_aside(&db, "other", 1, false, T, T + 100).await?, []);
+        Ok(())
     }
 
     #[test]

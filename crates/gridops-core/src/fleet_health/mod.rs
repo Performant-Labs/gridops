@@ -628,7 +628,14 @@ pub struct HostInfo {
     pub cpu_budget_millis: u32,
     pub memory_budget_mib: u32,
     pub disk_total_bytes: Option<u64>,
+    /// The machine's own memory as its agent observed it, which headroom
+    /// divides the used memory by (the samples count the whole machine's, not
+    /// only the runners'). `None` before any observation: the budget stands in.
+    pub memory_total_mib: Option<u32>,
     pub created_at: Option<i64>,
+    /// When it was set aside on purpose during the window (#196), as
+    /// `[from, to)` ([`machines::set_aside`]).
+    pub set_aside: Vec<(i64, i64)>,
 }
 
 /// A machine retired during the window (#262, [`machines`]): never on the
@@ -641,6 +648,8 @@ pub struct RetiredHost {
     pub cpu_budget_millis: u32,
     pub created_at: Option<i64>,
     pub retired_at: i64,
+    /// As [`HostInfo::set_aside`].
+    pub set_aside: Vec<(i64, i64)>,
 }
 
 /// A machine's root disk over the window: its size and the least free.

@@ -44,6 +44,7 @@ const MINUTE: i64 = 60_000;
 pub const GITHUB_JOBS: &str = r#"
 SELECT wj.category,
        COALESCE(wj.conclusion='success',0) AS success,
+       COALESCE(wj.conclusion='failure',0) AS failed,
        COALESCE(p.state IN ('failed','uncertain'),0) AS infra_failure,
        p.host_id,intent.pool_id,p.cpu_millis,
        wj.created_at,wj.started_at,wj.completed_at
@@ -74,6 +75,7 @@ SELECT wj.category,
 pub const GITLAB_JOBS: &str = r#"
 SELECT gj.category,
        COALESCE(gj.status='success',0) AS success,
+       COALESCE(gj.status='failed',0) AS failed,
        COALESCE(p.state IN ('failed','uncertain'),0) AS infra_failure,
        p.host_id,intent.pool_id,p.cpu_millis,
        gj.created_at,gj.started_at,gj.completed_at
@@ -94,7 +96,10 @@ struct JobFact {
     category: Option<String>,
     /// GitHub conclusion `success`, GitLab status `success`.
     success: bool,
-    /// The job's placement ended `failed` or `uncertain`.
+    /// GitHub conclusion `failure`, GitLab status `failed`.
+    failed: bool,
+    /// The job's placement is `failed` or `uncertain`, or ([`job_hour`]) the
+    /// job failed and its machine went silent while it ran.
     infra_failure: bool,
     /// The placement's machine and pool; no placement is unmanaged.
     host_id: Option<String>,
@@ -170,11 +175,60 @@ pub async fn job_hour(
             .fetch_all(db)
             .await?,
     );
+    mark_lost_with_their_machine(db, &mut facts).await?;
     let mut rows = BTreeMap::<JobRowKey, JobTotals>::new();
     for fact in &facts {
         add(&mut rows, fact);
     }
     Ok(rows)
+}
+
+/// A machine that sends no sample for this long is offline, as the live
+/// half's `host-offline` reads it (an agent samples every 15 s).
+const SILENT_MILLIS: i64 = 5 * MINUTE;
+/// The part of a job's run, up to its end, whose samples are read.
+const LOST_RUN_MILLIS: i64 = 6 * HOUR_MILLIS;
+
+/// Marks the failed jobs whose machine went silent for [`SILENT_MILLIS`]
+/// during their run as infrastructure failures (#196): a power cut or a lost
+/// network ends a job as `failure` on the platform, while its placement is
+/// `cleaned` once the machine is back, so the placement's state alone says
+/// nothing. A job that failed on its own in such a run counts too. A job
+/// whose run has no sample at all is not marked: its samples are past their
+/// retention. One bounded read per failed job on `host_samples_host_time_idx`.
+async fn mark_lost_with_their_machine(db: &SqlitePool, facts: &mut [JobFact]) -> Result<()> {
+    for fact in facts.iter_mut().filter(|fact| fact.failed) {
+        let (Some(host), Some(started)) = (fact.host_id.as_ref(), fact.started_at) else {
+            continue;
+        };
+        let from = started.max(fact.completed_at - LOST_RUN_MILLIS);
+        if fact.completed_at - from < SILENT_MILLIS {
+            continue;
+        }
+        let samples: Vec<i64> = sqlx::query_scalar(
+            "SELECT observed_at FROM host_samples
+              WHERE host_id=? AND observed_at>=? AND observed_at<=? ORDER BY observed_at",
+        )
+        .bind(host)
+        .bind(from)
+        .bind(fact.completed_at)
+        .fetch_all(db)
+        .await?;
+        fact.infra_failure |= went_silent(&samples, from, fact.completed_at);
+    }
+    Ok(())
+}
+
+/// Whether the ascending `samples` of `[from, to]` leave a stretch of
+/// [`SILENT_MILLIS`] or more without one. Never without any sample.
+fn went_silent(samples: &[i64], from: i64, to: i64) -> bool {
+    let mut last = from;
+    !samples.is_empty()
+        && samples.iter().chain([&to]).any(|&at| {
+            let silent = at - last >= SILENT_MILLIS;
+            last = at;
+            silent
+        })
 }
 
 /// Folds one job into the hour's rows: its machine from the placement (none
@@ -590,6 +644,17 @@ mod tests {
     const HOUR: i64 = HOUR_MILLIS;
     /// A whole hour.
     const NOW: i64 = 1_800_000_000_000;
+
+    /// #196: silent for 5 minutes or more inside the run, its ends included.
+    #[test]
+    fn a_machine_went_silent_when_a_run_has_five_minutes_without_a_sample() {
+        let m = MINUTE;
+        assert!(!went_silent(&[m, 5 * m, 9 * m], 0, 13 * m));
+        assert!(went_silent(&[m, 6 * m], 0, 7 * m), "inside");
+        assert!(went_silent(&[m, 2 * m], 0, 7 * m), "never came back");
+        assert!(went_silent(&[5 * m], 0, 6 * m), "from the start");
+        assert!(!went_silent(&[], 0, 60 * m), "no samples kept");
+    }
 
     #[test]
     fn the_live_hours_are_the_ones_not_past_their_grace() {

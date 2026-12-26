@@ -3,7 +3,7 @@
 //! start gate, disk, unmatched, oldest queued, uncertain) are #201's
 //! `collect_live`. No I/O here, ever (`the_scoring_engine_does_no_io`).
 
-use super::score::{duration, whole_percent};
+use super::score::{duration, own_queue_score, whole_percent};
 use super::{
     Concern, ConcernSubject, FleetHealthInputs, HostInfo, HourlyJobRow, JobCategory,
     ScoreComponent, ScoredFleet, ScoredHost, Severity, SpeedResult,
@@ -11,10 +11,10 @@ use super::{
 
 /// A speed index at or above this makes a machine slow (`host-slow`).
 const SLOW_INDEX: f64 = 1.3;
-/// A busy share under this, while the fleet queues, is idleness
+/// A busy share under this, while the machine's pools queue, is idleness
 /// (`host-idle-while-queued`).
 const IDLE_BUSY_SHARE: f64 = 0.30;
-/// The fleet's queue-wait component under this means jobs are waiting.
+/// The queue wait of a machine's pools under this means jobs are waiting.
 const QUEUING: u8 = 70;
 /// More than this share of the window's jobs in `other` is a concern.
 const OTHER_SHARE: f64 = 0.20;
@@ -143,12 +143,12 @@ pub fn host_slow(host: &HostInfo, speed: &SpeedResult) -> Option<Concern> {
     })
 }
 
-/// `host-idle-while-queued:<host>`: busy under 30% while the fleet's
-/// queue-wait component is under 70.
+/// `host-idle-while-queued:<host>`: busy under 30% while the queue wait of the
+/// pools it ran jobs of (`own_queue_score`) scores under 70.
 #[must_use]
-pub fn host_idle_while_queued(host: &ScoredHost, fleet_queue: Option<u8>) -> Option<Concern> {
+pub fn host_idle_while_queued(host: &ScoredHost, own_queue: Option<u8>) -> Option<Concern> {
     let busy = host.busy_share?;
-    let queue = fleet_queue?;
+    let queue = own_queue?;
     if busy >= IDLE_BUSY_SHARE || queue >= QUEUING {
         return None;
     }
@@ -157,7 +157,7 @@ pub fn host_idle_while_queued(host: &ScoredHost, fleet_queue: Option<u8>) -> Opt
         severity: Severity::Warning,
         title: format!("{} is idle while jobs wait", host.name),
         detail: format!(
-            "{} was busy {} of its CPU budget while the fleet's queue wait scored {queue}.",
+            "{} was busy {} of its CPU budget while its pools' queue wait scored {queue}.",
             host.name,
             whole_percent(busy)
         ),
@@ -209,13 +209,11 @@ pub fn windowed(inputs: &FleetHealthInputs, scored: &ScoredFleet) -> Vec<Concern
             concerns.extend(host_slow(host, result));
         }
     }
-    let fleet_queue = scored
-        .components
-        .iter()
-        .find(|component| component.key == "queue-wait")
-        .and_then(|component| component.score);
     for host in &scored.hosts {
-        concerns.extend(host_idle_while_queued(host, fleet_queue));
+        concerns.extend(host_idle_while_queued(
+            host,
+            own_queue_score(inputs, &host.host_id),
+        ));
     }
     let start = inputs.now - inputs.window.millis();
     let window: Vec<&HourlyJobRow> = inputs
@@ -271,12 +269,23 @@ mod tests {
             cpu_budget_millis: 10_000,
             memory_budget_mib: 1_000,
             disk_total_bytes: None,
+            memory_total_mib: None,
             created_at: None,
+            set_aside: Vec::new(),
         }
     }
 
     fn job_row(category: JobCategory, count: u64) -> HourlyJobRow {
         job_row_at(0, category, count)
+    }
+
+    /// `count` jobs of `pool` that waited over 40 minutes, run on `host`.
+    fn late(host: &str, pool: &str, count: u64) -> HourlyJobRow {
+        let mut row = job_row(JobCategory::Test, count);
+        row.host = RollupHost::Managed(host.to_owned());
+        row.pool_id = pool.to_owned();
+        row.wait_histogram[8] = count;
+        row
     }
 
     fn job_row_at(hour: i64, category: JobCategory, count: u64) -> HourlyJobRow {
@@ -328,7 +337,7 @@ mod tests {
             vec![speed],
             vec![
                 job_row(JobCategory::Other, 50),
-                job_row(JobCategory::Test, 50),
+                late("h-1", "pool", 50),
                 // Outside the window, at its end and before its start: their
                 // 9,999 test jobs must not dilute the window's `other` share.
                 job_row_at(HOUR_MILLIS, JobCategory::Test, 9_999),
@@ -378,7 +387,7 @@ mod tests {
         assert!(
             concerns[3]
                 .detail
-                .contains("busy 10% of its CPU budget while the fleet's queue wait scored 40"),
+                .contains("busy 10% of its CPU budget while its pools' queue wait scored 0"),
             "{}",
             concerns[3].detail
         );
@@ -391,23 +400,34 @@ mod tests {
         );
     }
 
+    /// #196: a machine is idle while jobs wait only when they wait for a pool
+    /// it runs jobs of, whatever the fleet's queue wait scores.
     #[test]
-    fn the_idle_rule_reads_the_queue_component_not_the_fleet_score() {
-        // The fleet scores 80 while its queue-wait component scores 60: the
-        // idle rule must still fire.
-        let inputs = inputs(Vec::new(), vec![job_row(JobCategory::Test, 40)]);
-        let scored = ScoredFleet {
-            score: Some(80),
-            components: vec![
-                component("queue-wait", "Queue wait", Some(60)),
-                component("availability", "Availability", Some(100)),
-            ],
-            hosts: vec![host("h-1", "host-i", Some(80), Some(0.1))],
-        };
-        assert!(
-            windowed(&inputs, &scored)
+    fn the_idle_rule_reads_the_wait_of_the_machine_s_own_pools() {
+        let idle = |rows: Vec<HourlyJobRow>, fleet_queue: u8| {
+            let scored = ScoredFleet {
+                score: Some(80),
+                components: vec![component("queue-wait", "Queue wait", Some(fleet_queue))],
+                hosts: vec![host("h-1", "host-i", Some(80), Some(0.1))],
+            };
+            windowed(&inputs(Vec::new(), rows), &scored)
                 .iter()
-                .any(|concern| concern.key == "host-idle-while-queued:h-1")
+                .any(|concern| concern.key.starts_with("host-idle-while-queued:"))
+        };
+        let mut quick = late("h-1", "own", 40);
+        quick.wait_histogram = Histogram::default();
+        quick.wait_histogram[0] = 40;
+        assert!(
+            idle(vec![quick.clone(), late("h-2", "own", 40)], 100),
+            "its pool's jobs waited, wherever they ran"
+        );
+        assert!(
+            !idle(vec![quick, late("h-2", "other", 40)], 10),
+            "only another pool's jobs waited"
+        );
+        assert!(
+            !idle(vec![late("h-2", "other", 40)], 10),
+            "it serves no pool at all"
         );
     }
 
