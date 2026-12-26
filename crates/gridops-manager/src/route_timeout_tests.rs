@@ -19,21 +19,68 @@ pub(crate) type Holding = Arc<AtomicUsize>;
 /// stand-in. A running blocking task stops those jumps, so the clock moves
 /// only here. Between steps a real millisecond lets sockets settle.
 pub(crate) async fn on_test_clock<F: Future>(holding: &Holding, work: F) -> F::Output {
+    on_test_clock_due(Duration::MAX, holding, work).await
+}
+
+/// [`on_test_clock`] for work that ends while the stand-in agent still holds its
+/// request, because the manager gives up on it: once `due` has passed on the test
+/// clock, the clock stands still until `work` is done, for up to
+/// [`SOCKETS_TAKE`]. Otherwise it moves on while the finished answer is still on
+/// its way through a socket, which on a loaded machine takes longer than a
+/// millisecond, and the answer looks seconds late.
+pub(crate) async fn on_test_clock_due<F: Future>(
+    due: Duration,
+    holding: &Holding,
+    work: F,
+) -> F::Output {
     let (release, held) = std::sync::mpsc::channel::<()>();
     let hold = tokio::task::spawn_blocking(move || held.recv());
     let mut work = std::pin::pin!(work);
+    let started = tokio::time::Instant::now();
+    let mut standing_since: Option<std::time::Instant> = None;
     let output = loop {
         tokio::select! {
             output = &mut work => break output,
             _ = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(1))) => {}
         }
-        if holding.load(Ordering::SeqCst) > 0 {
+        let stands_still = started.elapsed() >= due
+            && standing_since
+                .get_or_insert_with(std::time::Instant::now)
+                .elapsed()
+                < SOCKETS_TAKE;
+        if holding.load(Ordering::SeqCst) > 0 && !stands_still {
             tokio::time::advance(Duration::from_secs(1)).await;
         }
     };
     drop(release);
     let _ = hold.await;
     output
+}
+
+/// Waits, for up to [`SOCKETS_TAKE`], until the agent has noticed that the
+/// requests it holds were given up. The test clock stands still meanwhile.
+pub(crate) async fn until_let_go(holding: &Holding) {
+    let started = std::time::Instant::now();
+    while holding.load(Ordering::SeqCst) > 0 && started.elapsed() < SOCKETS_TAKE {
+        let _ = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(1))).await;
+    }
+}
+
+/// The real time an answer may take through the sockets of a loaded machine.
+const SOCKETS_TAKE: Duration = Duration::from_secs(10);
+
+/// The work is done two seconds in and its answer takes 50 real milliseconds to
+/// arrive, while the agent still holds the request.
+#[tokio::test(start_paused = true)]
+async fn an_answer_on_its_way_does_not_move_the_test_clock() {
+    let holding = Holding::new(AtomicUsize::new(1));
+    let started = tokio::time::Instant::now();
+    on_test_clock_due(Duration::from_secs(2), &holding, async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let _ = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(50))).await;
+    })
+    .await;
+    assert_eq!(started.elapsed().as_secs(), 2);
 }
 
 const TOKEN: &str = "route-timeout-test-token";
@@ -169,7 +216,8 @@ async fn start_tart_runner(
     let (agent, holding) = stand_in_agent(agent_delay, agent_status, agent_body).await?;
     let manager = manager_in_front_of(agent).await?;
     let started = tokio::time::Instant::now();
-    let (status, text) = on_test_clock(&holding, async {
+    // Past its ceiling the manager answers while the agent is still at it.
+    let (status, text) = on_test_clock_due(provision_time_limit("tart"), &holding, async {
         let response = reqwest::Client::new()
             .post(format!("{manager}/v1/runners"))
             .bearer_auth(TOKEN)

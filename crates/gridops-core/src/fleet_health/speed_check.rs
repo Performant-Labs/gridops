@@ -29,15 +29,16 @@
 //! - a statement is timed by the CPU time the connection's worker thread and
 //!   the thread that called [`check`] used while it ran (Linux's
 //!   `/proc/<thread>/schedstat`), plus the worker's blocked time when it read
-//!   from the disk (`/proc/thread-self/io`: a cold scan's reads are its own):
+//!   from the disk (`/proc/thread-self/io`: a cold scan's reads are its own),
+//!   up to [`PAGE_READ`] a page:
 //!   what the statement did, whatever the machine was doing;
 //! - a write transaction is timed by wall-clock time less the time those two
 //!   threads spent runnable and waiting for a CPU (`run_delay`, the second
 //!   field of `schedstat`) and less the time the worker spent blocked in the
-//!   kernel inside statements that return no rows and read nothing from the
-//!   disk (a write's disk I/O, which a busy disk stretches; a scan's reads
-//!   from a cold database still count), and never less than the CPU time the
-//!   two used.
+//!   kernel inside statements that return no rows, but for what they read from
+//!   the disk (a write's disk I/O is stretched by a busy disk; a scan's reads
+//!   from a cold database still count, up to [`PAGE_READ`] a page), and never
+//!   less than the CPU time the two used.
 //!
 //! So a full scan counts in full in both (it holds the lock as long on a busy
 //! machine as on an idle one), and a transaction still counts the caller's
@@ -75,6 +76,14 @@
 //! floor bounds. Only the worker's and the calling thread's waits are taken
 //! off: a check whose work runs its statements from other threads (a
 //! multi-thread runtime moving the task) keeps those threads' waits.
+//! Inside a statement the disk can't be told from anything else that blocks.
+//! So one that sleeps passes if it reads little: its CPU time and
+//! [`PAGE_READ`] for each page it read are all that counts, against
+//! [`SLOW_STATEMENT_LIMIT`] for any statement, and against [`WRITE_LOCK_LIMIT`]
+//! for one that returns no rows. So does a scan of few pages on a disk slower
+//! than [`PAGE_READ`]. The kernel could tell (its per-thread block I/O delay),
+//! but counts it only when the administrator has switched that on, which no CI
+//! machine has.
 
 use std::{
     cell::{Cell, RefCell},
@@ -118,6 +127,11 @@ const REFERENCE_PATTERNS: usize = 200;
 
 /// The most a slow machine stretches [`WRITE_LOCK_LIMIT`].
 const MAX_STRETCH: u32 = 2;
+
+/// The most a statement is charged for reading one page of 4 KiB from the disk:
+/// about ten times what an ordinary SSD takes. A spinning disk can take longer;
+/// a scan there counts for less than it took, but still for this much a page.
+const PAGE_READ: Duration = Duration::from_millis(1);
 
 /// The longest a statement may take: `db.rs`'s slow-statement threshold,
 /// after which sqlx logs the warning this module reads.
@@ -375,6 +389,38 @@ impl Mark {
         let writes = writes_blocked().saturating_sub(self.writes_blocked);
         busy(elapsed.saturating_sub(writes), self.times(&[]).into_iter())
     }
+
+    /// On the marked worker thread: what `elapsed` since the mark was made of,
+    /// for a message: the time alone does not say why a write that takes 7 ms
+    /// took 90 on a loaded CI machine (#487). The two threads are given apart, as
+    /// one may work while the other waits for it: the worker is also "blocked or
+    /// idle" while the caller computes.
+    fn parts_on_worker(&self, elapsed: Duration) -> String {
+        let writes = writes_blocked().saturating_sub(self.writes_blocked);
+        let threads = self
+            .times(&[])
+            .iter()
+            .zip(["the worker", "the caller"])
+            .map(|((then, now), thread)| {
+                format!(
+                    "{thread} {} ms on a CPU, {} ms waiting for one, {} ms blocked or idle; ",
+                    now.cpu.saturating_sub(then.cpu).as_millis(),
+                    now.waited.saturating_sub(then.waited).as_millis(),
+                    blocked(elapsed, *then, *now).as_millis(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .concat();
+        let read = self.read_from_disk().map_or_else(
+            || "unknown".to_owned(),
+            |bytes| format!("{} KiB", bytes / 1024),
+        );
+        format!(
+            "{} ms by the clock: {threads}taken off for waits of the worker inside statements: {} ms; read from the disk: {read}",
+            elapsed.as_millis(),
+            writes.as_millis(),
+        )
+    }
 }
 
 /// The time a thread spent neither running nor waiting for a CPU, out of
@@ -424,17 +470,24 @@ fn unmarked_work(
 }
 
 /// How much of a statement's `blocked` time (the worker neither running nor
-/// waiting for a CPU) is the machine's: all of it for a statement that
-/// returned no rows and read nothing from the disk, whose stall is the disk
-/// busy with others' writes; none otherwise. A statement that returns rows
-/// may be waiting for the caller to take them, and one that read from the
-/// disk (a scan on a cold database) was doing its own work.
+/// waiting for a CPU) is the machine's: for a statement that returned no rows,
+/// all but what its own reads from the disk account for ([`reading`]), since the
+/// rest is the disk busy with others' work; none otherwise. A statement that
+/// returns rows may be waiting for the caller to take them.
 fn excused(blocked: Duration, rows_returned: Option<u64>, read_from_disk: Option<u64>) -> Duration {
-    if rows_returned == Some(0) && read_from_disk == Some(0) {
-        blocked
-    } else {
-        Duration::ZERO
+    match (rows_returned, read_from_disk) {
+        (Some(0), Some(bytes)) => blocked.saturating_sub(reading(blocked, bytes)),
+        _ => Duration::ZERO,
     }
+}
+
+/// How much of `blocked` a statement spent reading its `bytes` from the disk:
+/// up to [`PAGE_READ`] for each page. A scan of a cold database is its own work
+/// and counts in full, as no SSD is that slow; but a statement that reads three
+/// pages and is blocked for 69 ms waited for the disk, not for its reads (#487).
+fn reading(blocked: Duration, bytes: u64) -> Duration {
+    let pages = u32::try_from(bytes.div_ceil(4_096)).unwrap_or(u32::MAX);
+    PAGE_READ.saturating_mul(pages).min(blocked)
 }
 
 /// The bytes the calling thread has read from storage (`read_bytes` in
@@ -451,8 +504,8 @@ fn disk_reads() -> Option<u64> {
 
 /// A marked statement's work, `elapsed` by sqlx's clock, from the CPU time
 /// its threads used (`cpu`) and the time its worker was `blocked` in the
-/// kernel: the CPU, and the blocked time too when the statement read from
-/// the disk (a scan on a cold database waits for its own pages), up to
+/// kernel: the CPU, and the blocked time its own reads from the disk account
+/// for ([`reading`]; a scan on a cold database waits for its own pages), up to
 /// `elapsed`.
 fn statement_work(
     elapsed: Duration,
@@ -460,11 +513,7 @@ fn statement_work(
     blocked: Duration,
     read_from_disk: Option<u64>,
 ) -> Duration {
-    let reads = if read_from_disk.is_some_and(|bytes| bytes > 0) {
-        blocked
-    } else {
-        Duration::ZERO
-    };
+    let reads = read_from_disk.map_or(Duration::ZERO, |bytes| reading(blocked, bytes));
     cpu.saturating_add(reads).min(elapsed)
 }
 
@@ -567,13 +616,15 @@ impl WriteTimer {
     fn ended(&self, outcome: &str) {
         on_worker(&self.state);
         if let Some(started) = self.first_write().take() {
-            let held = started.busy_on_worker(started.at.elapsed());
+            let elapsed = started.at.elapsed();
+            let held = started.busy_on_worker(elapsed);
             if held > WRITE_LOCK_LIMIT {
                 self.state.record_found(Found {
                     text: format!(
-                        "a write transaction held the write lock {} ms, less waits for the machine (over {} ms), before its {outcome}",
+                        "a write transaction held the write lock {} ms, less waits for the machine (over {} ms), before its {outcome} ({})",
                         held.as_millis(),
-                        WRITE_LOCK_LIMIT.as_millis()
+                        WRITE_LOCK_LIMIT.as_millis(),
+                        started.parts_on_worker(elapsed)
                     ),
                     held: Some(held),
                 });
@@ -1376,7 +1427,13 @@ mod tests {
         assert_eq!(excused(stalled, Some(0), Some(0)), stalled);
         // A write that read pages from the disk (a scan on a cold
         // database): those reads are its own work.
-        assert_eq!(excused(stalled, Some(0), Some(4_096)), Duration::ZERO);
+        assert_eq!(excused(stalled, Some(0), Some(30 * 4_096)), Duration::ZERO);
+        assert_eq!(excused(stalled, Some(0), Some(u64::MAX)), Duration::ZERO);
+        // One page does not take 30 ms: the rest is the disk being busy (#487).
+        assert_eq!(
+            excused(stalled, Some(0), Some(4_096)),
+            Duration::from_millis(29)
+        );
         // Unknown reads, or a statement that returned rows: nothing excused.
         assert_eq!(excused(stalled, Some(0), None), Duration::ZERO);
         assert_eq!(excused(stalled, Some(3), Some(0)), Duration::ZERO);
@@ -1449,8 +1506,13 @@ mod tests {
         // A scan on a cold database: 20 ms of CPU and 150 ms waiting for
         // pages it read from the disk. The reads are its work.
         assert_eq!(
-            statement_work(Duration::from_millis(180), cpu, blocked, Some(65_536)),
+            statement_work(Duration::from_millis(180), cpu, blocked, Some(150 * 4_096)),
             Duration::from_millis(170)
+        );
+        // Blocked as long for sixteen pages: the disk was busy with others.
+        assert_eq!(
+            statement_work(Duration::from_millis(180), cpu, blocked, Some(65_536)),
+            Duration::from_millis(36)
         );
         // Blocked without reading (a busy disk's write stall, or waiting
         // for the lock): only its CPU.
@@ -1464,7 +1526,7 @@ mod tests {
         );
         // Never more than the clock.
         assert_eq!(
-            statement_work(Duration::from_millis(100), cpu, blocked, Some(4_096)),
+            statement_work(Duration::from_millis(100), cpu, blocked, Some(150 * 4_096)),
             Duration::from_millis(100)
         );
     }

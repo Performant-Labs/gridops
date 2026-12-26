@@ -18,7 +18,7 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::{
-    route_timeout_tests::{Holding, on_test_clock},
+    route_timeout_tests::{Holding, on_test_clock_due, until_let_go},
     stand_in_docker::{self, CONTAINER_ID},
 };
 
@@ -203,13 +203,15 @@ fn listed_docker() -> anyhow::Result<PathBuf> {
 }
 
 /// Sends `request` on the test clock and gives its status, JSON body (null
-/// when it has none) and how long it took on that clock.
+/// when it has none) and how long it took on that clock. An asleep agent holds
+/// its request on when the manager gives up on it, which it does after `due`.
 async fn timed(
+    due: Duration,
     holding: &Holding,
     request: reqwest::RequestBuilder,
 ) -> anyhow::Result<(StatusCode, Value, Duration)> {
     let started = tokio::time::Instant::now();
-    let (status, text) = on_test_clock(holding, async {
+    let (status, text) = on_test_clock_due(due, holding, async {
         let response = request.send().await?;
         let status = response.status();
         anyhow::Ok((status, response.text().await?))
@@ -286,7 +288,12 @@ async fn a_hung_tart_agent_drops_out_of_the_runner_list_within_seconds() -> anyh
     let docker = listed_docker()?;
     let tart = stand_in_tart(true).await?;
     let manager = manager(Some(&docker), &tart.url).await?;
-    let (status, body, took) = timed(&tart.holding, get_runners(&manager)).await?;
+    let (status, body, took) = timed(
+        TART_AGENT_READ_TIMEOUT,
+        &tart.holding,
+        get_runners(&manager),
+    )
+    .await?;
     assert_eq!(status, StatusCode::OK, "after {took:?}: {body}");
     assert!(took <= FAIL_FAST, "the list waited {took:?} for the agent");
     assert_eq!(listed(&body), docker_runner_only(), "{body}");
@@ -305,6 +312,7 @@ async fn health_reports_a_hung_tart_agent_unavailable_within_seconds() -> anyhow
     let tart = stand_in_tart(true).await?;
     let manager = manager(None, &tart.url).await?;
     let (status, body, took) = timed(
+        TART_AGENT_HEALTH_TIMEOUT,
         &tart.holding,
         reqwest::Client::new()
             .get(format!("{manager}/v1/health"))
@@ -326,6 +334,7 @@ async fn a_tart_admission_against_a_hung_agent_is_refused_within_seconds() -> an
     let tart = stand_in_tart(true).await?;
     let manager = manager(None, &tart.url).await?;
     let (status, body, took) = timed(
+        TART_AGENT_READ_TIMEOUT,
         &tart.holding,
         reqwest::Client::new()
             .post(format!("{manager}/v1/admissions"))
@@ -360,12 +369,24 @@ async fn the_tart_runners_are_listed_again_as_soon_as_the_agent_answers() -> any
     let docker = listed_docker()?;
     let tart = stand_in_tart(true).await?;
     let manager = manager(Some(&docker), &tart.url).await?;
-    let (status, asleep, _) = timed(&tart.holding, get_runners(&manager)).await?;
+    let (status, asleep, _) = timed(
+        TART_AGENT_READ_TIMEOUT,
+        &tart.holding,
+        get_runners(&manager),
+    )
+    .await?;
     assert_eq!(status, StatusCode::OK, "while asleep: {asleep}");
     assert_eq!(asleep["unavailableProviders"], json!(["tart"]), "{asleep}");
 
     tart.asleep.store(false, Ordering::SeqCst);
-    let (status, awake, _) = timed(&tart.holding, get_runners(&manager)).await?;
+    // The clock moves while the agent still holds the request given up above.
+    until_let_go(&tart.holding).await;
+    let (status, awake, _) = timed(
+        TART_AGENT_READ_TIMEOUT,
+        &tart.holding,
+        get_runners(&manager),
+    )
+    .await?;
     assert_eq!(status, StatusCode::OK, "{awake}");
     let mut runners = listed(&awake);
     runners.sort();
@@ -443,6 +464,7 @@ async fn health_answers_within_the_compose_healthcheck_while_the_tart_agent_hang
     let tart = stand_in_tart(true).await?;
     let manager = manager(None, &tart.url).await?;
     let (status, body, took) = timed(
+        TART_AGENT_HEALTH_TIMEOUT,
         &tart.holding,
         reqwest::Client::new()
             .get(format!("{manager}/v1/health"))

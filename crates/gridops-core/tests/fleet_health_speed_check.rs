@@ -14,7 +14,7 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use gridops_core::{
     connect_database_path,
     fleet_health::{
@@ -81,6 +81,67 @@ async fn a_long_write_transaction_fails_the_check() -> Result<()> {
         error.to_lowercase().contains("write transaction"),
         "the failure names the write transaction: {error}"
     );
+    let by_the_clock: u64 = error
+        .split_once(" ms by the clock: ")
+        .and_then(|(before, _)| before.rsplit_once('('))
+        .context("the failure says what its time was made of")?
+        .1
+        .parse()?;
+    assert!(by_the_clock >= 150, "{error}");
+    assert!(error.contains("read from the disk: "), "{error}");
+    close(directory, pool).await
+}
+
+/// Records a known gap, not a wish (#487): inside a statement the check can't
+/// tell a wait for the disk from any other, so one that sleeps while it holds the
+/// lock, returns no rows and reads little passes. Only on Linux: elsewhere the
+/// clock alone counts, and it fails. A sleep between
+/// statements fails ([`a_long_write_transaction_fails_the_check`]). If this test
+/// fails, the check has become better: turn it round.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sleep_inside_a_statement_is_not_seen_today() -> Result<()> {
+    use sqlx::Connection as _;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+    let (directory, pool) = database().await?;
+    let compared = Arc::new(AtomicU32::new(0));
+    let mut connection = pool.acquire().await?;
+    let count = Arc::clone(&compared);
+    connection
+        .lock_handle()
+        .await?
+        .create_collation("sleepy", move |left, right| {
+            // The first row's change marks the statement; the second row sleeps.
+            if count.fetch_add(1, Ordering::SeqCst) == 1 {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            left.cmp(right)
+        })?;
+    sqlx::query(
+        "INSERT INTO settings (key,value,updated_at) VALUES ('gap-1','x',1),('gap-2','x',1)",
+    )
+    .execute(&mut *connection)
+    .await?;
+    let started = Instant::now();
+    speed_check::check(&pool, async {
+        let mut tx = connection.begin().await?;
+        let changed = sqlx::query(
+            "UPDATE settings SET updated_at=2 WHERE key LIKE 'gap-%' AND value='x' COLLATE sleepy",
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        assert_eq!(changed, 2);
+        Ok(())
+    })
+    .await?;
+    assert_eq!(compared.load(Ordering::SeqCst), 2);
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    drop(connection);
     close(directory, pool).await
 }
 
