@@ -2,7 +2,7 @@
 //! places for, through the real API binary.
 
 use super::{
-    placement::{FakeDocker, Machine, active_machine, seed_pool},
+    placement::{FakeDocker, Machine, active_machine, prepared_placement, seed_pool},
     *,
 };
 use std::sync::Arc;
@@ -185,6 +185,45 @@ async fn an_automatic_limit_follows_the_places_of_the_active_machines() -> Resul
     let (stored, automatic, _) = limit(&f).await?;
     assert_eq!((stored, automatic), (7, false));
 
+    stop(one).await?;
+    stop(two).await
+}
+
+/// #492: the runners a machine still has when it stops taking new ones count on top of the
+/// places of the others, also when the pool is saved meanwhile.
+#[tokio::test]
+async fn an_automatic_limit_counts_the_runners_a_draining_machine_still_has() -> Result<()> {
+    let f = Fixture::new().await?;
+    seed_pool(&f).await?;
+    let one = active_machine(&f, &f.origin, Arc::new(FakeDocker::default())).await?;
+    budget(&f, &one, 10).await?;
+    for _ in 0..2 {
+        prepared_placement(&f, &one, Uuid::new_v4()).await?;
+    }
+    let two = active_machine(&f, &f.origin, Arc::new(FakeDocker::default())).await?;
+    budget(&f, &two, 10).await?;
+    let automatic = json!({"minCount": 0, "desiredCount": 1, "automatic": true});
+    assert_eq!(
+        put(&f, CAPACITY, &automatic).await?.status(),
+        StatusCode::OK
+    );
+    assert_eq!(limit(&f).await?, (20, true, vec![10, 10]));
+    assert_eq!(capacity(&f).await?["runnersWithoutPlace"], 0);
+
+    for state in ["draining", "paused"] {
+        lifecycle(&f, &one, state).await?;
+        assert_eq!(limit(&f).await?, (12, true, vec![10]), "{state}");
+        assert_eq!(capacity(&f).await?["runnersWithoutPlace"], 2, "{state}");
+        let saved = put(&f, CAPACITY, &automatic).await?;
+        assert_eq!(saved.json::<Value>().await?["maxCount"], 12, "{state}");
+    }
+    lifecycle(&f, &one, "active").await?;
+    assert_eq!(limit(&f).await?, (20, true, vec![10, 10]));
+    // Its budget falls below what it has: the other machine keeps all its places.
+    budget(&f, &one, 1).await?;
+    let (stored, _, places) = limit(&f).await?;
+    assert_eq!((stored, places.iter().sum::<i64>()), (12, 11));
+    assert_eq!(capacity(&f).await?["runnersWithoutPlace"], 1);
     stop(one).await?;
     stop(two).await
 }

@@ -147,6 +147,9 @@ pub(super) struct Capacity {
     automatic: bool,
     /// The active machines the pool may use, with the places each has for it.
     machines: Vec<limits::MachinePlaces>,
+    /// The pool's runners that take none of those places, such as on a machine that drains (#492).
+    #[serde(rename = "runnersWithoutPlace")]
+    runners_without_place: i64,
 }
 
 /// [`Capacity`] as it is read: also whether jobs wait while places stand empty (#461).
@@ -251,12 +254,9 @@ pub(super) async fn save_capacity(
     }
     let max = match body.max {
         Some(max) => max,
-        None => limits::automatic_limit(
-            &limits::machine_places(&mut tx, &path.pool_id)
-                .await
-                .map_err(fleet_down)?,
-            body.min,
-        ),
+        None => limits::current_limit(&mut tx, &path.pool_id, body.min)
+            .await
+            .map_err(fleet_down)?,
     };
     let saved = sqlx::query(
         "UPDATE runner_pools SET min_count=?,desired_count=?,max_count=?,updated_at=?
@@ -310,6 +310,9 @@ async fn read_capacity(
         .await
         .map_err(|_| context.error(ErrorCode::DependencyUnavailable))?;
     let fleet_down = |error: FleetError| fleet_error(*context, &error);
+    let machines = limits::machine_places(&mut connection, pool_id)
+        .await
+        .map_err(fleet_down)?;
     Ok(Some(Capacity {
         min,
         desired,
@@ -317,9 +320,10 @@ async fn read_capacity(
         automatic: limits::is_automatic(&mut *connection, pool_id)
             .await
             .map_err(fleet_down)?,
-        machines: limits::machine_places(&mut connection, pool_id)
+        runners_without_place: limits::runners_without_place(&mut connection, pool_id, &machines)
             .await
             .map_err(fleet_down)?,
+        machines,
     }))
 }
 
