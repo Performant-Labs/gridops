@@ -9,14 +9,16 @@
 //! spreads its weight over the others. [`score_fleet`] folds a window's
 //! rollup rows into the measured values the component functions score.
 
+use std::collections::BTreeSet;
+
 use crate::disk::{DiskAlarm, alarm_for};
 
 use super::machines::Life;
 
 use super::{
     CombinedScore, DiskHeadroom, FleetHealthInputs, HISTOGRAM_BUCKETS,
-    HISTOGRAM_LOWER_BOUNDS_MILLIS, HOUR_MILLIS, HealthTargets, Histogram, HourlyHostRow,
-    HourlyJobRow, ScoreComponent, ScoredFleet, ScoredHost,
+    HISTOGRAM_LOWER_BOUNDS_MILLIS, HOUR_MILLIS, HealthTargets, Histogram, HostInfo, HourlyHostRow,
+    HourlyJobRow, RetiredHost, RollupHost, ScoreComponent, ScoredFleet, ScoredHost,
 };
 
 /// A gibibyte, the unit the disk floors read in.
@@ -432,7 +434,7 @@ fn measure_host_headroom(
         (
             lower(used, targets.memory_used_good, targets.memory_used_bad),
             format!(
-                "Memory p95 was {} of budget against a {} target",
+                "Memory p95 was {} of the machine's memory against a {} target",
                 whole_percent(used),
                 whole_percent(targets.memory_used_good)
             ),
@@ -462,22 +464,22 @@ fn measure_host_headroom(
 }
 
 /// A machine's busy share (CPU-seconds reserved over its budget), deducted
-/// only while the fleet's queue-wait component is under 100.
+/// only while the queue wait of its pools (`own_queue_score`) scores under 100.
 #[must_use]
 pub fn host_busy_share(
     busy: Option<f64>,
-    fleet_queue: Option<u8>,
+    own_queue: Option<u8>,
     targets: &HealthTargets,
 ) -> ScoreComponent {
-    measure_host_busy_share(busy, fleet_queue, targets).component
+    measure_host_busy_share(busy, own_queue, targets).component
 }
 
 fn measure_host_busy_share(
     busy: Option<f64>,
-    fleet_queue: Option<u8>,
+    own_queue: Option<u8>,
     targets: &HealthTargets,
 ) -> Measured {
-    let deducts = fleet_queue.is_some_and(|queue| queue < 100);
+    let deducts = own_queue.is_some_and(|queue| queue < 100);
     measure(
         "busy-share",
         "Busy share",
@@ -598,29 +600,84 @@ fn first_hour(inputs: &FleetHealthInputs) -> i64 {
     ceil_div(inputs.now - inputs.window.millis(), HOUR_MILLIS) * HOUR_MILLIS
 }
 
-/// The covered time of a machine that lived `life`, the denominator of its time shares (#239
-/// item 1): the time the window's rows cover, `[ceil_hour(now − W), now)`
-/// (the full window only on the hour, and always over `W − 1 h`), cut to the
-/// part the machine existed in (#262, [`Life::span`]). As
-/// `(whole minutes, milliseconds)`: the minutes are the unit `online_minutes`
-/// counts in, from the one the span starts in to the one it ends in, that
-/// one excluded, so a machine online every whole minute is fully available
-/// while the minute in progress is still unsampled. `(0, 0)` when it did not
-/// exist in it.
-///
-/// Under the grace-hour contract with #204, the source supplies every hour of
-/// it: the hours past their rollup grace from the hourly tables, and the rest
-/// (the hour in progress, and the hour that just ended until its grace
-/// passes) computed live.
-fn host_covered(inputs: &FleetHealthInputs, life: Life) -> (i64, i64) {
-    let (start, end) = life.span(first_hour(inputs), inputs.now);
-    if start >= end {
-        return (0, 0);
+/// A machine the time shares count: the page's, or one retired during the
+/// window, which is off the page but counts for the fleet's availability and
+/// capacity fit for its time before `retired_at` (#262).
+struct Machine<'a> {
+    id: &'a str,
+    cpu_budget_millis: u32,
+    life: Life,
+    set_aside: &'a [(i64, i64)],
+}
+
+impl<'a> Machine<'a> {
+    fn page(host: &'a HostInfo) -> Self {
+        Self {
+            id: &host.id,
+            cpu_budget_millis: host.cpu_budget_millis,
+            life: host.life(),
+            set_aside: &host.set_aside,
+        }
     }
-    (
-        end.div_euclid(60_000) - start.div_euclid(60_000),
-        end - start,
-    )
+
+    fn retired(host: &'a RetiredHost) -> Self {
+        Self {
+            id: &host.id,
+            cpu_budget_millis: host.cpu_budget_millis,
+            life: host.life(),
+            set_aside: &host.set_aside,
+        }
+    }
+
+    /// Whether the hour starting at `hour` counts for the machine's time
+    /// shares: some of its life is in it (#262), and it was not set aside on
+    /// purpose in any of it (#196). A row says how many minutes of its hour
+    /// were online, not which, so an hour it was set aside in for a part is
+    /// left out whole.
+    fn counts_hour(&self, hour: i64) -> bool {
+        self.life.counts_hour(hour)
+            && !self
+                .set_aside
+                .iter()
+                .any(|&(from, to)| from < hour + HOUR_MILLIS && to > hour)
+    }
+
+    /// The covered time, the denominator of the machine's time shares (#239
+    /// item 1): the time the window's rows cover, `[ceil_hour(now − W), now)`
+    /// (the full window only on the hour, and always over `W − 1 h`), cut to
+    /// the part the machine existed in (#262, [`Life::span`]) and to the
+    /// hours that count ([`Self::counts_hour`]). As `(whole minutes,
+    /// milliseconds)`: the minutes are the unit `online_minutes` counts in,
+    /// from the one each hour's span starts in to the one it ends in, that
+    /// one excluded, so a machine online every whole minute is fully
+    /// available while the minute in progress is still unsampled. `(0, 0)`
+    /// when it did not exist in it, or was set aside all of it.
+    ///
+    /// Under the grace-hour contract with #204, the source supplies every
+    /// hour of it: the hours past their rollup grace from the hourly tables,
+    /// and the rest (the hour in progress, and the hour that just ended until
+    /// its grace passes) computed live.
+    fn covered(&self, inputs: &FleetHealthInputs) -> (i64, i64) {
+        let mut covered = (0, 0);
+        let mut hour = first_hour(inputs);
+        while hour < inputs.now {
+            let (start, end) = self.life.span(hour, inputs.now.min(hour + HOUR_MILLIS));
+            if start < end && self.counts_hour(hour) {
+                covered.0 += end.div_euclid(60_000) - start.div_euclid(60_000);
+                covered.1 += end - start;
+            }
+            hour += HOUR_MILLIS;
+        }
+        covered
+    }
+
+    /// Its rows of the hours that count.
+    fn rows<'r>(&self, rows: &[&'r HourlyHostRow]) -> Vec<&'r HourlyHostRow> {
+        rows.iter()
+            .copied()
+            .filter(|row| row.host_id == self.id && self.counts_hour(row.hour))
+            .collect()
+    }
 }
 
 /// `rows` of machine `id`, which lived `life`, in the hours its life reaches
@@ -632,44 +689,75 @@ fn host_rows<'a>(id: &str, life: Life, rows: &[&'a HourlyHostRow]) -> Vec<&'a Ho
         .collect()
 }
 
-/// Every machine the fleet's availability and capacity fit count, as (id,
-/// CPU budget, life): the page's, and those retired during the window, which
-/// are off the page but count for their time before `retired_at` (#262).
-fn fleet_machines(inputs: &FleetHealthInputs) -> Vec<(&str, u32, Life)> {
+/// Every machine the fleet's availability and capacity fit count.
+fn fleet_machines(inputs: &FleetHealthInputs) -> Vec<Machine<'_>> {
     inputs
         .hosts
         .iter()
-        .map(|host| (host.id.as_str(), host.cpu_budget_millis, host.life()))
-        .chain(
-            inputs
-                .retired_hosts
-                .iter()
-                .map(|host| (host.id.as_str(), host.cpu_budget_millis, host.life())),
-        )
+        .map(Machine::page)
+        .chain(inputs.retired_hosts.iter().map(Machine::retired))
         .collect()
 }
 
 /// The fleet's budget-weighted share of machine-minutes online: each
 /// machine's online minutes over its own covered minutes (#262), weighted by
 /// its CPU budget, the machines retired during the window included. A
-/// machine with no rows in the window counts as offline, at its full budget.
-/// `None` with no budget or no whole minute covered.
+/// machine with no rows in the window counts as offline, at its full budget;
+/// one set aside on purpose does not count for that time (#196). `None` with
+/// no budget or no whole minute covered.
 fn fleet_online_share(inputs: &FleetHealthInputs, rows: &[&HourlyHostRow]) -> Option<f64> {
     let mut online = 0.0_f64;
     let mut budget = 0.0_f64;
-    for (id, cpu_budget_millis, life) in fleet_machines(inputs) {
-        let (covered, _) = host_covered(inputs, life);
-        let minutes: u32 = host_rows(id, life, rows)
+    for machine in fleet_machines(inputs) {
+        let (covered, _) = machine.covered(inputs);
+        let minutes: u32 = machine
+            .rows(rows)
             .iter()
             .map(|row| row.online_minutes)
             .sum();
         // The sampled minute in progress can put a machine one past the
         // covered minutes; capped, it never offsets another's downtime.
         let minutes = i64::from(minutes).min(covered);
-        online += minutes as f64 * f64::from(cpu_budget_millis);
-        budget += covered as f64 * f64::from(cpu_budget_millis);
+        online += minutes as f64 * f64::from(machine.cpu_budget_millis);
+        budget += covered as f64 * f64::from(machine.cpu_budget_millis);
     }
     (budget > 0.0).then(|| online / budget)
+}
+
+/// The queue-wait score of the pools `host` ran jobs of in the hours that
+/// count for it ([`Machine::counts_hour`]), from every wait in those pools in
+/// those hours, wherever the job ran (#196): what
+/// its busy share is held against. A wait in a pool it does not serve says
+/// nothing about it. `None` when it ran no managed job, or its pools
+/// completed under `min_jobs`.
+pub(super) fn own_queue_score(inputs: &FleetHealthInputs, host: &HostInfo) -> Option<u8> {
+    let machine = Machine::page(host);
+    let start = inputs.now - inputs.window.millis();
+    let jobs = || {
+        inputs
+            .hourly
+            .iter()
+            .filter(|row| row.hour >= start && row.hour < inputs.now)
+            .filter(|row| machine.counts_hour(row.hour))
+    };
+    let pools: BTreeSet<&str> = jobs()
+        .filter(|row| row.host.as_str() == host.id)
+        .map(|row| row.pool_id.as_str())
+        .collect();
+    let mut wait: Histogram = [0; HISTOGRAM_BUCKETS];
+    let mut completed = 0_u64;
+    for row in jobs().filter(|row| pools.contains(row.pool_id.as_str())) {
+        completed += row.job_count;
+        for (bucket, count) in row.wait_histogram.iter().enumerate() {
+            wait[bucket] += count;
+        }
+    }
+    let p90 = (completed >= inputs.targets.min_jobs)
+        .then(|| percentile(&wait, 0.9))
+        .flatten();
+    measure_fleet_queue_wait(p90, &inputs.targets)
+        .component
+        .score
 }
 
 /// `value` divided by `by`, rounded up (both positive or negative).
@@ -677,10 +765,18 @@ fn ceil_div(value: i64, by: i64) -> i64 {
     value / by + i64::from(value % by != 0 && (value >= 0) == (by >= 0))
 }
 
+/// The share of an hour's jobs that waited a minute or more from which the
+/// hour counts as one where jobs waited: over it, the hour's p90 wait is over
+/// a minute, the queue-wait component's own target.
+const WAITING_SHARE: f64 = 0.10;
+
 /// The share of the window's hours in which jobs waited over a minute while
 /// the fleet's sampled machines sat under half their sampled CPU budget: the
 /// page's machines and those retired during the window, each only in the
-/// hours its life reaches (#262).
+/// hours that count for it ([`Machine::counts_hour`]). Jobs waited when at
+/// least [`WAITING_SHARE`] of the hour's own jobs did (not `unmanaged` ones,
+/// which run elsewhere): a single late job in a busy hour is not idle
+/// capacity (#196).
 fn capacity_misfit(
     inputs: &FleetHealthInputs,
     jobs: &[&HourlyJobRow],
@@ -694,9 +790,11 @@ fn capacity_misfit(
     for index in 0..hours {
         let hour = first + index * HOUR_MILLIS;
         counted += 1;
-        let waiting: u64 = jobs
-            .iter()
-            .filter(|row| row.hour == hour)
+        let own = || {
+            jobs.iter()
+                .filter(|row| row.hour == hour && row.host != RollupHost::Unmanaged)
+        };
+        let waiting: u64 = own()
             .map(|row| {
                 row.wait_histogram
                     .iter()
@@ -706,7 +804,10 @@ fn capacity_misfit(
                     .sum::<u64>()
             })
             .sum();
-        if waiting == 0 {
+        let completed: u64 = own()
+            .map(|row| row.wait_histogram.iter().sum::<u64>())
+            .sum();
+        if waiting == 0 || (waiting as f64) < completed as f64 * WAITING_SHARE {
             continue;
         }
         let mut used = 0.0_f64;
@@ -715,14 +816,14 @@ fn capacity_misfit(
             let Some(p50) = row.cpu_used_p50_millis else {
                 continue;
             };
-            let Some(&(_, cpu_budget_millis, _)) = machines
+            let Some(machine) = machines
                 .iter()
-                .find(|(id, _, life)| *id == row.host_id && life.counts_hour(hour))
+                .find(|machine| machine.id == row.host_id && machine.counts_hour(hour))
             else {
                 continue;
             };
             used += f64::from(p50);
-            budget += f64::from(cpu_budget_millis);
+            budget += f64::from(machine.cpu_budget_millis);
         }
         if budget > 0.0 && used < budget / 2.0 {
             misfit += 1;
@@ -730,6 +831,14 @@ fn capacity_misfit(
     }
     (counted > 0).then(|| f64::from(misfit) / f64::from(counted))
 }
+
+/// Why a machine set aside in every hour of the window has no availability and no
+/// busy share.
+const SET_ASIDE: &str =
+    "Not enough data: someone set this machine aside in every hour of the window.";
+
+/// Why a machine that ran no job has no busy share.
+const RAN_NONE: &str = "Not enough data: this machine ran no jobs in the window.";
 
 /// Every score for the window.
 #[must_use]
@@ -767,9 +876,6 @@ pub fn score_fleet(inputs: &FleetHealthInputs) -> ScoredFleet {
         enough_jobs.then(|| percentile(&wait, 0.9)).flatten(),
         targets,
     );
-    // The busy-share gate reads the rounded queue-wait score, as the concern
-    // bands read rounded components (design rule (h)).
-    let fleet_queue_score = queue.component.score;
     let fleet_components = vec![
         queue,
         measure_starts(start_success(attempts, failures, targets), targets, 20.0),
@@ -794,15 +900,18 @@ pub fn score_fleet(inputs: &FleetHealthInputs) -> ScoredFleet {
         .map(|host| {
             // Its own covered time and rows: the part of the window it
             // existed in (#262).
-            let (covered_minutes, covered_millis) = host_covered(inputs, host.life());
+            // The time shares leave out the hours it was set aside (#196).
+            let machine = Machine::page(host);
+            let (covered_minutes, covered_millis) = machine.covered(inputs);
             let covered_seconds = covered_millis as f64 / 1000.0;
+            let timed_rows = machine.rows(&hosts);
             let rows = host_rows(&host.id, host.life(), &hosts);
             let job_rows: Vec<&HourlyJobRow> = jobs
                 .iter()
                 .copied()
-                .filter(|row| row.host.as_str() == host.id && host.life().counts_hour(row.hour))
+                .filter(|row| row.host.as_str() == host.id && machine.counts_hour(row.hour))
                 .collect();
-            let online_minutes: u32 = rows.iter().map(|row| row.online_minutes).sum();
+            let online_minutes: u32 = timed_rows.iter().map(|row| row.online_minutes).sum();
             let attempts: u32 = rows.iter().map(|row| row.start_attempts).sum();
             let failures: u32 = rows
                 .iter()
@@ -828,8 +937,11 @@ pub fn score_fleet(inputs: &FleetHealthInputs) -> ScoredFleet {
                 .iter()
                 .filter_map(|row| row.memory_used_p95_mib)
                 .max()
-                .filter(|_| host.memory_budget_mib > 0)
-                .map(|p95| f64::from(p95) / f64::from(host.memory_budget_mib));
+                .zip(Some(
+                    host.memory_total_mib.unwrap_or(host.memory_budget_mib),
+                ))
+                .filter(|&(_, total)| total > 0)
+                .map(|(p95, total)| f64::from(p95) / f64::from(total));
             let budgeted = host.cpu_budget_millis > 0;
             let busy = (budgeted && covered_millis > 0).then(|| {
                 let cpu_seconds: f64 = job_rows.iter().map(|row| row.cpu_seconds_sum).sum();
@@ -837,15 +949,30 @@ pub fn score_fleet(inputs: &FleetHealthInputs) -> ScoredFleet {
             });
             // Only no rows at all is missing data: rows with 0 online minutes
             // are a machine that was offline, and score 0 (#239 item 3).
-            let online = (!rows.is_empty() && covered_minutes > 0)
+            let online = (!timed_rows.is_empty() && covered_minutes > 0)
                 .then(|| f64::from(online_minutes) / covered_minutes as f64);
+            // A machine that ran no job served no pool in the window, so no
+            // wait says it should have been busier (#196).
+            let ran_none = budgeted && covered_millis > 0 && job_rows.is_empty();
             let mut parts = vec![
                 measure_host_availability(online, targets),
                 measure_starts(start_success(attempts, failures, targets), targets, 25.0),
                 measure_host_relative_speed(index, targets),
                 measure_host_headroom(disk, memory, targets),
-                measure_host_busy_share(busy, fleet_queue_score, targets),
+                measure_host_busy_share(
+                    busy.filter(|_| !ran_none),
+                    own_queue_score(inputs, host),
+                    targets,
+                ),
             ];
+            if ran_none {
+                parts[4].component.deduction = Some(RAN_NONE.to_owned());
+            }
+            if covered_millis == 0 && !host.set_aside.is_empty() {
+                for part in [0, 4] {
+                    parts[part].component.deduction = Some(SET_ASIDE.to_owned());
+                }
+            }
             // A machine with a CPU budget of 0 has no score (#239 item 4).
             if !budgeted {
                 parts = parts.into_iter().map(unbudgeted).collect();
@@ -970,7 +1097,9 @@ mod tests {
             cpu_budget_millis: cpu,
             memory_budget_mib: memory,
             disk_total_bytes: disk,
+            memory_total_mib: None,
             created_at: None,
+            set_aside: Vec::new(),
         }
     }
 
@@ -1174,7 +1303,7 @@ mod tests {
         );
         assert_eq!(
             hosts["a"].components[3].deduction.as_deref(),
-            Some("Memory p95 was 95% of budget against a 80% target: \u{2212}11.")
+            Some("Memory p95 was 95% of the machine's memory against a 80% target: \u{2212}11.")
         );
         assert_eq!(
             hosts["a"].components[4].deduction.as_deref(),
@@ -1205,7 +1334,7 @@ mod tests {
         assert_eq!(
             hosts["b"].components[3].deduction.as_deref(),
             // Its 15 is 20 of the reweighted 100 (#257).
-            Some("Memory p95 was 90% of budget against a 80% target: \u{2212}10.")
+            Some("Memory p95 was 90% of the machine's memory against a 80% target: \u{2212}10.")
         );
         // The missing speed index takes no weight; the others still sum to 100.
         assert!(hosts["b"].components[2].weight < 1e-9);
@@ -1222,7 +1351,11 @@ mod tests {
                 .all(|c| c.score.is_none() && c.deduction.is_some()),
             "a machine without a budget has no component score"
         );
-        assert_eq!(hosts["d"].score, Some(0));
+        assert_eq!(hosts["d"].score, None);
+        assert_eq!(
+            hosts["d"].components[4].deduction.as_deref(),
+            Some("Not enough data: this machine ran no jobs in the window.")
+        );
         assert_eq!(hosts["d"].busy_share, Some(0.0));
         assert!(
             hosts["d"].components[0]
@@ -1582,9 +1715,9 @@ mod tests {
         assert_eq!(part(&offline.components, "availability"), Ok(Some(0)));
         assert_eq!(
             offline.components[0].deduction.as_deref(),
-            // Only availability and busy share have data: 25 of 35 is 71.4
-            // of the score, all of it lost (#257).
-            Some("Online 0.0% of the window against a 100% target: \u{2212}71.")
+            // Only availability has data, so all of the score is lost (#257);
+            // it ran no job, so it has no busy share (#196).
+            Some("Online 0.0% of the window against a 100% target: \u{2212}100.")
         );
         // No rows at all is still not enough data.
         let silent = &scored.hosts[1];
@@ -1688,7 +1821,14 @@ mod tests {
             HealthWindow::Day,
             T,
             vec![info("a", 4_000, 10_000, None)],
-            Vec::new(),
+            vec![job_row(
+                T - HOUR_MILLIS,
+                "a",
+                JobCategory::Test,
+                (1, 1, 0),
+                1.0,
+                [0; HISTOGRAM_BUCKETS],
+            )],
             rows,
         ));
         let host = &scored.hosts[0];
@@ -1715,7 +1855,7 @@ mod tests {
             vec![info("a", 4_000, 1_000, None)],
             vec![job_row(
                 T - HOUR_MILLIS,
-                "unmanaged-elsewhere",
+                "a",
                 JobCategory::Test,
                 (9_640, 9_640, 0),
                 0.0,
@@ -1746,6 +1886,7 @@ mod tests {
             cpu_budget_millis: cpu,
             created_at: None,
             retired_at,
+            set_aside: Vec::new(),
         }
     }
 
@@ -1888,5 +2029,254 @@ mod tests {
         let scored = score_fleet(&inputs);
         assert_eq!(part(&scored.components, "capacity-fit"), Ok(Some(83)));
         assert_eq!(part(&scored.components, "availability"), Ok(Some(100)));
+    }
+
+    // #196: what a month of a real fleet showed the rules got wrong.
+
+    /// Rows of machine `id` for the last `hours` hours before `T`, offline in
+    /// those `offline` says.
+    fn rows_back(id: &str, hours: i64, offline: impl Fn(i64) -> bool) -> Vec<HourlyHostRow> {
+        (1..=hours)
+            .map(|back| {
+                let online = if offline(back) { 0 } else { 60 };
+                host_row(T - back * HOUR_MILLIS, id, online, Some(1_000), None, None)
+            })
+            .collect()
+    }
+
+    /// `aside` was drained at T − 10 h and switched off an hour later; `b`
+    /// ran all day. Nobody's fault: both score 100 and so does the fleet.
+    /// Not drained, the same nine hours are 62.5 % online.
+    #[test]
+    fn time_set_aside_on_purpose_is_no_fault_and_an_outage_still_is() {
+        let mut rows = rows_back("aside", 24, |back| back <= 9);
+        rows.extend(rows_back("b", 24, |_| false));
+        let mut aside = info("aside", 4_000, 1_000, None);
+        aside.set_aside = vec![(T - 10 * HOUR_MILLIS, T)];
+        let mut inputs = window_inputs(
+            HealthWindow::Day,
+            T,
+            vec![aside, info("b", 4_000, 1_000, None)],
+            Vec::new(),
+            rows,
+        );
+        let scored = score_fleet(&inputs);
+        assert_eq!(part(&scored.components, "availability"), Ok(Some(100)));
+        assert_eq!(
+            part(&scored.hosts[0].components, "availability"),
+            Ok(Some(100))
+        );
+
+        // Offline two hours before the drain: that part is a fault. 12 of
+        // the 14 scored hours are 85.7 %: 29.
+        for row in &mut inputs.host_hourly {
+            let back = (T - row.hour) / HOUR_MILLIS;
+            if row.host_id == "aside" && (11..=12).contains(&back) {
+                row.online_minutes = 0;
+            }
+        }
+        let scored = score_fleet(&inputs);
+        assert_eq!(
+            part(&scored.hosts[0].components, "availability"),
+            Ok(Some(29))
+        );
+
+        inputs.hosts[0].set_aside.clear();
+        let scored = score_fleet(&inputs);
+        assert_eq!(
+            part(&scored.hosts[0].components, "availability"),
+            Ok(Some(0)),
+            "never drained"
+        );
+        assert!(part(&scored.components, "availability") < Ok(Some(50)));
+    }
+
+    #[test]
+    fn a_machine_set_aside_all_window_says_so_and_raises_no_concern() {
+        let mut aside = info("aside", 4_000, 1_000, None);
+        aside.set_aside = vec![(T - 30 * HOUR_MILLIS, T)];
+        let inputs = window_inputs(
+            HealthWindow::Day,
+            T,
+            vec![aside],
+            Vec::new(),
+            rows_back("aside", 24, |_| true),
+        );
+        let scored = score_fleet(&inputs);
+        assert_eq!(scored.hosts[0].score, None);
+        for part in [0, 4] {
+            assert_eq!(
+                scored.hosts[0].components[part].deduction.as_deref(),
+                Some(SET_ASIDE)
+            );
+        }
+        assert_eq!(part(&scored.components, "availability"), Ok(None));
+        assert_eq!(
+            crate::fleet_health::concerns::windowed(&inputs, &scored),
+            Vec::new()
+        );
+    }
+
+    /// An hour set aside for a part is left out whole, and capacity fit does
+    /// not count the budget of a machine set aside.
+    #[test]
+    fn capacity_fit_leaves_out_the_machines_set_aside() {
+        let mut waits = [0; HISTOGRAM_BUCKETS];
+        waits[3] = 20;
+        let mut idle = info("idle", 4_000, 1_000, None);
+        let mut rows = rows_back("idle", 24, |_| false);
+        rows.extend(rows_back("b", 24, |_| false).into_iter().map(|mut row| {
+            row.cpu_used_p50_millis = Some(3_000);
+            row
+        }));
+        let fit = |idle: &HostInfo| {
+            let scored = score_fleet(&window_inputs(
+                HealthWindow::Day,
+                T,
+                vec![idle.clone(), info("b", 4_000, 1_000, None)],
+                vec![job_row(
+                    T - 2 * HOUR_MILLIS,
+                    "b",
+                    JobCategory::Test,
+                    (20, 20, 0),
+                    0.0,
+                    waits,
+                )],
+                rows.clone()
+                    .into_iter()
+                    .map(|mut row| {
+                        if row.host_id == "idle" {
+                            row.cpu_used_p50_millis = Some(100);
+                        }
+                        row
+                    })
+                    .collect(),
+            ));
+            part(&scored.components, "capacity-fit")
+        };
+        assert_eq!(fit(&idle), Ok(Some(83)), "3.1 of 8 CPUs used while waiting");
+        idle.set_aside = vec![(T - 2 * HOUR_MILLIS + MINUTE, T - HOUR_MILLIS)];
+        assert_eq!(fit(&idle), Ok(Some(100)), "3 of `b`'s 4");
+    }
+
+    /// 9 of 100 jobs waiting is the odd late job; 10 is the hour's p90.
+    #[test]
+    fn a_few_late_jobs_in_a_busy_hour_are_no_idle_capacity() {
+        for (late, score) in [(9, 100), (10, 83)] {
+            let mut waits = [0; HISTOGRAM_BUCKETS];
+            waits[0] = 100 - late;
+            waits[3] = late;
+            let scored = score_fleet(&window_inputs(
+                HealthWindow::Day,
+                T,
+                vec![info("a", 4_000, 1_000, None)],
+                vec![job_row(
+                    T - HOUR_MILLIS,
+                    "a",
+                    JobCategory::Test,
+                    (100, 100, 0),
+                    0.0,
+                    waits,
+                )],
+                rows_back("a", 24, |_| false),
+            ));
+            assert_eq!(
+                part(&scored.components, "capacity-fit"),
+                Ok(Some(score)),
+                "{late} late"
+            );
+        }
+    }
+
+    /// The samples count the whole machine's memory, so headroom divides it
+    /// by the machine's, not by the part the runners may use.
+    #[test]
+    fn memory_headroom_is_of_the_machine_not_of_the_runners_budget() {
+        let mut host = info("a", 4_000, 1_000, None);
+        let headroom = |host: &HostInfo| {
+            let mut rows = rows_back("a", 24, |_| false);
+            rows[0].memory_used_p95_mib = Some(1_300);
+            let scored = score_fleet(&window_inputs(
+                HealthWindow::Day,
+                T,
+                vec![host.clone()],
+                Vec::new(),
+                rows,
+            ));
+            part(&scored.hosts[0].components, "headroom")
+        };
+        assert_eq!(headroom(&host), Ok(Some(0)), "never observed: the budget");
+        host.memory_total_mib = Some(2_000);
+        assert_eq!(headroom(&host), Ok(Some(100)), "65 %");
+    }
+
+    /// A pool that waited only while the machine was drained says nothing
+    /// about it: held against the hours it was in use, its pool never waited.
+    #[test]
+    fn a_wait_while_the_machine_was_set_aside_does_not_make_it_idle() {
+        let mut late = [0; HISTOGRAM_BUCKETS];
+        late[8] = 40;
+        let mut quick = [0; HISTOGRAM_BUCKETS];
+        quick[0] = 40;
+        let jobs = |back: i64, waits| {
+            job_row(
+                T - back * HOUR_MILLIS,
+                "a",
+                JobCategory::Test,
+                (40, 40, 0),
+                0.0,
+                waits,
+            )
+        };
+        let mut host = info("a", 4_000, 1_000, None);
+        let inputs = |host: &HostInfo| {
+            window_inputs(
+                HealthWindow::Day,
+                T,
+                vec![host.clone()],
+                vec![jobs(8, late), jobs(2, quick)],
+                rows_back("a", 24, |_| false),
+            )
+        };
+        assert_eq!(own_queue_score(&inputs(&host), &host), Some(0));
+        host.set_aside = vec![(T - 20 * HOUR_MILLIS, T - 4 * HOUR_MILLIS)];
+        assert_eq!(own_queue_score(&inputs(&host), &host), Some(100));
+    }
+
+    /// Jobs run elsewhere neither wait for its capacity nor hide that
+    /// its own did.
+    #[test]
+    fn capacity_fit_counts_only_the_fleet_s_own_jobs() {
+        let mut late = [0; HISTOGRAM_BUCKETS];
+        late[3] = 50;
+        let mut elsewhere = job_row(
+            T - HOUR_MILLIS,
+            "a",
+            JobCategory::Test,
+            (900, 900, 0),
+            0.0,
+            {
+                let mut quick = [0; HISTOGRAM_BUCKETS];
+                quick[0] = 900;
+                quick
+            },
+        );
+        elsewhere.host = RollupHost::Unmanaged;
+        let own = job_row(
+            T - HOUR_MILLIS,
+            "a",
+            JobCategory::Test,
+            (50, 50, 0),
+            0.0,
+            late,
+        );
+        let scored = score_fleet(&window_inputs(
+            HealthWindow::Day,
+            T,
+            vec![info("a", 4_000, 1_000, None)],
+            vec![elsewhere, own],
+            rows_back("a", 24, |_| false),
+        ));
+        assert_eq!(part(&scored.components, "capacity-fit"), Ok(Some(83)));
     }
 }

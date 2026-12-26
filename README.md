@@ -19,6 +19,7 @@ GridOps is a self-hosted control plane for GitHub Actions and GitLab CI runners.
 - Host-wide CPU, memory, runner-count, disk, and log-storage guardrails with capacity leases
 - Provisioning backoff, per-pool circuit breaking, and a global provisioning pause
 - Minute-level available, busy, and queued capacity history with 24-hour, 7-day, and 30-day views
+- A fleet health page that scores the fleet and each machine, says what each number costs and lists what needs attention ([docs/fleet-health.md](docs/fleet-health.md))
 - Workflow runs, jobs, cancellation, reruns, downloadable logs, and runner log streaming
 - Webhook-driven updates plus installation-token polling for localhost and webhook-outage recovery
 - Signed, idempotent GitHub webhooks, acknowledged first and processed in the background, with automatic and manual retry and audit history ([docs/webhooks.md](docs/webhooks.md))

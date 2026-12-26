@@ -235,9 +235,9 @@ fn each_machine_component_at_100_at_0_at_the_midpoint_and_beyond_both_ends() {
         ],
         |value| score::host_relative_speed(value, &t),
     );
-    // Busy share deducts only while the fleet queue component is under 100.
+    // Busy share deducts only while its pools' queue wait scores under 100.
     check_table(
-        "busy share, fleet queue at 80",
+        "busy share, its pools' queue at 80",
         &[
             (Some(0.5), Some(100)),
             (Some(0.0), Some(0)),
@@ -252,7 +252,7 @@ fn each_machine_component_at_100_at_0_at_the_midpoint_and_beyond_both_ends() {
         assert_eq!(
             score::host_busy_share(Some(share), Some(100), &t).score,
             Some(100),
-            "a fleet queue at 100 never deducts busy share ({share})"
+            "a queue at 100 never deducts busy share ({share})"
         );
     }
     // Headroom: the lower of disk (100 at the warning floor, 0 at the
@@ -500,7 +500,9 @@ fn each_concern_rule_fires_at_its_threshold_and_not_just_below_it() {
         cpu_budget_millis: 22_800,
         memory_budget_mib: 65_536,
         disk_total_bytes: Some(500 * GIB),
+        memory_total_mib: None,
         created_at: None,
+        set_aside: Vec::new(),
     };
     let speed = |index: Option<f64>| SpeedResult {
         host_id: "h-1".to_owned(),

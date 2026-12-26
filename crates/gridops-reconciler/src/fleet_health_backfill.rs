@@ -18,7 +18,7 @@ use gridops_core::{
     fleet::ExternalId,
     fleet_health::{
         HOUR_MILLIS, JobCategory,
-        category::Classifier,
+        category::{Classifier, add_missing_default},
         classifier_cache::{CHECK_INTERVAL_MS, RulesVersion, gitlab_project_path, shared},
     },
 };
@@ -61,6 +61,7 @@ const SETTLE_MS: i64 = 2 * CHECK_INTERVAL_MS;
 /// A database read or write failed; `reconcile()` logs it and goes on.
 pub(crate) async fn run_pass(db: &SqlitePool, now: i64) -> anyhow::Result<()> {
     let mut conn = db.acquire().await?;
+    add_missing_default(&mut conn, now).await?;
     reclassify_on_rules_change(&mut conn, now).await?;
     backfill_unclassified(&mut conn, now, MAX_BATCHES).await?;
     Ok(())
@@ -737,7 +738,7 @@ mod tests {
         .await?;
         run_pass(&db, now).await?;
         assert_eq!(workflow_category(&db, 1).await?.as_deref(), Some("other"));
-        add_rule(&db, 4, "deploy", "job_name", "notify", now).await?;
+        add_rule(&db, 5, "deploy", "job_name", "notify", now).await?;
         run_pass(&db, now + 2 * MINUTE).await?;
         assert_eq!(
             workflow_category(&db, 1).await?.as_deref(),
@@ -763,7 +764,7 @@ mod tests {
         let host_i = fleet.host("host-i")?.id.clone();
         let now = now_millis();
         run_pass(&db, now).await?;
-        add_rule(&db, 4, "deploy", "job_name", "notify", now).await?;
+        add_rule(&db, 5, "deploy", "job_name", "notify", now).await?;
         let applied = now + 2 * MINUTE;
         run_pass(&db, applied).await?;
         // A stale writer: completed just now, stored under the old rules.

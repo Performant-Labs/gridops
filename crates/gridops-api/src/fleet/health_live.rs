@@ -89,6 +89,19 @@ pub(crate) async fn collect_live(
             .into_iter()
             .map(|disk| (disk.host_id.clone(), disk))
             .collect();
+    // The machines someone set aside on purpose, and how (#196).
+    let set_aside: HashMap<String, String> = sqlx::query_as(concat!(
+        "SELECT h.id,CASE h.lifecycle_state WHEN 'draining' THEN 'drained'
+                     WHEN 'maintenance' THEN 'in maintenance' ELSE h.lifecycle_state END
+           FROM fleet_hosts h WHERE ",
+        gridops_core::fleet_machine_now!("h"),
+        " AND ",
+        gridops_core::fleet_machine_set_aside!("h")
+    ))
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect();
     let mut hosts = Vec::with_capacity(reads.len());
     let mut concerns = Vec::new();
     let mut fleet_running: BTreeMap<JobCategory, u32> = BTreeMap::new();
@@ -170,6 +183,7 @@ pub(crate) async fn collect_live(
                 .entry(JobCategory::FixAgent)
                 .or_insert(0) += fix_runs;
         }
+        let running_jobs: u32 = running_by_category.values().sum();
         for (category, jobs) in &running_by_category {
             *fleet_running.entry(*category).or_insert(0) += *jobs;
         }
@@ -290,8 +304,42 @@ pub(crate) async fn collect_live(
             });
         }
 
-        // `host-offline`: a budgeted machine with no sample in five minutes.
-        if read.physical_budget.cpu_millis.get() > 0 && recent.is_none() {
+        // `host-offline`: a budgeted machine with no sample in five minutes,
+        // unless someone set it aside on purpose.
+        if let Some(state) = set_aside.get(&id) {
+            // `host-set-aside`: someone took it out on purpose (#196). It is
+            // no fault, but the page says so, with its last contact, so a
+            // machine that broke since is not out of sight. A drain lets
+            // running jobs finish, so one that went off with some is a fault.
+            let contact = match (recent, last_seen_at) {
+                (Some(_), _) => "It is online.".to_owned(),
+                (None, Some(at)) => format!(
+                    "It is offline: its last contact was {} ago.",
+                    span_text(now.saturating_sub(at))
+                ),
+                (None, None) => "It is offline: it has never sent a sample.".to_owned(),
+            };
+            let lost = match running_jobs {
+                jobs if jobs == 0 || recent.is_some() => String::new(),
+                1 => " 1 job was still running on it.".to_owned(),
+                jobs => format!(" {jobs} jobs were still running on it."),
+            };
+            concerns.push(Concern {
+                key: format!("host-set-aside:{id}"),
+                severity: if recent.is_none() && running_jobs > 0 {
+                    Severity::Warning
+                } else {
+                    Severity::Info
+                },
+                title: format!("{name} is set aside ({state})"),
+                detail: format!(
+                    "Someone set it aside on purpose, so it takes no new jobs, and its availability and busy share leave that time out. {contact}{lost}"
+                ),
+                subject: ConcernSubject::Host(id.clone()),
+                link: Some(machine.clone()),
+                since: None,
+            });
+        } else if read.physical_budget.cpu_millis.get() > 0 && recent.is_none() {
             let silence = last_seen_at.map_or_else(
                 || format!("{name} has never sent a sample"),
                 |at| {

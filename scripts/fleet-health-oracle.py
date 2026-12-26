@@ -233,7 +233,7 @@ class Oracle:
         `created_at` until `retired_at` while retired (#262; a retired row
         without a `retired_at` retired before any window, -inf)."""
         rows = self.q(
-            """SELECT fh.id,fh.name,fh.last_heartbeat_at,fh.lifecycle_state,fh.created_at,fh.retired_at
+            """SELECT fh.id,fh.name,fh.last_heartbeat_at,fh.lifecycle_state,fh.created_at,fh.retired_at,fh.integrity_state
                  FROM fleet_hosts fh
                 WHERE fh.enrollment_state='approved' AND fh.deleted_at IS NULL ORDER BY fh.id"""
         )
@@ -247,7 +247,7 @@ class Oracle:
                 row["id"],
             )
             disk = self.q(
-                "SELECT disk_bytes FROM fleet_observed_domains WHERE host_id=? AND local_key='root'",
+                "SELECT disk_bytes,memory_mib FROM fleet_observed_domains WHERE host_id=? AND local_key='root'",
                 row["id"],
             )
             hosts.append(
@@ -257,6 +257,10 @@ class Oracle:
                     "cpu": budget[0]["cpu_millis"] if budget else 0,
                     "memory": budget[0]["memory_mib"] if budget else 0,
                     "disk": disk[0]["disk_bytes"] if disk else None,
+                    "memory_total": disk[0]["memory_mib"] if disk else None,
+                    "aside_now": row["lifecycle_state"] in ("draining", "paused", "maintenance")
+                    and row["integrity_state"] != "quarantined",
+                    "aside": self.aside(row),
                     "heartbeat": row["last_heartbeat_at"],
                     "lifecycle": row["lifecycle_state"],
                     "created": row["created_at"],
@@ -264,6 +268,36 @@ class Oracle:
                 }
             )
         return hosts
+
+    def aside(self, row):
+        """The stretches [start, end) of the machine's life in which someone
+        had set it aside on purpose (#196), from its events. An approval
+        leaves a machine paused; a quarantine is no choice. The state the
+        last event left it in holds until now, unless it is quarantined or
+        otherwise no longer in it; a retired machine ended in it."""
+        out_of_work = ("draining", "paused", "maintenance")
+        after = {
+            "fleet.host.approved": True,
+            "fleet.observation.session_conflict": False,
+            "fleet.credential.revoked": False,
+        }
+        changes = []
+        for event in self.q(
+            "SELECT created_at,kind,detail_json FROM fleet_events WHERE host_id=? AND created_at<? ORDER BY created_at,cursor",
+            row["id"],
+            self.now,
+        ):
+            if event["kind"] == "fleet.host.lifecycle_changed":
+                changes.append((event["created_at"], json.loads(event["detail_json"]).get("lifecycle") in out_of_work))
+            elif event["kind"] in after:
+                changes.append((event["created_at"], after[event["kind"]]))
+        state = row["lifecycle_state"]
+        still = state == "retired" or (state in out_of_work and row["integrity_state"] != "quarantined")
+        # Before a machine's first event it waited for its activation.
+        if changes or still:
+            changes.insert(0, (row["created_at"], True))
+        ends = [at for at, _ in changes[1:]] + [self.now if still else None]
+        return [(at, end) for (at, out), end in zip(changes, ends) if out and end is not None]
 
     def hosts(self):
         """The page's machines (#262): approved, not deleted, not retired, and
@@ -302,6 +336,13 @@ class Oracle:
 
     def lives_in_hour(self, host, hour):
         return self.lives(host, hour, hour + HOUR)
+
+    def timed_hour(self, host, hour):
+        """Whether `hour` counts for the machine's time shares: it lived in it
+        and was not set aside in any of it."""
+        return self.lives_in_hour(host, hour) and not any(
+            start < hour + HOUR and end > hour for start, end in host["aside"]
+        )
 
     # -- Jobs ------------------------------------------------------------
 
@@ -383,16 +424,48 @@ class Oracle:
             if not self.final_attempt(job, by_run):
                 continue
             placement = self.placement_of_runner(self.runner_row("github_runner_id", job["runner_id"]))
-            jobs.append(self.fact(job, placement, job["conclusion"] == "success"))
+            jobs.append(self.fact(job, placement, job["conclusion"] == "success", job["conclusion"] == "failure"))
         for job in self.gitlab_jobs():
             if not (start <= job["completed_at"] < end):
                 continue
             placement = self.placement_of_runner(self.runner_row("gitlab_runner_id", job["gitlab_runner_id"]))
-            jobs.append(self.fact(job, placement, job["status"] == "success"))
+            jobs.append(self.fact(job, placement, job["status"] == "success", job["status"] == "failed"))
         return jobs
 
-    @staticmethod
-    def fact(job, placement, success):
+    def lost(self, job, host_id):
+        """Whether the machine sent no sample for five minutes or more while
+        the job ran (its last six hours), a silence that lasted into the
+        run's last 15 minutes and in which another machine reported (or it was
+        GridOps that heard nobody). Without any sample nobody knows."""
+        if job["started_at"] is None:
+            return False
+        end = job["completed_at"]
+        start = max(job["started_at"], end - 6 * HOUR)
+        times = [
+            row["observed_at"]
+            for row in self.q(
+                "SELECT observed_at FROM host_samples WHERE host_id=? AND observed_at>=? AND observed_at<=?",
+                host_id,
+                start,
+                end,
+            )
+        ]
+        if not times:
+            return False
+        marks = sorted([start, end] + times)
+        return any(
+            after - before >= 5 * MINUTE
+            and after >= end - 15 * MINUTE
+            and self.q(
+                "SELECT 1 FROM host_samples WHERE host_id<>? AND observed_at>=? AND observed_at<? LIMIT 1",
+                host_id,
+                before + MINUTE,
+                before + 4 * MINUTE,
+            )
+            for before, after in zip(marks, marks[1:])
+        )
+
+    def fact(self, job, placement, success, failed):
         managed = placement is not None and placement["host_id"] is not None and placement["pool_id"] is not None
         started = job["started_at"] if job["started_at"] is not None else job["completed_at"]
         duration = max(job["completed_at"] - started, 0)
@@ -402,7 +475,9 @@ class Oracle:
             "host": placement["host_id"] if managed else UNMANAGED,
             "category": job["category"] if job["category"] in CATEGORIES else "other",
             "success": success,
-            "infra": placement is not None and placement["state"] in ("failed", "uncertain"),
+            "pool": placement["pool_id"] if managed else UNMANAGED,
+            "infra": (placement is not None and placement["state"] in ("failed", "uncertain"))
+            or (failed and managed and self.lost(job, placement["host_id"])),
             "duration": duration,
             "wait": started - job["created_at"],
             "cpu_seconds": cpu * duration / 1_000_000.0,
@@ -671,13 +746,17 @@ class Oracle:
         return total, out
 
     def host_covered(self, host):
-        """#262: the whole minutes and the seconds of the covered time `host`
-        lived in, from the minute it was created in to the minute it was
-        retired in (the minute in progress, as `now`'s, not counted)."""
-        begin, until = self.span(host, self.first, self.now)
-        if begin >= until:
-            return 0, 0.0
-        return until // MINUTE - begin // MINUTE, (until - begin) / 1000.0
+        """The whole minutes and the seconds of the covered time that count for
+        `host`: the hours it lived in (#262) and was not set aside in (#196),
+        each from the minute it starts in to the minute it ends in (the minute
+        in progress not counted)."""
+        minutes, seconds = 0, 0.0
+        for hour in range(self.first, self.now, HOUR):
+            begin, until = self.span(host, hour, min(hour + HOUR, self.now))
+            if begin < until and self.timed_hour(host, hour):
+                minutes += until // MINUTE - begin // MINUTE
+                seconds += (until - begin) / 1000.0
+        return minutes, seconds
 
     def score(self, hosts, jobs, host_rows, speed):
         # The fleet's availability and capacity fit also count the machines
@@ -695,8 +774,8 @@ class Oracle:
         def starts(attempts, failures):
             return max(attempts - failures, 0) / attempts if attempts >= 20 else None
 
-        # Capacity fit: of the ended hours, the share in which a job waited
-        # a minute or more while the sampled machines' CPU p50 was under half
+        # Capacity fit: of the ended hours, the share in which a tenth of the
+        # jobs or more waited a minute or more while the sampled machines' CPU p50 was under half
         # their budget.
         misfit = None
         if enough:
@@ -704,15 +783,17 @@ class Oracle:
             count = 0
             for index in range(hours):
                 hour = self.first + index * HOUR
-                waiting = sum(1 for job in jobs if job["hour"] == hour and job["wait"] >= 60_000)
-                if waiting == 0:
+                ours = [job for job in jobs if job["hour"] == hour and job["pool"] != UNMANAGED]
+                waiting = sum(1 for job in ours if job["wait"] >= 60_000)
+                finished = len(ours)
+                if waiting == 0 or waiting * 10 < finished:
                     continue
                 used = budget = 0.0
                 for row in host_rows:
                     if row["hour"] != hour or row["cpu_p50"] is None:
                         continue
                     host = next((h for h in fleet_machines if h["id"] == row["host"]), None)
-                    if host is None or not self.lives_in_hour(host, hour):
+                    if host is None or not self.timed_hour(host, hour):
                         continue
                     used += row["cpu_p50"]
                     budget += host["cpu"]
@@ -727,7 +808,7 @@ class Oracle:
         for host in fleet_machines:
             covered_minutes, _ = self.host_covered(host)
             minutes = sum(
-                row["online"] for row in host_rows if row["host"] == host["id"] and self.lives_in_hour(host, row["hour"])
+                row["online"] for row in host_rows if row["host"] == host["id"] and self.timed_hour(host, row["hour"])
             )
             online += min(minutes, covered_minutes) * host["cpu"]
             budget += covered_minutes * host["cpu"]
@@ -790,8 +871,9 @@ class Oracle:
         for host in hosts:
             covered_minutes, covered_seconds = self.host_covered(host)
             rows = [row for row in host_rows if row["host"] == host["id"] and self.lives_in_hour(host, row["hour"])]
-            own_jobs = [job for job in jobs if job["host"] == host["id"] and self.lives_in_hour(host, job["hour"])]
-            minutes = sum(row["online"] for row in rows)
+            own_jobs = [job for job in jobs if job["host"] == host["id"] and self.timed_hour(host, job["hour"])]
+            timed = [row for row in rows if self.timed_hour(host, row["hour"])]
+            minutes = sum(row["online"] for row in timed)
             h_attempts = sum(row["attempts"] for row in rows)
             h_failures = sum(row["failures"] for row in rows)
             indexes = [entry["index"] for entry in speed if entry["host"] == host["id"] and entry["index"] is not None]
@@ -810,11 +892,12 @@ class Oracle:
                 )
             memories = [row["memory_p95"] for row in rows if row["memory_p95"] is not None]
             memory = None
-            if memories and host["memory"] > 0:
-                used = max(memories) / host["memory"]
+            memory_total = host["memory"] if host["memory_total"] is None else host["memory_total"]
+            if memories and memory_total > 0:
+                used = max(memories) / memory_total
                 memory = (
                     linear_lower(used, 0.80, 1.0),
-                    f"Memory p95 was {whole_percent(used)} of budget against a 80% target",
+                    f"Memory p95 was {whole_percent(used)} of the machine's memory against a 80% target",
                 )
             # The lower of the two, the disk on a tie.
             headroom = None
@@ -829,8 +912,19 @@ class Oracle:
             if budgeted and covered_seconds > 0:
                 cpu_seconds = sum(job["cpu_seconds"] for job in own_jobs)
                 busy = cpu_seconds / (host["cpu"] / 1000.0 * covered_seconds)
-            avail = minutes / covered_minutes if rows and covered_minutes > 0 else None
-            deducts = fleet_queue is not None and fleet_queue < 100
+            avail = minutes / covered_minutes if timed and covered_minutes > 0 else None
+            # Its busy share is held against the waits of the pools it ran jobs
+            # of, wherever those jobs ran.
+            pools = {job["pool"] for job in own_jobs}
+            waits = [0] * 9
+            for job in jobs:
+                if job["pool"] in pools and self.timed_hour(host, job["hour"]):
+                    waits[bucket(job["wait"])] += 1
+            own_queue = rnd(linear_lower(percentile(waits, 0.9), 60_000.0, 600_000.0)) if sum(waits) >= 20 else None
+            deducts = own_queue is not None and own_queue < 100
+            away = covered_seconds == 0 and host["aside"]
+            ran_none = budgeted and covered_seconds > 0 and not own_jobs
+            whole = "someone set this machine aside in every hour of the window"
             parts = [
                 self.component(
                     "availability",
@@ -838,7 +932,7 @@ class Oracle:
                     avail,
                     lambda v: linear_higher(v, 1.0, 0.80),
                     lambda v: f"Online {percent(v)} of the window against a 100% target",
-                    "no samples from this machine in the window",
+                    whole if away else "no samples from this machine in the window",
                 ),
                 self.component(
                     "start-reliability",
@@ -867,10 +961,14 @@ class Oracle:
                 self.component(
                     "busy-share",
                     10.0,
-                    busy,
+                    None if ran_none else busy,
                     lambda v: linear_higher(v, 0.50, 0.0) if deducts else 100.0,
                     lambda v: f"Busy {whole_percent(v)} of its CPU budget against a 50% target while jobs waited",
-                    "the machine has no CPU budget",
+                    whole
+                    if away
+                    else "this machine ran no jobs in the window"
+                    if ran_none
+                    else "the machine has no CPU budget",
                 ),
             ]
             if not budgeted:
@@ -885,7 +983,7 @@ class Oracle:
                 ]
             total, components = self.combine(parts)
             scored_hosts.append(
-                {"id": host["id"], "name": host["name"], "score": total, "components": components, "busy": busy}
+                {"id": host["id"], "name": host["name"], "score": total, "components": components, "busy": busy, "own_queue": own_queue}
             )
         return fleet_score, fleet_components, fleet_queue, scored_hosts
 
@@ -1045,7 +1143,9 @@ class Oracle:
                 severity = "critical" if share >= 50 * starts else "warning" if share >= 25 * starts else None
                 if severity:
                     concerns.append({"key": f"start-failures:{host['id']}", "severity": severity, "since": failures[0]})
-            if host["cpu"] > 0 and recent is None:
+            if host["aside_now"]:
+                concerns.append({"key": f"host-set-aside:{host['id']}", "severity": "info", "since": None})
+            elif host["cpu"] > 0 and recent is None:
                 concerns.append({"key": f"host-offline:{host['id']}", "severity": "critical", "since": last_seen})
             gate = self.start_gate(host["id"])
             if gate is not None:
@@ -1266,7 +1366,7 @@ class Oracle:
                 if entry["host"] == host["id"] and entry["index"] is not None and entry["index"] >= 1.3:
                     concerns.append({"key": f"host-slow:{host['id']}:{entry['cpuMillis']}", "severity": "warning", "since": None})
         for host in scored_hosts:
-            if host["busy"] is not None and fleet_queue is not None and host["busy"] < 0.30 and fleet_queue < 70:
+            if host["busy"] is not None and host["own_queue"] is not None and host["busy"] < 0.30 and host["own_queue"] < 70:
                 concerns.append({"key": f"host-idle-while-queued:{host['id']}", "severity": "warning", "since": None})
         total = len(jobs)
         other = sum(1 for job in jobs if job["category"] == "other")

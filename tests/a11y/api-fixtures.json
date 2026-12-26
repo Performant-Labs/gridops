@@ -546,7 +546,7 @@
               "label": "Headroom",
               "weight": 30,
               "score": 42,
-              "deduction": "Memory p95 was 91.6% of budget against a 80% target: −17."
+              "deduction": "Memory p95 was 91.6% of the machine's memory against a 80% target: −17."
             },
             {
               "key": "busy-share",
@@ -1561,7 +1561,7 @@
               "label": "Headroom",
               "weight": 20,
               "score": 42,
-              "deduction": "Memory p95 was 91.6% of budget against a 80% target: −12."
+              "deduction": "Memory p95 was 91.6% of the machine's memory against a 80% target: −12."
             },
             {
               "key": "busy-share",
@@ -3206,7 +3206,7 @@
               "label": "Headroom",
               "weight": 20,
               "score": 42,
-              "deduction": "Memory p95 was 91.6% of budget against a 80% target: −12."
+              "deduction": "Memory p95 was 91.6% of the machine's memory against a 80% target: −12."
             },
             {
               "key": "busy-share",

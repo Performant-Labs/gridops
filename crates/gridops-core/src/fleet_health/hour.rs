@@ -44,6 +44,7 @@ const MINUTE: i64 = 60_000;
 pub const GITHUB_JOBS: &str = r#"
 SELECT wj.category,
        COALESCE(wj.conclusion='success',0) AS success,
+       COALESCE(wj.conclusion='failure',0) AS failed,
        COALESCE(p.state IN ('failed','uncertain'),0) AS infra_failure,
        p.host_id,intent.pool_id,p.cpu_millis,
        wj.created_at,wj.started_at,wj.completed_at
@@ -74,6 +75,7 @@ SELECT wj.category,
 pub const GITLAB_JOBS: &str = r#"
 SELECT gj.category,
        COALESCE(gj.status='success',0) AS success,
+       COALESCE(gj.status='failed',0) AS failed,
        COALESCE(p.state IN ('failed','uncertain'),0) AS infra_failure,
        p.host_id,intent.pool_id,p.cpu_millis,
        gj.created_at,gj.started_at,gj.completed_at
@@ -94,7 +96,10 @@ struct JobFact {
     category: Option<String>,
     /// GitHub conclusion `success`, GitLab status `success`.
     success: bool,
-    /// The job's placement ended `failed` or `uncertain`.
+    /// GitHub conclusion `failure`, GitLab status `failed`.
+    failed: bool,
+    /// The job's placement is `failed` or `uncertain`, or ([`job_hour`]) the
+    /// job failed and its machine went silent while it ran.
     infra_failure: bool,
     /// The placement's machine and pool; no placement is unmanaged.
     host_id: Option<String>,
@@ -170,11 +175,86 @@ pub async fn job_hour(
             .fetch_all(db)
             .await?,
     );
+    mark_lost_with_their_machine(db, &mut facts).await?;
     let mut rows = BTreeMap::<JobRowKey, JobTotals>::new();
     for fact in &facts {
         add(&mut rows, fact);
     }
     Ok(rows)
+}
+
+/// A machine that sends no sample for this long is offline, as the live
+/// half's `host-offline` reads it (an agent samples every 15 s).
+const SILENT_MILLIS: i64 = 5 * MINUTE;
+/// The part of a job's run, up to its end, whose samples are read.
+const LOST_RUN_MILLIS: i64 = 6 * HOUR_MILLIS;
+/// The platform gives up on a job whose runner is gone within this time of
+/// losing it, so an earlier silence did not end the job.
+const LOST_NOTICED_MILLIS: i64 = 15 * MINUTE;
+
+/// Marks the failed jobs whose machine went silent for [`SILENT_MILLIS`]
+/// during their run as infrastructure failures (#196): a power cut or a lost
+/// network ends a job as `failure` on the platform, while its placement is
+/// `cleaned` once the machine is back, so the placement's state alone says
+/// nothing. Only a silence that lasted into the run's last
+/// [`LOST_NOTICED_MILLIS`] can have ended the job, and only one during which
+/// another machine reported: when none did, the server was the one
+/// not listening. A job whose run has no sample at all is not marked: its samples
+/// are past their retention. Bounded reads per failed job on
+/// `host_samples_host_time_idx`.
+async fn mark_lost_with_their_machine(db: &SqlitePool, facts: &mut [JobFact]) -> Result<()> {
+    for fact in facts.iter_mut().filter(|fact| fact.failed) {
+        let (Some(host), Some(started)) = (fact.host_id.as_ref(), fact.started_at) else {
+            continue;
+        };
+        let from = started.max(fact.completed_at - LOST_RUN_MILLIS);
+        if fact.completed_at - from < SILENT_MILLIS {
+            continue;
+        }
+        let samples: Vec<i64> = sqlx::query_scalar(
+            "SELECT observed_at FROM host_samples
+              WHERE host_id=? AND observed_at>=? AND observed_at<=? ORDER BY observed_at",
+        )
+        .bind(host)
+        .bind(from)
+        .bind(fact.completed_at)
+        .fetch_all(db)
+        .await?;
+        for silent_from in silences(&samples, from, fact.completed_at) {
+            // Its first minutes, less the first: the others of a fleet that
+            // came back together report at the end of theirs.
+            let others: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM fleet_hosts other WHERE other.id<>?1 AND EXISTS(
+                   SELECT 1 FROM host_samples s
+                    WHERE s.host_id=other.id AND s.observed_at>=?2 AND s.observed_at<?3))",
+            )
+            .bind(host)
+            .bind(silent_from + MINUTE)
+            .bind(silent_from + SILENT_MILLIS - MINUTE)
+            .fetch_one(db)
+            .await?;
+            fact.infra_failure |= others;
+        }
+    }
+    Ok(())
+}
+
+/// Where the ascending `samples` of `[from, to]` leave a stretch of
+/// [`SILENT_MILLIS`] or more without one that lasted into the last
+/// [`LOST_NOTICED_MILLIS`]. None without any sample.
+fn silences(samples: &[i64], from: i64, to: i64) -> Vec<i64> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let mut last = from;
+    let mut found = Vec::new();
+    for &at in samples.iter().chain([&to]) {
+        if at - last >= SILENT_MILLIS && at >= to - LOST_NOTICED_MILLIS {
+            found.push(last);
+        }
+        last = at;
+    }
+    found
 }
 
 /// Folds one job into the hour's rows: its machine from the placement (none
@@ -590,6 +670,80 @@ mod tests {
     const HOUR: i64 = HOUR_MILLIS;
     /// A whole hour.
     const NOW: i64 = 1_800_000_000_000;
+
+    /// #196: silent for 5 minutes or more at the end of the run, or until
+    /// shortly before it.
+    #[test]
+    fn a_silence_counts_from_five_minutes_and_near_the_run_s_end() {
+        let m = MINUTE;
+        assert!(silences(&[m, 5 * m, 9 * m], 0, 13 * m).is_empty());
+        assert_eq!(silences(&[m, 6 * m], 0, 7 * m), [m], "back before the end");
+        assert_eq!(silences(&[m, 2 * m], 0, 7 * m), [2 * m], "never came back");
+        assert_eq!(silences(&[5 * m], 0, 6 * m), [0], "from the start");
+        assert!(silences(&[], 0, 60 * m).is_empty(), "no samples kept");
+        let mut long = vec![m];
+        long.extend((6..60).map(|minute| minute * m));
+        assert!(
+            silences(&long, 0, 60 * m).is_empty(),
+            "the job went on for long"
+        );
+    }
+
+    /// #196: the machine lost its power while the others reported; a silence
+    /// of the whole fleet is the server not listening, and no machine's fault.
+    #[tokio::test]
+    async fn a_job_is_lost_with_its_machine_only_while_another_one_reports() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let db = crate::connect_database_path(&directory.path().join("lost.sqlite")).await?;
+        let end = NOW + 20 * MINUTE;
+        let lost = || JobFact {
+            category: None,
+            success: false,
+            failed: true,
+            infra_failure: false,
+            host_id: Some("gone".to_owned()),
+            pool_id: Some("pool".to_owned()),
+            cpu_millis: None,
+            created_at: NOW,
+            started_at: Some(NOW),
+            completed_at: end,
+        };
+        let sample = async |host: &str, minute: i64| {
+            sqlx::query(
+                "INSERT INTO host_samples (host_id,host_epoch,observed_at,received_at,coverage)
+                 VALUES (?1,1,?2,?2,'complete')",
+            )
+            .bind(host)
+            .bind(NOW + minute * MINUTE)
+            .execute(&db)
+            .await
+        };
+        for host in ["gone", "other"] {
+            sqlx::query(
+                "INSERT INTO fleet_hosts (id,name,host_os,architecture,enrollment_state,lifecycle_state,integrity_state,created_at,updated_at)
+                 VALUES (?1,?1,'linux','x64','approved','active','verified',1,1)",
+            )
+            .bind(host)
+            .execute(&db)
+            .await?;
+            for minute in 0..=8 {
+                sample(host, minute).await?;
+            }
+        }
+        let mut facts = [lost()];
+        mark_lost_with_their_machine(&db, &mut facts).await?;
+        assert!(!facts[0].infra_failure, "nobody was heard");
+
+        sample("other", 10).await?;
+        let mut passed = lost();
+        passed.failed = false;
+        let mut facts = [lost(), passed];
+        mark_lost_with_their_machine(&db, &mut facts).await?;
+        assert!(facts[0].infra_failure, "only its own machine was silent");
+        assert!(!facts[1].infra_failure, "a job that did not fail");
+        db.close().await;
+        Ok(())
+    }
 
     #[test]
     fn the_live_hours_are_the_ones_not_past_their_grace() {

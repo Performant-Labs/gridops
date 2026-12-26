@@ -148,6 +148,75 @@ async fn a_machine_silent_for_6_minutes_is_offline_since_its_last_sample() -> Re
     seeded.close().await
 }
 
+/// #196: a machine someone set aside is no fault, but it stays in view with
+/// its last contact, online or not; a quarantined one (the server paused it) is
+/// offline like any other.
+#[tokio::test]
+async fn a_machine_set_aside_on_purpose_is_shown_and_is_no_fault() -> Result<()> {
+    let seeded = Seeded::new().await?;
+    let host_i = seeded.id("host-i")?;
+    let host_j = seeded.id("Host-J")?;
+    sqlx::query("DELETE FROM host_samples WHERE host_id=?")
+        .bind(&host_i)
+        .execute(&seeded.db)
+        .await?;
+    seeded.sample("host-i", NOW - 60 * MINUTE, 50 * GIB).await?;
+    sqlx::query("UPDATE fleet_hosts SET lifecycle_state='draining' WHERE id IN (?,?)")
+        .bind(&host_i)
+        .bind(&host_j)
+        .execute(&seeded.db)
+        .await?;
+    let concerns = seeded.concerns().await?;
+    assert_eq!(keys_starting(&concerns, "host-offline:"), [""; 0]);
+    let aside = |id: &str| {
+        find(&concerns, &format!("host-set-aside:{id}"))
+            .with_context(|| format!("set aside: {concerns:?}"))
+    };
+    let offline = aside(&host_i)?;
+    assert_eq!(offline.severity, Severity::Info);
+    assert_eq!(offline.title, "host-i is set aside (drained)");
+    assert!(
+        offline.detail.ends_with("its last contact was 1 h ago."),
+        "{}",
+        offline.detail
+    );
+    assert_readable(offline);
+    assert!(aside(&host_j)?.detail.ends_with("It is online."));
+
+    // A drain lets its job finish; silent now, it lost it.
+    let job = JobSeed::running(
+        1,
+        "unit tests",
+        Some(&host_j),
+        NOW - 3 * MINUTE,
+        NOW - 2 * MINUTE,
+    );
+    testdata::insert_jobs(&seeded.db, &seeded.fleet, &[job]).await?;
+    sqlx::query("DELETE FROM host_samples WHERE host_id=?")
+        .bind(&host_j)
+        .execute(&seeded.db)
+        .await?;
+    let concerns = seeded.concerns().await?;
+    let lost = find(&concerns, &format!("host-set-aside:{host_j}")).context("set aside")?;
+    assert_eq!(lost.severity, Severity::Warning);
+    assert!(
+        lost.detail.ends_with("1 job was still running on it."),
+        "{}",
+        lost.detail
+    );
+
+    sqlx::query(
+        "UPDATE fleet_hosts SET lifecycle_state='paused',integrity_state='quarantined' WHERE id=?",
+    )
+    .bind(&host_i)
+    .execute(&seeded.db)
+    .await?;
+    let concerns = seeded.concerns().await?;
+    assert!(find(&concerns, &format!("host-offline:{host_i}")).is_some());
+    assert!(find(&concerns, &format!("host-set-aside:{host_i}")).is_none());
+    seeded.close().await
+}
+
 #[tokio::test]
 async fn a_machine_with_no_cpu_budget_never_raises_host_offline() -> Result<()> {
     let seeded = Seeded::new().await?;

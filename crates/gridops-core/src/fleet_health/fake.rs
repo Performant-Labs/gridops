@@ -87,7 +87,9 @@ fn hosts() -> Vec<HostInfo> {
         cpu_budget_millis: cpu,
         memory_budget_mib: memory,
         disk_total_bytes: Some(disk),
+        memory_total_mib: None,
         created_at: None,
+        set_aside: Vec::new(),
     })
     .collect()
 }
@@ -847,13 +849,13 @@ fn windowed_concerns() -> Vec<Concern> {
             "host-idle-while-queued",
             HOST_J,
             "Host-J is idle while jobs wait",
-            "Host-J was busy 20% of its CPU budget while the fleet's queue wait scored 61.",
+            "Host-J was busy 20% of its CPU budget while its pools' queue wait scored 61.",
         ),
         host_concern(
             "host-idle-while-queued",
             HOST_E,
             "host-e is idle while jobs wait",
-            "host-e was busy 25% of its CPU budget while the fleet's queue wait scored 61.",
+            "host-e was busy 25% of its CPU budget while its pools' queue wait scored 61.",
         ),
         Concern {
             key: "category-other".to_owned(),

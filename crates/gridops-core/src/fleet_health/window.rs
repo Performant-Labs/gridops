@@ -11,19 +11,22 @@ use sqlx::SqlitePool;
 use super::{
     FleetHealthInputs, FleetLiveStats, FleetSummary, HealthTargets, HealthWindow, HostHealth,
     HostInfo, HostSpeed, HourlyJobRow, RetiredHost, ScoredFleet, SpeedResult, TrendPoint,
-    WindowedHealth, concerns, hour, score, usage,
+    WindowedHealth, concerns, hour, machines, score, usage,
 };
 
 /// A machine's id, name, root CPU and memory budget, observed root disk,
-/// `created_at`, and `retired_at` while it is retired.
+/// and memory, `created_at`, `retired_at` while it is retired, and whether it
+/// is set aside on purpose now.
 type HostRow = (
     String,
     String,
     Option<i64>,
     Option<i64>,
     Option<i64>,
+    Option<i64>,
     i64,
     Option<i64>,
+    bool,
 );
 
 /// The window's machines in id order (#262, [`super::machines`]): every
@@ -33,9 +36,10 @@ type HostRow = (
 /// the window are never on the page but count for the fleet's components
 /// until their `retired_at` (`RetiredHost`); one retired before the window
 /// is neither. Each page machine has its root budget's CPU and memory and
-/// its root disk's size as its agent observed it (`fleet_observed_domains`,
-/// the size the disk alarm reads since #240, not the admin-set budget disk),
-/// `None` before any observation. A machine with no root budget row has a
+/// its root disk's size and memory as its agent observed them
+/// (`fleet_observed_domains`, the size the disk alarm reads since #240, not
+/// the admin-set budget), `None` before any observation. Both kinds have the
+/// times they were set aside on purpose (#196). A machine with no root budget row has a
 /// budget of 0.
 ///
 /// # Errors
@@ -45,12 +49,18 @@ pub async fn window_machines(
     window: HealthWindow,
     now: i64,
 ) -> Result<(Vec<HostInfo>, Vec<RetiredHost>)> {
+    let from = hour::ceil_hour(now - window.millis());
     let rows: Vec<HostRow> = sqlx::query_as(concat!(
         "SELECT fh.id,fh.name,d.cpu_millis,d.memory_mib,
                 (SELECT o.disk_bytes FROM fleet_observed_domains o
                   WHERE o.host_id=fh.id AND o.local_key='root') AS disk_bytes,
+                (SELECT o.memory_mib FROM fleet_observed_domains o
+                  WHERE o.host_id=fh.id AND o.local_key='root') AS memory_total,
                 fh.created_at,
-                CASE WHEN fh.lifecycle_state='retired' THEN fh.retired_at END
+                CASE WHEN fh.lifecycle_state='retired' THEN fh.retired_at END,
+                ",
+        crate::fleet_machine_set_aside!("fh"),
+        "
            FROM fleet_hosts fh
            LEFT JOIN host_resource_domains d ON d.host_id=fh.id AND d.parent_domain_id IS NULL
           WHERE ",
@@ -59,13 +69,23 @@ pub async fn window_machines(
         crate::fleet_machine_overlaps!("fh", "?1", "?2"),
         " ORDER BY fh.id"
     ))
-    .bind(hour::ceil_hour(now - window.millis()))
+    .bind(from)
     .bind(now)
     .fetch_all(db)
     .await?;
     let mut hosts = Vec::new();
     let mut retired_hosts = Vec::new();
-    for (id, name, cpu, memory, disk, created_at, retired_at) in rows {
+    for (id, name, cpu, memory, disk, memory_total, created_at, retired_at, aside_now) in rows {
+        let set_aside = machines::set_aside(
+            db,
+            &id,
+            created_at,
+            // A retired machine ended as it was: a drain before it counts.
+            aside_now || retired_at.is_some(),
+            from,
+            now,
+        )
+        .await?;
         let cpu_budget_millis =
             u32::try_from(cpu.unwrap_or(0)).with_context(|| format!("{name}'s CPU budget"))?;
         if let Some(retired_at) = retired_at {
@@ -74,6 +94,7 @@ pub async fn window_machines(
                 cpu_budget_millis,
                 created_at: Some(created_at),
                 retired_at,
+                set_aside,
             });
             continue;
         }
@@ -82,7 +103,9 @@ pub async fn window_machines(
             memory_budget_mib: u32::try_from(memory.unwrap_or(0))
                 .with_context(|| format!("{name}'s memory budget"))?,
             disk_total_bytes: disk.and_then(|bytes| u64::try_from(bytes).ok()),
+            memory_total_mib: memory_total.and_then(|mib| u32::try_from(mib).ok()),
             created_at: Some(created_at),
+            set_aside,
             id,
             name,
         });

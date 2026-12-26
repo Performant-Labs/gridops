@@ -75,6 +75,8 @@ const UNMATCHED_JOB: i64 = 960_004;
 const BUSY_GITLAB_JOB: i64 = 960_001;
 const RUNNING_JOB: i64 = 960_002;
 const RUNNING_GITLAB_JOB: i64 = 960_005;
+/// The first of host-f's failed jobs (#196).
+const LOST_JOBS: i64 = 970_000;
 /// GitLab jobs waiting for a runner (#253): one the pool runs, queued
 /// before every GitHub job (so the oldest), one asking for a tag no pool
 /// offers, and one still `created` while a row of it already runs.
@@ -103,6 +105,8 @@ struct Scenario {
     retired_host_c: SeededHost,
     host_g: SeededHost,
     host_g_created: i64,
+    /// host-f's last sample (#196): it was drained, then switched off.
+    host_f_last: i64,
 }
 
 impl Scenario {
@@ -160,6 +164,7 @@ async fn insert_samples(db: &SqlitePool, scenario: &Scenario, from: i64, until: 
         ("host-c", from, until),
         ("MacBookPro", from, until),
         ("Host-J", from, until - 210_000),
+        ("host-f", from, scenario.host_f_last),
         // Never before its creation.
         ("host-g", from.max(scenario.host_g_created - 1), until),
     ] {
@@ -225,7 +230,36 @@ async fn io_load(db: &SqlitePool, scenario: &Scenario) -> Result<()> {
 async fn seed(db: &SqlitePool, t: i64, samples_until: i64) -> Result<Scenario> {
     let now_a = t + 10 * MINUTE;
     let rerun_hour = t - 5 * HOUR;
-    let fleet = testdata::seed_fleet(db).await?;
+    let mut fleet = testdata::seed_fleet(db).await?;
+    // #196: host-f was drained ten hours before `t` and lost power an hour
+    // later, with a job still running on it.
+    let host_f = SeededHost {
+        id: "0f000001-0000-4000-8000-0000000000fc".to_owned(),
+        name: "host-f".to_owned(),
+        cpu_budget_millis: 8_000,
+        memory_budget_mib: 16_384,
+        root_domain_id: "0f000002-0000-4000-8000-0000000000fc".to_owned(),
+        backend_id: "0f000003-0000-4000-8000-0000000000fc".to_owned(),
+        ..fleet.host("host-e")?.clone()
+    };
+    insert_machine(db, &host_f, "approved", "draining", 1, None).await?;
+    for (id, at, lifecycle) in [
+        ("e2e-aside-1", t - 40 * HOUR, "active"),
+        ("e2e-aside-2", t - 10 * HOUR, "draining"),
+    ] {
+        sqlx::query(
+            "INSERT INTO fleet_events (id,host_id,kind,detail_json,created_at)
+             VALUES (?,?,'fleet.host.lifecycle_changed',?,?)",
+        )
+        .bind(id)
+        .bind(&host_f.id)
+        .bind(json!({ "lifecycle": lifecycle }).to_string())
+        .bind(at)
+        .execute(db)
+        .await?;
+    }
+    fleet.hosts.push(host_f.clone());
+    let host_f_last = t - 9 * HOUR;
     // #262: host-c re-enrolled `RETIRED_BEFORE_T` before `t`: its old row
     // stays, approved and retired, beside the fixture's row (the new one).
     // host-g joins the fleet `CREATED_BEFORE_T` before `t`.
@@ -260,6 +294,7 @@ async fn seed(db: &SqlitePool, t: i64, samples_until: i64) -> Result<Scenario> {
         retired_host_c,
         host_g,
         host_g_created,
+        host_f_last,
     };
     let host_i = scenario.id("host-i")?;
     let host_j = scenario.id("Host-J")?;
@@ -377,6 +412,25 @@ async fn seed(db: &SqlitePool, t: i64, samples_until: i64) -> Result<Scenario> {
         t + MINUTE,
         t + 5 * MINUTE,
     ));
+
+    // host-f's three failed jobs: one ran while it had power, one ended with
+    // it, and one was too short to tell.
+    for (index, started, completed) in [
+        (0, t - 20 * HOUR, t - 20 * HOUR + 10 * MINUTE),
+        (1, host_f_last - 2 * MINUTE, host_f_last + 10 * MINUTE),
+        (2, host_f_last - MINUTE, host_f_last + 3 * MINUTE),
+    ] {
+        let mut job = JobSeed::completed(
+            LOST_JOBS + index,
+            "e2e (1/2)",
+            Some(host_f.id.as_str()),
+            started - 20_000,
+            started,
+            completed,
+        );
+        job.conclusion = Some("failure".to_owned());
+        jobs.push(job);
+    }
 
     // GitLab jobs on host-i, Host-J and host-c, on the project-scoped
     // connection (path known): six each, so their key qualifies for the
@@ -1372,6 +1426,26 @@ async fn the_page_matches_the_oracle_on_the_seeded_fleet() -> Result<()> {
     assert!(keys.contains(&format!("disk:{host_c}")), "{keys:?}");
     assert!(!keys.contains(&format!("disk:{host_j}")), "{keys:?}");
     assert!(keys.contains(&format!("host-offline:{host_e}")), "{keys:?}");
+    // #196: host-f was drained before it went off: no fault, and still on the
+    // page. The one job it took with it is an infrastructure failure, the two
+    // others are not.
+    let host_f = scenario.id("host-f")?;
+    assert!(
+        keys.contains(&format!("host-set-aside:{host_f}")),
+        "{keys:?}"
+    );
+    assert!(
+        !keys.contains(&format!("host-offline:{host_f}")),
+        "{keys:?}"
+    );
+    assert_eq!(component(host(day, &host_f)?, "availability"), 100);
+    let lost: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT SUM(job_count),SUM(infra_failure_count) FROM fleet_health_hourly WHERE host_id=?",
+    )
+    .bind(&host_f)
+    .fetch_all(&db)
+    .await?;
+    assert_eq!(lost, [(3, 1)]);
     // #363: host-i's I/O pressure has been over 5 % for the whole window;
     // host-c's is low and the others report none.
     assert!(keys.contains(&format!("io-pressure:{host_i}")), "{keys:?}");
