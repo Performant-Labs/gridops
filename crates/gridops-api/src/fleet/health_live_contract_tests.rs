@@ -149,7 +149,7 @@ async fn a_machine_silent_for_6_minutes_is_offline_since_its_last_sample() -> Re
 }
 
 /// #196: a machine someone set aside is no fault, but it stays in view with
-/// its last contact, online or not; a quarantined one (GridOps paused it) is
+/// its last contact, online or not; a quarantined one (the server paused it) is
 /// offline like any other.
 #[tokio::test]
 async fn a_machine_set_aside_on_purpose_is_shown_and_is_no_fault() -> Result<()> {

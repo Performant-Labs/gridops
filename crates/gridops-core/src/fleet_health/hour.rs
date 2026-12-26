@@ -198,8 +198,8 @@ const LOST_NOTICED_MILLIS: i64 = 15 * MINUTE;
 /// `cleaned` once the machine is back, so the placement's state alone says
 /// nothing. Only a silence that lasted into the run's last
 /// [`LOST_NOTICED_MILLIS`] can have ended the job, and only one during which
-/// another machine reported: when none did, GridOps was the one not
-/// listening. A job whose run has no sample at all is not marked: its samples
+/// another machine reported: when none did, the server was the one
+/// not listening. A job whose run has no sample at all is not marked: its samples
 /// are past their retention. Bounded reads per failed job on
 /// `host_samples_host_time_idx`.
 async fn mark_lost_with_their_machine(db: &SqlitePool, facts: &mut [JobFact]) -> Result<()> {
@@ -676,18 +676,21 @@ mod tests {
     #[test]
     fn a_silence_counts_from_five_minutes_and_near_the_run_s_end() {
         let m = MINUTE;
-        assert_eq!(silences(&[m, 5 * m, 9 * m], 0, 13 * m), []);
+        assert!(silences(&[m, 5 * m, 9 * m], 0, 13 * m).is_empty());
         assert_eq!(silences(&[m, 6 * m], 0, 7 * m), [m], "back before the end");
         assert_eq!(silences(&[m, 2 * m], 0, 7 * m), [2 * m], "never came back");
         assert_eq!(silences(&[5 * m], 0, 6 * m), [0], "from the start");
-        assert_eq!(silences(&[], 0, 60 * m), [], "no samples kept");
+        assert!(silences(&[], 0, 60 * m).is_empty(), "no samples kept");
         let mut long = vec![m];
         long.extend((6..60).map(|minute| minute * m));
-        assert_eq!(silences(&long, 0, 60 * m), [], "the job went on for long");
+        assert!(
+            silences(&long, 0, 60 * m).is_empty(),
+            "the job went on for long"
+        );
     }
 
     /// #196: the machine lost its power while the others reported; a silence
-    /// of the whole fleet is GridOps not listening, and no machine's fault.
+    /// of the whole fleet is the server not listening, and no machine's fault.
     #[tokio::test]
     async fn a_job_is_lost_with_its_machine_only_while_another_one_reports() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;

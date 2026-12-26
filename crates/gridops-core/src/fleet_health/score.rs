@@ -2243,7 +2243,7 @@ mod tests {
         assert_eq!(own_queue_score(&inputs(&host), &host), Some(100));
     }
 
-    /// Jobs GridOps did not run neither wait for its capacity nor hide that
+    /// Jobs run elsewhere neither wait for its capacity nor hide that
     /// its own did.
     #[test]
     fn capacity_fit_counts_only_the_fleet_s_own_jobs() {
