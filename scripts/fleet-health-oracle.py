@@ -443,8 +443,12 @@ class Oracle:
         start = max(job["started_at"], end - 6 * HOUR)
         times = [
             row["observed_at"]
-            for row in self.q("SELECT observed_at FROM host_samples WHERE host_id=?", host_id)
-            if start <= row["observed_at"] <= end
+            for row in self.q(
+                "SELECT observed_at FROM host_samples WHERE host_id=? AND observed_at>=? AND observed_at<=?",
+                host_id,
+                start,
+                end,
+            )
         ]
         if not times:
             return False
