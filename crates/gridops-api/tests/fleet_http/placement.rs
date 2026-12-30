@@ -859,22 +859,24 @@ async fn saving_a_fleet_profile_is_recorded_in_the_audit_trail() -> Result<()> {
         .header(header::ORIGIN, &f.origin)
         .json(&json!({
             "enabled": true, "mode": "ephemeral", "cpuMillis": 1000, "memoryMib": 4096,
-            "diskBytes": 0, "platforms": [linux], "inMemoryTmp": true,
+            "diskBytes": 0, "platforms": [linux], "inMemoryTmp": true, "inMemoryTmpMib": 2048,
         }))
         .send()
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
     let saved: Value = response.json().await?;
     assert_eq!(saved["item"]["inMemoryTmp"], true, "{saved}");
+    assert_eq!(saved["item"]["inMemoryTmpMib"], 2048, "{saved}");
     let recorded: Vec<String> = sqlx::query_scalar(
         "SELECT metadata FROM audit_events WHERE action='fleet.pool.profile_saved' AND target_id='fleet-pool'",
     )
     .fetch_all(&f.database)
     .await?;
     assert_eq!(recorded.len(), 1, "{recorded:?}");
-    // Who turned a pool's in-memory /tmp on, and when (#394).
+    // Who turned a pool's in-memory /tmp on, at what size, and when (#394, #502).
     let metadata: Value = serde_json::from_str(&recorded[0])?;
     assert_eq!(metadata["inMemoryTmp"], true, "{metadata}");
+    assert_eq!(metadata["inMemoryTmpMib"], 2048, "{metadata}");
     Ok(())
 }
 

@@ -85,7 +85,7 @@ describe("fleet admin browser transport", () => {
   });
 
   it("reads targets, grants and pool profiles and saves a profile with PUT", async () => {
-    const profile = { ...profileInput, platforms: profileInput.platforms.map((platform) => ({ ...platform, id: targetId, revision: 2 })), targetIds: [targetId], hostIds: [hostId], exclusiveLabels: true, inMemoryTmp: true, firstOnSharedMachines: true };
+    const profile = { ...profileInput, platforms: profileInput.platforms.map((platform) => ({ ...platform, id: targetId, revision: 2 })), targetIds: [targetId], hostIds: [hostId], exclusiveLabels: true, inMemoryTmp: true, inMemoryTmpMib: 2048, firstOnSharedMachines: true };
     const fetcher = vi.fn()
       .mockResolvedValueOnce(Response.json({ items: [{ id: targetId, kind: "github_repository", label: "acme/api" }] }))
       .mockResolvedValueOnce(Response.json({ items: [{ targetId, label: "acme/api", allowSchedule: true, allowNative: false, allowDockerSocket: false }] }))
@@ -102,9 +102,10 @@ describe("fleet admin browser transport", () => {
 
     // A server from before pinning (#131) sends no hostIds: the profile reads as unpinned. Nor does one from
     // before them send exclusiveLabels (#134), inMemoryTmp (#394) or firstOnSharedMachines (#461), which read as off.
-    const { hostIds: _pins, exclusiveLabels: _exclusive, inMemoryTmp: _tmp, firstOnSharedMachines: _first, ...unpinned } = profile;
+    // One from before the size of /tmp (#502) keeps 1024 MiB.
+    const { hostIds: _pins, exclusiveLabels: _exclusive, inMemoryTmp: _tmp, inMemoryTmpMib: _size, firstOnSharedMachines: _first, ...unpinned } = profile;
     fetcher.mockResolvedValueOnce(Response.json({ item: unpinned }));
-    await expect(getPoolProfile("fleet-pool")).resolves.toEqual({ item: { ...unpinned, hostIds: [], exclusiveLabels: false, inMemoryTmp: false, firstOnSharedMachines: false } });
+    await expect(getPoolProfile("fleet-pool")).resolves.toEqual({ item: { ...unpinned, hostIds: [], exclusiveLabels: false, inMemoryTmp: false, inMemoryTmpMib: 1024, firstOnSharedMachines: false } });
 
     const sent = calls(fetcher);
     expect(sent.map(([path]) => path)).toEqual([

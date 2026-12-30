@@ -1,7 +1,8 @@
 //! #394: a pool can keep its runners' `/tmp` in memory (`inMemoryTmp`), so the throwaway files its
 //! jobs write stay off the machine's disk. How the setting is saved, over a real migrated
 //! database: off by default, kept by a client that doesn't know it (the web form), and refused
-//! when the pool's memory limit has no room for the 1 GiB it may take.
+//! when the pool's memory limit has no room for the 1 GiB it may take, or for the size the pool
+//! has set instead (`inMemoryTmpMib`, #502).
 //!
 //! How a saved setting reaches an agent is in `src/fleet/admission_tests.rs`.
 
@@ -50,6 +51,26 @@ fn settings(
         settings["inMemoryTmp"] = json!(tmp);
     }
     serde_json::from_value(settings).context("a pool's settings don't take inMemoryTmp")
+}
+
+/// As [`settings`], with a size in MiB. `size` left out is a client that doesn't send one.
+fn sized(
+    platform: Option<&str>,
+    memory_mib: u32,
+    tmp: Option<bool>,
+    size: Option<u32>,
+) -> Result<FleetSettingsInput> {
+    let mut settings = serde_json::to_value(settings(platform, memory_mib, tmp)?)?;
+    if let Some(size) = size {
+        settings["inMemoryTmpMib"] = json!(size);
+    }
+    serde_json::from_value(settings).context("a pool's settings don't take inMemoryTmpMib")
+}
+
+/// The size `GET` returns for the pool.
+async fn stored_size(pool: &SqlitePool) -> Result<Value> {
+    let settings = targets::pool_fleet(pool, "pool").await?.context("saved")?;
+    Ok(serde_json::to_value(settings)?["inMemoryTmpMib"].clone())
 }
 
 /// What `GET` returns for the pool: whether it is on, its platform's id and revision.
@@ -144,6 +165,89 @@ async fn an_in_memory_tmp_the_pools_memory_has_no_room_for_is_refused() -> Resul
 
     targets::save_pool_fleet(&pool, "pool", &settings(Some(&id), 1024, Some(false))?).await?;
     assert_eq!(stored(&pool).await?.0, false);
+    pool.close().await;
+    Ok(())
+}
+
+/// #502: the size is 1024 MiB until the pool sets one, and then stays through saves that leave it
+/// out, also while the option is off. A platform's revision moves with the size, as it does with
+/// the option, and only then. The profile's own configuration holds nothing new: an API from
+/// before #502 refuses a key it doesn't know there, which would stop the pool after a rollback.
+#[tokio::test]
+async fn a_pools_in_memory_tmp_size_is_1024_until_set_and_kept_when_left_out() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let pool = database(&directory).await?;
+    targets::save_pool_fleet(&pool, "pool", &settings(None, 8192, Some(true))?).await?;
+    let (_, id, first) = stored(&pool).await?;
+    assert_eq!(stored_size(&pool).await?, 1024, "no size was ever set");
+
+    let save = |memory_mib, tmp, size| {
+        let (pool, id) = (&pool, id.as_str());
+        async move {
+            targets::save_pool_fleet(pool, "pool", &sized(Some(id), memory_mib, tmp, size)?)
+                .await?;
+            let (on, _, revision) = stored(pool).await?;
+            anyhow::Ok((on, stored_size(pool).await?, revision))
+        }
+    };
+    let set = (json!(true), json!(2048), first + 1);
+    assert_eq!(save(8192, Some(true), Some(2048)).await?, set);
+    assert_eq!(save(8192, Some(true), Some(2048)).await?, set, "no change");
+    assert_eq!(save(8192, None, None).await?, set, "left out, it is kept");
+    let config: String =
+        sqlx::query_scalar("SELECT config_json FROM pool_execution_profiles WHERE pool_id='pool'")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&config)?,
+        json!({"in_memory_tmp": true})
+    );
+
+    // Off, the kept size needs no room: the pool's memory can go below twice of it.
+    let (on, size, _) = save(1024, Some(false), None).await?;
+    assert_eq!((on, size), (json!(false), json!(2048)));
+    let (on, size, _) = save(8192, Some(true), None).await?;
+    assert_eq!((on, size), (json!(true), json!(2048)));
+    pool.close().await;
+    Ok(())
+}
+
+/// #502: a size may take up to half of the runner's memory, and never be zero, which a tmpfs reads
+/// as no limit. What the save would leave is judged with the pool's own size, not with 1024: a pool
+/// set to 2048 can't go below 4096 MiB of memory. A refused save changes nothing.
+#[tokio::test]
+async fn an_in_memory_tmp_size_of_zero_or_over_half_the_memory_is_refused() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let pool = database(&directory).await?;
+    targets::save_pool_fleet(&pool, "pool", &sized(None, 4096, Some(true), Some(2048))?).await?;
+    let (_, id, _) = stored(&pool).await?;
+    let before = stored(&pool).await?;
+
+    for (why, memory_mib, tmp, size) in [
+        ("zero", 4096, Some(true), Some(0)),
+        ("zero, with the option off", 4096, Some(false), Some(0)),
+        ("over half", 4096, Some(true), Some(2049)),
+        (
+            "the kept size is over half of less memory",
+            4095,
+            None,
+            None,
+        ),
+    ] {
+        let result =
+            targets::save_pool_fleet(&pool, "pool", &sized(Some(&id), memory_mib, tmp, size)?)
+                .await;
+        assert!(
+            matches!(result, Err(FleetError::InvalidRequest(_))),
+            "{why}: {result:?}"
+        );
+        assert_eq!(stored(&pool).await?, before, "{why}");
+        assert_eq!(stored_size(&pool).await?, 2048, "{why}");
+    }
+
+    // Half fits, also on a runner too small for the default 1024.
+    targets::save_pool_fleet(&pool, "pool", &sized(Some(&id), 1024, None, Some(512))?).await?;
+    assert_eq!(stored_size(&pool).await?, 512);
     pool.close().await;
     Ok(())
 }
