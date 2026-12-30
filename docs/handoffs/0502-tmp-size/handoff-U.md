@@ -2,6 +2,10 @@
 
 **Verdict: PASS**
 
+## Round note
+This round: `git diff 2429065d HEAD -- src tests crates migrations` is empty (only handoff files changed since the last walked
+round), so the built SPA is byte-identical in source and the walk below was not re-driven; its results stand.
+
 ## Run environment
 - SPA built from this branch (`vite build` to a scratch dir), served with `vite preview` on 127.0.0.1:4502.
 - API answered by Playwright routes from `tests/a11y/api-fixtures.json` (admin), with a stateful stub for
