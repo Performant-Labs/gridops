@@ -66,3 +66,16 @@
   - `gridops-core` and `gridops-api`: only the timing test fails. Reconciler 657, web 794, Playwright 243 passed.
   - fmt, CI's clippy line, lint, build and OpenAPI validation are clean.
   - Breaking the revision move and the admission fit on purpose made three of the story's tests fail; both files restored.
+
+## R (Phase 8, Combined review) - 2026-12-29T19:33:03-07:00
+- **Decided:**
+  - ADVISORY-HOLD, only because the Chrome browser tools the role requires are not available. No blocking finding in the code.
+  - Three warnings: over half accepted while the option is off, a revision move while off, and an untested field reset.
+- **Assumed:**
+  - AC4's half-of-memory limit is meant for a pool with the option on (D's open question 3, not approved on record).
+- **Hedged:**
+  - The screen was checked in headless Chromium against recorded API answers, not a running server.
+  - The test suites were not run again; T-green's results are relied on.
+- **Evidence:**
+  - The diff against ffdd0de3, issue #502, the handoffs in this directory.
+  - Base and head builds rendered at 360, 768 and 1280; `phase-8-tmp-size-report.html` and `screenshots/cycle-1/`.
