@@ -22,7 +22,7 @@ use crate::{
 use super::{
     FleetError,
     domain::{CiTarget, ExternalId},
-    protocol::agent::{IN_MEMORY_TMP_MIB, RunnerMode, in_memory_tmp_fits},
+    protocol::agent::{DEFAULT_IN_MEMORY_TMP_MIB, RunnerMode, in_memory_tmp_fits},
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -353,11 +353,17 @@ pub struct FleetSettingsInput {
     #[serde(default)]
     pub exclusive_labels: Option<bool>,
     /// Whether the pool's Docker runners keep `/tmp` in memory, up to
-    /// [`IN_MEMORY_TMP_MIB`] of their own memory limit (#394). Left out, the
+    /// `in_memory_tmp_mib` of their own memory limit (#394). Left out, the
     /// pool keeps its setting (off for a new pool). Refused when the pool's
     /// memory has no room for it. Applies to runners placed after the save.
     #[serde(default)]
     pub in_memory_tmp: Option<bool>,
+    /// The size of that `/tmp` in MiB (#502). Left out, the pool keeps its
+    /// size ([`DEFAULT_IN_MEMORY_TMP_MIB`] when it never set one). Zero is
+    /// always refused, more than half of the pool's memory only while
+    /// `/tmp` is in memory. Applies to runners placed after the save.
+    #[serde(default)]
+    pub in_memory_tmp_mib: Option<u32>,
     /// Whether the pool's waiting runners get a place that comes free on a
     /// machine before those of the other pools there (#461). Left out, the
     /// pool keeps its setting (off for a new pool). Applies at once, also to
@@ -397,6 +403,8 @@ pub struct FleetSettings {
     pub exclusive_labels: bool,
     /// Whether the pool's Docker runners keep `/tmp` in memory.
     pub in_memory_tmp: bool,
+    /// The size in MiB that `/tmp` has, or would have when turned on.
+    pub in_memory_tmp_mib: u64,
     /// Whether the pool's waiting runners come first on the machines it
     /// shares with other pools.
     pub first_on_shared_machines: bool,
@@ -491,6 +499,7 @@ pub async fn pool_fleet(
         host_ids,
         exclusive_labels,
         in_memory_tmp: pool_in_memory_tmp(pool, pool_id).await?,
+        in_memory_tmp_mib: pool_in_memory_tmp_mib(pool, pool_id).await?,
         first_on_shared_machines: pool_is_first(pool, pool_id).await?,
     }))
 }
@@ -523,6 +532,28 @@ async fn pool_in_memory_tmp(
     .bind(pool_id)
     .fetch_one(executor)
     .await?)
+}
+
+/// The size in MiB of the pool's in-memory `/tmp`, also while it is off (#502).
+async fn pool_in_memory_tmp_mib(
+    executor: impl SqliteExecutor<'_>,
+    pool_id: &str,
+) -> Result<u64, FleetError> {
+    let stored: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT in_memory_tmp_mib FROM runner_pools WHERE id=?")
+            .bind(pool_id)
+            .fetch_optional(executor)
+            .await?;
+    Ok(in_memory_tmp_mib(stored.flatten()))
+}
+
+/// The size a pool's stored `in_memory_tmp_mib` stands for: `NULL` is a pool
+/// that never set one. The column holds no negative number; one would read as
+/// zero, which never fits.
+pub(super) fn in_memory_tmp_mib(stored: Option<i64>) -> u64 {
+    stored.map_or(DEFAULT_IN_MEMORY_TMP_MIB, |mib| {
+        u64::try_from(mib).unwrap_or(0)
+    })
 }
 
 /// The machines a profile is pinned to, sorted; empty when it has no host
@@ -619,9 +650,9 @@ async fn pool_docker_image(pool: &SqlitePool, pool_id: &str) -> Result<String, F
 }
 
 /// Why [`save_pool_fleet`] refuses a pool whose runners would keep `/tmp` in
-/// memory without the memory for it (#394).
+/// memory without the memory for it (#394), and a size of zero (#502).
 pub const NO_ROOM_FOR_IN_MEMORY_TMP: &str =
-    "an in-memory /tmp takes 1024 MiB, at most half of the runner's memory";
+    "an in-memory /tmp takes at least 1 MiB and at most half of the runner's memory";
 
 /// The pool's per-run setting and its modes (#420). A platform that is off or
 /// archived starts no runner, so it doesn't count.
@@ -750,8 +781,21 @@ pub async fn save_pool_fleet(
         Some(in_memory_tmp) => in_memory_tmp,
         None => pool_in_memory_tmp(&mut *tx, pool_id).await?,
     };
-    if in_memory_tmp && !in_memory_tmp_fits(IN_MEMORY_TMP_MIB, u64::from(input.memory_mib)) {
+    let stored_tmp_mib = pool_in_memory_tmp_mib(&mut *tx, pool_id).await?;
+    let tmp_mib = input.in_memory_tmp_mib.map_or(stored_tmp_mib, u64::from);
+    if tmp_mib == 0 || (in_memory_tmp && !in_memory_tmp_fits(tmp_mib, u64::from(input.memory_mib)))
+    {
         return Err(FleetError::InvalidRequest(NO_ROOM_FOR_IN_MEMORY_TMP));
+    }
+    // The size is the pool's, but a queued runner is asked for again with the
+    // new one only when its platform's revision moves.
+    let tmp_resized = tmp_mib != stored_tmp_mib;
+    if let Some(mib) = input.in_memory_tmp_mib {
+        sqlx::query("UPDATE runner_pools SET in_memory_tmp_mib=? WHERE id=?")
+            .bind(mib)
+            .bind(pool_id)
+            .execute(&mut *tx)
+            .await?;
     }
     let first = match input.first_on_shared_machines {
         Some(first) => first,
@@ -778,7 +822,7 @@ pub async fn save_pool_fleet(
                  WHERE id=? AND NOT (enabled IS ? AND runtime_kind IS ? AND execution_os IS ?
                    AND architecture IS ? AND mode IS ? AND requires_docker_socket IS ? AND image IS ?
                    AND cpu_millis IS ? AND memory_mib IS ? AND disk_bytes IS ? AND placement IS ?
-                   AND COALESCE(json_extract(config_json,'$.in_memory_tmp'),0) IS ?)",
+                   AND COALESCE(json_extract(config_json,'$.in_memory_tmp'),0) IS ? AND NOT ?)",
             )
             .bind(input.enabled)
             .bind(name(platform.runtime_kind))
@@ -806,6 +850,7 @@ pub async fn save_pool_fleet(
             .bind(disk)
             .bind(input.placement.name())
             .bind(in_memory_tmp)
+            .bind(tmp_resized)
             .execute(&mut *tx)
             .await?;
             id.clone()

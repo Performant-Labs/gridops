@@ -35,3 +35,20 @@
   - `cargo fmt --check`, `cargo clippy` on both crates and ESLint on `tests` are clean.
 
 - **Waiver:** the T-red commit asked the pre-commit hook to skip its type check (AFTERSIGHT_RED_COMMIT=T-red): its tests come before their code.
+
+## F (Phase 6, Implement) - 2026-12-29T19:10:00-07:00
+- **Decided:**
+  - The size is a nullable column on `runner_pools` (migration `0070`); NULL means 1024.
+  - A new size moves the platforms' revision, also while the option is off.
+  - A size over half of memory is refused only while the option is on; 0 always.
+  - `FieldError` moved to `fleet-ui.tsx` instead of being copied.
+- **Assumed:**
+  - D's recommended answers to its four open questions hold. No approval and no `handoff-A.md` are recorded.
+- **Hedged:**
+  - Three tests in `fleet_schema.rs` fail until T lists the new column.
+  - One lock-timing test failed in the full run and passed 3 of 3 alone; it was not run on the base commit.
+  - The screen was not looked at in a browser.
+- **Evidence:**
+  - T's 10 Rust and 12 web tests pass, as do all 794 web tests; outputs are summarised in `handoff-F.md`.
+  - With the listed edit in a scratch copy, all 17 `fleet_schema` tests pass.
+  - Facts in unchanged code are in `evidence.md`.

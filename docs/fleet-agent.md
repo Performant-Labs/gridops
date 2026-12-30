@@ -459,16 +459,18 @@ admission pass.
 
 A pool can keep its Docker runners' `/tmp` in memory, so what its jobs write
 there stays off the machine's disk. It is a setting of the pool, not of the
-agent, and off by default: `inMemoryTmp` on the pool's profile (see
-[the API](fleet-api.md#in-memory-tmp)). The agent adds one `--tmpfs` for
-`/tmp`, 1 GiB at most, to the runner containers of a pool that has it on, and
-creates every other runner as before.
+agent, and off by default: **In-memory /tmp** in the pool's settings, or
+`inMemoryTmp` on its profile (see [the API](fleet-api.md#in-memory-tmp)). The
+agent adds one `--tmpfs` for `/tmp` to the runner containers of a pool that has
+it on, and creates every other runner as before. Its size is the pool's **/tmp
+size** (`inMemoryTmpMib`), 1024 MiB unless the pool sets another.
 
 - **It uses the runner's own memory.** Files in `/tmp` count toward the
   container's `--memory`, not on top of it. Turn it on only for a pool whose
-  jobs leave 1 GiB of their limit free.
-- **Full means "No space left on device".** A job that needs more than 1 GiB
-  in `/tmp` fails there. `/tmp` has its usual mode (1777), and programs run
+  jobs leave that much of their limit free.
+- **Full means "No space left on device".** A job that needs more than the
+  size in `/tmp` fails there: raise the pool's size, which may be up to half of
+  its memory per runner. `/tmp` has its usual mode (1777), and programs run
   from it; `nosuid` and `nodev` apply.
 - **What GridOps writes there counts too**: the runner's diagnostics log and
   job state, and the working folder of a GitLab runner's start script. They
@@ -489,6 +491,22 @@ feature, turn it off on every pool and let the runners placed with it finish.
 An older GridOps cannot read such a pool's profile (its work waits with the
 reason `invalid_profile`, and it cannot turn the setting off), and an older
 agent cannot read the journal of a runner that has it.
+
+A rollback to a GridOps that has this feature but not the size (#502) gives
+every pool 1024 MiB again. A pool with less than 2048 MiB of memory per runner
+then gets no runners (`invalid_profile`): turn it off there first. The older
+version also refuses to start on a database with migration `0070`: stop the API
+and the reconciler, and take it out before you start it:
+
+```sh
+sqlite3 gridops.sqlite "
+  BEGIN IMMEDIATE;
+  ALTER TABLE runner_pools DROP COLUMN in_memory_tmp_mib;
+  DELETE FROM _sqlx_migrations WHERE version=70;
+  COMMIT;"
+```
+
+Every pool's size is 1024 MiB after the next upgrade.
 
 ## Work folder in memory
 

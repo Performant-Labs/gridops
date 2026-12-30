@@ -71,8 +71,8 @@ pub struct ExecutionConfiguration {
     pub in_memory_tmp_mib: Option<u64>,
 }
 
-/// The size of the in-memory `/tmp` a pool can turn on (#394).
-pub const IN_MEMORY_TMP_MIB: u64 = 1024;
+/// The size of the in-memory `/tmp` (#394) of a pool that never set one (#502).
+pub const DEFAULT_IN_MEMORY_TMP_MIB: u64 = 1024;
 
 /// Whether a runner limited to `memory_mib` has room for an in-memory `/tmp`
 /// of `tmp_mib`: at most half the limit, so a job that fills `/tmp` runs out

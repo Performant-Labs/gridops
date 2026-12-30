@@ -15,8 +15,9 @@ import { useRefreshInterval } from "~/lib/use-refresh-interval";
 import { formatDateTime, formatRelativeTime } from "~/lib/utils";
 import { getPoolCapacity, getPoolProfile, getPoolQueue, savePoolProfile } from "./admin-api";
 import { emptyPlacesNotice, runnerLimitText } from "./runner-limit";
-import type { PlatformInput, Profile, ProfileInput } from "./admin-contracts";
-import { fleetErrorMessage, isForbidden } from "./fleet-ui";
+import { DEFAULT_IN_MEMORY_TMP_MIB, type PlatformInput, type Profile, type ProfileInput } from "./admin-contracts";
+import { FieldError, fleetErrorMessage, isForbidden } from "./fleet-ui";
+import { FleetRequestError } from "./registry-api";
 
 type Runtime = PlatformInput["runtimeKind"];
 type Os = PlatformInput["executionOs"];
@@ -178,6 +179,25 @@ function WaitingRunners({ poolId }: { poolId: string }) {
   );
 }
 
+/** Why an in-memory /tmp of this size can't be saved: under its field, and in the callout when Save is pressed. */
+function tmpSizeProblem(tmpMib: number, limitMib: number) {
+  if (tmpMib < 1) return { field: "Enter at least 1 MB, or turn In-memory /tmp off.", callout: "/tmp size: enter at least 1 MB." };
+  if (tmpMib > limitMib) {
+    return {
+      field: `At most ${limitMib} MB, half of Memory per runner. Lower the size or raise the memory.`,
+      callout: `/tmp size: at most ${limitMib} MB, half of Memory per runner.`,
+    };
+  }
+  return null;
+}
+
+function saveErrorMessage(cause: unknown) {
+  if (cause instanceof FleetRequestError && cause.details?.kind === "invalid_field" && cause.details.field === "inMemoryTmpMib") {
+    return "/tmp size must be at least 1 MB and at most half of Memory per runner.";
+  }
+  return fleetErrorMessage(cause, "Fleet settings could not be saved.");
+}
+
 type PlatformDraft = PlatformInput & { key: string };
 
 let nextKey = 0;
@@ -198,12 +218,16 @@ function ProfileEditor({ poolId, poolDockerImage, profile, description, hostEnab
   const [cores, setCores] = useState(initial.cpuMillis / 1000);
   const [memoryMib, setMemoryMib] = useState(initial.memoryMib);
   const [diskGib, setDiskGib] = useState(initial.diskBytes / GIB);
+  const [inMemoryTmp, setInMemoryTmp] = useState(initial.inMemoryTmp ?? false);
+  const [tmpMib, setTmpMib] = useState(initial.inMemoryTmpMib ?? DEFAULT_IN_MEMORY_TMP_MIB);
   const [placement, setPlacement] = useState(hostEnabled ? initial.placement : "machines");
   const [platforms, setPlatforms] = useState<PlatformDraft[]>(() =>
     (profile?.platforms ?? [newPlatform(images)]).map((platform) => ({ ...platform, key: draftKey() })));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const native = platforms.some((platform) => platform.runtimeKind === "native_process");
+  const tmpLimitMib = Math.floor(memoryMib / 2);
+  const tmpProblem = inMemoryTmp ? tmpSizeProblem(tmpMib, tmpLimitMib) : null;
 
   function update(key: string, change: (platform: PlatformDraft) => PlatformDraft) {
     setPlatforms((current) => current.map((platform) => (platform.key === key ? change(platform) : platform)));
@@ -237,21 +261,29 @@ function ProfileEditor({ poolId, poolDockerImage, profile, description, hostEnab
       setError("Add at least one platform to run on machines.");
       return;
     }
+    if (tmpProblem) {
+      setError(tmpProblem.callout);
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
       const saved = await savePoolProfile(poolId, {
         enabled: hostEnabled ? enabled : true, placement: hostEnabled ? placement : "machines", mode: native ? "ephemeral" : mode,
         cpuMillis: Math.round(cores * 1000), memoryMib, diskBytes: Math.round(diskGib * GIB),
+        // Off, the size is not checked here, so it isn't sent: the pool keeps the one it has.
+        inMemoryTmp, ...(inMemoryTmp ? { inMemoryTmpMib: tmpMib } : {}),
         platforms: platforms.map((platform) => ({
           id: platform.id, runtimeKind: platform.runtimeKind, executionOs: platform.executionOs,
           architecture: platform.architecture, image: platform.image.trim(), requiresDockerSocket: platform.requiresDockerSocket,
         })),
       });
       queryClient.setQueryData(["fleet", "profile", poolId], saved);
+      // A size typed before the switch went off was not saved.
+      setTmpMib(saved.item.inMemoryTmpMib);
       toast.success(saved.item.enabled ? "Fleet execution saved." : "Fleet execution saved and turned off.");
     } catch (cause) {
-      setError(fleetErrorMessage(cause, "Fleet settings could not be saved."));
+      setError(saveErrorMessage(cause));
     } finally {
       setSaving(false);
     }
@@ -402,6 +434,38 @@ function ProfileEditor({ poolId, poolDockerImage, profile, description, hostEnab
       </SettingsRow>
       <SettingsRow description="0 reserves no disk." htmlFor="fleet-disk" label="Disk per runner">
         <UnitField unit="GB"><Input className="pr-10" form={FORM_ID} id="fleet-disk" min="0" onChange={(event) => setDiskGib(Number(event.target.value))} required step="1" type="number" value={diskGib} /></UnitField>
+      </SettingsRow>
+      <SettingsRow
+        description="Keeps /tmp in memory for Docker runners on your machines, so jobs’ temporary files stay off the disk. Older agents keep it on disk. Changes apply to runners placed after you save."
+        inline
+        label="In-memory /tmp"
+      >
+        <Switch aria-label="In-memory /tmp" checked={inMemoryTmp} onCheckedChange={setInMemoryTmp} />
+      </SettingsRow>
+      <SettingsRow
+        description={inMemoryTmp
+          ? `Comes out of each runner’s memory${tmpProblem ? "" : `: at most half, ${tmpLimitMib} MB`}. A job that fills it gets “No space left on device”.`
+          : "Turn on In-memory /tmp to change the size."}
+        htmlFor="fleet-tmp-size"
+        label="/tmp size"
+      >
+        <UnitField unit="MB">
+          <Input
+            aria-describedby={tmpProblem ? "fleet-tmp-size-error" : undefined}
+            aria-invalid={tmpProblem ? true : undefined}
+            className="pr-10"
+            disabled={!inMemoryTmp}
+            form={FORM_ID}
+            id="fleet-tmp-size"
+            min="0"
+            onChange={(event) => setTmpMib(Number(event.target.value))}
+            required
+            step="1"
+            type="number"
+            value={tmpMib}
+          />
+        </UnitField>
+        {tmpProblem ? <FieldError id="fleet-tmp-size-error">{tmpProblem.field}</FieldError> : null}
       </SettingsRow>
       {error ? <div className="px-4 py-3"><Callout title="Could not save" tone="danger">{error}</Callout></div> : null}
     </SettingsSection>

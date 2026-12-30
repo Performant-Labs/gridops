@@ -30,8 +30,7 @@ use super::{
     protocol::{
         agent::{
             AgentCommandEnvelope, AgentOperation, CommandScope, ExecutionConfiguration,
-            IN_MEMORY_TMP_MIB, PrepareEnvironment, PreparedWorkload, RunnerMode,
-            in_memory_tmp_fits,
+            PrepareEnvironment, PreparedWorkload, RunnerMode, in_memory_tmp_fits,
         },
         primitives::{IdempotencyKey, ImageReference, ProtocolVersion, WireTimestamp},
     },
@@ -102,6 +101,8 @@ struct Candidate {
     requires_docker_socket: bool,
     labels_json: String,
     config_json: String,
+    /// The size of the pool's in-memory `/tmp` (#502), also while it is off.
+    in_memory_tmp_mib: u64,
     image: String,
     capabilities_json: String,
     probe_received_at: Option<i64>,
@@ -879,7 +880,7 @@ async fn candidate_compatible(
     // behind it must not fail the slice when its command is sealed (#394).
     let valid_configuration = serde_json::from_str::<OperatorConfiguration>(&candidate.config_json)
         .is_ok_and(|profile| {
-            !profile.in_memory_tmp || in_memory_tmp_fits(IN_MEMORY_TMP_MIB, memory_mib)
+            !profile.in_memory_tmp || in_memory_tmp_fits(candidate.in_memory_tmp_mib, memory_mib)
         });
     if !valid_labels
         || !valid_configuration
@@ -1005,6 +1006,8 @@ async fn candidates(
                 p.revision AS profile_revision,p.cpu_millis,p.memory_mib,p.disk_bytes,
                 p.runtime_kind,p.execution_os,p.architecture,p.mode,p.requires_interactive,
                 p.requires_docker_socket,p.labels_json,p.config_json,p.image,
+                (SELECT pool.in_memory_tmp_mib FROM runner_pools pool WHERE pool.id=p.pool_id)
+                  AS in_memory_tmp_mib,
                 b.capabilities_json,b.last_probed_at,b.probe_epoch,b.probe_session_id,
                 b.probe_boot_id,b.probe_incarnation,
                 (SELECT COUNT(DISTINCT other.runtime_kind||'/'||other.execution_os||'/'||other.architecture)
@@ -1190,6 +1193,7 @@ async fn candidates(
             requires_docker_socket: row.get::<i64, _>("requires_docker_socket") != 0,
             labels_json: row.get("labels_json"),
             config_json: row.get("config_json"),
+            in_memory_tmp_mib: super::targets::in_memory_tmp_mib(row.get("in_memory_tmp_mib")),
             image: row.get("image"),
             capabilities_json: row.get("capabilities_json"),
             probe_received_at: row.get("last_probed_at"),
@@ -1825,7 +1829,7 @@ fn effective_configuration(candidate: &Candidate) -> Result<ExecutionConfigurati
         session_id,
         requires_interactive: candidate.requires_interactive,
         requires_docker_socket: candidate.requires_docker_socket,
-        in_memory_tmp_mib: in_memory_tmp.then_some(IN_MEMORY_TMP_MIB),
+        in_memory_tmp_mib: in_memory_tmp.then_some(candidate.in_memory_tmp_mib),
     })
 }
 
