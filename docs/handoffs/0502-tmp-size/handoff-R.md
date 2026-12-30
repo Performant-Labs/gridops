@@ -1,9 +1,9 @@
-# Handoff-R: Phase 8 - Pool setting for the size of the in-memory /tmp (#502)  (combined review)
+# Handoff-R: Phase 8 - Pool setting for the size of the in-memory /tmp (#502)  (combined review, second round)
 
 **Date:** 2026-12-29
 **Branch:** issue-0502-tmp-size
 **Issue:** #502
-**Diff base:** ffdd0de3   **Diff head:** bd99f907
+**Diff base:** ffdd0de3   **Diff head:** 2429065d
 **Reuse map:** none in `docs/handoffs/0502-tmp-size/brief.md`; its "Where to look" list was used
 **Handoff-T reviewed:** `docs/handoffs/0502-tmp-size/handoff-T-green.md`
 **Handoff-F reviewed:** `docs/handoffs/0502-tmp-size/handoff-F.md`
@@ -12,13 +12,21 @@
 
 ## Summary
 
-**The code has no blocking finding. The hold is only for a precondition of the review itself.** My role document requires the
-`mcp__Claude_in_Chrome__*` browser tools for a change with a UI surface, and they are not in my tool list. It says to stop with this verdict
-then, so I do not give PASS. No F rework is needed.
+**The code has no blocking finding and needs no rework. The hold is the same as in the first round, and only an operator decision lifts it.**
+My role document requires the `mcp__Claude_in_Chrome__*` browser tools for a change with a UI surface. They are not in my tool list this
+round either. I found no acceptance of the headless evidence in its place: the issue has no comment, the branch has no pull request,
+`decisions.md` has no operator entry, and my task states none. **Another run with the same setup will hold again.**
 
-So that the hold can be settled from evidence, I still rendered the screen in headless Chromium through Playwright. Nothing seen there needs
-a change. F extended the #394 setting (same save function, fit rule, refusal, audit entry and form section) and built no parallel path.
-The work matches the brief's eight acceptance criteria, with one reading of AC4 for the operator to confirm (finding 1).
+F extended the #394 setting (same save function, fit rule, refusal, audit entry and form section) and built no parallel path. The work
+matches the brief's eight acceptance criteria, with one reading of AC4 for the operator to confirm (finding 1).
+
+## What changed since the first round
+
+- No code, test or documentation outside `docs/handoffs/` changed since `bd99f907`, the head the first round reviewed. The base branch has
+  no new commit. So the first round's captures still show the current screen.
+- U has since walked the screen and passed it (`handoff-U.md`): switch off and on, too large, zero, save, reload, a server refusal and 360px
+  width, against a stubbed API.
+- I read the diff again. The three warnings stand, and I found nothing new.
 
 ## T precondition
 
@@ -31,7 +39,7 @@ does not touch.
 |---|---|---|---|---|---|
 | 1 | spec | warn | `crates/gridops-core/src/fleet/targets.rs:786` | AC4 says a save is refused when the size is over half of memory. A supplied size over half is accepted and stored while the option is off; turning it on is then refused until it fits. This follows D's open question 3, whose approval is not recorded, and reads "the existing `in_memory_tmp_fits` rule" as applying while the option is on. No test pins either reading. | None to land. Operator to confirm. If AC4 is meant literally, refuse a supplied size over half also while off, and add the test. |
 | 2 | drift | warn | `crates/gridops-core/src/fleet/targets.rs:792` | A size change moves every platform's revision also while the option is off, so waiting runners are asked for again although their command does not change. The function's rule is that a revision moves only when something actually changes. API only: the web form sends no size while off. | Follow-up: `let tmp_resized = in_memory_tmp && tmp_mib != stored_tmp_mib;`. Turning the option on already moves the revision. |
-| 3 | spec | warn | `src/features/fleet/fleet-profile-section.tsx:283` | No test guards the reset of the size field to the server's answer after a save. It works in the browser (9999 typed, switch off, save: no size sent, field back to 1024). | Follow-up: one assertion in `tests/pool-in-memory-tmp.test.ts`. |
+| 3 | spec | warn | `src/features/fleet/fleet-profile-section.tsx:283` | No test guards the reset of the size field to the server's answer after a save. It worked in the first round's browser check (9999 typed, switch off, save: no size sent, field back to 1024). | Follow-up: one assertion in `tests/pool-in-memory-tmp.test.ts`. |
 
 ## Spec compliance
 
@@ -52,8 +60,8 @@ does not touch.
 |------|--------|-------|
 | API consistency | PASS | Optional field, left out keeps the value, as its neighbours. The changed refusal field is in the changelog. |
 | Error handling | PASS | Refusals roll back the transaction; the web shows field and callout messages. |
-| UI/UX match to spec | PASS | States A to F of the wireframe rendered. |
-| Accessibility | PASS | Space toggles the switch and Tab reaches the size field; the error is linked by `aria-describedby`; no axe violation targets a new control. The violations present are the same kinds as on the base build. |
+| UI/UX match to spec | PASS | States A to F of the wireframe rendered; U found the same. |
+| Accessibility | PASS | From the first round: Space toggles the switch and Tab reaches the size field; the error is linked by `aria-describedby`; no axe violation targets a new control. The violations present are the same kinds as on the base build. |
 | Architecture gate | PASS | No duplication. `FieldError` was moved to `fleet-ui.tsx` instead of copied. The admission lookup of the pool column is a correlated subquery, as that query already uses. Finding 2 is the only drift. |
 | Code organization | PASS | Small helpers beside the existing `pool_in_memory_tmp`. |
 | Security | PASS | `u32` input, bound parameter, same route and checks. |
@@ -64,8 +72,9 @@ does not touch.
 
 ## Visual diff results (visual / web projects only)
 
-**Deviation:** the Chrome browser tools were absent. Captures are from headless Chromium (Playwright), with the API answered from
-`tests/a11y/api-fixtures.json` and the profile edited per state. The reference is a build of the base commit, not the low-fi wireframe.
+**Deviation:** the Chrome browser tools were absent. The captures are the first round's, from headless Chromium (Playwright), with the API
+answered from `tests/a11y/api-fixtures.json` and the profile edited per state. The reference is a build of the base commit, not the low-fi
+wireframe. They were not taken again, as no production file has changed.
 
 | Viewport | Settings section: pixels changed | Section delta | Left after cutting out the two new rows | First screenful delta |
 |---|---|---|---|---|
@@ -89,9 +98,11 @@ the guide of about six; the parts belong to one setting. No agent change, no poo
 - Defect or missing precondition: the `mcp__Claude_in_Chrome__*` tools are not in this reviewer's tool list (it has Read, Write, Bash and
   the structured-output tool). The issue, brief and wireframe are not defective.
 - Convention violated: the role document's browser-tool precondition. It is a limit of this run's setup, not of the change.
-- Proposed fix: the operator accepts the headless Playwright evidence above in place of that precondition, or runs the review where the
-  Chrome tools are present. A plain re-run with the same setup will hold again. Any pool screen change will meet this, so the role document
-  is worth changing to accept headless Playwright if that is what is wanted.
+- Proposed fix, one of:
+  1. The operator accepts headless Playwright evidence (this review's captures and U's walk) in place of the Chrome tools, and records that
+     where a reviewer can read it, such as a comment on #502. A later round can then give PASS, if the code is unchanged.
+  2. Run this review where the Chrome tools are present.
+- Any change to a screen will meet this hold with this setup, so the role document is worth changing if headless Playwright is enough.
 
 ## Advisory notes
 

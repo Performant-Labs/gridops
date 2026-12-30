@@ -79,3 +79,14 @@
 - **Evidence:**
   - The diff against ffdd0de3, issue #502, the handoffs in this directory.
   - Base and head builds rendered at 360, 768 and 1280; `phase-8-tmp-size-report.html` and `screenshots/cycle-1/`.
+
+## R (Phase 8, Combined review, second round) - 2026-12-29T20:08:14-07:00
+- **Decided:**
+  - ADVISORY-HOLD again: the Chrome browser tools are still absent and no operator acceptance of headless evidence was found.
+  - No blocking finding; the three warnings of the first round stand.
+- **Assumed:**
+  - The first round's captures still show the screen: no file outside `docs/handoffs/` changed since bd99f907.
+- **Hedged:**
+  - An acceptance given outside the issue, the branch, this directory and the task text would not be visible here.
+- **Evidence:**
+  - The diff against ffdd0de3, issue #502 (no comments), no pull request for the branch, `handoff-U.md` (PASS).
