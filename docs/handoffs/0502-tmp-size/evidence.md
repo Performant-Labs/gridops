@@ -47,3 +47,17 @@ Facts in unchanged code that the change, or T's tests, rely on.
   **Source:** `src/features/fleet/contracts.ts:119`
   **Verbatim excerpt:**
   >   z.strictObject({ kind: z.literal("invalid_field"), field: text }),
+
+## T (Phase 7, Verify)
+
+- **Fact:** The web tests submit the settings form by its id.
+  **Source:** `src/features/fleet/fleet-profile-section.tsx:25`
+  **Verbatim excerpt:**
+  > const FORM_ID = "fleet-profile-form";
+
+- **Fact:** The schema tests require every column added to an existing table to be listed, in order, which is why the new column was added to `fleet_schema.rs`.
+  **Source:** `crates/gridops-core/tests/fleet_schema.rs:520-522`
+  **Verbatim excerpt:**
+  > /// Every pre-existing column keeps its definition and position; the only new
+  > /// columns on existing tables are the ones listed, appended in order, nullable
+  > /// unless a default is given, and every existing row holds the listed value.

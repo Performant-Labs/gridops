@@ -52,3 +52,17 @@
   - T's 10 Rust and 12 web tests pass, as do all 794 web tests; outputs are summarised in `handoff-F.md`.
   - With the listed edit in a scratch copy, all 17 `fleet_schema` tests pass.
   - Facts in unchanged code are in `evidence.md`.
+
+## T-green (Phase 7, Verify) - 2026-12-29T19:23:34-07:00
+- **Decided:**
+  - PASS. The three `fleet_schema` failures were the test's to fix: the new column is now in its four lists.
+  - The lock-timing test is not blocking: it passed 5 of 5 alone and the change does not touch `fleet_health`.
+- **Assumed:**
+  - D's recommended answers to its four open questions hold. No approval and no `handoff-A.md` are recorded.
+- **Hedged:**
+  - The suite was not run on the base commit, so the timing failure is not shown to happen there.
+  - The switched-on and error states of the screen have not been seen in a browser; that is U's walk.
+- **Evidence:**
+  - `gridops-core` and `gridops-api`: only the timing test fails. Reconciler 657, web 794, Playwright 243 passed.
+  - fmt, CI's clippy line, lint, build and OpenAPI validation are clean.
+  - Breaking the revision move and the admission fit on purpose made three of the story's tests fail; both files restored.
