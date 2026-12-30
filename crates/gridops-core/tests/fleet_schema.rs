@@ -219,6 +219,8 @@ const ADDED_BY_0050: [(&str, &[&str]); 8] = [
             "choose_last INTEGER NOT NULL DEFAULT 0 CHECK (NOT (choose_first AND choose_last))",
             // #409.
             "per_run_runners INTEGER NOT NULL DEFAULT 0",
+            // 0070 (#502).
+            "in_memory_tmp_mib INTEGER CHECK (in_memory_tmp_mib > 0)",
         ],
     ),
     // 0055 (#318): a machine's cap on runners preparing at once. 0056 (#316):
@@ -362,6 +364,8 @@ const LEGACY_ADDED_COLUMNS: AddedColumns = &[
             ("choose_first", "INTEGER", Some(0)),
             ("choose_last", "INTEGER", Some(0)),
             ("per_run_runners", "INTEGER", Some(0)),
+            // 0070 (#502): NULL for every existing pool, which keeps 1024 MiB.
+            ("in_memory_tmp_mib", "INTEGER", None),
         ],
     ),
     // #197, 0050: NULL until #190's backfill classifies the job.
@@ -397,6 +401,8 @@ const FLEET_ADDED_COLUMNS: AddedColumns = &[
             ("choose_first", "INTEGER", Some(0)),
             ("choose_last", "INTEGER", Some(0)),
             ("per_run_runners", "INTEGER", Some(0)),
+            // 0070 (#502): NULL for every existing pool, which keeps 1024 MiB.
+            ("in_memory_tmp_mib", "INTEGER", None),
         ],
     ),
     (
@@ -1589,6 +1595,8 @@ async fn the_0048_rebuild_keeps_every_target_and_reference() -> Result<()> {
                     ("choose_first", "INTEGER", Some(0)),
                     ("choose_last", "INTEGER", Some(0)),
                     ("per_run_runners", "INTEGER", Some(0)),
+                    // 0070 (#502): NULL for every existing pool, which keeps 1024 MiB.
+                    ("in_memory_tmp_mib", "INTEGER", None),
                 ],
             ),
             // #409.

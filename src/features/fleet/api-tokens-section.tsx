@@ -1,7 +1,7 @@
 /** Settings → API tokens: create a token, show its secret once, list and revoke. */
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { LoaderCircle, Plus } from "lucide-react";
-import { useReducer, useRef, useState, type ReactNode } from "react";
+import { useReducer, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { confirmAction } from "~/components/confirm-dialog";
@@ -18,7 +18,7 @@ import {
   apiTokenState, attemptFor, createFlowReducer, emptyTokenForm, initialCreateFlow, validateTokenForm,
   type TokenFormErrors, type TokenFormField, type TokenFormValues,
 } from "./api-token-form";
-import { fleetErrorMessage, newIdempotencyKey } from "./fleet-ui";
+import { FieldError, fleetErrorMessage, newIdempotencyKey } from "./fleet-ui";
 
 export const apiTokensQueryKey = ["fleet", "api-tokens"] as const;
 
@@ -186,10 +186,6 @@ export function CreateTokenSection() {
       />
     </SettingsSection>
   );
-}
-
-function FieldError({ id, children }: { id: string; children: ReactNode }) {
-  return <p className="mt-1.5 text-left text-xs leading-5 text-danger" id={id}>{children}</p>;
 }
 
 export function TokenListSection() {

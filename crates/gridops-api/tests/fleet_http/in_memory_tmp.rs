@@ -100,13 +100,13 @@ async fn the_agent_declares_an_in_memory_tmp_only_to_a_server_on_protocol_3() ->
     Ok(())
 }
 
-/// A refusal for lack of memory names the setting. The web form lowers a pool's memory without
-/// sending `inMemoryTmp`, so a bare "invalid request" would not say what is in the way.
+/// A refusal of the size names it (#502), also when the save only lowers the pool's memory and
+/// sends neither setting: a bare "invalid request" would not say what is in the way.
 #[tokio::test]
-async fn a_save_with_no_room_for_an_in_memory_tmp_is_refused_naming_it() -> Result<()> {
+async fn a_save_with_an_in_memory_tmp_size_that_does_not_fit_is_refused_naming_it() -> Result<()> {
     let f = Fixture::new().await?;
     seed_pool(&f).await?;
-    let save = |memory_mib: u32, tmp: Option<bool>| {
+    let save = |memory_mib: u32, tmp: Option<bool>, size: Option<u32>| {
         let mut body = json!({
             "enabled": true, "mode": "ephemeral", "cpuMillis": 1000, "memoryMib": memory_mib,
             "diskBytes": 0,
@@ -115,6 +115,9 @@ async fn a_save_with_no_room_for_an_in_memory_tmp_is_refused_naming_it() -> Resu
         if let Some(tmp) = tmp {
             body["inMemoryTmp"] = json!(tmp);
         }
+        if let Some(size) = size {
+            body["inMemoryTmpMib"] = json!(size);
+        }
         f.client
             .put(f.url("/pools/fleet-pool/profile"))
             .header(header::COOKIE, &f.cookie)
@@ -122,11 +125,17 @@ async fn a_save_with_no_room_for_an_in_memory_tmp_is_refused_naming_it() -> Resu
             .json(&body)
             .send()
     };
-    assert_eq!(save(4096, Some(true)).await?.status(), StatusCode::OK);
+    assert_eq!(save(4096, Some(true), None).await?.status(), StatusCode::OK);
 
-    let response = save(1024, None).await?;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body: Value = response.json().await?;
-    assert_eq!(body["details"]["field"], "inMemoryTmp", "{body}");
+    for (why, memory_mib, size) in [
+        ("only the memory is lowered", 1024, None),
+        ("zero", 4096, Some(0)),
+        ("over half of the memory", 4096, Some(2049)),
+    ] {
+        let response = save(memory_mib, None, size).await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{why}");
+        let body: Value = response.json().await?;
+        assert_eq!(body["details"]["field"], "inMemoryTmpMib", "{why}: {body}");
+    }
     Ok(())
 }

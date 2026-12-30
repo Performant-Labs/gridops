@@ -12,6 +12,12 @@ Known problems in the current release are in the README's
 
 ### Upgrading
 
+- Migration `0070` adds a nullable column to runner pools, the size of a pool's
+  in-memory `/tmp`. Every pool keeps 1024 MiB until it sets another. An older
+  version refuses to start on a database that has it: see
+  [In-memory `/tmp`](docs/fleet-agent.md#in-memory-tmp) for how to roll back.
+  A save refused for lack of memory now names the field `inMemoryTmpMib`, not
+  `inMemoryTmp`. (#502)
 - Migration `0069` adds two partial indexes, over the runners that are not
   deleted and over the log streams still open. It reads the whole `runners`
   and `log_streams` tables once and holds the database's write lock while it
@@ -99,6 +105,13 @@ Known problems in the current release are in the README's
   migration. (#394)
 
 ### Added
+- **The size of a pool's in-memory `/tmp` is a setting.** It was fixed at 1024
+  MiB, so a job that needed more failed with "No space left on device". A pool's
+  settings now have **In-memory /tmp** and **/tmp size** under Fleet execution
+  (`inMemoryTmp`, which was API only, and the new `inMemoryTmpMib` in its fleet
+  profile), up to half of the pool's memory per runner. Runners placed after the
+  save get the new size. No agent change. See
+  [In-memory `/tmp`](docs/fleet-api.md#in-memory-tmp). (#502)
 - **One pool can go first on the machines it shares with others.** With the new
   `firstOnSharedMachines` in a pool's fleet profile (API only, off by default), a
   place that comes free goes to that pool's waiting runners first, so that merge

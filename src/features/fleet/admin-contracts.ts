@@ -60,6 +60,9 @@ export const hostGrantListSchema = z.strictObject({ items: z.array(hostGrantSche
 // Pool IDs are GridOps' own identifiers, not fleet UUIDs.
 export const fleetPoolIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9._-]+$/);
 
+/** The size of the in-memory /tmp of a pool that never set one (#502). */
+export const DEFAULT_IN_MEMORY_TMP_MIB = 1024;
+
 export const platformInputSchema = z.strictObject({
   id: fleetIdSchema.optional(),
   runtimeKind: z.enum(["docker", "native_process", "tart_vm"]),
@@ -76,6 +79,9 @@ export const profileInputSchema = z.strictObject({
   memoryMib: safeInteger.min(1).max(0xffff_ffff),
   diskBytes: safeInteger,
   platforms: z.array(platformInputSchema).max(12),
+  // In-memory /tmp (#394) and its size (#502); left out, the pool keeps what it has.
+  inMemoryTmp: z.boolean().optional(),
+  inMemoryTmpMib: safeInteger.min(1).max(0xffff_ffff).optional(),
 });
 export const profileSchema = profileInputSchema.extend({
   platforms: z.array(platformInputSchema.extend({ id: fleetIdSchema, revision: fleetCounterSchema })).max(12),
@@ -86,6 +92,8 @@ export const profileSchema = profileInputSchema.extend({
   exclusiveLabels: z.boolean().default(false),
   // In-memory /tmp (#394); a server from before it sends none.
   inMemoryTmp: z.boolean().default(false),
+  // Its size (#502); a server from before it sends none and gives every pool this one.
+  inMemoryTmpMib: safeInteger.min(1).max(0xffff_ffff).default(DEFAULT_IN_MEMORY_TMP_MIB),
   // First on shared machines (#461); a server from before it sends none.
   firstOnSharedMachines: z.boolean().default(false),
 });

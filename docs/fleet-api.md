@@ -979,29 +979,36 @@ it. A pool can keep `/tmp` in memory instead.
 `PUT /api/v1/fleet/pools/{pool_id}/profile` takes an optional boolean
 `inMemoryTmp` (default off):
 
-- **left out**: the pool keeps its setting. The web form sends none;
+- **left out**: the pool keeps its setting;
 - **`true`**: each Docker runner the pool starts on a fleet machine gets a
-  `/tmp` of at most 1 GiB in memory (`--tmpfs
-  /tmp:rw,nosuid,nodev,exec,mode=1777,size=1024m`);
+  `/tmp` in memory (`--tmpfs
+  /tmp:rw,nosuid,nodev,exec,mode=1777,size=<inMemoryTmpMib>m`);
 - **`false`**: the pool's runners are created as before, with `/tmp` on disk.
 
-`GET` (and the `PUT` response) returns it as `inMemoryTmp`. The setting
-applies to runners placed after the save. The audit entry
-`fleet.pool.profile_saved` records it.
+The optional integer `inMemoryTmpMib` is the most that `/tmp` may hold, in MiB
+(#502). Left out, the pool keeps its size, also while the setting is off; a
+pool that never set one has 1024.
+
+`GET` (and the `PUT` response) returns both. They apply to runners placed
+after the save. The audit entry `fleet.pool.profile_saved` records what the
+save sent, `null` for one it left out. In the web app they are in the pool's
+settings, under **Fleet execution**: **In-memory /tmp** and **/tmp size**.
 
 What is in `/tmp` counts toward the runner's own memory limit, so the pool's
 jobs need room for it. `/tmp` may take at most half of that limit: a save that
-leaves the setting on with `memoryMib` below 2048 is refused with
-`invalid_request`, its details naming the field `inMemoryTmp`, also when the
-save only lowers the memory. A job that fills `/tmp` gets "No space left on
-device" there. A job whose processes and `/tmp` together exceed the limit can
-still be killed for memory.
+leaves the setting on with a size over half of `memoryMib` is refused with
+`invalid_request`, its details naming the field `inMemoryTmpMib`, also when the
+save only lowers the memory. With the default size the pool needs a `memoryMib`
+of at least 2048. A size of 0 is always refused. A job that fills `/tmp` gets
+"No space left on device" there. A job whose processes and `/tmp` together
+exceed the limit can still be killed for memory.
 
 It needs a machine whose agent has this feature. An older agent's runners
 start with `/tmp` on disk, and so do native and Tart runners and the runners
 of the built-in host. See
 [In-memory `/tmp`](fleet-agent.md#in-memory-tmp) for what it means on the
-machine and what to do before a rollback.
+machine and what to do before a rollback. The size needs no newer agent than
+the setting itself.
 
 ## Automatic limit
 

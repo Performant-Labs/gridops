@@ -116,10 +116,10 @@ pub(super) async fn save_profile(
     let item = targets::save_pool_fleet(&state.database, &path.pool_id, &body)
         .await
         .map_err(|error| match error {
-            // The setting may be a stored one the body leaves out (#394), so
-            // the answer names it.
+            // The size may be a stored one the body leaves out (#394, #502),
+            // so the answer names it.
             FleetError::InvalidRequest(targets::NO_ROOM_FOR_IN_MEMORY_TMP) => {
-                invalid_field(context, "inMemoryTmp")
+                invalid_field(context, "inMemoryTmpMib")
             }
             // The setting is the pool's, not in this body: the answer says it.
             FleetError::InvalidRequest(gridops_core::PER_RUN_NEEDS_EPHEMERAL) => context
@@ -401,6 +401,7 @@ async fn record_profile_saved(
             "hostIds": body.host_ids,
             "exclusiveLabels": body.exclusive_labels,
             "inMemoryTmp": body.in_memory_tmp,
+            "inMemoryTmpMib": body.in_memory_tmp_mib,
             "firstOnSharedMachines": body.first_on_shared_machines,
         })
         .to_string(),

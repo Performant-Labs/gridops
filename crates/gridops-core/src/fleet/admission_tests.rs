@@ -15,7 +15,7 @@ use crate::{
     },
     now_millis,
 };
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use sqlx::{Row, SqlitePool, migrate::Migrator, sqlite::SqliteConnectOptions};
 use uuid::Uuid;
 
@@ -4123,10 +4123,47 @@ async fn a_cleanup_is_not_issued_again_while_one_is_open() -> Result<()> {
     database.close().await
 }
 
+/// Saves `legacy-pool` as a client would, with its in-memory `/tmp` on or off and the size in MiB
+/// when the client sends one (#502). Returns the profile's revision.
+async fn save_in_memory_tmp(
+    database: &Database,
+    memory_mib: u32,
+    on: bool,
+    size: Option<u32>,
+) -> Result<u64> {
+    let mut settings = serde_json::json!({
+        "enabled": true, "mode": "ephemeral", "cpuMillis": 1000, "memoryMib": memory_mib, "diskBytes": 0,
+        "inMemoryTmp": on,
+        "platforms": [{
+            "id": PROFILE, "runtimeKind": "docker", "executionOs": "linux",
+            "architecture": "arm64", "image": "runner:fixture",
+        }],
+    });
+    if let Some(size) = size {
+        settings["inMemoryTmpMib"] = size.into();
+    }
+    let settings = serde_json::from_value(settings)?;
+    crate::fleet::targets::save_pool_fleet(&database.pool, "legacy-pool", &settings).await?;
+    // The save links the pool's own repositories, which the fixture's target is not one of.
+    sqlx::query("UPDATE profile_ci_targets SET enabled=1 WHERE profile_id=? AND target_id=?")
+        .bind(PROFILE)
+        .bind(TARGET)
+        .execute(&database.pool)
+        .await?;
+    let revision: i64 =
+        sqlx::query_scalar("SELECT revision FROM pool_execution_profiles WHERE id=?")
+            .bind(PROFILE)
+            .fetch_one(&database.pool)
+            .await?;
+    Ok(u64::try_from(revision)?)
+}
+
 /// #394: a pool's in-memory `/tmp` goes only to an agent whose backend declared that it can keep
 /// one. An older agent refuses a command with a field it doesn't know, so its runner is admitted
 /// all the same and its command has no trace of the setting. With the pool's option off, no agent
-/// gets it. What the placement records is what was sent.
+/// gets it. What the placement records is what was sent. The size is the pool's own (#502), 1024
+/// when it never set one, and is what the runner's memory must have room for: 512 fits a runner
+/// that 1024 would not.
 #[tokio::test]
 async fn an_in_memory_tmp_is_sent_only_to_an_agent_that_declared_it() -> Result<()> {
     let database = Database::ready().await?;
@@ -4138,32 +4175,17 @@ async fn an_in_memory_tmp_is_sent_only_to_an_agent_that_declared_it() -> Result<
         .execute(&database.pool)
         .await?;
     let service = FleetService::new(database.pool.clone());
-    for (n, on, declared, sent) in [
-        (1, true, false, None),
-        (2, true, true, Some(1024)),
-        (3, false, true, None),
+    for (n, memory_mib, on, size, declared, sent) in [
+        (1, 4096, true, None, false, None),
+        (2, 4096, true, None, true, Some(1024)),
+        (3, 4096, false, None, true, None),
+        (4, 4096, true, Some(2048), true, Some(2048)),
+        (5, 1024, true, Some(512), true, Some(512)),
     ] {
-        let case = format!("option on: {on}, agent declared it: {declared}");
-        let settings = serde_json::from_value(serde_json::json!({
-            "enabled": true, "mode": "ephemeral", "cpuMillis": 1000, "memoryMib": 4096, "diskBytes": 0,
-            "inMemoryTmp": on,
-            "platforms": [{
-                "id": PROFILE, "runtimeKind": "docker", "executionOs": "linux",
-                "architecture": "arm64", "image": "runner:fixture",
-            }],
-        }))?;
-        crate::fleet::targets::save_pool_fleet(&database.pool, "legacy-pool", &settings).await?;
-        // The save links the pool's own repositories, which the fixture's target is not one of.
-        sqlx::query("UPDATE profile_ci_targets SET enabled=1 WHERE profile_id=? AND target_id=?")
-            .bind(PROFILE)
-            .bind(TARGET)
-            .execute(&database.pool)
-            .await?;
-        let revision: i64 =
-            sqlx::query_scalar("SELECT revision FROM pool_execution_profiles WHERE id=?")
-                .bind(PROFILE)
-                .fetch_one(&database.pool)
-                .await?;
+        let case = format!("option on: {on}, size saved: {size:?}, agent declared it: {declared}");
+        let revision = save_in_memory_tmp(&database, memory_mib, on, size)
+            .await
+            .with_context(|| case.clone())?;
         sqlx::query(if declared {
             "UPDATE host_backends SET capabilities_json=json_set(capabilities_json,'$.in_memory_tmp',json('true')) WHERE id=?"
         } else {
@@ -4177,7 +4199,7 @@ async fn an_in_memory_tmp_is_sent_only_to_an_agent_that_declared_it() -> Result<
             &format!("in-memory-tmp-{n}"),
             &format!("52000000-0000-4000-8000-00000000039{n}"),
         )?;
-        wanted.expected_profile_revision = Some(u64::try_from(revision)?);
+        wanted.expected_profile_revision = Some(revision);
         let submitted = service.submit_intent(&principal(), wanted).await?;
         let report = service
             .run_scheduling_slice(&Principal::Reconciler, ScanLimit::new(10)?)
@@ -4232,6 +4254,44 @@ async fn an_in_memory_tmp_with_no_room_left_waits_instead_of_failing_the_slice()
             request("tmp-no-room", "52000000-0000-4000-8000-000000000394")?,
         )
         .await?;
+    let report = service
+        .run_scheduling_slice(&Principal::Reconciler, ScanLimit::new(10)?)
+        .await?;
+    assert_eq!(report.admitted, 0, "{report:?}");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT reason_code FROM workload_intents WHERE id=?")
+            .bind(submitted.operation_id.to_string())
+            .fetch_one(&database.pool)
+            .await?,
+        "invalid_profile"
+    );
+    database.close().await
+}
+
+/// #502: what must fit is the pool's own size. The memory a profile changed by hand is left with
+/// has room for 1024 MiB but not for the 2048 the pool set, so its work waits too.
+#[tokio::test]
+async fn an_in_memory_tmp_size_with_no_room_left_waits_instead_of_failing_the_slice() -> Result<()>
+{
+    let database = Database::ready().await?;
+    configure_default(&database).await?;
+    let revision = save_in_memory_tmp(&database, 4096, true, Some(2048))
+        .await
+        .context("a pool can't set the size")?;
+    sqlx::query("UPDATE pool_execution_profiles SET memory_mib=2048 WHERE id=?")
+        .bind(PROFILE)
+        .execute(&database.pool)
+        .await?;
+    sqlx::query(
+        "UPDATE host_backends SET capabilities_json=json_set(capabilities_json,'$.in_memory_tmp',json('true')) WHERE id=?",
+    )
+    .bind(BACKEND)
+    .execute(&database.pool)
+    .await?;
+    let service = FleetService::new(database.pool.clone());
+    let mut wanted = request("tmp-size-no-room", "52000000-0000-4000-8000-000000000502")?;
+    wanted.expected_profile_revision = Some(revision);
+    let submitted = service.submit_intent(&principal(), wanted).await?;
     let report = service
         .run_scheduling_slice(&Principal::Reconciler, ScanLimit::new(10)?)
         .await?;

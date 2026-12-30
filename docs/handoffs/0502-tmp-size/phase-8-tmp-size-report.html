@@ -1,0 +1,36 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>#502 visual report</title>
+<style>body{font:15px/1.5 system-ui,sans-serif;max-width:900px;margin:0 auto;padding:16px;color:#111;background:#fff}img{max-width:100%;height:auto;border:1px solid #ccc}.verdict{font-size:28px;font-weight:700;border:3px solid #070;padding:8px 12px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #bbb;padding:4px 8px;text-align:left;vertical-align:top}.wipe{position:relative}.wipe img{width:100%;display:block}.wipe .top{position:absolute;left:0;top:0;clip-path:inset(0 0 0 50%);background:#fff}input[type=range]{width:100%;max-width:656px}</style></head><body>
+<p class="verdict">PASS</p>
+<p>Changed pixels in the settings section: 360 px 11863 (2.55%), 768 px 12287 (2.04%), 1280 px 12287 (2.04%). The change is the two new rows. These are headless-browser captures, which the operator accepted on #502 in place of the named browser tool.</p>
+<p><a href="#seen">What I see</a> · <a href="#w360">360</a> · <a href="#w768">768</a> · <a href="#w1280">1280</a> · <a href="#states">States</a></p>
+<table><tr><th>Width</th><th>Settings section: pixels changed</th><th>Section delta</th><th>Left after cutting out the new rows</th><th>First screenful delta</th></tr><tr><td>360</td><td>11863</td><td>2.55%</td><td>123</td><td>0.65%</td></tr><tr><td>768</td><td>12287</td><td>2.04%</td><td>40</td><td>0.24%</td></tr><tr><td>1280</td><td>12287</td><td>2.04%</td><td>40</td><td>0.18%</td></tr></table>
+<h2 id="seen">What I see different</h2><ul>
+<li>Pool settings, Fleet execution: a new "In-memory /tmp" switch and a "/tmp size" field sit under "Disk per runner".</li>
+<li>With the switch off, the size field is greyed out and shows 1024.</li>
+<li>With the switch on, the help text gives the largest size allowed; a size too large or zero shows a red message under the field, and Save shows "Could not save".</li>
+<li>Nothing else in the section moved or changed. The first screenful differs only in the build line at the very top (the "before" copy was built outside git).</li></ul>
+<table><tr><th>Section</th><th>Width</th><th>Status</th><th>What</th></tr>
+<tr><td>Fleet execution, new rows</td><td>all</td><td>MATCH</td><td>As drawn in the wireframe.</td></tr>
+<tr><td>Fleet execution, rest</td><td>all</td><td>MATCH</td><td>Unchanged apart from a few edge pixels.</td></tr></table>
+<section id="w360"><h2>360 px</h2>
+<p>Drag to compare. Left of the handle: this change. Right of it: before.</p>
+<div class="wipe" style="max-width:320px"><img src="screenshots/cycle-1/t3-pool-settings-360-live-20261229.png" alt="After, 360px"><img class="top" id="t360" src="screenshots/cycle-1/t3-pool-settings-360-base-20261229.png" alt="Before, 360px"></div>
+<input type="range" min="0" max="100" value="50" aria-label="Compare at 360 px" oninput="document.getElementById('t360').style.clipPath='inset(0 0 0 '+this.value+'%)'">
+<h3>Changed pixels (red)</h3><img src="screenshots/cycle-1/t3-pool-settings-360-diff-20261229.png" alt="Diff 360px">
+<h3>Changed pixels after cutting out the two new rows</h3><img src="screenshots/cycle-1/t3-pool-settings-360-aligned-diff-20261229.png" alt="Aligned diff 360px">
+<h3>Side by side (before, after)</h3><img src="screenshots/cycle-1/t3-pool-settings-360-composite-20261229.png" alt="Side by side 360px"></section><section id="w768"><h2>768 px</h2>
+<p>Drag to compare. Left of the handle: this change. Right of it: before.</p>
+<div class="wipe" style="max-width:656px"><img src="screenshots/cycle-1/t3-pool-settings-768-live-20261229.png" alt="After, 768px"><img class="top" id="t768" src="screenshots/cycle-1/t3-pool-settings-768-base-20261229.png" alt="Before, 768px"></div>
+<input type="range" min="0" max="100" value="50" aria-label="Compare at 768 px" oninput="document.getElementById('t768').style.clipPath='inset(0 0 0 '+this.value+'%)'">
+<h3>Changed pixels (red)</h3><img src="screenshots/cycle-1/t3-pool-settings-768-diff-20261229.png" alt="Diff 768px">
+<h3>Changed pixels after cutting out the two new rows</h3><img src="screenshots/cycle-1/t3-pool-settings-768-aligned-diff-20261229.png" alt="Aligned diff 768px">
+<h3>Side by side (before, after)</h3><img src="screenshots/cycle-1/t3-pool-settings-768-composite-20261229.png" alt="Side by side 768px"></section><section id="w1280"><h2>1280 px</h2>
+<p>Drag to compare. Left of the handle: this change. Right of it: before.</p>
+<div class="wipe" style="max-width:656px"><img src="screenshots/cycle-1/t3-pool-settings-1280-live-20261229.png" alt="After, 1280px"><img class="top" id="t1280" src="screenshots/cycle-1/t3-pool-settings-1280-base-20261229.png" alt="Before, 1280px"></div>
+<input type="range" min="0" max="100" value="50" aria-label="Compare at 1280 px" oninput="document.getElementById('t1280').style.clipPath='inset(0 0 0 '+this.value+'%)'">
+<h3>Changed pixels (red)</h3><img src="screenshots/cycle-1/t3-pool-settings-1280-diff-20261229.png" alt="Diff 1280px">
+<h3>Changed pixels after cutting out the two new rows</h3><img src="screenshots/cycle-1/t3-pool-settings-1280-aligned-diff-20261229.png" alt="Aligned diff 1280px">
+<h3>Side by side (before, after)</h3><img src="screenshots/cycle-1/t3-pool-settings-1280-composite-20261229.png" alt="Side by side 1280px"></section>
+<section id="states"><h2>States (new rows)</h2><h3>360 px: off, on, too large, zero, too large (dark), refused by the server</h3><img src="screenshots/cycle-1/t3-pool-settings-tmp-states-360-crop-20261229.png" alt="States at 360px">
+<h3>1280 px: on, too large, zero, too large (dark); then off at 768 px</h3><img src="screenshots/cycle-1/t3-pool-settings-tmp-states-1280-crop-20261229.png" alt="States at 1280px">
+<p>At 360 px the page's existing fixed "Save changes" bar covers the bottom of some captures; it is not part of this change.</p></section></body></html>

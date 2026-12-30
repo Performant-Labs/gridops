@@ -1,4 +1,6 @@
 /** Shared labels and small status pieces for the machines views. */
+import type { ReactNode } from "react";
+
 import { Badge } from "~/components/ui/badge";
 import type { FleetDiskIo } from "./query-contracts";
 import { FleetRequestError } from "./registry-api";
@@ -69,6 +71,11 @@ export function busiestDisk(disks: readonly FleetDiskIo[]) {
 export function formatDiskIo(disk: FleetDiskIo) {
   const wait = disk.awaitMicros === null ? "" : `, ${(disk.awaitMicros / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 })} ms per I/O`;
   return `${disk.device} ${formatBasisPoints(disk.utilBasisPoints)} busy${wait}`;
+}
+
+/** What is wrong with a settings field, shown under it. */
+export function FieldError({ id, children }: { id: string; children: ReactNode }) {
+  return <p className="mt-1.5 text-left text-xs leading-5 text-danger" id={id}>{children}</p>;
 }
 
 export function fleetErrorMessage(error: unknown, fallback: string) {

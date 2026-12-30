@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wireframe #502: in-memory /tmp size (low-fi)</title>
+<style>
+  body { font: 14px/1.45 system-ui, sans-serif; color: #111; background: #fff; max-width: 720px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 28px 0 8px; }
+  p.note { font-size: 12px; color: #555; margin: 4px 0 8px; }
+  .box { border: 1px solid #999; border-radius: 8px; overflow: hidden; }
+  .row { display: flex; gap: 24px; align-items: center; justify-content: space-between; padding: 12px 16px; border-top: 1px solid #ddd; }
+  .row:first-child { border-top: 0; }
+  .row .text { flex: 1; min-width: 0; }
+  .label { font-weight: 600; }
+  .desc { font-size: 12px; color: #555; }
+  .ctl { width: 300px; flex: none; text-align: right; }
+  .ctl.inline { width: auto; }
+  .field { display: flex; justify-content: space-between; border: 1px solid #777; border-radius: 6px; padding: 4px 10px; text-align: left; }
+  .field span { color: #777; font-size: 12px; }
+  .field.off { opacity: .45; border-style: dashed; }
+  .field.bad { border: 2px solid #a00; }
+  .err { font-size: 12px; color: #a00; margin-top: 4px; text-align: left; }
+  .sw { display: inline-block; border: 1px solid #555; border-radius: 10px; padding: 0 8px; font-size: 12px; white-space: nowrap; }
+  .sw.on { background: #333; color: #fff; }
+  .new { border-left: 4px solid #333; background: #f3f3f3; }
+  .tag { font-size: 10px; border: 1px solid #333; border-radius: 3px; padding: 0 4px; margin-left: 6px; vertical-align: 2px; }
+  .head { display: flex; justify-content: space-between; align-items: end; margin-bottom: 8px; }
+  .btn { border: 1px solid #333; border-radius: 6px; padding: 3px 12px; font-size: 13px; white-space: nowrap; }
+  .callout { border: 2px solid #a00; border-radius: 6px; padding: 8px 12px; margin: 12px 16px; font-size: 13px; }
+  .toast { display: inline-block; border: 1px solid #333; border-radius: 8px; padding: 8px 14px; }
+  pre { border: 1px solid #999; border-radius: 6px; padding: 10px; font-size: 12px; overflow: auto; margin: 0; }
+  table { border-collapse: collapse; width: 100%; font-size: 12px; }
+  td, th { border: 1px solid #bbb; padding: 5px 8px; text-align: left; vertical-align: top; }
+  @media (max-width: 560px) {
+    .row:not(.sw-row) { flex-direction: column; align-items: stretch; gap: 8px; }
+    .ctl:not(.inline) { width: auto; }
+  }
+</style>
+</head>
+<body>
+
+<h1>#502: in-memory /tmp size per pool</h1>
+<p class="note">Low-fi. Screen: Pool settings (<code>/runner-pools/$poolId/settings</code>), section "Fleet execution". Shaded rows with a NEW tag are the only additions. The screen has no in-memory /tmp switch today, so both rows are new.</p>
+
+<h2>1. Placement in the section</h2>
+<div class="head">
+  <div><div class="label">Fleet execution</div><div class="desc">(existing description)</div></div>
+  <div class="btn">Save</div>
+</div>
+<div class="box">
+  <div class="row"><div class="desc">... existing: Run on machines, runner limit, waiting runners, Platforms, Placement, Mode ...</div></div>
+  <div class="row"><div class="text"><div class="label">CPU per runner</div><div class="desc">Reserved on the machine for each runner.</div></div><div class="ctl"><div class="field">2 <span>cores</span></div></div></div>
+  <div class="row"><div class="text"><div class="label">Memory per runner</div></div><div class="ctl"><div class="field">8192 <span>MB</span></div></div></div>
+  <div class="row"><div class="text"><div class="label">Disk per runner</div><div class="desc">0 reserves no disk.</div></div><div class="ctl"><div class="field">0 <span>GB</span></div></div></div>
+  <div class="row new sw-row">
+    <div class="text"><div class="label">In-memory /tmp<span class="tag">NEW</span></div><div class="desc">Keeps /tmp in memory for Docker runners on your machines, so jobs’ temporary files stay off the disk. Older agents keep it on disk. Changes apply to runners placed after you save.</div></div>
+    <div class="ctl inline"><span class="sw on">● On</span></div>
+  </div>
+  <div class="row new">
+    <div class="text"><div class="label">/tmp size<span class="tag">NEW</span></div><div class="desc">Comes out of each runner’s memory: at most half, 4096 MB. A job that fills it gets “No space left on device”.</div></div>
+    <div class="ctl"><div class="field">2048 <span>MB</span></div></div>
+  </div>
+</div>
+
+<h2>2. State A: switch off (new pool, or an existing pool that never turned it on)</h2>
+<p class="note">Size field stays visible, disabled, and shows the stored size (1024 when none was ever set). No error here, however small the memory is.</p>
+<div class="box">
+  <div class="row new sw-row"><div class="text"><div class="label">In-memory /tmp</div><div class="desc">(same description as in 1)</div></div><div class="ctl inline"><span class="sw">○ Off</span></div></div>
+  <div class="row new"><div class="text"><div class="label">/tmp size</div><div class="desc">Turn on In-memory /tmp to change the size.</div></div><div class="ctl"><div class="field off">1024 <span>MB</span></div></div></div>
+</div>
+
+<h2>3. State B: on, size fits</h2>
+<p class="note">As in 1. This is also what an existing pool with the switch already on shows: 1024. The "4096" in the help text is half of the Memory field, updated as the operator types.</p>
+
+<h2>4. State C: on, size more than half of memory</h2>
+<p class="note">Appears as soon as it is true: the size was typed too big, Memory per runner was lowered, or the switch was turned on with too little memory (below: the default 1024 on a 1024 MB runner). The error replaces the help text's limit.</p>
+<div class="box">
+  <div class="row"><div class="text"><div class="label">Memory per runner</div></div><div class="ctl"><div class="field">1024 <span>MB</span></div></div></div>
+  <div class="row new sw-row"><div class="text"><div class="label">In-memory /tmp</div></div><div class="ctl inline"><span class="sw on">● On</span></div></div>
+  <div class="row new"><div class="text"><div class="label">/tmp size</div><div class="desc">Comes out of each runner’s memory. A job that fills it gets “No space left on device”.</div></div>
+    <div class="ctl"><div class="field bad">1024 <span>MB</span></div><div class="err">At most 512 MB, half of Memory per runner. Lower the size or raise the memory.</div></div></div>
+</div>
+
+<h2>5. State D: on, size is 0</h2>
+<div class="box">
+  <div class="row new"><div class="text"><div class="label">/tmp size</div><div class="desc">Comes out of each runner’s memory. A job that fills it gets “No space left on device”.</div></div>
+    <div class="ctl"><div class="field bad">0 <span>MB</span></div><div class="err">Enter at least 1 MB, or turn In-memory /tmp off.</div></div></div>
+</div>
+
+<h2>6. State E: Save pressed while C or D applies, or the server refuses the size</h2>
+<p class="note">Existing "Could not save" callout at the bottom of the section. It names the field. In C and D no request is sent.</p>
+<div class="box">
+  <div class="callout"><div class="label">✕ Could not save</div>/tmp size: at most 512 MB, half of Memory per runner.</div>
+  <div class="callout"><div class="label">✕ Could not save</div>/tmp size: enter at least 1 MB.</div>
+  <div class="callout"><div class="label">✕ Could not save</div>/tmp size must be at least 1 MB and at most half of Memory per runner. <span class="desc">(server refusal naming the size field)</span></div>
+</div>
+
+<h2>7. State F: saved</h2>
+<p class="note">Existing toast, unchanged. The form then shows the values the server returned.</p>
+<span class="toast">✓ Fleet execution saved.</span>
+
+<h2>8. Audit log: metadata of <code>fleet.pool.profile_saved</code> (existing expandable row, raw JSON)</h2>
+<pre>{
+  ...existing keys...,
+  "inMemoryTmp": true,
+  "inMemoryTmpMib": 2048      // null when the request left the size out
+}</pre>
+
+<h2>Controls</h2>
+<table>
+  <tr><th>Control</th><th>Behaviour</th><th>Disabled when</th></tr>
+  <tr><td>Switch "In-memory /tmp"</td><td>Sets <code>inMemoryTmp</code>. Initial value from GET; off for a new pool. Sent on every save.</td><td>Never.</td></tr>
+  <tr><td>Number "/tmp size" (MB, whole numbers, id <code>fleet-tmp-size</code>)</td><td>Sets <code>inMemoryTmpMib</code>. Initial value from GET, else 1024. Required. Keeps its value when the switch is toggled. Sent only while the switch is on (left out, the pool keeps its size).</td><td>Switch is off.</td></tr>
+  <tr><td>Save (existing, section header)</td><td>With the switch on and the size 0 or over half of memory, shows callout E and sends nothing.</td><td>While saving (existing spinner).</td></tr>
+</table>
+<p class="note">Loading, load error and non-administrator states of the section are unchanged: no new rows render in them. Narrow screens: the switch row stays inline, the size row stacks.</p>
+
+</body>
+</html>
