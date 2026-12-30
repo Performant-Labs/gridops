@@ -1,9 +1,9 @@
-# Handoff-R: Phase 8 - Pool setting for the size of the in-memory /tmp (#502)  (combined review, third round)
+# Handoff-R: Phase 8 - Pool setting for the size of the in-memory /tmp (#502)  (combined review, fourth round)
 
 **Date:** 2026-12-29
 **Branch:** issue-0502-tmp-size
 **Issue:** #502
-**Diff base:** ffdd0de3   **Diff head:** f64bb090
+**Diff base:** ffdd0de3   **Diff head:** ddac77b8
 **Reuse map:** none in `docs/handoffs/0502-tmp-size/brief.md`; its "Where to look" list was used
 **Handoff-T reviewed:** `docs/handoffs/0502-tmp-size/handoff-T-green.md`
 **Handoff-F reviewed:** `docs/handoffs/0502-tmp-size/handoff-F.md`
@@ -16,20 +16,18 @@
 no parallel path. The work matches the brief's eight acceptance criteria, with one reading of AC4 to confirm on the pull request
 (finding 1).
 
-The first two rounds held only because the Chrome browser tools this role requires are not available. #502 now has a comment (2026-12-29
-20:19 MST (Baja), by a repository member) that records the operator's acceptance: headless Playwright evidence is accepted, and the open
-design questions stand as implemented, to be confirmed on the pull request. That is the record the second round asked for, so the hold is
-lifted.
+The browser evidence is headless Playwright, not the Chrome tools this role names, which are not available here. A comment on #502
+(2026-12-29 20:19 MST (Baja), by a repository member) records that the operator accepts this, and that the open design questions stand as
+implemented, to be confirmed on the pull request. This review relies on that record. The comment was posted under the account this run's
+`gh` uses, so GitHub alone does not show who typed it. The merge is manual, so the operator can still object on the pull request.
 
-The comment was posted under the same account that this run's `gh` is signed in as, so GitHub alone does not show who typed it. The merge
-is manual, and the pull request is a second chance for the operator to object.
+## What changed since the third round
 
-## What changed since the second round
-
-- No file outside `docs/handoffs/` changed since `bd99f907`, the T-green head. The remote base branch is still at `ffdd0de3`. T-green's
+- Only `docs/handoffs/0502-tmp-size/handoff-U.md`: U walked the screen again and reports PASS.
+- No file outside `docs/handoffs/` changed since `bd99f907`, the T-green head. The remote `master` is still at `ffdd0de3`. T-green's
   results and the first round's captures therefore still apply.
-- #502 has the operator's acceptance.
-- I read the diff again. The three warnings stand, and I found nothing new.
+- I read the production diff, the story's tests, the save function and the form section again. The three warnings stand. One wording note
+  is added under "Advisory notes".
 
 ## T precondition
 
@@ -42,7 +40,7 @@ does not touch.
 |---|---|---|---|---|---|
 | 1 | spec | warn | `crates/gridops-core/src/fleet/targets.rs:786` | AC4 says a save is refused when the size is over half of memory. A supplied size over half is accepted and stored while the option is off; turning it on is then refused until it fits. This is D's open question 3 with its recommended answer. No test pins either reading. | None to land. Confirm on the pull request. If AC4 is meant literally, refuse a supplied size over half also while off, and add the test. |
 | 2 | drift | warn | `crates/gridops-core/src/fleet/targets.rs:792` | A size change moves every listed platform's revision also while the option is off, so waiting runners are asked for again although their command does not change. The function's rule is that a revision moves only when something actually changes. API only: the web form sends no size while off. | Follow-up: `let tmp_resized = in_memory_tmp && tmp_mib != stored_tmp_mib;`. Turning the option on already moves the revision. |
-| 3 | spec | warn | `src/features/fleet/fleet-profile-section.tsx:283` | No test guards the reset of the size field to the server's answer after a save. It worked in the first round's browser check (9999 typed, switch off, save: no size sent, field back to 1024). | Follow-up: one assertion in `tests/pool-in-memory-tmp.test.ts`. |
+| 3 | spec | warn | `src/features/fleet/fleet-profile-section.tsx:283` | No test guards the reset of the size field to the server's answer after a save. | Follow-up: in `tests/pool-in-memory-tmp.test.ts`, type a size, turn the switch off, save, and assert the field shows the stored size. |
 
 ## Spec compliance
 
@@ -69,9 +67,9 @@ does not touch.
 | Code organization | PASS | Small helpers beside the existing `pool_in_memory_tmp`. |
 | Security | PASS | `u32` input, bound parameter, same route and checks. |
 | Performance | PASS | One lookup by primary key per candidate row. |
-| Visual regression | PASS | Headless Playwright, accepted by the operator. Table below. The project's VR setup has no baselines for this screen. |
+| Visual regression | PASS | Headless Playwright, accepted on #502. Table below. The project's VR setup has no baselines for this screen. |
 | Naming consistency | PASS | `in_memory_tmp_mib` / `inMemoryTmpMib` in every layer. |
-| Test quality | PASS | Each new test names a behaviour and asserts results. The HTTP refusal loop repeats two of core's cases at a dearer tier, inside one test; not worth a change. Finding 3 is the one gap. |
+| Test quality | PASS | Each new test names a behaviour and asserts results. The web test's three over-half cases each reach the error through a different input (size, memory, switch). The HTTP refusal loop repeats two of core's cases at a dearer tier, inside one test; not worth a change. Finding 3 is the one gap. |
 
 ## Visual diff results (visual / web projects only)
 
@@ -99,7 +97,9 @@ the guide of about six; the parts belong to one setting. No agent change, no poo
 ## Advisory notes
 
 - For the pull request: D's open questions 1 to 3 change behaviour (the new switch, the refusal now naming `inMemoryTmpMib`, and no
-  half-of-memory check while the option is off). The operator's comment says they are to be confirmed there.
+  half-of-memory check while the option is off). The comment on #502 says they are to be confirmed there.
+- `docs/openapi/gridops-v1.json` says `/tmp` is kept "in memory, out of the runner's own memory limit". That can be read as outside the
+  limit, which is the opposite of what happens. "counted against the runner's own memory limit" is unambiguous.
 - The web form now sends `inMemoryTmp` on every save, so a page loaded before an API change to it can overwrite that change, as its other
   fields already can.
 - Screen changes will keep meeting the browser-tool hold with this setup. If headless Playwright is enough, the role document is worth

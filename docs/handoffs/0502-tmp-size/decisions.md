@@ -101,3 +101,13 @@
   - The test suites were not run again; T-green's results are relied on, as no file outside `docs/handoffs/` changed since bd99f907.
 - **Evidence:**
   - The diff against ffdd0de3, the comment on #502, the remote base still at ffdd0de3, the state captures in `screenshots/cycle-1/`.
+
+## R (Phase 8, Combined review, fourth round) - 2026-12-29T21:03:55-07:00
+- **Decided:**
+  - PASS. No blocking finding; the three warnings stand, and one wording note on the OpenAPI description is added.
+- **Assumed:**
+  - The operator's acceptance recorded on #502 still applies to this round; it was posted under the account this run's `gh` uses.
+- **Hedged:**
+  - The test suites and captures were not run again: no file outside `docs/handoffs/` changed since bd99f907.
+- **Evidence:**
+  - The diff against ffdd0de3; since the third round only `handoff-U.md` changed; the remote `master` is still at ffdd0de3.
