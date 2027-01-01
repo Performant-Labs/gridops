@@ -34,6 +34,7 @@ bot-driven automation.
 | GET | `/api/v1/fleet/targets` | browser, `fleet:read` | CI targets |
 | GET | `/api/v1/fleet/workload` | browser, `fleet:read` | Workload overview |
 | GET | `/api/v1/fleet/health` | browser, `fleet:read` | Fleet health over a window (`1h`, `24h`, `7d`), administrators only |
+| GET | `/api/v1/fleet/job-timing` | browser, `timing:read` | Per pool, how many CI jobs finished in a window, how long they waited and how long they ran, administrators only (see [CI job timing](#ci-job-timing)) |
 | GET | `/api/v1/fleet/pools/{pool_id}/profile` | browser, `fleet:read` | Pool fleet execution profile |
 | GET | `/api/v1/fleet/pools/{pool_id}/queue` | browser, `fleet:read` | Queued runners and blocked hosts |
 | GET | `/api/v1/fleet/pools/{pool_id}/capacity` | browser, `fleet:read` | The pool's minimum, desired and maximum runner counts, whether the maximum is [automatic](#automatic-limit), and the places per machine; the desired count is of plain runners only ([per-run runners](#per-run-runners) come on top, within the maximum) |
@@ -228,6 +229,7 @@ cookie-only on purpose. Paths not listed here answer `404`.
 | GET | `/api/v1/fleet/targets` | required | `fleet:read` | — | accepted |
 | GET | `/api/v1/fleet/workload` | required | `fleet:read` | — | accepted |
 | GET | `/api/v1/fleet/health` | required | `fleet:read` | — | accepted |
+| GET | `/api/v1/fleet/job-timing` | required | `timing:read` | — | accepted |
 | GET | `/api/v1/fleet/pools/{pool_id}/profile` | required | `fleet:read` | — | accepted |
 | PUT | `/api/v1/fleet/pools/{pool_id}/profile` | required | `fleet:operate` | exact | accepted |
 | GET | `/api/v1/fleet/pools/{pool_id}/queue` | required | `fleet:read` | — | accepted |
@@ -310,6 +312,49 @@ after `gat_`), `scopes`, `createdAt`, `expiresAt`, `lastUsedAt` and
 When a user revokes GridOps' authorization on GitHub, all their tokens are
 revoked too, once GitHub's webhook is processed. Signing in again does not
 bring them back: create new ones.
+
+## CI job timing
+
+`GET /api/v1/fleet/job-timing?window=1h|24h|7d` says, for each runner pool, how
+many CI jobs finished in the window, how long they waited for a runner and how
+long they ran. It is for a client that reports on CI and should read nothing
+else. A token needs `timing:read`, which opens no other route and which no other
+scope includes, `fleet:read` among them. The token's owner, or the signed-in
+user, must be an administrator.
+
+```json
+{
+  "window": "24h",
+  "generatedAt": 1795216200000,
+  "from": 1795132800000,
+  "to": 1795216200000,
+  "bucketLowerBoundsMs": [0, 10000, 30000, 60000, 120000, 300000, 600000, 1200000, 2400000],
+  "pools": [
+    {
+      "poolId": "7c9e6679-7425-40de-944b-e07fc1f90a01",
+      "jobs": 7,
+      "waitHistogram": [4, 1, 1, 0, 0, 0, 0, 0, 1],
+      "durationHistogram": [0, 0, 1, 1, 1, 3, 1, 0, 0]
+    }
+  ]
+}
+```
+
+- `window` defaults to `24h`. Any other value, an empty one or another query
+  parameter is `400 invalid_request`, and `details.field` names the three
+  windows.
+- Times are in milliseconds since 1970. `from` is the first whole hour inside
+  the window and `to` is now, the same hours as `GET /api/v1/fleet/health`.
+- Each histogram counts the jobs in nine buckets. `bucketLowerBoundsMs` has the
+  lower bound of each, and the last one has no upper bound. `jobs` is the sum of
+  `waitHistogram`, and of `durationHistogram`.
+- `pools` lists the pools with jobs in the window, in `poolId` order. Jobs on
+  runners that GridOps does not manage are left out. A GitHub job that was run
+  again counts once, for its last attempt.
+- An answer is kept for 30 seconds per window, so asking more often gives the
+  same one. When the data can't be read, or takes over 2 seconds, the answer is
+  `503 dependency_unavailable`, never an older one, and GridOps tries that window
+  again after 30 seconds.
 
 ## Retiring a machine
 

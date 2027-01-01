@@ -179,6 +179,26 @@ describe("create token section", () => {
   });
 });
 
+describe("the timing:read scope in the form", () => {
+  it("is offered last and is sent when chosen", async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      Response.json({ ...token, scopes: ["timing:read"], tokenSecret: secret }, { status: 201 }),
+    );
+    vi.stubGlobal("fetch", fetcher);
+    await render(createElement(CreateTokenSection));
+
+    const offered = [...document.querySelectorAll<HTMLElement>("button[id^='api-token-scope-']")];
+    expect(offered.at(-1)?.id).toBe("api-token-scope-timing:read");
+
+    type(byId<HTMLInputElement>("api-token-name"), "timing-bot");
+    click(byId("api-token-scope-timing:read"));
+    submitForm();
+    await settle();
+    const [[, init]] = fetcher.mock.calls as [[string, RequestInit]];
+    expect(JSON.parse(String(init.body))).toMatchObject({ name: "timing-bot", scopes: ["timing:read"] });
+  });
+});
+
 describe("token list section", () => {
   it("shows states without secrets and updates a row in place after revoking", async () => {
     vi.stubGlobal("confirm", vi.fn(() => true));

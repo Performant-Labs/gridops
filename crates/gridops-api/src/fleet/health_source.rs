@@ -3,7 +3,8 @@
 //! hours past their grace, the later hours computed live, the scores and
 //! windowed concerns, the usage by category and the trend from the
 //! snapshots) with #193's speed indexes cached 5 minutes per window, and the
-//! live half from `health_live::collect_live`.
+//! live half from `health_live::collect_live`. The job timing route's rows
+//! (#505) are the same hours' job rows.
 //!
 //! #240's rules hold here too: the live read takes no lock of the source's
 //! (it reads the database and returns, and nothing of it is kept), and the
@@ -35,7 +36,8 @@ use futures_util::future::BoxFuture;
 use gridops_core::{
     fleet::registry::RegistryClock,
     fleet_health::{
-        FleetHealthSource, HealthWindow, LiveHealth, SpeedResult, WindowedHealth, speed, window,
+        FleetHealthSource, HealthWindow, HourlyJobRow, LiveHealth, SpeedResult, WindowedHealth,
+        hour, speed, window,
     },
 };
 use sqlx::SqlitePool;
@@ -306,6 +308,11 @@ impl FleetHealthSource for DbFleetHealthSource {
             hosts,
             concerns,
         })
+    }
+
+    async fn job_rows(&self, window: HealthWindow, now: i64) -> anyhow::Result<Vec<HourlyJobRow>> {
+        let (jobs, _) = hour::window_rows(&self.db, window, now).await?;
+        Ok(jobs)
     }
 }
 

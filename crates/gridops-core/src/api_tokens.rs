@@ -129,6 +129,11 @@ pub enum ApiTokenScope {
     /// audit row names the token.
     #[serde(rename = "fleet:recover")]
     FleetRecover,
+    /// Read the job counts and the wait and run-time histograms per pool
+    /// (`GET /api/v1/fleet/job-timing`), and nothing else. Not implied by
+    /// `fleet:read`, and does not imply it.
+    #[serde(rename = "timing:read")]
+    TimingRead,
 }
 
 impl ApiTokenScope {
@@ -143,6 +148,7 @@ impl ApiTokenScope {
             Self::PoolsRead => "pools:read",
             Self::PoolsManage => "pools:manage",
             Self::FleetRecover => "fleet:recover",
+            Self::TimingRead => "timing:read",
         }
     }
 
@@ -158,6 +164,7 @@ impl ApiTokenScope {
             "pools:read" => Some(Self::PoolsRead),
             "pools:manage" => Some(Self::PoolsManage),
             "fleet:recover" => Some(Self::FleetRecover),
+            "timing:read" => Some(Self::TimingRead),
             _ => None,
         }
     }
