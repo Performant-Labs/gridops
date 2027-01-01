@@ -34,3 +34,9 @@
 - **Assumed:** the module runs the brief names are enough here; CI runs the full suites and the browser tests.
 - **Hedged:** that the added test would fail without the second decision is read from the code, not run. One line of `brief.md` names a build machine and home-directory paths; the repository is public, so it and the branch history need a fix before the first push.
 - **Evidence:** `handoff-T-green.md`: 283 fleet tests, 18 schema, 10 pool deletion, 267 per_run, 11 given_up and 33 web tests pass; clippy, fmt and eslint are clean; the query plan of the new read uses the queue index.
+
+## A (Phase 7, anti-duplication gate) — 2027-01-01 12:00 PM MST
+- **Decided:** PASS. The change extends `run_slice` / `evaluate` and shares the sums of `domains_fit`; no parallel path. Four warnings in `handoff-A-dup.md`.
+- **Assumed:** the brief's file list stands for the Reuse map, as at the plan review.
+- **Hedged:** judged by reading; no build or test was run here.
+- **Evidence:** read `admission_hold.rs`, the diff of `admission.rs`, the other code, migration and doc changes, the consumers of queue reasons, and a trial merge with current master (no conflict). `brief.md` still holds the line T-green reported (a build machine's name, home-directory paths); it needs handling before the first push.
