@@ -59,3 +59,13 @@
 - **Evidence:**
   - Script checks: 65 ok under dash and bash. Seven changes to a scratch copy of the script each make them fail.
   - Workspace: fmt and clippy clean; 2471 passed and 14 failed (`SUN_LEN`) with no temporary files left; `gridops-manager` alone 118 passed.
+
+## A (Phase 7, Anti-duplication gate) - 2027-01-01T11:06:07-07:00
+- **Decided:**
+  - PASS: `request` was extended in place with the stdin form already used by `scripts/release-preflight.sh`. No parallel path.
+- **Assumed:**
+  - With no `survey.md`, the brief and `handoff-A.md` stand in for the Reuse map.
+- **Hedged:**
+  - `compose.yaml:113` puts the manager token on curl's command line in a healthcheck. It is outside this diff and should be named in the report.
+- **Evidence:**
+  - Read the code diff from 6c1c2f78 to 340a2ccf, `scripts/fleet-enroll-bot.sh` in full, and the script tests in `fleet_http`. No test was run: runtime is not this gate's check.
