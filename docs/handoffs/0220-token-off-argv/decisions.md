@@ -17,3 +17,19 @@
   - Searched `scripts/` and `deploy/` for tokens given to curl, awk, sed, jq, ssh or sudo: only `fleet-enroll-bot.sh` puts one in an argument.
   - Ran `approve --host` with a stand-in curl that answers 409 to the approve call: one approve call, exit 1, no error code printed, and the made-up token in all 3 recorded argument lists.
   - Ran the proposed `case` pattern in dash: it refuses a quote, backslash, line break, tab and DEL, and accepts plain letters.
+
+## T (Phase 4, RED) - 2027-01-01T10:25:00-07:00
+- **Decided:**
+  - The checks are in `scripts/test-fleet-enroll-bot.sh`; one plain Rust test in `fleet_http/api_tokens.rs` runs it in CI.
+  - The test accepts stdin only, as A ruled, so any file-based repair fails it.
+  - Arguments of the other programs are recorded too, not only curl's (A, finding 6).
+  - The stand-in curl answers with or without a token, so a run reaches every call and only the privacy checks fail in RED.
+- **Assumed:**
+  - `printf` is built into `sh`. The test would catch it only if it were started through `env` or another recorded program.
+- **Hedged:**
+  - The stand-in does not parse a curl config as curl does. The existing tests against the real API, with the real curl, cover that.
+  - A refused approve POST is not tested: its retry is broken today and out of scope (A, finding 7).
+- **Evidence:**
+  - RED: 38 failing checks, 27 passing guards. A reference repair in scratch passes all; 6 wrong repairs each fail.
+
+- **Waiver:** the T-red commit asked the pre-commit hook to skip its type check (AFTERSIGHT_RED_COMMIT=T-red): its tests come before their code.

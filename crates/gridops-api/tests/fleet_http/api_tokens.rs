@@ -758,6 +758,24 @@ async fn the_script_refuses_unsafe_urls_and_missing_tokens() -> Result<()> {
     Ok(())
 }
 
+/// Runs `scripts/test-fleet-enroll-bot.sh`, which has the checks and a
+/// stand-in curl, so that CI runs it. It needs no server.
+#[test]
+fn the_script_keeps_the_token_off_every_command_line() -> Result<()> {
+    let checks = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/test-fleet-enroll-bot.sh");
+    let output = std::process::Command::new("sh")
+        .arg(checks.as_os_str())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_token_drives_a_host_from_enrolled_to_active() -> Result<()> {
     let f = Fixture::new().await?;
