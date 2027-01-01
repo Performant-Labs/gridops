@@ -15,6 +15,7 @@
 //! - [`hour`], [`usage`] and [`window`]: one hour of jobs and machines as
 //!   the rollups store it, the window's usage by category, and the windowed
 //!   half the database source serves and the snapshots record (#204);
+//! - [`timing`]: the window's job counts and histograms by pool (#505);
 //! - `fake` (behind `test-support`): the fixture source tests inject; it is
 //!   not compiled into the release binaries;
 //! - `testdata` and `speed_check` (behind `test-support`): the seeded fleet,
@@ -35,6 +36,7 @@ pub mod speed;
 pub mod speed_check;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testdata;
+pub mod timing;
 pub mod usage;
 pub mod window;
 
@@ -491,13 +493,15 @@ pub struct LiveHealth {
 }
 
 /// Where the endpoint gets its data. The windowed part is the slow, cached
-/// part; the live part is a bounded read of now. #194's handler holds an
-/// `Arc<dyn FleetHealthSource>`: the API's database source (#204) in
-/// production, `fake::FakeFleetHealthSource` in tests.
+/// part; the live part is a bounded read of now. The job rows are the job
+/// timing route's (#505), of the same hours as the windowed part's. #194's
+/// handler holds an `Arc<dyn FleetHealthSource>`: the API's database source
+/// (#204) in production, `fake::FakeFleetHealthSource` in tests.
 #[async_trait]
 pub trait FleetHealthSource: Send + Sync {
     async fn windowed(&self, window: HealthWindow, now: i64) -> anyhow::Result<WindowedHealth>;
     async fn live(&self, now: i64) -> anyhow::Result<LiveHealth>;
+    async fn job_rows(&self, window: HealthWindow, now: i64) -> anyhow::Result<Vec<HourlyJobRow>>;
 }
 
 /// One response from its two halves: each machine gets its live stats (by

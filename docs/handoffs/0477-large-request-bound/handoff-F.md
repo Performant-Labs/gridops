@@ -4,6 +4,58 @@
 **Branch:** issue-0477-large-request-bound
 **Issue:** #477
 
+## Fix round for change #510 (2027-01-01, 1:02 PM MST)
+
+The sections after this one describe the first implementation; its code is unchanged in this round.
+
+**T has one edit to make before the push: `crates/gridops-core/src/db.rs`, see "For T" below. Until then CI stays red.**
+
+### What was done
+- Merged master (8b090b31: #505, #220, #483) with `git merge --no-ff --no-commit`. The merge is staged, for the run to commit.
+- `CHANGELOG.md` was the only conflict, in "Upgrading". Both entries stay: migration `0071` (#477) first, then the Tart agent (#483).
+  Against master the file differs only by the two #477 entries (Upgrading and Added); against the branch no line was lost.
+- `docs/fleet-api.md` and `docs/fleet-automation.md` merged without a conflict. Master adds no migration, so `0071` keeps its number.
+- `decisions.md`: restart 2 of 3 and this round are logged.
+
+### For T
+`fresh_database_applies_every_migration` in `crates/gridops-core/src/db.rs` still counts the tables from before migration `0071`:
+- line 495: `assert_eq!(tables, 83);` becomes `assert_eq!(tables, 84);`
+- the test lists tables by name, so add beside them, for example after the two `placement_finish_*` lines:
+  `assert!(table_exists(&pool, "fleet_room_waits").await?);`, with a short `#477` comment like its neighbours.
+
+The production code is right: the migration adds exactly one table. Then run `cargo test -p gridops-core --lib -- db::tests`.
+
+### Findings
+| Finding | Result |
+|---|---|
+| CI: Rust tests (part 3 of 4) | Real; a stale count in a test. Passed to T, above. |
+| CI: Rust format, lint, and tests | No defect of its own: in `ci.yml` this job only sums up `rust-checks` and `rust-tests`. |
+| Conflict with master | Fixed. |
+| Review: sensitive path `0071_fleet_room_waits.sql` | No defect: one new table, covered by `fleet_schema` and `pool_delete`. |
+| Review: destructive DDL in `CHANGELOG.md` | Not applicable: it is the text of the rollback note. |
+| Review: two removed functions in `admission.rs` | Not applicable: the code moved, nothing was dropped. |
+| Review: long reason at 360 px | Nothing to change; the audit's screenshots show no clipped text. |
+| Review: `Refs` or `Closes` | Already addressed in the body of the change, by the answer posted there. Not checked here. |
+| Merge queue box | Not a finding. |
+
+The answers already posted to the review stay as they are.
+
+### Tests on the merged tree
+```
+cargo test -p gridops-core --lib -- fleet::admission db::tests     96 passed, 1 FAILED (the count above), 2 ignored
+cargo test -p gridops-core --test fleet_schema / pool_delete       18 / 10 passed
+cargo test -p gridops-core --test api_tokens / fleet_contracts     11 / 4 passed
+cargo test -p gridops-reconciler -- given_up per_run tart_outage start_tests    332 passed, 2 ignored
+cargo test -p gridops-api -- job_timing token_access api_tokens health          107 passed, 4 ignored
+npx vitest run fleet-waiting-reason fleet-api-tokens api-tokens-section         27 passed
+cargo clippy (core, reconciler, api; all targets; -D warnings)     clean
+cargo fmt --all -- --check                                         clean
+```
+Clippy ran with `-A clippy::unused_async_trait_impl`, as in the first implementation.
+
+### Files changed in this round
+`CHANGELOG.md` and the merge itself; no production code of #477.
+
 ## What was done
 - `migrations/0071_fleet_room_waits.sql` (new): the table of waits, one row per platform.
 - `crates/gridops-core/src/fleet/admission_hold.rs` (new, child module `hold` of `admission`): the rule. `RoomWaits` is what one slice

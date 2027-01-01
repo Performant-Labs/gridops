@@ -45,3 +45,11 @@
 - **Restart 1 of 3 (load step), 12:09 PM MST:** the run stopped `run-state-unrecorded` and its text said the line was cut short or changed in the relay. Started again with the same arguments and no resume argument. Earlier, at 12:08 PM MST, one run stopped `secret-left-on-disk` on library files in a Vite cache; the operator side compared them with the installed packages and cleared it, and that run was started again at 12:09 PM MST with the same arguments.
 - **Stop after restart:** the spec audit returned ADVISORY-HOLD (two lines of the brief hold neutral-word defects); reported to the operator, not restarted.
 - 12:15 PM MST: on the operator's word the local branch was rewritten before any push so that no commit holds machine, path or place wording (two lines of the brief and the time labels of this file). Hits before: 13 added lines, after: 0; commit messages 0 before and after. The difference between the old and the new tip is 12 reworded lines in two handoff files and nothing else; the code is unchanged. A bundle of the old branch is kept outside the repository.
+- **Restart 2 of 3, 12:22 PM MST:** after another `run-state-unrecorded` stop.
+- **CI fix round, 12:52 PM MST:** change #510 came back with one failing test in CI and a conflict with master in `CHANGELOG.md`.
+
+## F (fix round for change #510) — 2027-01-01 1:02 PM MST
+- **Decided:** master (8b090b31) is merged in, left staged for the run's commit; no rebase. `CHANGELOG.md` keeps the entries of both sides. The stale table count in `db.rs` (83, now 84) is in a test, so it goes to T with the exact edit; F edits no tests.
+- **Assumed:** T-green makes that edit before the run pushes.
+- **Hedged:** the full suites were not run here; CI runs them.
+- **Evidence:** on the merged tree only `fresh_database_applies_every_migration` fails (left 84, right 83); the other tests run, clippy and fmt are clean. See the fix round in `handoff-F.md`.

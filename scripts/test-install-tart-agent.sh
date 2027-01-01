@@ -85,6 +85,14 @@ with open(sys.argv[1], "rb") as f:
     "$1/Library/LaunchAgents/dev.gridops.tart-agent.plist" "$2"
 }
 
+# plist_process_type <home>: how macOS treats the agent's process.
+plist_process_type() {
+  python3 -I -c 'import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    print(plistlib.load(f).get("ProcessType", "<unset>"))' \
+    "$1/Library/LaunchAgents/dev.gridops.tart-agent.plist"
+}
+
 # 1. The usual Homebrew install: Tart and Softnet in one directory, listed
 # once, ahead of launchd's own directories.
 brew="$tmp/homebrew/bin"
@@ -103,6 +111,10 @@ check "GRIDOPS_TART_MAX_RUNNERS defaults to 2" \
   '[ "$(plist_env "$tmp/home1" GRIDOPS_TART_MAX_RUNNERS)" = 2 ]'
 check "GRIDOPS_TART_VM_SLOT_WAIT_SECONDS defaults to 60" \
   '[ "$(plist_env "$tmp/home1" GRIDOPS_TART_VM_SLOT_WAIT_SECONDS)" = 60 ]'
+# macOS gives a Background process little CPU and slow disk access, and the
+# agent then answers too late for the runner manager (#483).
+check "a new install does not run the agent as a background process" \
+  '[ "$(plist_process_type "$tmp/home1")" = Standard ]'
 
 # 2. Tart and Softnet in separate directories whose names hold characters
 # special to sed (| & \) and to XML (& < >), and a space.
@@ -264,6 +276,19 @@ rm "$tmp/own tart/tart"
 if out="$(install "$old_home" "$brew" 2>&1)"; then ok=0; else ok=1; fi
 check "a kept Tart binary that is gone is refused" \
   '[ $ok = 1 ] && has "GRIDOPS_TART_BINARY is $tmp/own tart/tart (from the existing install)" && [ "$(plist_env "$old_home" GRIDOPS_TART_BINARY)" = "$tmp/own tart/tart" ]'
+
+# 16. An agent installed before #483 runs as a background process. Running the
+# installer again ends that: it is not a setting the installer keeps.
+out="$(install "$tmp/home16" "$brew" GRIDOPS_TART_MAX_RUNNERS=1 2>&1)" || { echo "$out"; exit 1; }
+python3 -I -c 'import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    p = plistlib.load(f)
+p["ProcessType"] = "Background"
+with open(sys.argv[1], "wb") as f:
+    plistlib.dump(p, f)' "$tmp/home16/Library/LaunchAgents/dev.gridops.tart-agent.plist"
+out="$(install "$tmp/home16" "$brew" 2>&1)" || { echo "$out"; exit 1; }
+check "a re-run ends an older install's background process type and keeps its settings" \
+  '[ "$(plist_process_type "$tmp/home16")" = Standard ] && [ "$(plist_env "$tmp/home16" GRIDOPS_TART_MAX_RUNNERS)" = 1 ]'
 
 [ "$failures" = 0 ] || { echo "$failures failed"; exit 1; }
 echo "all passed"

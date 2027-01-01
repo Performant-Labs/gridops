@@ -19,7 +19,8 @@ use super::{
 use gridops_core::api_tokens::{ApiTokenScope, ApiTokenService};
 
 const DAY: i64 = 86_400_000;
-const ALL_SCOPES: [ApiTokenScope; 8] = [
+/// Every scope that existed before `timing:read` (#505).
+const EARLIER_SCOPES: [ApiTokenScope; 8] = [
     ApiTokenScope::FleetRead,
     ApiTokenScope::FleetEnroll,
     ApiTokenScope::FleetApprove,
@@ -36,11 +37,23 @@ fn api(f: &Fixture, path: &str) -> String {
     format!("{}{path}", f.origin)
 }
 
+/// Every scope the server knows.
+fn all_scopes() -> Vec<ApiTokenScope> {
+    EARLIER_SCOPES
+        .into_iter()
+        .chain(ApiTokenScope::parse("timing:read"))
+        .collect()
+}
+
+/// The scope of the job timing route (#505).
+fn timing_scope() -> Result<ApiTokenScope> {
+    ApiTokenScope::parse("timing:read").context("timing:read is not a token scope")
+}
+
 /// Every scope except `missing`: shows that no other scope implies it.
 pub(super) fn all_but(missing: ApiTokenScope) -> Vec<ApiTokenScope> {
-    ALL_SCOPES
-        .iter()
-        .copied()
+    all_scopes()
+        .into_iter()
         .filter(|scope| *scope != missing)
         .collect()
 }
@@ -198,16 +211,16 @@ impl Credentials {
     async fn new(f: &Fixture, scope: ApiTokenScope, label: &str) -> Result<Self> {
         let service = ApiTokenService::new(f.database.clone());
         let (expired_id, expired) =
-            mint_for(f, "fleet-user", &format!("{label}-expired"), &ALL_SCOPES).await?;
+            mint_for(f, "fleet-user", &format!("{label}-expired"), &all_scopes()).await?;
         sqlx::query("UPDATE api_tokens SET expires_at=1 WHERE id=?")
             .bind(&expired_id)
             .execute(&f.database)
             .await?;
         let (revoked_id, revoked) =
-            mint_for(f, "fleet-user", &format!("{label}-revoked"), &ALL_SCOPES).await?;
+            mint_for(f, "fleet-user", &format!("{label}-revoked"), &all_scopes()).await?;
         service.revoke("fleet-user", &revoked_id).await?;
         let (_, demoted) =
-            mint_for(f, "pool-owner", &format!("{label}-demoted"), &ALL_SCOPES).await?;
+            mint_for(f, "pool-owner", &format!("{label}-demoted"), &all_scopes()).await?;
         let (_, wrong) =
             mint_for(f, "fleet-user", &format!("{label}-wrong"), &all_but(scope)).await?;
         let (_, right) = mint_for(f, "fleet-user", &format!("{label}-right"), &[scope]).await?;
@@ -1283,7 +1296,7 @@ async fn browser_behaviour_of_the_touched_routes_is_unchanged() -> Result<()> {
 async fn cookie_only_routes_refuse_tokens_instead_of_answering_signed_out() -> Result<()> {
     let f = Fixture::new().await?;
     seed(&f).await?;
-    let (_, token) = mint_for(&f, "fleet-user", "everything", &ALL_SCOPES).await?;
+    let (_, token) = mint_for(&f, "fleet-user", "everything", &all_scopes()).await?;
     let member = {
         let now = gridops_core::now_millis();
         sqlx::query("INSERT INTO users (id,github_id,login,role,access_token,last_login_at,created_at,updated_at) VALUES ('fleet-member',4,'fleet-member','member','',?,?,?)")
@@ -1451,7 +1464,7 @@ fn request(client: &Client, f: &Fixture, method: &str, path: &str) -> reqwest::R
 async fn every_route_in_the_documented_matrix_behaves_as_documented() -> Result<()> {
     let f = Fixture::new().await?;
     seed(&f).await?;
-    let (_, token) = mint_for(&f, "fleet-user", "matrix", &ALL_SCOPES).await?;
+    let (_, token) = mint_for(&f, "fleet-user", "matrix", &all_scopes()).await?;
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
@@ -1517,6 +1530,120 @@ async fn every_route_in_the_documented_matrix_behaves_as_documented() -> Result<
             .await?;
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{what}");
     }
+    Ok(())
+}
+
+const JOB_TIMING: &str = "/api/v1/fleet/job-timing";
+
+/// #505: the job timing route takes `timing:read` (or an administrator's
+/// session) and nothing else. Every other scope together is refused, and so
+/// is a right token whose owner is no longer an administrator.
+#[tokio::test]
+async fn job_timing_route_negative_matrix() -> Result<()> {
+    let scope = timing_scope()?;
+    let f = Fixture::new().await?;
+    seed(&f).await?;
+    sqlx::query("UPDATE users SET role='member' WHERE id='pool-owner'")
+        .execute(&f.database)
+        .await?;
+    read_matrix(
+        &f,
+        &format!("{JOB_TIMING}?window=24h"),
+        scope,
+        Anonymous::FleetUnauthenticated,
+    )
+    .await
+}
+
+/// #505: a token that holds only `timing:read` reads the job timing route and
+/// gets each other documented route's refusal; the route takes no write.
+#[tokio::test]
+async fn a_timing_token_reads_the_job_timing_route_and_nothing_else() -> Result<()> {
+    let scope = timing_scope()?;
+    let f = Fixture::new().await?;
+    seed(&f).await?;
+    let (_, token) = mint_for(&f, "fleet-user", "timing-only", &[scope]).await?;
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let send = |method: &str, path: &str| {
+        request(&client, &f, method, path)
+            .bearer_auth(&token)
+            .header(header::ORIGIN, &f.origin)
+            .send()
+    };
+
+    let mut granted = Vec::new();
+    for row in &matrix_rows()? {
+        let what = format!("{} {}", row.method, row.path);
+        let response = send(&row.method, &row.path).await?;
+        if row.scope.as_deref() == Some(scope.as_str()) {
+            assert_eq!(response.status(), StatusCode::OK, "{what}");
+            granted.push(what);
+            continue;
+        }
+        match row.bearer.as_str() {
+            "accepted" => {
+                let body = fleet_error(response, StatusCode::FORBIDDEN, "forbidden").await?;
+                assert_eq!(body["details"]["kind"], "scope", "{what}");
+                // The enrollment status handler demands `fleet:read` where the
+                // table (and `TOKEN_SCOPED_ROUTES`) say `fleet:enroll`. That
+                // mismatch is older than #505, which leaves the route alone.
+                let demanded = if what == "GET /api/v1/fleet/enrollments/{enrollment_id}" {
+                    Some("fleet:read")
+                } else {
+                    row.scope.as_deref()
+                };
+                assert_eq!(
+                    body["details"]["requiredScope"].as_str(),
+                    demanded,
+                    "{what}"
+                );
+            }
+            "403 token_not_accepted" => {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{what}");
+                let body: Value = response.json().await?;
+                assert_eq!(body["code"], "token_not_accepted", "{what}");
+            }
+            "401 unauthenticated" => {
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{what}");
+            }
+            // The route authenticates no user: the token changes nothing.
+            "ignored" => {}
+            other => anyhow::bail!("{what}: unknown bearer outcome {other:?}"),
+        }
+    }
+    assert_eq!(granted, [format!("GET {JOB_TIMING}")]);
+
+    for method in ["POST", "PUT", "PATCH", "DELETE"] {
+        fleet_error(
+            send(method, JOB_TIMING).await?,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await
+        .with_context(|| format!("{method} {JOB_TIMING}"))?;
+    }
+    Ok(())
+}
+
+/// #505: an administrator can create a `timing:read` token in the web app's
+/// management route. It comes back last, and the token reads the route.
+#[tokio::test]
+async fn the_management_route_creates_a_timing_token() -> Result<()> {
+    let f = Fixture::new().await?;
+    let created = f
+        .admin_post("/api-tokens")
+        .header("idempotency-key", "timing-scope")
+        .json(&json!({"name": "timing-bot", "scopes": ["timing:read", "fleet:recover"], "expiresInDays": 2}))
+        .send()
+        .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let body: Value = created.json().await?;
+    assert_eq!(body["scopes"], json!(["fleet:recover", "timing:read"]));
+    let secret = body["tokenSecret"].as_str().context("secret")?;
+    let read = token_get(&f, "/job-timing", secret).send().await?;
+    assert_eq!(read.status(), StatusCode::OK);
     Ok(())
 }
 

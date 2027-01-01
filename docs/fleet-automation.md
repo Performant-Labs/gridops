@@ -37,8 +37,9 @@ same path to list, and `POST /api/v1/fleet/api-tokens/{token_id}/revoke`
 (see [the API contract](fleet-api.md#api-tokens)).
 
 Give a token only the scopes its job needs. No scope implies another:
-`fleet:operate` does not include `fleet:retire` or `fleet:recover`, and
-`pools:manage` does not include `pools:read`.
+`fleet:operate` does not include `fleet:retire` or `fleet:recover`,
+`pools:manage` does not include `pools:read`, and `fleet:read` does not include
+`timing:read`.
 
 | Scope | Lets the bot |
 |---|---|
@@ -50,6 +51,7 @@ Give a token only the scopes its job needs. No scope implies another:
 | `pools:read` | List and read runner pools, their events and capacity history, and the pool form's options (installations, Bitbucket workspaces, defaults) |
 | `pools:manage` | Create, edit and remove runner pools, with exactly the web form's validation (see [Runner pools with a token](fleet-api.md#runner-pools-with-a-token)) |
 | `fleet:recover` | Issue a one-time recovery code for a known machine, to bring it out of quarantine or give it a new credential (see [Recover a machine](#recover-a-machine)). The code is a credential: give this scope only to the bot that recovers machines |
+| `timing:read` | Read, for each runner pool, how many CI jobs finished, how long they waited and how long they ran (see [CI job timing](fleet-api.md#ci-job-timing)), and nothing else. Give a reporting client this scope alone |
 
 Full host onboarding needs `fleet:read`, `fleet:enroll`, `fleet:approve`
 and `fleet:operate`; adding a pool for the new machine also needs
@@ -517,10 +519,10 @@ eval "$(scripts/fleet-enroll-bot.sh recover <host-id>)"      # → code=, enroll
 It reads `GRIDOPS_URL` and `GRIDOPS_API_TOKEN` from the environment only,
 refuses non-HTTPS URLs unless `GRIDOPS_ALLOW_INSECURE=1` (loopback
 development), prints the one-time code to stdout only, never echoes the
-token, generates a fresh `Idempotency-Key` per `issue` (set
-`GRIDOPS_IDEMPOTENCY_KEY` to replay one), retries `approve` on
-`revision_conflict`, and exits non-zero with the fleet error code on
-failure.
+token or puts it on a command line, generates a fresh `Idempotency-Key`
+per `issue` (set `GRIDOPS_IDEMPOTENCY_KEY` to replay one), retries
+`approve` on `revision_conflict`, and exits non-zero with the fleet error
+code on failure.
 
 ## Audit
 

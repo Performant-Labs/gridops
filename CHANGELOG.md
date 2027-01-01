@@ -19,6 +19,12 @@ Known problems in the current release are in the README's
   and the reconciler and run
   `DROP TABLE fleet_room_waits; DELETE FROM _sqlx_migrations WHERE version=71;`.
   (#477)
+- **An installed Tart agent keeps running as a background process until you
+  change it.** Run `scripts/install-tart-agent.sh` again on the Mac, or change
+  the one value by hand: see
+  [An agent installed as a background process](docs/macos-runners.md#an-agent-installed-as-a-background-process).
+  A fleet agent installed by hand from `deploy/launchd/` has the same value: see
+  [Run as a service](docs/fleet-agent.md#run-as-a-service). (#483)
 - Migration `0070` adds a nullable column to runner pools, the size of a pool's
   in-memory `/tmp`. Every pool keeps 1024 MiB until it sets another. An older
   version refuses to start on a database that has it: see
@@ -110,8 +116,16 @@ Known problems in the current release are in the README's
   turn `inMemoryTmp` off on every pool that has it on and let the runners
   placed with it finish: the older build cannot read the setting. No
   migration. (#394)
+- After a downgrade, a token that holds `timing:read` stops working for all its
+  scopes. (#505)
 
 ### Added
+- **A token can read CI job timing and nothing else.** The new scope
+  `timing:read` opens one new route, `GET /api/v1/fleet/job-timing`: for each
+  runner pool, how many jobs finished in the last `1h`, `24h` or `7d`, with
+  histograms of how long they waited and how long they ran. No other scope
+  includes it, so existing tokens gain nothing. No migration. See
+  [CI job timing](docs/fleet-api.md#ci-job-timing). (#505)
 - **The size of a pool's in-memory `/tmp` is a setting.** It was fixed at 1024
   MiB, so a job that needed more failed with "No space left on device". A pool's
   settings now have **In-memory /tmp** and **/tmp size** under Fleet execution
@@ -338,6 +352,16 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **The Tart agent is no longer installed as a background process.** macOS gave it
+  so little CPU and disk access that its health check could miss the runner
+  manager's 5-second limit, and no macOS runner started on an idle Mac. The
+  launchd template now says `Standard`, and the fleet agent's says
+  `Interactive`, as its installer already did. (#483)
+- A macOS pool that waits because the Tart agent did not answer in time says so
+  in its event, with the time limit, instead of "The runner host has no safe
+  capacity available". (#483)
+- `scripts/fleet-enroll-bot.sh` no longer puts the API token on curl's command
+  line, where other users of the machine could read it. (#220)
 - A restart of GridOps could keep a healthy machine out of use for 15 minutes:
   the runner starts it broke off counted as the machine's failures and closed
   its start gate. They are still retried, but no longer count, and fleet health

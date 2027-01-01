@@ -14,6 +14,7 @@
     { "name": "fleet-retire", "description": "Retire a machine (token scope `fleet:retire` with guard rails, or cookie)" },
     { "name": "fleet-admin", "description": "Cookie-only administration (API tokens, rotation); a bearer token gets `403 token_not_accepted`" },
     { "name": "fleet-recover", "description": "Issue a recovery code for a known machine (token scope `fleet:recover`, or cookie)" },
+    { "name": "timing-read", "description": "Read CI job timing per pool, and nothing else (token scope `timing:read` or cookie)" },
     { "name": "pools", "description": "Runner pools (token scope `pools:read` or `pools:manage`, or cookie), with the web form's validation and the token owner's installation access" },
     { "name": "operations", "description": "Durable operation status (token scope `fleet:read` or cookie)" },
     { "name": "agent-protocol", "description": "Host-agent protocol; bearer host credential, not an API token" },
@@ -27,7 +28,7 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Scoped API token: `gat_` followed by 43 base64url characters. Created by an administrator; scopes are fleet:read, fleet:enroll, fleet:approve, fleet:operate, fleet:retire, pools:read, pools:manage and fleet:recover. No scope implies another. The owner must still be a system administrator on every request."
+        "description": "Scoped API token: `gat_` followed by 43 base64url characters. Created by an administrator; scopes are fleet:read, fleet:enroll, fleet:approve, fleet:operate, fleet:retire, pools:read, pools:manage, fleet:recover and timing:read. No scope implies another. The owner must still be a system administrator on every request."
       },
       "cookieAuth": {
         "type": "apiKey",
@@ -143,7 +144,7 @@
           },
           {
             "type": "object",
-            "properties": { "kind": { "const": "scope" }, "requiredScope": { "type": "string", "enum": ["fleet:read", "fleet:enroll", "fleet:approve", "fleet:operate", "fleet:retire", "pools:read", "pools:manage", "fleet:recover"] } },
+            "properties": { "kind": { "const": "scope" }, "requiredScope": { "type": "string", "enum": ["fleet:read", "fleet:enroll", "fleet:approve", "fleet:operate", "fleet:retire", "pools:read", "pools:manage", "fleet:recover", "timing:read"] } },
             "required": ["kind", "requiredScope"], "additionalProperties": false
           },
           {
@@ -2787,6 +2788,70 @@
           "401": { "description": "Not signed in, or the token is not live", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
           "403": { "description": "The caller is not a system administrator, or the token lacks `fleet:read`", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
           "503": { "description": "The health source failed or took over 2 seconds, on this request or within the last 30 seconds, and there is no response under 10 minutes old to serve (a younger one is served as a 200 with `stale: true`)", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "default": { "$ref": "#/components/responses/ErrorResponse" }
+        }
+      }
+    },
+    "/api/v1/fleet/job-timing": {
+      "get": {
+        "tags": ["timing-read"],
+        "summary": "CI job counts, wait and run-time histograms per pool",
+        "description": "For each runner pool, how many CI jobs finished in the window, with a histogram of how long they waited for a runner and one of how long they ran, over the same hours as `GET /api/v1/fleet/health`. Jobs on runners GridOps does not manage are left out. Administrators only (a member gets `403 forbidden`). The response is cached per window for 30 seconds. A computation that fails, or takes over 2 seconds, is a `503 dependency_unavailable`, never an older response, and the window is not computed again for 30 seconds. See docs/fleet-api.md, CI job timing.",
+        "security": [{ "bearerAuth": ["timing:read"] }, { "cookieAuth": [] }],
+        "parameters": [
+          { "name": "window", "in": "query", "required": false, "description": "The window the jobs finished in. Anything else, or another parameter, is a 400.", "schema": { "type": "string", "enum": ["1h", "24h", "7d"], "default": "24h" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "The job timing of each pool with jobs in the window, in `poolId` order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "window": { "type": "string", "enum": ["1h", "24h", "7d"] },
+                    "generatedAt": { "type": "integer", "description": "Milliseconds since 1970" },
+                    "from": { "type": "integer", "description": "The first whole hour inside the window" },
+                    "to": { "type": "integer" },
+                    "bucketLowerBoundsMs": { "type": "array", "description": "The lower bound of each histogram bucket; the last bucket has no upper bound", "items": { "type": "integer", "minimum": 0 }, "minItems": 9, "maxItems": 9 },
+                    "pools": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "poolId": { "type": "string" },
+                          "jobs": { "type": "integer", "minimum": 1, "description": "The sum of each histogram" },
+                          "waitHistogram": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 9, "maxItems": 9 },
+                          "durationHistogram": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 9, "maxItems": 9 }
+                        },
+                        "required": ["poolId", "jobs", "waitHistogram", "durationHistogram"], "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": ["window", "generatedAt", "from", "to", "bucketLowerBoundsMs", "pools"], "additionalProperties": false
+                },
+                "example": {
+                  "window": "24h",
+                  "generatedAt": 1795216200000,
+                  "from": 1795132800000,
+                  "to": 1795216200000,
+                  "bucketLowerBoundsMs": [0, 10000, 30000, 60000, 120000, 300000, 600000, 1200000, 2400000],
+                  "pools": [
+                    {
+                      "poolId": "7c9e6679-7425-40de-944b-e07fc1f90a01",
+                      "jobs": 7,
+                      "waitHistogram": [4, 1, 1, 0, 0, 0, 0, 0, 1],
+                      "durationHistogram": [0, 0, 1, 1, 1, 3, 1, 0, 0]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": { "description": "The window is not one of `1h`, `24h` or `7d`, or the query has another parameter; `details.field` names the three", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "Not signed in, or the token is not live", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "403": { "description": "The caller is not a system administrator, or the token lacks `timing:read`", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "503": { "description": "The data could not be read or took over 2 seconds, on this request or within the last 30 seconds", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
           "default": { "$ref": "#/components/responses/ErrorResponse" }
         }
       }

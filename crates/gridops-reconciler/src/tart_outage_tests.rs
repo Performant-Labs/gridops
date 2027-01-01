@@ -1371,3 +1371,190 @@ async fn a_pool_in_backoff_when_the_mac_went_away_is_back_in_backoff_without_the
     );
     setup.finish().await
 }
+
+// ---------------------------------------------------------------------------
+// A slow agent is told apart from a full host (#483).
+// ---------------------------------------------------------------------------
+
+/// The manager's time limit in these tests. Not the real one, so that a
+/// limit the reconciler did not get from the manager shows.
+const LIMIT_SECONDS: u64 = 7;
+const MISSED_LIMIT: &str = "did not answer within 7 seconds";
+
+/// The one event that says `pool_id` began to wait: its message and metadata.
+async fn wait_event(setup: &Setup, pool_id: &str) -> Result<(String, Value)> {
+    let events: Vec<(String, String)> = sqlx::query_as(
+        "SELECT message,metadata FROM runner_events WHERE pool_id=? AND event='Runner provisioning waiting'",
+    )
+    .bind(pool_id)
+    .fetch_all(&setup.app.database)
+    .await?;
+    let [(message, metadata)] = events.as_slice() else {
+        bail!("{pool_id} did not begin to wait once: {events:#?}");
+    };
+    Ok((message.clone(), serde_json::from_str(metadata)?))
+}
+
+fn says_capacity(text: &str) -> bool {
+    text.to_lowercase().contains("capacity")
+}
+
+/// A pass during which the Mac's agent answers the runner list, but the
+/// manager refuses the Tart admission with `refusal` (`503`).
+async fn pass_with_refused_admission(refusal: Value) -> Result<Setup> {
+    let setup = Setup::new("", tart_lane::SLOT_WATCH_INTERVAL).await?;
+    *setup
+        .manager
+        .tart_admission_error
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(refusal);
+    // The Docker host is full in the same pass, and must still say so.
+    setup.manager.refuse_docker.store(true, Ordering::SeqCst);
+    tokio::time::timeout(PASS_LIMIT, run_pass(&setup.app)).await?;
+    assert_eq!(pool_state(&setup, "pool-mac").await?.0, "waiting");
+    Ok(setup)
+}
+
+/// The fault of #483: a busy Mac answers the list, then takes longer over its
+/// health than the manager waits, and the pool said the host had no capacity
+/// although no VM ran. Its event, the event's reason and the pool's reason
+/// say that the agent did not answer and how long the manager waited, without
+/// the agent's address. A host that is full still says so.
+#[tokio::test]
+async fn a_start_the_agent_was_too_slow_to_admit_waits_for_an_answer_not_for_capacity() -> Result<()>
+{
+    let setup = pass_with_refused_admission(json!({
+        "code": "tart_agent_unavailable",
+        "error": "Tart agent is unavailable: error sending request for url (http://192.0.2.10:8787/v1/health)",
+        "timeLimitSeconds": LIMIT_SECONDS,
+    }))
+    .await?;
+
+    let (message, metadata) = wait_event(&setup, "pool-mac").await?;
+    assert!(
+        message.contains(MISSED_LIMIT) && !says_capacity(&message),
+        "the event does not say the agent missed its limit: {message}"
+    );
+    let reason = metadata["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("[tart_agent_unavailable]") && reason.contains(MISSED_LIMIT),
+        "{metadata}"
+    );
+    let (_, shown) = pool_state(&setup, "pool-mac").await?;
+    assert!(
+        shown
+            .as_deref()
+            .is_some_and(|reason| reason.contains(MISSED_LIMIT)),
+        "the pool's reason: {shown:?}"
+    );
+    assert_eq!(
+        leaked(&served_text(&setup).await?),
+        Vec::<&String>::new(),
+        "the Tart agent's address is served"
+    );
+
+    let (full, _) = wait_event(&setup, "pool-linux").await?;
+    assert!(says_capacity(&full), "a full host does not say so: {full}");
+    setup.finish().await
+}
+
+/// An agent that could not be asked for another reason than time (the
+/// connection was refused), or a manager that does not name its limit yet:
+/// the event says the agent is unavailable. It names no limit and does not
+/// blame capacity.
+#[tokio::test]
+async fn a_start_refused_without_a_time_limit_waits_for_the_agent_not_for_capacity() -> Result<()> {
+    let setup = pass_with_refused_admission(json!({
+        "code": "tart_agent_unavailable",
+        "error": "Tart agent is unavailable: it could not be reached or stopped answering.",
+    }))
+    .await?;
+    let (message, _) = wait_event(&setup, "pool-mac").await?;
+    assert!(
+        message.contains("it could not be reached or stopped answering")
+            && !message.contains("within")
+            && !says_capacity(&message),
+        "the event does not say the agent is unavailable: {message}"
+    );
+    setup.finish().await
+}
+
+/// The limit is the only thing taken from the manager's answer, and only as
+/// a whole number: anything else there could carry the agent's address into
+/// a text the API serves.
+#[test]
+fn a_time_limit_is_named_only_when_the_manager_gives_a_whole_number() {
+    let failure = |limit: Value| {
+        manager_failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "code": "tart_agent_unavailable", "error": "slow", "timeLimitSeconds": limit })
+                .to_string(),
+        )
+    };
+    let named = failure(json!(LIMIT_SECONDS));
+    assert!(named.contains(MISSED_LIMIT), "{named}");
+    for limit in [
+        Value::Null,
+        json!("7 seconds for http://192.0.2.10:8787"),
+        json!(-7),
+        json!(7.5),
+    ] {
+        let fixed = failure(limit.clone());
+        assert!(
+            fixed.ends_with(TART_AGENT_UNAVAILABLE_REASON),
+            "a limit of {limit} gave {fixed}"
+        );
+    }
+}
+
+/// The runner list itself timed out. A macOS pool placed host-first with no
+/// machine ready waits, and its event says the agent did not answer in time
+/// instead of blaming capacity; the pool the pass skips gives the same
+/// reason. When the manager names no limit the event still says the agent
+/// cannot be reached.
+#[tokio::test]
+async fn a_pool_kept_waiting_by_a_list_the_agent_did_not_answer_does_not_blame_capacity()
+-> Result<()> {
+    let mut timed_out = crate::start_tests::tart_unreachable();
+    timed_out["timeLimitSeconds"] = json!(LIMIT_SECONDS);
+    for (error, says) in [
+        (timed_out, MISSED_LIMIT),
+        (
+            crate::start_tests::tart_unreachable(),
+            "its agent cannot be reached",
+        ),
+    ] {
+        let setup = Setup::new(
+            &format!(
+                r#"{SECOND_MAC_POOL}
+                   INSERT INTO pool_execution_profiles (id,pool_id,name,enabled,runtime_kind,execution_os,architecture,mode,image,cpu_millis,memory_mib,disk_bytes,placement,created_at,updated_at)
+                     VALUES ('40000000-0000-4000-8000-0000000000cc','pool-mac','macos',1,'tart_vm','macos','arm64','ephemeral','base',4000,4096,0,'host_first',1,1);"#
+            ),
+            tart_lane::SLOT_WATCH_INTERVAL,
+        )
+        .await?;
+        *setup
+            .manager
+            .tart_down_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = error;
+        setup.manager.tart_down.store(true, Ordering::SeqCst);
+        tokio::time::timeout(PASS_LIMIT, run_pass(&setup.app)).await?;
+
+        let (message, _) = wait_event(&setup, "pool-mac").await?;
+        assert!(
+            message.contains(says) && !says_capacity(&message),
+            "the event does not say {says:?}: {message}"
+        );
+        let (state, reason) = pool_state(&setup, "pool-mac-2").await?;
+        assert_eq!(state, "provider-unavailable");
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains(says)),
+            "the skipped pool's reason does not say {says:?}: {reason:?}"
+        );
+        setup.finish().await?;
+    }
+    Ok(())
+}
