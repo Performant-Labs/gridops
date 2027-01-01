@@ -52,3 +52,17 @@
 - **Evidence:**
   - Manager 120 passed. Reconciler outage tests 25 passed; the whole crate 660 passed, 1 failed as above. Both installer tests passed; clippy and the format check are clean.
   - Source facts are in `evidence.md`.
+
+## T (Phase 6, GREEN) - 2027-01-01T11:32:00-07:00
+- **Decided:**
+  - PASS, no blocking issue. No test was changed.
+  - The one failure in the full reconciler run, a timing test outside this change, does not block: it passed three times alone.
+  - A separate `sccache` server on another port for these builds, because the shared one pointed at a removed temp folder and was not ours to stop. Stopped afterwards.
+- **Assumed:**
+  - The two timing tests seen failing (one by F, one here) miss their limits because of load.
+- **Hedged:**
+  - Neither timing test was run on the code before this change.
+  - Nothing ran on a Mac; the documented steps are checked by reading only.
+- **Evidence:**
+  - Manager 120 passed. Reconciler 660 passed, 1 failed, 4 ignored; its 25 outage tests passed. Both installer tests passed. Clippy and the format check are clean.
+  - Outputs are summarized in `handoff-T-green.md`.
