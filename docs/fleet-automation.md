@@ -516,10 +516,10 @@ eval "$(scripts/fleet-enroll-bot.sh recover <host-id>)"      # → code=, enroll
 It reads `GRIDOPS_URL` and `GRIDOPS_API_TOKEN` from the environment only,
 refuses non-HTTPS URLs unless `GRIDOPS_ALLOW_INSECURE=1` (loopback
 development), prints the one-time code to stdout only, never echoes the
-token, generates a fresh `Idempotency-Key` per `issue` (set
-`GRIDOPS_IDEMPOTENCY_KEY` to replay one), retries `approve` on
-`revision_conflict`, and exits non-zero with the fleet error code on
-failure.
+token or puts it on a command line, generates a fresh `Idempotency-Key`
+per `issue` (set `GRIDOPS_IDEMPOTENCY_KEY` to replay one), retries
+`approve` on `revision_conflict`, and exits non-zero with the fleet error
+code on failure.
 
 ## Audit
 

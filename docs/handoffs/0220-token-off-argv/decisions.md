@@ -33,3 +33,16 @@
   - RED: 38 failing checks, 27 passing guards. A reference repair in scratch passes all; 6 wrong repairs each fail.
 
 - **Waiver:** the T-red commit asked the pre-commit hook to skip its type check (AFTERSIGHT_RED_COMMIT=T-red): its tests come before their code.
+
+## F (Phase 5, Implementation) - 2027-01-01T10:48:03-07:00
+- **Decided:**
+  - `request` pipes the header from `printf` into curl's `-K -`, as `scripts/release-preflight.sh` does. Nothing else in it changed.
+  - The refusal of a quote, a backslash or a control character is a `case` right after the "is required" check.
+  - One clause in `docs/fleet-automation.md` says the token is not put on a command line (A, finding 9, optional).
+- **Assumed:**
+  - `printf` is built into `sh`, as A and T assumed. A shell without it would start a program with the token as an argument.
+- **Hedged:**
+  - The `approve` retry, the docs examples and the unchecked tokens in two sibling scripts are named in `handoff-F.md`, not changed.
+- **Evidence:**
+  - `scripts/test-fleet-enroll-bot.sh` passes under dash and bash; the 4 script tests in `fleet_http` pass and leave no temp files.
+  - With the real curl and a local echo server, the header arrived exactly as given for 4 kinds of token.
