@@ -106,6 +106,7 @@ const waitingReason: Record<string, string> = {
   machines_under_pressure: "Every matching machine is under memory or CPU pressure.",
   machines_failing_starts: "The matching machines keep failing to start runners, so none takes new ones for a while. Open a machine to see why.",
   machines_busy_preparing: "The matching machines are still preparing earlier runners. This runner is placed as soon as one of them is started.",
+  machine_held_for_a_larger_request: "The machine with room is kept for a larger runner that has waited over an hour. This runner is placed once that one has its place, or when another machine has room.",
   physical_resource_exhausted: "Matching machines don’t have enough free CPU, memory or disk.",
   child_resource_exhausted: "The machine’s VM or container budget is full.",
   pool_capacity_exhausted: "The pool is at its maximum runner count.",

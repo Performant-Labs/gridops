@@ -1,0 +1,21 @@
+{
+  "scene": "base-fallback",
+  "viewport": 768,
+  "url": "http://127.0.0.1:4477/runner-pools/0f000004-0000-4000-8000-000000000001/settings",
+  "sidewaysScroll": false,
+  "textClipped": false,
+  "calloutHeightPx": 42,
+  "calloutText": "1 runner is waiting for a machine | No machine can take it yet. Check machines",
+  "axe": [
+    {
+      "id": "label-content-name-mismatch",
+      "impact": "serious",
+      "nodes": 2
+    },
+    {
+      "id": "region",
+      "impact": "moderate",
+      "nodes": 1
+    }
+  ]
+}

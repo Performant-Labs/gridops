@@ -492,7 +492,7 @@ mod tests {
         .fetch_one(&pool)
         .await?
         .get::<i64, _>("count");
-        assert_eq!(tables, 83);
+        assert_eq!(tables, 84);
         // #344: the daily cache-gate scan's latest result per repository.
         assert!(table_exists(&pool, "cache_gate_scans").await?);
         assert!(table_exists(&pool, "cache_gate_findings").await?);
@@ -500,6 +500,8 @@ mod tests {
         // queues those that ended before the queue existed.
         assert!(table_exists(&pool, "placement_finish_queue").await?);
         assert!(table_exists(&pool, "placement_finish_sweep").await?);
+        // #477: the platforms that wait for room, and the machine held for one.
+        assert!(table_exists(&pool, "fleet_room_waits").await?);
         // A rebuild of `workload_placements` or `runners` would drop these
         // without an error, and ended placements would never be finished.
         let triggers: Vec<String> = sqlx::query_scalar(

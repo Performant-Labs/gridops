@@ -919,7 +919,10 @@ its retention cleanup on each pass.
 - Commands go to the agent earliest deadline first, then oldest, one at a
   time; a machine holds at most `maxPendingPrepares` runners prepared but not
   yet started (1 unless set with its budget), and a runner beyond it waits
-  with the queue reason `machines_busy_preparing`. A pending command whose
+  with the queue reason `machines_busy_preparing`. One that the only machine with
+  room can't have, since that is [kept for a larger
+  runner](#runners-that-need-more-room-than-comes-free-at-once), waits with
+  `machine_held_for_a_larger_request`. A pending command whose
   deadline comes before it can be delivered is cancelled and records a
   `fleet.command.undelivered` event on its host, with `kind`,
   `placement_id`, `allowed_ms`, `elapsed_ms` and `delivery_margin_ms` in its
@@ -1111,6 +1114,10 @@ the pool or its machines. Fleet health has the same as the concern
 `empty-places:<pool>`. `emptyPlaces` is `null` when it could not be read, which
 is not the same as no empty places.
 
+Places on a machine that is [kept for a larger
+runner](#runners-that-need-more-room-than-comes-free-at-once) are counted like any
+others, usually as `slow_refill`. They are empty on purpose, until that runner is placed.
+
 Runners that are being started, or are ready and have no job yet, count for the
 oldest waiting jobs, so `machines` stays empty while every job has one on its
 way. A machine that was away counts from its return. The end of pressure has no
@@ -1185,7 +1192,9 @@ runners that wait for the old one are asked for again.
   the pool too: its waiting runners are tried again right before one of another
   pool takes a place.
 - No place is held empty. When the pool has nothing waiting, is at its maximum
-  or needs more room than came free, the other pools get the place.
+  or needs more room than came free, the other pools get the place. Only a platform
+  that has waited an hour for room [has a machine
+  held](#runners-that-need-more-room-than-comes-free-at-once), whichever pool it is in.
 - The other pools don't starve: the pool takes no more than its own maximum, and
   a platform of another pool that got no place for about 50 to 60 minutes gets
   the next one that suits it. That turn is one try, for the platform's oldest
@@ -1200,6 +1209,43 @@ runners that wait for the old one are asked for again.
 Before a rollback to a GridOps from before this setting, switch it off on every
 pool. An older version does not know the stored setting and places no runner for
 a pool that has it on.
+
+## Runners that need more room than comes free at once
+
+On a full machine room comes back one runner at a time. A runner that needs the
+room of several would wait for as long as smaller ones take each place first. So
+it has a bound: **once a platform of a pool has waited an hour for room, one
+machine is held for it, and takes no runner of another platform until one of the
+waiting platform's is placed.** There is nothing to switch on (#477).
+
+- The wait begins when a machine that could run the platform's runner has no room
+  for it, and ends with the platform's next placement, on any machine. A request
+  is given up after ten minutes and made anew; the wait goes on. If nobody asks
+  for 30 minutes, it is forgotten.
+- After the hour the platform's requests are tried before all others. If none
+  fits, the held machine is the one that lacks the least of the CPU, memory and
+  disk needed. Its free room only grows, so the runner is placed after an hour
+  plus the time until enough of that machine's runners have ended. If another
+  machine comes closer, that one is held instead.
+- At most one machine of the whole fleet is held at a time, for the platform that
+  has waited longest. The next one has its turn after it. A platform that no
+  machine could take is passed over: its pool is paused or at its maximum, or the
+  runner is larger than any machine without its persistent runners.
+- Runners that run are not stopped. All other machines take runners as before. A
+  runner that only the held machine has room for waits with the queue reason
+  `machine_held_for_a_larger_request`.
+- The room left empty is less than one runner of the waiting platform. Only when
+  the machine has room, but still prepares an earlier runner, is it more, until
+  that prepare ends.
+- When the platform's request is given up, the machine stays held for up to five
+  minutes, so that the room is still there when the pool asks again.
+- Fix sandboxes are not runners of a pool. They may use the held machine, and the
+  waiting runner then also waits for them to end.
+- An idle runner on the held machine gives its room back only after its next job
+  or its idle limit.
+- When GridOps [picks a pool for a job](#choose-first-and-choose-last-pools), room
+  on the held machine counts as free. So a job can go to a pool pinned to that
+  machine and wait there, while another pool has room.
 
 ## Choose-first and choose-last pools
 

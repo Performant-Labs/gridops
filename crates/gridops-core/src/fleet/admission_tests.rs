@@ -4949,6 +4949,8 @@ mod turns_tests;
 
 #[path = "admission_lock_tests.rs"]
 mod lock_tests;
+#[path = "admission_room_tests.rs"]
+mod room_tests;
 #[path = "admission_shared_tests.rs"]
 mod shared_tests;
 

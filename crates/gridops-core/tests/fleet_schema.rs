@@ -998,6 +998,59 @@ async fn deleting_a_pool_takes_its_finished_fleet_history_with_it() -> Result<()
     db.close().await
 }
 
+/// 0071 (#477): one wait for room per platform, which goes with the platform.
+/// The machine held for it is a machine of the fleet, or none.
+#[tokio::test]
+async fn a_platform_has_one_wait_for_room_and_it_goes_with_the_platform() -> Result<()> {
+    let db = Database::ready().await?;
+    let column = |name: &str, kind: &str, required: i64, key: i64| {
+        (name.to_owned(), kind.to_owned(), required, None, key)
+    };
+    assert_eq!(
+        columns(&db.pool, "fleet_room_waits").await?,
+        [
+            column("profile_id", "TEXT", 1, 1),
+            column("pool_id", "TEXT", 1, 2),
+            column("waiting_since", "INTEGER", 1, 0),
+            column("seen_at", "INTEGER", 1, 0),
+            column("held_host_id", "TEXT", 0, 0),
+        ]
+    );
+    let wait = "INSERT INTO fleet_room_waits (profile_id,pool_id,waiting_since,seen_at)
+                VALUES ('40000000-0000-4000-8000-000000000001','legacy-pool',1,1)";
+    sqlx::query(wait).execute(&db.pool).await?;
+    rejected(&db.pool, wait).await;
+    rejected(
+        &db.pool,
+        "INSERT INTO fleet_room_waits (profile_id,pool_id,waiting_since,seen_at)
+         VALUES ('40000000-0000-4000-8000-000000000001','another-pool',1,1)",
+    )
+    .await;
+    rejected(
+        &db.pool,
+        "UPDATE fleet_room_waits SET held_host_id='not-a-machine'",
+    )
+    .await;
+    sqlx::query("UPDATE fleet_room_waits SET held_host_id='10000000-0000-4000-8000-000000000001'")
+        .execute(&db.pool)
+        .await?;
+    // A platform without work of its own, deleted alone: its pool stays.
+    sqlx::raw_sql(
+        "INSERT INTO pool_execution_profiles (id,pool_id,name,enabled,runtime_kind,execution_os,architecture,mode,image,cpu_millis,memory_mib,disk_bytes,created_at,updated_at)
+           VALUES ('40000000-0000-4000-8000-000000000002','legacy-pool','Docker x64',1,'docker','linux','x64','ephemeral','runner:fixture',1000,1024,1073741824,1,1);
+         INSERT INTO fleet_room_waits (profile_id,pool_id,waiting_since,seen_at)
+           VALUES ('40000000-0000-4000-8000-000000000002','legacy-pool',1,1);
+         DELETE FROM pool_execution_profiles WHERE id='40000000-0000-4000-8000-000000000002';",
+    )
+    .execute(&db.pool)
+    .await?;
+    let left: Vec<String> = sqlx::query_scalar("SELECT profile_id FROM fleet_room_waits")
+        .fetch_all(&db.pool)
+        .await?;
+    assert_eq!(left, ["40000000-0000-4000-8000-000000000001"]);
+    db.close().await
+}
+
 /// Every table that references `fleet_ci_targets(id)` (0022). They are not
 /// rebuilt, so their foreign keys must survive the `fleet_ci_targets` rebuild.
 const TARGET_REFERRERS: [&str; 7] = [

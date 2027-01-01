@@ -5,7 +5,8 @@
 //! doesn't hold its request as well as those of the other jobs. Room that something else
 //! took no longer counts. A request that needs more room than one runner frees costs a
 //! runner in each pass until it fits, as it did before #437: places come back one at a
-//! time, and smaller requests may take each of them first (#477).
+//! time, and smaller requests may take each of them first, until the request's platform has
+//! waited an hour and admission holds a machine for it (#477, `fleet::admission::hold`).
 //!
 //! Which request a runner went for is not noted: a pool makes new ones all the time,
 //! and any of them may be the one a job waits for.
@@ -268,10 +269,12 @@ impl Coming {
     /// tries before it, with a job or without, both when all the room comes back at once
     /// and when it comes one place at a time. Otherwise its job costs a warm runner more.
     /// One that needs the room of several runners never does: a smaller one behind it may
-    /// take each place as it comes back. It can still wait a few passes longer than for a
-    /// runner of its own when one before it whose pool is full gets a place there from a
-    /// runner that finishes elsewhere, which is taken to need no room, or when some places
-    /// come back one at a time and then several at once.
+    /// take each place as it comes back, until admission holds a machine for it (#477). While
+    /// it does, room on that machine still counts here for the smaller ones, which can't have
+    /// it. A request can still wait a few passes longer than for a runner of its own when one
+    /// before it whose pool is full gets a place there from a runner that finishes elsewhere,
+    /// which is taken to need no room, or when some places come back one at a time and then
+    /// several at once.
     pub(super) fn without_a_place(
         &self,
         order: &[InLine],
