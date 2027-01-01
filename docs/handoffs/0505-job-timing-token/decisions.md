@@ -13,3 +13,15 @@
     the same 2 s limit; it was not measured.
 - **Evidence:**
   - Read #505, the brief, and the files under "Patterns referenced" in `handoff-A.md`. Nothing was built or run.
+
+## A (Phase 3, up-front plan review, round 2) - 2027-01-01T09:11:30-07:00
+- **Decided:**
+  - PASS. Amendment 1 and the Reuse section resolve every blocking finding of round 1.
+  - Four notes for T and F, none blocking: a call counter of its own in the fake, the route's name in the shared log line,
+    `computed_at` from `now`, and one row in each of the two route tables.
+- **Assumed:**
+  - Where an older line of the brief differs from Amendment 1 or the corrections, the newer text governs.
+- **Hedged:**
+  - The cost of `window_rows` for the new route is still not measured; the 2 s limit and the 30 s cache bound it.
+- **Evidence:**
+  - Read the amended brief, #505 and the files under "Patterns referenced" in `handoff-A.md`. Nothing was built or run.
