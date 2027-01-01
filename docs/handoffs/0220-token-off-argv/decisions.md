@@ -46,3 +46,16 @@
 - **Evidence:**
   - `scripts/test-fleet-enroll-bot.sh` passes under dash and bash; the 4 script tests in `fleet_http` pass and leave no temp files.
   - With the real curl and a local echo server, the header arrived exactly as given for 4 kinds of token.
+
+## T (Phase 6, GREEN) - 2027-01-01T11:04:30-07:00
+- **Decided:**
+  - PASS, with no blocking issue. No test and no production code changed.
+  - The 14 `gridops-manager` failures under the leak check are the environment's (socket path too long), not this change's: the crate passes alone.
+- **Assumed:**
+  - CI's shorter temporary path keeps those socket tests within the limit.
+- **Hedged:**
+  - The web tests and Playwright were not run: no web file changed.
+  - The `approve` retry, the docs examples and the two sibling scripts' unchecked tokens stay for the report.
+- **Evidence:**
+  - Script checks: 65 ok under dash and bash. Seven changes to a scratch copy of the script each make them fail.
+  - Workspace: fmt and clippy clean; 2471 passed and 14 failed (`SUN_LEN`) with no temporary files left; `gridops-manager` alone 118 passed.

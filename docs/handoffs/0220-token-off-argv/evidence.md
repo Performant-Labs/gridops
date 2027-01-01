@@ -13,3 +13,12 @@
   **Source:** `scripts/fleet-enroll-bot.sh:37`
   **Verbatim excerpt:**
   > TOKEN="${GRIDOPS_API_TOKEN:-}"
+- **Fact:** the "refused write" check relies on `activate` calling `request` outside a command substitution, so a refusal inside `request` must end the script itself.
+  **Source:** `scripts/fleet-enroll-bot.sh:249-250`
+  **Verbatim excerpt:**
+  >   for backend in $backends; do
+  >     request POST "/hosts/$host/backends/$backend/enabled" '' '{"enabled":true}' >/dev/null
+- **Fact:** CI runs each Rust part through this line, so the Rust runner of the script test runs on every pull request that runs the Rust jobs.
+  **Source:** `.github/workflows/ci.yml:311`
+  **Verbatim excerpt:**
+  >         run: sh scripts/check-temp-leaks.sh node scripts/rust-test-parts.mjs run ${{ matrix.part }}
