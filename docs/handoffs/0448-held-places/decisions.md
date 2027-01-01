@@ -82,3 +82,15 @@
   - No build or test was run in this phase; T's results stand.
 - **Evidence:**
   - `git diff 6c1c2f78 cc27f53e`; searches for other uses of the #434 rule, held-allocation predicates, event titles, the steps and the users of `RunnerRow`.
+
+## U (Phase 8, UI walkthrough) - 2027-01-01T12:17:09-07:00
+- **Decided:**
+  - PASS: the built console behaves as the wireframe says in every state walked.
+  - The hidden badges on marked rows below 1280 px are accepted.
+- **Assumed:**
+  - The real API answers as its `fleet_http` tests show; the walkthrough used made-up answers.
+- **Hedged:**
+  - The real server was not built: the shared compiler cache points at a finished run's removed temp folder.
+  - A long runner name is cut on a marked row at 1024 and 1280 px; left to S.
+- **Evidence:**
+  - `handoff-U.md`; screenshots in the run's e2e artifact folder.
