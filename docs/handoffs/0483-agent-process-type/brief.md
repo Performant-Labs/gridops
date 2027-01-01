@@ -2,6 +2,8 @@
 
 Rigor: in-session. Test first. The story has no UI surface.
 
+- Title (Conventional Commit): fix(deploy): the Tart agent is not a background process, and its missing answer is named
+
 ## The story
 
 Read #483 with its comments first. On a Mac whose Tart agent was installed from `deploy/launchd/dev.gridops.tart-agent.plist`, no macOS runner started any more: the pool said "The runner host has no safe capacity available" although no VM ran. The template sets `ProcessType` to `Background`, macOS then gives the agent little CPU and slow disk access, its health check (it runs `ps -axww -o user=,args=` and three more commands) went over the manager's `TART_AGENT_READ_TIMEOUT` of 5 s, and the manager took the agent for not answering. With `ProcessType` set to `Standard` and the agent restarted, both waiting runners started within half a minute.
