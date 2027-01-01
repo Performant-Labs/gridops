@@ -20,6 +20,10 @@
 //! serves stale or 503 meanwhile. The live part is read once per
 //! computation, and misses on several windows at once share the one live
 //! reading in flight; nothing of it is kept once it is read.
+//!
+//! #505: the job timing route (`job_timing.rs`) has the same source, clock
+//! and cache rules ([`WindowCaches`]), with its own entries. It has no stale
+//! answer: a failure there is a 503.
 
 use std::{
     fmt,
@@ -44,6 +48,7 @@ use gridops_core::{
     },
     fleet_health::{
         FleetHealth, FleetHealthSource, HealthWindow, LiveHealth, UnknownValue, assemble,
+        timing::{JobTiming, job_timing},
     },
 };
 use serde::Deserialize;
@@ -76,22 +81,35 @@ const COMPUTE_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_AFTER_FAILURE_MILLIS: i64 = 30 * 1_000;
 
 /// A cached response and when it was computed (the trusted clock's time).
-struct CachedHealth {
-    response: FleetHealth,
+struct Cached<T> {
+    response: T,
     computed_at: i64,
 }
 
+/// What a route serves at `now` after a failure, given its last good
+/// response. `None` is a 503.
+type AfterFailure<T> = fn(&Cached<T>, i64) -> Option<T>;
+
+/// Health's rule: the last good response marked stale while it is under 10
+/// minutes old.
+fn stale_health(last_good: &Cached<FleetHealth>, now: i64) -> Option<FleetHealth> {
+    (now - last_good.computed_at < STALE_MAX_AGE_MILLIS).then(|| {
+        let mut stale = last_good.response.clone();
+        stale.stale = true;
+        stale
+    })
+}
+
 /// What a window remembers: its last good response and its last failure.
-#[derive(Default)]
-struct WindowEntry {
-    last_good: Option<CachedHealth>,
+struct WindowEntry<T> {
+    last_good: Option<Cached<T>>,
     failed_at: Option<i64>,
 }
 
-impl WindowEntry {
+impl<T: Clone> WindowEntry<T> {
     /// The answer without calling the source: the fresh response, or within
     /// 30 s of a failure what a failure serves. `None`: compute.
-    fn answer(&self, now: i64) -> Option<Result<FleetHealth, ()>> {
+    fn answer(&self, now: i64, after_failure: AfterFailure<T>) -> Option<Result<T, ()>> {
         if let Some(entry) = &self.last_good {
             if now - entry.computed_at < CACHE_TTL_MILLIS {
                 return Some(Ok(entry.response.clone()));
@@ -99,23 +117,19 @@ impl WindowEntry {
         }
         match self.failed_at {
             Some(failed_at) if now - failed_at < RETRY_AFTER_FAILURE_MILLIS => {
-                Some(self.after_failure(now))
+                Some(self.after_failure(now, after_failure))
             }
             _ => None,
         }
     }
 
-    /// What a failure serves: the last good response marked stale while it
-    /// is under 10 minutes old, otherwise nothing (a 503).
-    fn after_failure(&self, now: i64) -> Result<FleetHealth, ()> {
-        match &self.last_good {
-            Some(entry) if now - entry.computed_at < STALE_MAX_AGE_MILLIS => {
-                let mut stale = entry.response.clone();
-                stale.stale = true;
-                Ok(stale)
-            }
-            _ => Err(()),
-        }
+    /// What a failure serves: the route's choice from the last good
+    /// response, otherwise nothing (a 503).
+    fn after_failure(&self, now: i64, after_failure: AfterFailure<T>) -> Result<T, ()> {
+        self.last_good
+            .as_ref()
+            .and_then(|last_good| after_failure(last_good, now))
+            .ok_or(())
     }
 }
 
@@ -123,15 +137,105 @@ impl WindowEntry {
 /// across an await, so a hit never waits; `computing` is held across one
 /// computation of this window, so concurrent misses share it, and a miss on
 /// one window never holds up another.
-#[derive(Default)]
-struct WindowCache {
-    entry: SyncMutex<WindowEntry>,
+struct WindowCache<T> {
+    entry: SyncMutex<WindowEntry<T>>,
     computing: Mutex<()>,
 }
 
-impl WindowCache {
-    fn entry(&self) -> std::sync::MutexGuard<'_, WindowEntry> {
+impl<T> WindowCache<T> {
+    fn new() -> Self {
+        Self {
+            entry: SyncMutex::new(WindowEntry {
+                last_good: None,
+                failed_at: None,
+            }),
+            computing: Mutex::new(()),
+        }
+    }
+
+    fn entry(&self) -> std::sync::MutexGuard<'_, WindowEntry<T>> {
         self.entry.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One route's cache of each window.
+struct WindowCaches<T> {
+    /// The route's name in the log and the timeout error.
+    name: &'static str,
+    after_failure: AfterFailure<T>,
+    hour: WindowCache<T>,
+    day: WindowCache<T>,
+    week: WindowCache<T>,
+}
+
+impl<T: Clone> WindowCaches<T> {
+    fn new(name: &'static str, after_failure: AfterFailure<T>) -> Self {
+        Self {
+            name,
+            after_failure,
+            hour: WindowCache::new(),
+            day: WindowCache::new(),
+            week: WindowCache::new(),
+        }
+    }
+
+    const fn window(&self, window: HealthWindow) -> &WindowCache<T> {
+        match window {
+            HealthWindow::Hour => &self.hour,
+            HealthWindow::Day => &self.day,
+            HealthWindow::Week => &self.week,
+        }
+    }
+
+    /// `window`'s response: the cached one, or `compute`'s as of the time it
+    /// is given. `Err` is a 503: it failed, or did within the last 30 s, and
+    /// the route serves nothing after a failure.
+    async fn get<F>(
+        &self,
+        window: HealthWindow,
+        clock: &dyn RegistryClock,
+        compute: impl FnOnce(i64) -> F,
+    ) -> Result<T, ()>
+    where
+        F: Future<Output = anyhow::Result<T>>,
+    {
+        let name = self.name;
+        let cache = self.window(window);
+        if let Some(answer) = cache.entry().answer(clock.now_millis(), self.after_failure) {
+            return answer;
+        }
+        // A miss: one computation per window at a time. Whoever waited here
+        // looks again first, since the one before may have just answered.
+        let _computing = cache.computing.lock().await;
+        let now = clock.now_millis();
+        if let Some(answer) = cache.entry().answer(now, self.after_failure) {
+            return answer;
+        }
+        let computed = match tokio::time::timeout(COMPUTE_TIMEOUT, compute(now)).await {
+            Ok(computed) => computed,
+            Err(_) => Err(anyhow::anyhow!(
+                "the {name} source took over {COMPUTE_TIMEOUT:?}"
+            )),
+        };
+        let mut entry = cache.entry();
+        match computed {
+            Ok(response) => {
+                entry.last_good = Some(Cached {
+                    response: response.clone(),
+                    computed_at: now,
+                });
+                entry.failed_at = None;
+                Ok(response)
+            }
+            Err(error) => {
+                tracing::warn!(error = ?error, "{name} source failed");
+                // When it failed (up to 2 s after it started): the 30 s, and
+                // the last response's age, count from now.
+                let failed_at = clock.now_millis();
+                entry.failed_at = Some(failed_at);
+                entry.after_failure(failed_at, self.after_failure)
+            }
+        }
     }
 }
 
@@ -197,27 +301,25 @@ impl LiveFlight {
     }
 }
 
-/// The per-window caches and the shared live reading.
-#[derive(Default)]
+/// Each route's per-window caches and the shared live reading.
 struct HealthCache {
-    hour: WindowCache,
-    day: WindowCache,
-    week: WindowCache,
+    health: WindowCaches<FleetHealth>,
+    job_timing: WindowCaches<JobTiming>,
     live: LiveFlight,
 }
 
-impl HealthCache {
-    fn window(&self, window: HealthWindow) -> &WindowCache {
-        match window {
-            HealthWindow::Hour => &self.hour,
-            HealthWindow::Day => &self.day,
-            HealthWindow::Week => &self.week,
+impl Default for HealthCache {
+    fn default() -> Self {
+        Self {
+            health: WindowCaches::new("fleet health", stale_health),
+            job_timing: WindowCaches::new("job timing", |_, _| None),
+            live: LiveFlight::default(),
         }
     }
 }
 
-/// The health endpoint's state on [`AppState`]: where the data comes from,
-/// the trusted clock the cache reads, and the per-window cache.
+/// The health and job timing endpoints' state on [`AppState`]: where the data
+/// comes from, the trusted clock the caches read, and the per-window caches.
 #[derive(Clone)]
 pub(crate) struct FleetHealthState {
     source: Arc<dyn FleetHealthSource>,
@@ -274,6 +376,18 @@ impl FleetHealthState {
         self.clock = clock;
         self
     }
+
+    /// The job timing of `window` (#505), cached as health is. `Err` is a
+    /// 503: a failure never serves the last answer.
+    pub(super) async fn job_timing(&self, window: HealthWindow) -> Result<JobTiming, ()> {
+        self.cache
+            .job_timing
+            .get(window, self.clock.as_ref(), |now| async move {
+                let rows = self.source.job_rows(window, now).await?;
+                Ok(job_timing(window, now, &rows))
+            })
+            .await
+    }
 }
 
 impl fmt::Debug for FleetHealthState {
@@ -284,17 +398,18 @@ impl fmt::Debug for FleetHealthState {
     }
 }
 
-/// The health endpoint's query: only `window`, which defaults to 24 h.
+/// The query of the health and job timing endpoints: only `window`, which
+/// defaults to 24 h.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct HealthParams {
-    window: Option<String>,
+    pub(super) window: Option<String>,
 }
 
 /// The 400 for anything but the three allowed `window` spellings: the
 /// bounded error contract carries the allowed values in the `InvalidField`
 /// details (the pattern `profiles` and `api_tokens` use).
-fn bad_window(context: RequestContext) -> FleetApiError {
+pub(super) fn bad_window(context: RequestContext) -> FleetApiError {
     match UpstreamText::new("window: 1h, 24h, 7d") {
         Ok(field) => context.error_with_details(
             ErrorCode::InvalidRequest,
@@ -306,7 +421,7 @@ fn bad_window(context: RequestContext) -> FleetApiError {
 
 /// The window the request asks for: absent is the default (24 h), anything
 /// but `1h`, `24h` or `7d` is a 400 naming the allowed values.
-fn requested_window(
+pub(super) fn requested_window(
     context: RequestContext,
     window: Option<&str>,
 ) -> Result<HealthWindow, FleetApiError> {
@@ -329,46 +444,15 @@ pub(super) async fn health(
     require_admin(&state, &context, user.principal()).await?;
     let window = requested_window(context, params.window.as_deref())?;
     let health = &state.fleet_health;
-    let cache = health.cache.window(window);
-    let unavailable = || context.error(ErrorCode::DependencyUnavailable);
-    if let Some(answer) = cache.entry().answer(health.clock.now_millis()) {
-        return answer.map(Json).map_err(|()| unavailable());
-    }
-    // A miss: one computation per window at a time. Whoever waited here
-    // looks again first, since the one before may have just answered.
-    let _computing = cache.computing.lock().await;
-    let now = health.clock.now_millis();
-    if let Some(answer) = cache.entry().answer(now) {
-        return answer.map(Json).map_err(|()| unavailable());
-    }
-    let computed = match tokio::time::timeout(COMPUTE_TIMEOUT, compute(health, window, now)).await {
-        Ok(computed) => computed,
-        Err(_) => Err(anyhow::anyhow!(
-            "the fleet health source took over {COMPUTE_TIMEOUT:?}"
-        )),
-    };
-    let mut entry = cache.entry();
-    match computed {
-        Ok(response) => {
-            entry.last_good = Some(CachedHealth {
-                response: response.clone(),
-                computed_at: response.generated_at,
-            });
-            entry.failed_at = None;
-            Ok(Json(response))
-        }
-        Err(error) => {
-            tracing::warn!(error = ?error, "fleet health source failed");
-            // When it failed (up to 2 s after it started): the 30 s, and the
-            // stale response's age, count from now.
-            let failed_at = health.clock.now_millis();
-            entry.failed_at = Some(failed_at);
-            entry
-                .after_failure(failed_at)
-                .map(Json)
-                .map_err(|()| unavailable())
-        }
-    }
+    health
+        .cache
+        .health
+        .get(window, health.clock.as_ref(), |now| {
+            compute(health, window, now)
+        })
+        .await
+        .map(Json)
+        .map_err(|()| context.error(ErrorCode::DependencyUnavailable))
 }
 
 /// The one computation a cache miss needs: the windowed half from the

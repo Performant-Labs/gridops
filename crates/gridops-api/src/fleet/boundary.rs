@@ -126,6 +126,12 @@ impl RouteScope for Recover {
     const REQUIRED: Option<ApiTokenScope> = Some(ApiTokenScope::FleetRecover);
 }
 
+/// Reading the job timing route, and no other.
+pub(super) struct Timing;
+impl RouteScope for Timing {
+    const REQUIRED: Option<ApiTokenScope> = Some(ApiTokenScope::TimingRead);
+}
+
 /// Whether any `Authorization` header uses the `Bearer` scheme, whatever
 /// follows it. A route that does not take tokens refuses such a request with
 /// `token_not_accepted` before anything else, without looking the token up,

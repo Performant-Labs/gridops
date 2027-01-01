@@ -16,6 +16,7 @@ mod health_live;
 mod health_source;
 mod inventory;
 pub(crate) mod job_categories;
+mod job_timing;
 pub(crate) mod openapi;
 mod profiles;
 mod query;
@@ -103,6 +104,7 @@ pub(crate) const TOKEN_SCOPED_ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/api/v1/fleet/targets", "fleet:read"),
     ("GET", "/api/v1/fleet/workload", "fleet:read"),
     ("GET", "/api/v1/fleet/health", "fleet:read"),
+    ("GET", "/api/v1/fleet/job-timing", "timing:read"),
     ("GET", "/api/v1/fleet/pools/{pool_id}/profile", "fleet:read"),
     ("GET", "/api/v1/fleet/pools/{pool_id}/queue", "fleet:read"),
     (
@@ -210,6 +212,7 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .route("/api/v1/fleet/workload", get(profiles::workload))
         .route("/api/v1/fleet/health", get(health::health))
+        .route("/api/v1/fleet/job-timing", get(job_timing::job_timing))
         .route("/api/v1/fleet/hosts", get(query::hosts))
         .route(
             "/api/v1/fleet/hosts/{host_id}",

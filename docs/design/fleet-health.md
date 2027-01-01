@@ -45,6 +45,7 @@ correction.
 | Which machines count, and for which part of a window | `crates/gridops-core/src/fleet_health/machines.rs` | #262 |
 | The windowed half from the database, the usage by category | `crates/gridops-core/src/fleet_health/window.rs`, `usage.rs` | #204 |
 | The database source and the score snapshots | `crates/gridops-api/src/fleet/health_source.rs`, `crates/gridops-reconciler/src/fleet_health_snapshot.rs` | #204 |
+| The job timing route: jobs and histograms by pool, for `timing:read` tokens | `crates/gridops-api/src/fleet/job_timing.rs`, `crates/gridops-core/src/fleet_health/timing.rs` | #505 |
 | The job category settings | `crates/gridops-api/src/fleet/job_categories.rs`, `src/features/settings/job-categories-section.tsx` | #199 |
 | The page frame, Areas of concern, the fleet score card | `src/features/fleet-health/page.tsx`, `areas-of-concern.tsx`, `fleet-score-card.tsx` | #195 |
 | The machine table and detail | `src/features/fleet-health/machine-score-table.tsx`, `machine-detail.tsx` | #202 |
@@ -60,7 +61,9 @@ The endpoint gets its data from a `FleetHealthSource` (`#[async_trait]`, held as
 `Arc<dyn FleetHealthSource>` on the health state): `windowed(window, now)` (scores, speed, usage,
 windowed concerns; the slow, cached part) and `live(now)` (a bounded read of now). `assemble`
 joins them: each machine gets its live stats by id, and the concerns are merged by
-`merge_concerns`. Production serves the database source (`DbFleetHealthSource`, #204), which
+`merge_concerns`. `job_rows(window, now)`, the same hours' job rows, is for
+`GET /api/v1/fleet/job-timing` (#505), which shares health's cache rules but never serves a stale
+answer. Production serves the database source (`DbFleetHealthSource`, #204), which
 `FleetHealthState::new(db)` selects: its windowed half is `fleet_health::window::windowed_health`
 with the speed indexes from its cache, and its live half is `collect_live`. The speed index reads
 raw jobs (the 7 d one about 0.4 s on production's data, against the page's 300 ms), so it is kept

@@ -1296,6 +1296,10 @@ impl FleetHealthSource for FakeFleetHealthSource {
         self.pass().await?;
         Ok(live_part())
     }
+
+    async fn job_rows(&self, _: HealthWindow, _: i64) -> anyhow::Result<Vec<HourlyJobRow>> {
+        self.read_timing_rows().await
+    }
 }
 
 #[cfg(test)]

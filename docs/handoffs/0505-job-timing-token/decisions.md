@@ -43,3 +43,17 @@
   - A throwaway implementation in a scratch copy turned all 15 tests green; nothing of it is in the worktree.
 
 - **Waiver:** the T-red commit asked the pre-commit hook to skip its type check (AFTERSIGHT_RED_COMMIT=T-red): its tests come before their code.
+
+## F (Phase 5, implementation) - 2027-01-01T09:44:06-07:00
+- **Decided:**
+  - Health's cache is generic over the response, and each route gives it a function that says what a failure serves.
+  - The administrator check runs before the query check on the new route.
+  - `docs/design/fleet-health.md` is updated too, because it describes the source this change extends.
+- **Assumed:**
+  - The brief's scope stands although it is over the role's six-file cap: A passed it and most files gain a few lines.
+- **Hedged:**
+  - Two web tests failed in one of three full runs, at least one in a file this change does not touch. The cause is not known.
+  - The cost of `window_rows` for the new route is still not measured.
+- **Evidence:**
+  - `cargo fmt`, `clippy` and the tests of `gridops-core` and `gridops-api`; the web build, lint, tests and OpenAPI check.
+    Results are in `handoff-F.md`, source facts in `evidence.md`.
