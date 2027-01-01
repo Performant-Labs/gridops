@@ -1,7 +1,11 @@
 # Brief: a read-only token right for CI job wait and run-time histograms (#505)
 
-Rigor: second-opinion. The issue (#505) is the specification: its Decision and its Acceptance criteria are binding. This brief
+Rigor: in-session. The issue (#505) is the specification: its Decision and its Acceptance criteria are binding. This brief
 adds where to look and what to keep unchanged.
+
+The rights part (the scope, its route marker, the route's authorization) is read by hand by the person who merges. Keep it in
+as few files as possible, with no refactor of existing code, and list those files in the pull request body under a heading
+"Files that decide who may read".
 
 ## Words
 
