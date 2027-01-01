@@ -59,3 +59,9 @@
 - **Assumed:** this test was the only cause of the failed CI part, as CI and F's module runs reported one failure.
 - **Hedged:** the full suites, the browser tests and the type check were not run in this round; CI runs the suites.
 - **Evidence:** on the merged tree 286 core fleet and database tests, 43 core integration, 332 reconciler, 107 API and 27 web tests pass; clippy, fmt and eslint are clean. See `handoff-T-green.md`.
+
+## A (Phase 7, anti-duplication gate, fix round for change #510) — 2027-01-01 1:14 PM MST
+- **Decided:** PASS. The merge of master and the test count change nothing in how the story extends admission; no parallel path. The four warnings of the first round stand.
+- **Assumed:** the brief's file list stands for the Reuse map, as before.
+- **Hedged:** judged by reading; no build or test was run here.
+- **Evidence:** read `admission_hold.rs`, the diff of `admission.rs`, the other production and migration changes and the `db.rs` test edit against 8b090b31; searched master's code changes since the first base for a second reader of queue reasons, allocations or intents (none). See `handoff-A-dup.md`.
