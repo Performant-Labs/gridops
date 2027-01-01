@@ -12,6 +12,13 @@ Known problems in the current release are in the README's
 
 ### Upgrading
 
+- Migration `0071` adds an empty table, how long each platform has waited for
+  room on a machine. No other table changes. A wait counts from the first
+  refusal after the upgrade, so no machine is held in the first hour. An older
+  version refuses to start on a database that has it: to roll back, stop the API
+  and the reconciler and run
+  `DROP TABLE fleet_room_waits; DELETE FROM _sqlx_migrations WHERE version=71;`.
+  (#477)
 - Migration `0070` adds a nullable column to runner pools, the size of a pool's
   in-memory `/tmp`. Every pool keeps 1024 MiB until it sets another. An older
   version refuses to start on a database that has it: see
@@ -112,6 +119,15 @@ Known problems in the current release are in the README's
   profile), up to half of the pool's memory per runner. Runners placed after the
   save get the new size. No agent change. See
   [In-memory `/tmp`](docs/fleet-api.md#in-memory-tmp). (#502)
+- **A runner that needs the room of several is placed within a bound.** On full
+  machines smaller runners took each place as it came free, and a large one could
+  wait without a limit. Once a platform has waited an hour for room, the machine
+  closest to fitting is held for it, one in the whole fleet at a time, until it
+  has its place. Nothing running is stopped. A runner that waits only for that
+  shows the queue reason `machine_held_for_a_larger_request`. No setting and no
+  agent change. See [Runners that need more room than comes free at
+  once](docs/fleet-api.md#runners-that-need-more-room-than-comes-free-at-once).
+  (#477)
 - **One pool can go first on the machines it shares with others.** With the new
   `firstOnSharedMachines` in a pool's fleet profile (API only, off by default), a
   place that comes free goes to that pool's waiting runners first, so that merge

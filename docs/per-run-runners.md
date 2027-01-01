@@ -316,8 +316,9 @@ runners. A job in a full pool can cost a second one when the room is on another 
 
 A job whose runner needs the room of several is the exception: it costs an idle runner
 in each pass until it fits, as before. Places come back one at a time, and a smaller
-request can take each of them first, so such a job can wait long on a full machine
-(#477).
+request can take each of them first. Once its platform has waited an hour for room,
+a machine is held for it, and its places add up until the runner fits
+([the rule](fleet-api.md#runners-that-need-more-room-than-comes-free-at-once), #477).
 
 ## Runners on machines that say nothing
 

@@ -37,6 +37,10 @@ use super::{
     service::{self, FleetError, WorkloadKind},
     store,
 };
+use hold::RoomWaits;
+
+#[path = "admission_hold.rs"]
+mod hold;
 
 /// How many runners a machine may hold prepared but not yet started (its
 /// placements `preparing` or `registering`) unless an operator set its own
@@ -289,8 +293,12 @@ pub(crate) async fn run_slice(
     ) {
         return Err(FleetError::Forbidden);
     }
+    let now = crate::now_millis();
+    // A platform that waited long for room comes first, and may have a machine held (#477).
+    let mut room = RoomWaits::load(pool, now).await?;
+    let admitted = room.serve_due(pool, controller).await?;
     let rows = sqlx::query(QUEUED_SCAN)
-        .bind(crate::now_millis())
+        .bind(now)
         .bind(
             i64::try_from(limit.get())
                 .map_err(|_| FleetError::InvalidRequest("scan limit overflow"))?,
@@ -299,10 +307,14 @@ pub(crate) async fn run_slice(
         .await?;
     let mut report = SliceReport {
         scanned: rows.len(),
-        ..SliceReport::default()
+        admitted,
+        queued: 0,
     };
     let mut runs_waiting = Vec::<RunWaiting>::new();
     for row in rows {
+        if room.undecided() {
+            report.admitted += room.serve_due(pool, controller).await?;
+        }
         let operation_id: String = row.get("id");
         let (pool_id, profile_id): (String, String) = (row.get("pool_id"), row.get("profile_id"));
         let created_at: i64 = row.get("created_at");
@@ -311,7 +323,7 @@ pub(crate) async fn run_slice(
         // stay queued for the same reason pass after pass. Finding that out
         // takes no write: only an intent with something to write takes the
         // write lock (#395).
-        match probe(pool, controller, &operation_id).await? {
+        match probe(pool, controller, &operation_id, &mut room).await? {
             Some(AdmissionOutcome::Queued) => {
                 report.queued += 1;
                 if for_a_run {
@@ -331,7 +343,8 @@ pub(crate) async fn run_slice(
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let rank: i64 = row.get("rank");
         if rank > 0 {
-            report.admitted += serve_ahead(&mut tx, controller, &operation_id, rank).await?;
+            report.admitted +=
+                serve_lower_ranks(&mut tx, controller, &operation_id, rank, &mut room).await?;
         }
         // Room may have come free since a run before this one found none, and it is
         // that run's: it is asked again under the same write lock, so this intent
@@ -341,7 +354,7 @@ pub(crate) async fn run_slice(
             run.pool == pool_id && run.platform == profile_id && run.made_at < created_at
         };
         if runs_waiting.iter().any(is_ahead)
-            && evaluate(&mut tx, controller, &operation_id, Pass::Probe).await?
+            && evaluate(&mut tx, controller, &operation_id, Pass::Probe, &mut room).await?
                 == Some(AdmissionOutcome::Admitted)
         {
             let (ahead, mut still_waiting): (Vec<_>, Vec<_>) =
@@ -352,7 +365,7 @@ pub(crate) async fn run_slice(
                     still_waiting.push(run);
                     continue;
                 }
-                match admit_operation(&mut tx, controller, &run.operation).await? {
+                match admit(&mut tx, controller, &run.operation, &mut room).await? {
                     AdmissionOutcome::Admitted => {
                         report.queued -= 1;
                         report.admitted += 1;
@@ -366,7 +379,7 @@ pub(crate) async fn run_slice(
             }
             runs_waiting = still_waiting;
         }
-        match admit_operation(&mut tx, controller, &operation_id).await? {
+        match admit(&mut tx, controller, &operation_id, &mut room).await? {
             AdmissionOutcome::Admitted => {
                 tx.commit().await?;
                 report.admitted += 1;
@@ -395,13 +408,16 @@ pub(crate) async fn run_slice(
 /// Returns how many got one. They had their try earlier in the slice, but a place that came
 /// free since would go to whichever intent is next (#461). Under the write lock of `intent`'s
 /// own admission none can come free in between. When `intent` finds no place, nothing is tried.
-async fn serve_ahead(
+async fn serve_lower_ranks(
     tx: &mut Transaction<'_, Sqlite>,
     controller: &Principal,
     intent: &str,
     rank: i64,
+    room: &mut RoomWaits,
 ) -> Result<usize, FleetError> {
-    if evaluate(tx, controller, intent, Pass::Probe).await? != Some(AdmissionOutcome::Admitted) {
+    if evaluate(tx, controller, intent, Pass::Probe, room).await?
+        != Some(AdmissionOutcome::Admitted)
+    {
         return Ok(0);
     }
     let waiting = sqlx::query(QUEUED_SCAN)
@@ -419,7 +435,7 @@ async fn serve_ahead(
         if without_a_place.contains(&asks) {
             continue;
         }
-        match admit_operation(tx, controller, row.get("id")).await? {
+        match admit(tx, controller, row.get("id"), room).await? {
             AdmissionOutcome::Admitted => admitted += 1,
             AdmissionOutcome::Queued => {
                 without_a_place.insert(asks);
@@ -428,6 +444,18 @@ async fn serve_ahead(
         }
     }
     Ok(admitted)
+}
+
+/// [`serve_lower_ranks`] outside a slice, with no machine held.
+#[cfg(test)]
+async fn serve_ahead(
+    tx: &mut Transaction<'_, Sqlite>,
+    controller: &Principal,
+    intent: &str,
+    rank: i64,
+) -> Result<usize, FleetError> {
+    let mut room = RoomWaits::none(crate::now_millis());
+    serve_lower_ranks(tx, controller, intent, rank, &mut room).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -463,9 +491,10 @@ async fn probe(
     pool: &SqlitePool,
     controller: &Principal,
     operation_id: &str,
+    room: &mut RoomWaits,
 ) -> Result<Option<AdmissionOutcome>, FleetError> {
     let mut tx = pool.begin().await?;
-    let outcome = evaluate(&mut tx, controller, operation_id, Pass::Probe).await;
+    let outcome = evaluate(&mut tx, controller, operation_id, Pass::Probe, room).await;
     tx.rollback().await?;
     match outcome {
         Ok(Some(AdmissionOutcome::Admitted)) => Ok(None),
@@ -475,12 +504,25 @@ async fn probe(
     }
 }
 
+/// [`admit`] outside a slice, with no machine held.
+#[cfg(test)]
 pub(crate) async fn admit_operation(
     tx: &mut Transaction<'_, Sqlite>,
     controller: &Principal,
     operation_id: &str,
 ) -> Result<AdmissionOutcome, FleetError> {
-    evaluate(tx, controller, operation_id, Pass::Write)
+    let mut room = RoomWaits::none(crate::now_millis());
+    admit(tx, controller, operation_id, &mut room).await
+}
+
+/// Places `operation_id` or records why it waits, inside `BEGIN IMMEDIATE`.
+async fn admit(
+    tx: &mut Transaction<'_, Sqlite>,
+    controller: &Principal,
+    operation_id: &str,
+    room: &mut RoomWaits,
+) -> Result<AdmissionOutcome, FleetError> {
+    evaluate(tx, controller, operation_id, Pass::Write, room)
         .await?
         .ok_or(FleetError::Invariant("a write pass settles every intent"))
 }
@@ -490,6 +532,7 @@ async fn evaluate(
     controller: &Principal,
     operation_id: &str,
     pass: Pass,
+    room: &mut RoomWaits,
 ) -> Result<Option<AdmissionOutcome>, FleetError> {
     if !matches!(
         controller,
@@ -550,6 +593,8 @@ async fn evaluate(
     // say so rather than "no eligible host".
     let mut last_reason = set_aside.then_some("machines_failing_starts");
     let mut waits_for_a_prepare = false;
+    let mut kept_back = false;
+    let mut refused_for_room = false;
     for candidate in candidates {
         if let Some(reason) = candidate_compatible(tx, &intent, &candidate).await? {
             last_reason = Some(reason);
@@ -564,10 +609,17 @@ async fn evaluate(
             continue;
         }
         if let Some(reason) = domains_fit(tx, &candidate).await? {
+            room.consider(tx, &candidate).await?;
+            refused_for_room = true;
             last_reason = Some(reason);
             continue;
         }
+        if room.keeps_back(&intent, &candidate.host_id) {
+            kept_back = true;
+            continue;
+        }
         if busy_preparing(tx, &candidate.host_id).await? {
+            room.consider(tx, &candidate).await?;
             waits_for_a_prepare = true;
             continue;
         }
@@ -586,15 +638,22 @@ async fn evaluate(
             return Ok(Some(AdmissionOutcome::Noop));
         }
         insert_admission(tx, &intent, &candidate, now).await?;
+        room.placed(tx, &intent).await?;
         if needed.is_some() {
             withdraw_beside(tx, &intent.workload_id).await?;
         }
         return Ok(Some(AdmissionOutcome::Admitted));
     }
+    if refused_for_room && !room.refused_for_room(tx, &intent, pass).await? {
+        return Ok(None);
+    }
     // A machine with room that only prepares too many runners takes it soon,
-    // whatever stands in the way on the others.
+    // whatever stands in the way on the others. Next comes the machine that would
+    // take it, were it not held for a larger request (#477).
     if waits_for_a_prepare {
         last_reason = Some("machines_busy_preparing");
+    } else if kept_back {
+        last_reason = Some(hold::HELD);
     }
     let reason = match last_reason {
         Some(reason) => reason,
@@ -1419,51 +1478,72 @@ async fn busy_preparing(
     .await?)
 }
 
-async fn domains_fit(
-    tx: &mut Transaction<'_, Sqlite>,
-    candidate: &Candidate,
-) -> Result<Option<&'static str>, FleetError> {
-    let path = domain_path(tx, &candidate.domain_id, &candidate.host_id).await?;
-    let request = ResourceAmount::new(
+/// What a runner of the candidate's platform needs.
+fn requested(candidate: &Candidate) -> Result<ResourceAmount, FleetError> {
+    ResourceAmount::new(
         u64::try_from(candidate.cpu_millis).map_err(|_| FleetError::Invariant("negative CPU"))?,
         u64::try_from(candidate.memory_mib)
             .map_err(|_| FleetError::Invariant("negative memory"))?,
         u64::try_from(candidate.disk_bytes).map_err(|_| FleetError::Invariant("negative disk"))?,
     )
-    .map_err(|_| FleetError::Invariant("profile resource exceeds integer bounds"))?;
-    for domain in path {
-        let used = sqlx::query(
-            "SELECT cpu_millis,memory_mib,disk_bytes FROM capacity_allocations
-              WHERE domain_id=? AND host_id=? AND state != 'released'",
-        )
+    .map_err(|_| FleetError::Invariant("profile resource exceeds integer bounds"))
+}
+
+fn budget(domain: &DomainRow) -> Result<ResourceAmount, FleetError> {
+    let amount =
+        |value: i64| u64::try_from(value).map_err(|_| FleetError::Invariant("negative budget"));
+    ResourceAmount::new(
+        amount(domain.cpu_millis)?,
+        amount(domain.memory_mib)?,
+        amount(domain.disk_bytes)?,
+    )
+    .map_err(|_| FleetError::Invariant("budget exceeds integer bounds"))
+}
+
+/// What is allocated of a resource domain. Binds the domain and its machine.
+const ALLOCATIONS: &str = "SELECT cpu_millis,memory_mib,disk_bytes FROM capacity_allocations
+      WHERE domain_id=? AND host_id=? AND state != 'released'";
+
+/// The sum of the allocations of `domain` that `allocations` selects.
+async fn allocated(
+    tx: &mut Transaction<'_, Sqlite>,
+    allocations: &'static str,
+    domain: &DomainRow,
+    host_id: &str,
+) -> Result<ResourceAmount, FleetError> {
+    let rows = sqlx::query(allocations)
         .bind(&domain.id)
-        .bind(&candidate.host_id)
+        .bind(host_id)
         .fetch_all(&mut **tx)
         .await?;
-        let mut aggregate = ResourceAmount::ZERO;
-        for row in used {
-            let amount = ResourceAmount::new(
-                u64::try_from(row.get::<i64, _>("cpu_millis"))
-                    .map_err(|_| FleetError::Invariant("negative allocation"))?,
-                u64::try_from(row.get::<i64, _>("memory_mib"))
-                    .map_err(|_| FleetError::Invariant("negative allocation"))?,
-                u64::try_from(row.get::<i64, _>("disk_bytes"))
-                    .map_err(|_| FleetError::Invariant("negative allocation"))?,
-            )
-            .map_err(|_| FleetError::Invariant("allocation exceeds integer bounds"))?;
-            aggregate = aggregate
-                .checked_add(amount)
-                .map_err(|_| FleetError::Invariant("allocation aggregate overflow"))?;
-        }
-        let capacity = ResourceAmount::new(
-            u64::try_from(domain.cpu_millis)
-                .map_err(|_| FleetError::Invariant("negative budget"))?,
-            u64::try_from(domain.memory_mib)
-                .map_err(|_| FleetError::Invariant("negative budget"))?,
-            u64::try_from(domain.disk_bytes)
-                .map_err(|_| FleetError::Invariant("negative budget"))?,
+    let amount = |row: &sqlx::sqlite::SqliteRow, axis: &str| {
+        u64::try_from(row.get::<i64, _>(axis))
+            .map_err(|_| FleetError::Invariant("negative allocation"))
+    };
+    let mut aggregate = ResourceAmount::ZERO;
+    for row in rows {
+        let one = ResourceAmount::new(
+            amount(&row, "cpu_millis")?,
+            amount(&row, "memory_mib")?,
+            amount(&row, "disk_bytes")?,
         )
-        .map_err(|_| FleetError::Invariant("budget exceeds integer bounds"))?;
+        .map_err(|_| FleetError::Invariant("allocation exceeds integer bounds"))?;
+        aggregate = aggregate
+            .checked_add(one)
+            .map_err(|_| FleetError::Invariant("allocation aggregate overflow"))?;
+    }
+    Ok(aggregate)
+}
+
+async fn domains_fit(
+    tx: &mut Transaction<'_, Sqlite>,
+    candidate: &Candidate,
+) -> Result<Option<&'static str>, FleetError> {
+    let path = domain_path(tx, &candidate.domain_id, &candidate.host_id).await?;
+    let request = requested(candidate)?;
+    for domain in path {
+        let aggregate = allocated(tx, ALLOCATIONS, &domain, &candidate.host_id).await?;
+        let capacity = budget(&domain)?;
         let Ok(remaining) = capacity.checked_sub(aggregate) else {
             return Ok(Some(if domain.parent_domain_id.is_none() {
                 "physical_resource_exhausted"

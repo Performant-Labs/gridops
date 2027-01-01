@@ -22,3 +22,9 @@
 - **Evidence:** `handoff-T-red.md`: 25 failed on their assertions; 71 `fleet::admission`, 17 `fleet_schema` and 9 `pool_delete` tests pass; every setup step ran without an error on the code as it is.
 
 - **Waiver:** the T-red commit asked the pre-commit hook to skip its type check (AFTERSIGHT_RED_COMMIT=T-red): its tests come before their code.
+
+## F (Phase 5, implementation) — 2027-01-01 11:39 AM MST
+- **Decided:** the rule is in `fleet/admission_hold.rs`, called from `run_slice` and `evaluate`. The machine with the smallest shortfall over all distinct requests of the platform is held (W-14). The table is written in a transaction that reads first, so it never waits for the lock (W-16). The grace is 5 minutes.
+- **Assumed:** a pool asks again for an expired request within a few passes of 30 seconds.
+- **Hedged:** the second decision inside one slice (the platform a machine is held for is placed during the scan itself) is written but has no test.
+- **Evidence:** all 25 tests of T pass, and with them `fleet::`, `fleet_schema`, `pool_delete`, `per_run` and `given_up`; clippy and fmt are clean. See `handoff-F.md` and `evidence.md`.
