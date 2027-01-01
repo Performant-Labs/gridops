@@ -97,7 +97,7 @@
   - The diff against 6c1c2f78, issue #505, the handoffs, and base and head builds captured at 360, 768 and 1280
     (`phase-8-job-timing-token-report.html`, `screenshots/cycle-1/`).
 
-## Relay restart 1 of 3, stage S - 10:26 AM MST (Baja)
+## Relay restart 1 of 3, stage S - 2027-01-01T17:26Z
 - **Decided:**
   - The run stopped run-state-unrecorded: its line was cut short or changed in the relay (the SHA-256 the helper printed after it did not match). Restarted once with the same arguments and no resume argument.
 - **Evidence:**
