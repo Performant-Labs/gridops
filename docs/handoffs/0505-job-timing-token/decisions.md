@@ -71,3 +71,15 @@
 - **Evidence:**
   - `cargo fmt`, `clippy`, `cargo test --workspace`, the web build, lint, tests, accessibility tests, OpenAPI check and the
     script tests; the new web tests fail on the base commit. Results are in `handoff-T-green.md`.
+
+## A (Phase 7, anti-duplication gate) - 2027-01-01T10:14:28-07:00
+- **Decided:**
+  - PASS. Health's cache, state, source and window parsing are extended; the two new files are the ones the brief named.
+  - Three notes, none blocking: a one-caller method in the fake, a repeated bucket-add loop, the name `HealthParams`.
+- **Assumed:**
+  - The brief's Reuse section is the reuse map for this run.
+- **Hedged:**
+  - The cost of `window_rows` for the new route is still not measured.
+- **Evidence:**
+  - Read the production diff from 6c1c2f78 to c60077b1, `health.rs` up to `compute`, and searched for second copies of the
+    cache rules and the scope lists. Nothing was built or run.
