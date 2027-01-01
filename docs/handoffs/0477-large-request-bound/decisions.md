@@ -53,3 +53,9 @@
 - **Assumed:** T-green makes that edit before the run pushes.
 - **Hedged:** the full suites were not run here; CI runs them.
 - **Evidence:** on the merged tree only `fresh_database_applies_every_migration` fails (left 84, right 83); the other tests run, clippy and fmt are clean. See the fix round in `handoff-F.md`.
+
+## T (Phase 7, GREEN, fix round for change #510) — 2027-01-01 1:11 PM MST
+- **Decided:** PASS. The stale table count in the migration test of `db.rs` is now 84, and the test names `fleet_room_waits`. No production code changes.
+- **Assumed:** this test was the only cause of the failed CI part, as CI and F's module runs reported one failure.
+- **Hedged:** the full suites, the browser tests and the type check were not run in this round; CI runs the suites.
+- **Evidence:** on the merged tree 286 core fleet and database tests, 43 core integration, 332 reconciler, 107 API and 27 web tests pass; clippy, fmt and eslint are clean. See `handoff-T-green.md`.
