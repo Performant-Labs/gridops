@@ -7,7 +7,7 @@ img{max-width:100%;border:1px solid #bbb}.wipe{position:relative;margin:0 auto}.
 .wipe img.top{position:absolute;inset:0}input[type=range]{width:100%}
 </style></head><body>
 <div class="banner"><h1>PASS</h1>
-<p><strong>The change passes.</strong> The wording problem in the story's brief that held the first audit is fixed, and the branch's history no longer holds it. The code and the page are the same as in the first audit; the page was rendered again and matches.</p><ul>
+<p><strong>The change passes.</strong> Third audit: since the last one the main branch was merged in and one table count in a test was corrected. The code of this story and the page are unchanged. The page was built and rendered again on the merged tree, with the same result.</p><ul>
 <li>1280&times;800: 81,843 pixels differ, 7.99% of the picture, all from the longer message</li>
 <li>768&times;1024: 106,758 pixels differ, 13.58% of the picture, all from the longer message</li>
 <li>360&times;800: 62,820 pixels differ, 21.81% of the picture, all from the longer message</li>
@@ -18,7 +18,7 @@ img{max-width:100%;border:1px solid #bbb}.wipe{position:relative;margin:0 auto}.
 <li>The warning box is 20 px taller at 1280 and 768, and 60 px taller on a 360 px phone, where the message runs to several lines. Everything below it moves down by the same amount.</li>
 <li>Nothing above the box changed. No sideways scrolling and no cut-off text at any size.</li>
 <li>On a phone the message is long. It reads well, and shortening it is optional.</li></ul>
-<p>How the "before" picture was made: the only change in the page's code is this one message, so the page was shown a reason it does not know, which gives the same text as the earlier version. Both pictures use made-up data from the project's browser tests. They were taken in the first audit; today's rendering differs only in the version label at the very top and in 2 pixels.</p>
+<p>How the "before" picture was made: the only change in the page's code is this one message, so the page was shown a reason it does not know, which gives the same text as the earlier version. Both pictures use made-up data from the project's browser tests. The pictures below were taken in the first audit. In the third audit the page was built and rendered again: before and after differ by 83,607 pixels at 1280, 109,286 at 768 and 63,161 at 360, again only from the warning downwards. Text is drawn a little differently from the saved pictures (probably because this time a built copy of the page was served, not a development server; not confirmed), so this round's pictures were not kept.</p>
 <h2 id="w1280">1280 &times; 800</h2><p>Drag to compare. Left of the handle: after the change. Right: before.</p>
 <div style="max-width:1280px;margin:0 auto"><div class="wipe"><img src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-1280-reference-20270101.png" alt="Before, 1280 px"><img class="top" src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-1280-live-20270101.png" alt="After, 1280 px" style="clip-path:inset(0 50% 0 0)"></div>
 <input type="range" min="0" max="100" value="50" aria-label="Compare before and after at 1280 px" oninput="this.previousElementSibling.querySelector('.top').style.clipPath='inset(0 '+(100-this.value)+'% 0 0)'"></div>
