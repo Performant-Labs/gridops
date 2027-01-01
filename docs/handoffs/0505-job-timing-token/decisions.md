@@ -57,3 +57,17 @@
 - **Evidence:**
   - `cargo fmt`, `clippy` and the tests of `gridops-core` and `gridops-api`; the web build, lint, tests and OpenAPI check.
     Results are in `handoff-F.md`, source facts in `evidence.md`.
+
+## T (Phase 7, GREEN) - 2027-01-01T10:12:39-07:00
+- **Decided:**
+  - PASS. The 15 new tests pass, and no Tier 2 check blocks. No test and no production file was changed.
+  - The 14 `gridops-manager` failures (socket path too long under the temporary folder) and the one `gridops-reconciler`
+    wall-clock failure are not faults of the change: both crates are untouched and the tests pass on rerun.
+- **Assumed:**
+  - The one `test:a11y` failure on `/settings/ai` is load-related: the change does not touch that screen.
+- **Hedged:**
+  - The cost of `window_rows` for the new route is still not measured.
+  - The enrollment status route's scope mismatch is older than this change and needs its own issue.
+- **Evidence:**
+  - `cargo fmt`, `clippy`, `cargo test --workspace`, the web build, lint, tests, accessibility tests, OpenAPI check and the
+    script tests; the new web tests fail on the base commit. Results are in `handoff-T-green.md`.

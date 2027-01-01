@@ -41,3 +41,47 @@
   > if response.status() == StatusCode::METHOD_NOT_ALLOWED {
   >     response = context.error(ErrorCode::InvalidRequest).into_response();
   > }
+
+## Added by T (facts the tests rely on)
+
+- **Fact:** a caller whose user is not an administrator now is refused `forbidden`, so a token whose owner lost the role gets 403 (and a member session too).
+  **Source:** `crates/gridops-api/src/fleet/profiles.rs:453-462`
+  **Verbatim excerpt:**
+  > let role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id=?")
+  >     .bind(user_id)
+  >     .fetch_optional(&state.database)
+  >     .await
+  >     .map_err(|_| context.error(ErrorCode::DependencyUnavailable))?;
+  > if role.as_deref() == Some("admin") {
+  >     Ok(())
+  > } else {
+  >     Err(context.error(ErrorCode::Forbidden))
+  > }
+
+- **Fact:** a token's scopes are stored and returned in declaration order, so a scope declared last sorts last.
+  **Source:** `crates/gridops-core/src/api_tokens.rs:249-252`
+  **Verbatim excerpt:**
+  > let mut sorted = scopes.to_vec();
+  > sorted.sort_unstable();
+  > sorted.dedup();
+  > Ok(sorted)
+
+- **Fact:** an absent `window` is 24 h, and any other text than the three, the empty one included, is `bad_window` (the function body did not change).
+  **Source:** `crates/gridops-api/src/fleet/health.rs:428-433`
+  **Verbatim excerpt:**
+  > match window {
+  >     None => Ok(HealthWindow::Day),
+  >     Some(window) => {
+  >         HealthWindow::from_str(window).map_err(|UnknownValue(_)| bad_window(context))
+  >     }
+  > }
+
+- **Fact:** health's fleet categories fold every row of the window, the unmanaged ones included, which is why the comparison of the two routes subtracts the fixture's unmanaged jobs.
+  **Source:** `crates/gridops-core/src/fleet_health/window.rs:244`
+  **Verbatim excerpt:**
+  > categories: usage::categories(rows.iter().copied()),
+
+- **Fact:** the enrollment status handler demands `fleet:read`, while the route table says `fleet:enroll`: the one named exception in the walk test. It is older than #505.
+  **Source:** `crates/gridops-api/src/fleet/enrollment.rs:257`
+  **Verbatim excerpt:**
+  > user: FleetUser<Read>,
