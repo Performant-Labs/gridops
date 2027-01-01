@@ -206,7 +206,7 @@ next time. If the failures last:
   removal proves that it has none, and GridOps then removes the runner: at most
   one per pool and pass, and not while a job that was just queued could still go
   to it. A pass waits at most 5 seconds for that answer. Any other answer keeps the runner, its container and its machine's
-  capacity (#448). An administrator can remove it by hand.
+  capacity until GitHub answers or somebody [clears it by hand](#clear-a-runner-github-gives-no-answer-about) (#448).
 
 One risk is left: if GitHub hands out a job that has been queued for longer than
 2 minutes at just the moment its runner makes room, the job can lose that runner.
@@ -216,6 +216,48 @@ however long the job has waited.
 **Only a pool with autoscaling on starts runners for these jobs**, whether the
 setting is on or off. With autoscaling off (manual mode) a pool keeps its fixed
 number of runners. Those have the plain label, so they can't take a per-run job.
+
+### Clear a runner GitHub gives no answer about
+
+An idle machine runner that was marked after the 10 minutes, and whose
+registration GitHub neither removes nor shows, keeps its container and its
+machine's capacity. The likely case is a suspended App installation. GridOps
+doesn't ask GitHub to remove a runner without a known GitHub id, such as a
+persistent one before its first job, so that one stays too. No job is lost and
+no run waits for the place: the cost is the capacity of one runner on that
+machine. (#448)
+
+To spot one:
+
+- The pool's settings say under Fleet execution how many places such runners
+  hold and since when, for administrators and while the pool runs on machines.
+  The API has it as
+  [`silentRunners`](fleet-api.md#places-held-by-runners-github-gives-no-answer-about).
+- In the runner lists the runner's row is marked "No answer from GitHub · place
+  held". Its details say since when.
+- The pool's Events show "GitHub gives no answer"
+  (`runner.github_unanswered_limit`), with the runner's name and the last error,
+  and no later "GitHub answers again" (`runner.github_answered`) for that runner.
+- The reconciler's log says "GitHub gives no answer about a fleet runner: limit
+  reached", and then about once a minute "GitHub did not remove the registration
+  of a fleet runner it gives no answer about; keeping the runner", or that it did
+  not say so in time.
+
+To clear it:
+
+1. Check that the runner has no job: its output in GridOps, or the repository's
+   Actions page on GitHub. GridOps can't tell.
+2. If the installation is suspended, end the suspension if you want the runner
+   back. Its place counts again at the next answer.
+3. Otherwise use **Delete runner** in the runner's menu. This works while GitHub
+   fails, and GridOps tries to remove the registration again later. **It also stops
+   a job that is running.**
+
+GridOps does not clear such a runner by itself, because nothing on the machine
+proves that it is idle. A runner can have accepted a job from GitHub a moment
+before the job's process exists. Freezing the container to look freezes that same
+moment: the container looks idle, and stopping it loses the job. A freeze that an
+agent's crash leaves behind would also stall a job that does run.
 
 ## Known limits
 

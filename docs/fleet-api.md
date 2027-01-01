@@ -1082,6 +1082,29 @@ such record: right after it, `since` can reach back into the time under pressure
 | `failed_starts` | Too many runner starts failed there |
 | `not_ready` | It is under pressure or quarantined, its inventory or authority is out of date, or its runtime isn't ready |
 
+### Places held by runners GitHub gives no answer about
+
+The same `GET` has `silentRunners`, for every pool:
+
+    {"places": 1, "since": 1766613420000}
+
+`places` is how many idle runners of the pool keep a place on a machine although
+GitHub gives no answer about them, one place for each runner. `since` is when the
+earliest of them was marked so (`runner.github_unanswered_limit` in the pool's
+Events), in milliseconds, and `null` when there is none. A runner that has a job,
+whose place is released, or that GitHub has answered about since
+(`runner.github_answered`) doesn't count. `silentRunners` is `null` when it could
+not be read, which is not the same as no such runner. The answer to `PUT` doesn't
+have it.
+
+It is about GitHub's silence, not a machine's: a machine that sends no heartbeat
+is [something else](per-run-runners.md#runners-on-machines-that-say-nothing). The
+number changes no limit, and GridOps removes no runner for it. See
+[Clear a runner GitHub gives no answer about](per-run-runners.md#clear-a-runner-github-gives-no-answer-about)
+for what to do. In `GET /api/v1/runners` such a runner has `unansweredPlaceHeld`
+`true` and its own mark's time as `unansweredSince`; the others have `false` and
+`null`.
+
 ### Rollback
 
 Before a rollback to a GridOps from before this setting, give every such pool a

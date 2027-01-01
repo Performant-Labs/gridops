@@ -280,6 +280,13 @@ Known problems in the current release are in the README's
   I/O pressure stays at 5 % or more for 15 minutes raises an **I/O pressure**
   concern naming the machine and its busiest disk. See
   [Fleet machines](docs/fleet-agent.md#io-pressure). (#352, #363)
+- **Runners that keep a place GitHub gives no answer about are easy to see.** The
+  pool's page says how many places they hold and since when, the runner's row and
+  details mark them, and the pool's Events say it in words, each with the steps to
+  clear one by hand. `GET .../capacity` has the count as `silentRunners`. GridOps
+  still stops and removes none of them by itself. No migration. See
+  [Clear a runner GitHub gives no answer about](docs/per-run-runners.md#clear-a-runner-github-gives-no-answer-about).
+  (#448)
 
 ### Changed
 

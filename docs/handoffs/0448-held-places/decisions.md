@@ -46,3 +46,16 @@
   - A throwaway prototype passed every test, and three faults in it were each caught.
 
 - **Waiver:** the T-red commit asked the pre-commit hook to skip its type check (AFTERSIGHT_RED_COMMIT=T-red): its tests come before their code.
+
+## F (Phase 5, Implementation) - 2027-01-01T11:53:00-07:00
+- **Decided:**
+  - One SQL macro, `keeps_an_unanswered_place!`, decides "holds a place" for the pool's count and for the runners list; the mark's time shares the condition of `github_gives_no_answer!`.
+  - On a marked row the "GitHub" badge shows only from 1280 px and the platform badge only from 768 px, so that the runner's name stays readable.
+  - No split, although this is more than six files: the plan was passed as one and the RED suite spans it.
+- **Assumed:**
+  - The server always sets `unansweredPlaceHeld` and `unansweredSince` together; the console says "an unknown time" if it ever doesn't.
+- **Hedged:**
+  - No test holds the room for the runner's name at tablet widths; it was checked on screenshots.
+  - The whole reconciler suite was not run here, only its tests about unanswered runners.
+- **Evidence:**
+  - `evidence.md`; the test results in `handoff-F.md`; `EXPLAIN QUERY PLAN` of the pool's query on the migrated schema.

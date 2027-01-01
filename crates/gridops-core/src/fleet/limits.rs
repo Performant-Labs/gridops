@@ -1,5 +1,6 @@
 //! A pool's automatic limit (#461): as many runners as its active machines have places for,
-//! and the runners it still has beyond those places (#492).
+//! and the runners it still has beyond those places (#492). Also the places that runners keep
+//! while GitHub gives no answer about them (#448), which change no limit.
 //!
 //! `runner_pools.max_count` stays the limit everything reads. For a pool with the switch on,
 //! [`refresh`] writes the number there: after each change of a machine or of the pool, and at
@@ -231,6 +232,32 @@ pub async fn runners_without_place(
             (count - places).max(0)
         })
         .sum())
+}
+
+/// The places a pool's runners keep while GitHub gives no answer about them (#448).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, FromRow)]
+pub struct UnansweredPlaces {
+    pub places: i64,
+    /// The earliest mark of these runners, in milliseconds; `None` without one.
+    pub since: Option<i64>,
+}
+
+/// How many of the pool's runners keep a place GitHub gives no answer about, and since when
+/// ([`keeps_an_unanswered_place!`](crate::keeps_an_unanswered_place)). Each holds one place,
+/// however many resource domains it draws on.
+pub async fn unanswered_places(
+    executor: impl SqliteExecutor<'_>,
+    pool_id: &str,
+) -> Result<UnansweredPlaces, FleetError> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT COUNT(*) AS places,MIN(",
+        crate::github_gives_no_answer_since!("r"),
+        ") AS since FROM runners r WHERE r.pool_id=? AND ",
+        crate::keeps_an_unanswered_place!("r")
+    ))
+    .bind(pool_id)
+    .fetch_one(executor)
+    .await?)
 }
 
 /// The limit the pool's machines give it now, for a pool that keeps `min` runners: never below
