@@ -330,6 +330,8 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- `scripts/fleet-enroll-bot.sh` no longer puts the API token on curl's command
+  line, where other users of the machine could read it. (#220)
 - A restart of GridOps could keep a healthy machine out of use for 15 minutes:
   the runner starts it broke off counted as the machine's failures and closed
   its start gate. They are still retried, but no longer count, and fleet health
