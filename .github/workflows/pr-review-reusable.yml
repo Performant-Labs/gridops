@@ -237,11 +237,10 @@ jobs:
           synthetic = provider == 'synthetic'
           model    = pa.get('model', 'openai/hf:zai-org/GLM-5.3' if synthetic else 'openai/glm-5.3')
           hs_model = pa.get('high_stakes_model', model)
-          # The fallback is glm-5.3-flash on the same z.ai GLM Coding Plan as the primary (same
-          # OPENAI.KEY / OPENAI.API_BASE), so a glm-5.3 timeout or HTTP 429 never spends
-          # DeepSeek money. It was deepseek/deepseek-flash until the 2026-11 GLM switch. The PR-Agent
-          # steps no longer receive DEEPSEEK_API_KEY, so a deepseek/* model here fails rather than
-          # spends. "Report model used" shows when a fallback answered.
+          # zai: the fallback is glm-5.3-flash on the same z.ai GLM Coding Plan as the primary (same
+          # OPENAI.KEY / OPENAI.API_BASE). synthetic: no other model, unless `fallback_model` names one
+          # on the same endpoint. No step receives DEEPSEEK_API_KEY, so a deepseek/* model fails rather
+          # than spends. "Report model used" shows when a fallback answered.
           fb       = pa.get('fallback_model', model if synthetic else 'openai/glm-5.3-flash')
           # Only emit a fallback if it's set and differs from the primary.
           fallback_models = json.dumps([fb]) if fb and fb != model else json.dumps([model])
