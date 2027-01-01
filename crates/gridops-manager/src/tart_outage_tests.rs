@@ -779,3 +779,122 @@ async fn a_start_removal_or_log_read_to_an_agent_that_drops_packets_fails_within
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// A slow agent is told apart from a full host (#483).
+// ---------------------------------------------------------------------------
+
+/// A stand-in Tart agent that begins each answer and never finishes it, as
+/// one that macOS slows down mid-answer does.
+async fn stalled_tart() -> anyhow::Result<(Url, Holding)> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+    let holding = Holding::default();
+    let held = Arc::clone(&holding);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let held = Arc::clone(&held);
+            tokio::spawn(async move {
+                let mut request = [0_u8; 4_096];
+                let _ = stream.read(&mut request).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{",
+                    )
+                    .await;
+                let _held = Held::new(&held);
+                tokio::time::sleep(Duration::from_hours(24)).await;
+            });
+        }
+    });
+    Ok((url, holding))
+}
+
+/// What the manager answers to a Tart admission it cannot ask the agent at
+/// `tart` about: the body of its `503 tart_agent_unavailable`.
+async fn refused_admission(tart: &Url, holding: &Holding) -> anyhow::Result<Value> {
+    let manager = manager(None, tart).await?;
+    let (status, body, _) = timed(
+        TART_AGENT_READ_TIMEOUT,
+        holding,
+        reqwest::Client::new()
+            .post(format!("{manager}/v1/admissions"))
+            .bearer_auth(TOKEN)
+            .json(&json!({
+                "runnerId": "runner-mac-2",
+                "poolId": "pool-mac",
+                "provider": "tart",
+                "cpuLimit": 4.0,
+                "memoryLimitMb": 4_096,
+            })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "tart_agent_unavailable", "{body}");
+    Ok(body)
+}
+
+/// An admission refused because the agent did not answer in time says how
+/// long the manager waited (`timeLimitSeconds`), whether the agent never
+/// began its answer or stopped in the middle. The reconciler puts it in the
+/// pool's event. Any other refusal names no limit: a refused connection did
+/// not run out of time, and a start has no limit of its own to name, even
+/// when connecting for it took too long.
+#[tokio::test(start_paused = true)]
+async fn only_a_read_the_agent_did_not_answer_in_time_names_its_time_limit() -> anyhow::Result<()> {
+    let limit = json!(TART_AGENT_READ_TIMEOUT.as_secs());
+    let silent = stand_in_tart(true).await?;
+    let (stalled, stalled_holding) = stalled_tart().await?;
+    for (agent, tart, holding) in [
+        ("never answers", &silent.url, &silent.holding),
+        ("stops mid-answer", &stalled, &stalled_holding),
+    ] {
+        let body = refused_admission(tart, holding).await?;
+        assert_eq!(
+            body["timeLimitSeconds"], limit,
+            "an agent that {agent}: {body}"
+        );
+    }
+
+    let refused = refused_admission(&refused_url()?, &Holding::default()).await?;
+    assert_eq!(refused.get("timeLimitSeconds"), None, "{refused}");
+
+    let agent = TartAgent {
+        base_url: refused_url()?,
+        token: SecretString::from("tart-agent-token"),
+        http: tart_agent_client_builder()
+            .connector_layer(NeverConnects)
+            .build()?,
+    };
+    let start = tart_agent_value(&agent, reqwest::Method::POST, "v1/runners", None).await;
+    let Err(error) = start else {
+        anyhow::bail!("a start reached an agent that drops packets: {start:?}");
+    };
+    let answer = axum::body::to_bytes(error.into_response().into_body(), usize::MAX).await?;
+    let start = serde_json::from_slice::<Value>(&answer)?;
+    assert_eq!(start["code"], "tart_agent_unavailable", "{start}");
+    assert_eq!(start.get("timeLimitSeconds"), None, "{start}");
+    Ok(())
+}
+
+/// The partial list says the same of a runner list that timed out, beside
+/// the `unreachable` it already gives: a pool the list keeps from starting a
+/// runner waits with an event too.
+#[tokio::test(start_paused = true)]
+async fn the_partial_list_names_the_time_limit_of_a_list_the_agent_did_not_answer()
+-> anyhow::Result<()> {
+    let docker = listed_docker()?;
+    let tart = stand_in_tart(true).await?;
+    let hung = manager(Some(&docker), &tart.url).await?;
+    let (_, body, _) = timed(TART_AGENT_READ_TIMEOUT, &tart.holding, get_runners(&hung)).await?;
+    assert_eq!(
+        body["providerErrors"]["tart"]["timeLimitSeconds"],
+        json!(TART_AGENT_READ_TIMEOUT.as_secs()),
+        "{body}"
+    );
+
+    let refused = tart_failure(&refused_url()?).await?;
+    assert_eq!(refused.get("timeLimitSeconds"), None, "{refused}");
+    Ok(())
+}

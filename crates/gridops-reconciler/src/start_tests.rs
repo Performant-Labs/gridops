@@ -59,6 +59,9 @@ pub(crate) struct ManagerLog {
     /// Refuse Tart admissions because the disk is full: for another reason than
     /// a lack of slots or budget (#432).
     pub(crate) tart_disk_full: AtomicBool,
+    /// The agent answers the runner list, but a Tart admission is refused with
+    /// this body (`503`): the Mac was too slow over its health (#483).
+    pub(crate) tart_admission_error: Mutex<Option<Value>>,
     /// The body of every runner start asked for (`POST /v1/runners`), in order.
     pub(crate) bodies: Mutex<Vec<Value>>,
     /// Runner removals (`DELETE /v1/runners/{id}`) fail with `500`.
@@ -180,6 +183,7 @@ impl Default for ManagerLog {
             docker_fails: AtomicBool::default(),
             tart_start_drops: AtomicBool::default(),
             tart_disk_full: AtomicBool::default(),
+            tart_admission_error: Mutex::default(),
             bodies: Mutex::default(),
             removal_fails: AtomicBool::default(),
             other_requests: Mutex::default(),
@@ -456,6 +460,16 @@ async fn fake_manager() -> Result<(String, Arc<ManagerLog>)> {
                     }
                     if provider == "tart" && log.tart_down.load(Ordering::SeqCst) {
                         return tart_agent_unavailable();
+                    }
+                    let refusal = log
+                        .tart_admission_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if provider == "tart"
+                        && let Some(refusal) = refusal
+                    {
+                        return (Status::SERVICE_UNAVAILABLE, Json(refusal));
                     }
                     if provider == "tart" && log.tart_disk_full.load(Ordering::SeqCst) {
                         return (

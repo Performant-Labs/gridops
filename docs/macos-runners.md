@@ -113,7 +113,7 @@ Tart starts `softnet` by looking it up on its own PATH, and launchd gives an age
 
 ### Running the installer again
 
-Run `./scripts/install-tart-agent.sh` again to upgrade the agent or to change a setting; `GRIDOPS_TART_AGENT_TOKEN` must be set every time. When an agent is already installed, every setting you do not pass keeps the value in the installed launchd agent (`~/Library/LaunchAgents/dev.gridops.tart-agent.plist`), even where the installer's default has changed since. Only a first install uses the defaults. This covers every setting the installer writes: `GRIDOPS_TART_AGENT_HOME`, `GRIDOPS_TART_AGENT_INSTALL_DIR` (when it is not the home's `bin` directory), `GRIDOPS_TART_AGENT_BIND`, `GRIDOPS_TART_BINARY`, `GRIDOPS_TART_RUNNER_ROOT`, `GRIDOPS_TART_NETWORK_MODE`, `GRIDOPS_TART_CPU_BUDGET`, `GRIDOPS_TART_MEMORY_BUDGET_MB`, `GRIDOPS_TART_MAX_RUNNERS`, `GRIDOPS_TART_MIN_FREE_DISK_MB` and `GRIDOPS_TART_VM_SLOT_WAIT_SECONDS`. An empty variable counts as not passed. The agent's `PATH` is worked out again from where Tart and Softnet are.
+Run `./scripts/install-tart-agent.sh` again to upgrade the agent or to change a setting; `GRIDOPS_TART_AGENT_TOKEN` must be set every time. When an agent is already installed, every setting you do not pass keeps the value in the installed launchd agent (`~/Library/LaunchAgents/dev.gridops.tart-agent.plist`), even where the installer's default has changed since. Only a first install uses the defaults. This covers every setting the installer writes: `GRIDOPS_TART_AGENT_HOME`, `GRIDOPS_TART_AGENT_INSTALL_DIR` (when it is not the home's `bin` directory), `GRIDOPS_TART_AGENT_BIND`, `GRIDOPS_TART_BINARY`, `GRIDOPS_TART_RUNNER_ROOT`, `GRIDOPS_TART_NETWORK_MODE`, `GRIDOPS_TART_CPU_BUDGET`, `GRIDOPS_TART_MEMORY_BUDGET_MB`, `GRIDOPS_TART_MAX_RUNNERS`, `GRIDOPS_TART_MIN_FREE_DISK_MB` and `GRIDOPS_TART_VM_SLOT_WAIT_SECONDS`. An empty variable counts as not passed. The agent's `PATH` is worked out again from where Tart and Softnet are. The launchd `ProcessType` is not a setting: the installer always writes the one from its template (next section).
 
 **To change a setting, pass it.** For example, to move an agent installed before 0.2.0 to the new defaults:
 
@@ -134,8 +134,52 @@ A kept value that is no longer the default says so, for example `kept GRIDOPS_TA
 
 The installer reads the installed launchd agent with `python3` (part of the Xcode Command Line Tools, which Homebrew and Rust need anyway). If it cannot read it, it stops with `Cannot read the existing launchd agent …` and changes nothing, rather than guess the settings; fix the file, or remove it (`launchctl bootout "gui/${UID}/dev.gridops.tart-agent"`, then delete the plist) to install with the defaults and the settings you pass.
 
+### An agent installed as a background process
+
+The launchd agent has a `ProcessType`, which tells macOS how to treat the agent and everything it starts. It is `Standard`. Until #483 the installer wrote `Background`, and macOS then gives the agent little CPU and slow disk access. Its health check can take longer than the 5 seconds the runner manager waits, and no macOS runner starts although the Mac has room. An installed agent keeps `Background` until you change it.
+
+**See which value an agent has.** On the Mac, as the user the agent runs as:
+
+```sh
+plutil -extract ProcessType raw ~/Library/LaunchAgents/dev.gridops.tart-agent.plist
+```
+
+`Standard` needs nothing. For `Background`, change it in one of the two ways below. Both restart the agent, so do it while no macOS job runs: what a restart does to a running VM has not been checked.
+
+**Run the installer again**, from a checkout that has this change. It keeps the agent's settings, writes `Standard`, and restarts the agent. It also builds and installs the agent from that checkout:
+
+```sh
+export GRIDOPS_TART_AGENT_TOKEN=<the agent's token>
+./scripts/install-tart-agent.sh
+```
+
+**Or change only this value:**
+
+1. Change it in the file, and check the file:
+
+   ```sh
+   plutil -replace ProcessType -string Standard ~/Library/LaunchAgents/dev.gridops.tart-agent.plist
+   plutil -lint ~/Library/LaunchAgents/dev.gridops.tart-agent.plist
+   ```
+
+2. Unload the agent and load it again. `launchctl kickstart -k` is not enough: it restarts the agent with the values launchd has already loaded, not with the changed file.
+
+   ```sh
+   launchctl bootout "gui/${UID}/dev.gridops.tart-agent"
+   launchctl bootstrap "gui/${UID}" ~/Library/LaunchAgents/dev.gridops.tart-agent.plist
+   ```
+
+   If the second command reports an error, the agent may still be stopping: wait a few seconds and run that command again.
+
+3. Check that the agent runs (`state = running`), and that the first command of this section now prints `Standard`:
+
+   ```sh
+   launchctl print "gui/${UID}/dev.gridops.tart-agent"
+   ```
+
 ### Troubleshooting
 
+- **`Tart agent is unavailable: it did not answer within 5 seconds.`** as the reason a macOS pool waits, again and again on a Mac that is awake: the agent is too slow. Check first whether it [runs as a background process](#an-agent-installed-as-a-background-process).
 - **`Error: InitializationFailed(why: "softnet not found in PATH")`**, which GridOps shows as `tart run exited (exit status: 1) before the guest agent became ready`: Tart could not find `softnet` on the agent's PATH. Every start fails this way, and three in a row open the pool's provisioning circuit for a cool-down. Run `command -v softnet` in a shell to check that Softnet is installed, then re-run `./scripts/install-tart-agent.sh` so the launchd agent gets a PATH that includes its directory.
 
 ### When the Mac sleeps or its agent is down
@@ -146,6 +190,7 @@ GridOps keeps running Linux runners while it cannot ask the Tart agent: the Mac 
 
 - `unavailableProviders`: `["tart"]`, or `[]` when every provider answered;
 - `providerErrors`: why, per provider, as `{"tart": {"kind": "...", "message": "..."}}` (`{}` when every provider answered). `kind` is `unreachable` when the agent could not be reached or stopped answering (connection refused, timed out, or cut off mid-answer, as when the Mac goes to sleep); this ends by itself. It is `error` when the agent answered but refused the manager (for example `401` for a wrong token) or sent a list that does not parse; this needs someone to fix it. `message` is a fixed text per kind (with the agent's HTTP status and error code for `error`): it is passed on to users, so it never names the agent's URL, host or port. The detail is in the runner manager's log. The same holds for the `503 tart_agent_unavailable` the manager answers to any call it could not pass on to the agent: its `error` is always `Tart agent is unavailable: it could not be reached or stopped answering.`
+- `timeLimitSeconds`: a whole number, beside `kind` and `message`, and beside `code` and `error` in that `503`. It is there only when a read ran out of time, and gives the limit the agent missed: the Mac is too busy, or it is asleep and drops packets. A refused or cut-off connection has none, and neither has a VM start, a removal or a log read, which have no read limit.
 
 A caller that does not send `partial=true` gets the list as it was before #122: while Tart cannot be asked the whole list fails with `503 tart_agent_unavailable`, and while it answers the list holds every runner. An older reconciler or API takes every runner missing from a list for gone, so it never sees a partial one.
 
@@ -154,18 +199,21 @@ A caller that does not send `partial=true` gets the list as it was before #122: 
 While the agent cannot be asked, each reconciliation pass logs one warning, `runner provider unavailable: macOS (Tart) (<kind>: <message>)`, and:
 
 - reconciles every pool that does not need the Mac as usual;
-- skips the pools that can only run on the Mac. They are shown in the state `provider-unavailable` (**Cannot run: runner provider unavailable**, listed under the pools that need attention, with a callout on the pool page) instead of the state they last had; they keep their runners and failure count, and no macOS runner is asked for. The pool's reason (`provisionWaitReason`) says which provider and how it fails: `macOS (Tart) provider unavailable: its agent cannot be reached.` for `unreachable`, or `… its agent answered with an error; see the runner manager's log.` for `error`. A paused pool stays paused;
+- skips the pools that can only run on the Mac. They are shown in the state `provider-unavailable` (**Cannot run: runner provider unavailable**, listed under the pools that need attention, with a callout on the pool page) instead of the state they last had; they keep their runners and failure count, and no macOS runner is asked for. The pool's reason (`provisionWaitReason`) says which provider and how it fails: `macOS (Tart) provider unavailable: its agent cannot be reached.` for `unreachable` (`… its agent did not answer within 5 seconds.` when the list ran out of time), or `… its agent answered with an error; see the runner manager's log.` for `error`. A paused pool stays paused;
 - still reconciles a macOS pool that has a fleet platform: a host-first pool whose fleet machine is ready starts its runner there, as it does when the Mac has no room. Otherwise the pool is `waiting`, with the reason `macOS (Tart) provider unavailable: …`, and asks again after half a minute;
 - leaves the Mac's runners as they are: they are not marked failed, deregistered from GitHub or removed, because missing from the list only means they could not be listed. In a pool that also runs on Docker, rotation, trimming of excess runners and rebalancing skip the Mac's runners before choosing one, so its Docker runners are still rotated, trimmed and moved. The **Reconcile** action on a pool page leaves the Mac's runners alone too.
 
 The events of every pool that may run on the Mac (macOS-only and mixed Docker and macOS pools, each with its own `pool_id`) record `Runner provider unavailable` once, when the pass first sees the agent unavailable (a warning for `unreachable`, an error for `error`, with the same fixed reason as the pool's; the metadata holds `provider` and `kind`), and `Runner provider available again` once when it answers again. A change in how the agent fails while it stays unavailable (unreachable, then answering with an error, or the reverse) is recorded once more as `Runner provider unavailable` with the new kind, and the pool's reason follows it. Nothing is repeated on the passes in between, and a reconciler restart neither repeats nor misses one. A pool that does not run on the Mac records none of this, so the overview and the events tab show the outage only to users who can see a pool that needs the Mac. The detail (the manager's own message) is in the reconciler's warning.
+
+**The event of a pool that waits for the agent does not blame capacity.** When a pool begins to wait because the agent could not be asked, its **Runner provisioning waiting** event gives that reason: `Tart agent is unavailable: it did not answer within 5 seconds. GridOps will ask again.` when the agent was too slow over an admission, with the limit the manager sent, or `… it could not be reached or stopped answering. …` when no time limit was missed. A host-first pool kept waiting by the runner list gives `macOS (Tart) provider unavailable: …` in the same way. A host that is full still says `The runner host has no safe capacity available; …`. The same reason is the pool's `provisionWaitReason`.
 
 A macOS start the Mac's sleep cut short (`tart_agent_unavailable`) is treated like a start that waited for a slot: the pool waits and asks again after half a minute, and it does not count towards the provisioning circuit. To tell the Mac being away from the agent failing on the start, the reconciler asks for the partial runner list right after the start fails: if the agent still answers the list, the Mac is not away, and the start counts as a failure like any other (three in a row open the pool's circuit). The runner's failure reason and the failed-start event give the fixed text `Tart agent is unavailable: it could not be reached or stopped answering.`, never the agent's address. Its failed-start event says the VM could not be looked for (`managerContainerCleanup.status` `failed`, naming `tart`); a failed Docker start during the outage still reports its container `not-found`, because the Docker runners were all listed. When the agent answers again the next pass sees its runners and everything resumes: a skipped pool loses its outage reason and is reconciled from the state its own counts give, so a pool that was in its backoff when the Mac went away is back in `backoff`, not `waiting`. Nothing about the outage is kept beyond the two events.
 
 **Any mix of versions is safe to run during an upgrade or rollback**, because the partial list is opt-in:
 
 - a new reconciler or API with an old runner manager: the old manager ignores `partial=true` and fails the whole list while Tart is down, so the pass is skipped as before. An old manager's `503 tart_agent_unavailable` names the agent's URL; the new reconciler and API never pass that text on. Whatever the call (a runner action or removal, log reads and log streams, a pool reconcile, an admission or a runner start), the API answers `503` with `Tart agent is unavailable: it could not be reached or stopped answering.`, and stores that same text as the runner's failure reason and in its events. The manager's own words go only to the API's and the reconciler's logs;
-- an old reconciler or API with a new runner manager: it does not ask for the partial list, so it gets the old all-or-nothing answer.
+- an old reconciler or API with a new runner manager: it does not ask for the partial list, so it gets the old all-or-nothing answer;
+- `timeLimitSeconds` is optional: an old manager does not send it, and the new reconciler then says the agent could not be reached; an old reconciler or API ignores it.
 
 ## Host guardrails
 

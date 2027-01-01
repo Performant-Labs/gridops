@@ -160,5 +160,12 @@ check "compose.release.yaml names the same lower-case owner" \
 check "the images job runs on a Linux runner" \
   'printf "%s\n" "$images_job" | grep -q "^    runs-on: \[self-hosted-linux\]\$"'
 
+# 10. macOS slows a Background process down, and native jobs run inside the
+# agent's. The launchd template for an install by hand must not ask for that
+# either: it has the process type the installer gives the same agent (#483).
+process_type() { tr -d ' \n' < "$1" | sed -n 's|.*<key>ProcessType</key><string>\([^<]*\)</string>.*|\1|p'; }
+check "the launchd template runs the macOS agent unthrottled, as the installer does" \
+  '[ "$(process_type "$here/install.sh")" = Interactive ] && [ "$(process_type "$here/../deploy/launchd/dev.gridops.host-agent.plist")" = Interactive ]'
+
 [ "$failures" = 0 ] || { echo "$failures failed"; exit 1; }
 echo "all passed"
