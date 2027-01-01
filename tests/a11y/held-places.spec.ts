@@ -17,6 +17,16 @@ test("the mark shows once at every width, in place of the repository only on a p
   }
 });
 
+test("the mark leaves the runner's name readable at every width", async ({ page }) => {
+  await open(page, { path: "/runners", role: "admin", theme: "light", ready: `text=${HELD_RUNNER}`, edit: heldPlaces });
+  for (const width of [360, 640, 768, 1024, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    const name = page.getByText(HELD_RUNNER, { exact: true }).filter({ visible: true });
+    // A cut-off name ends in an ellipsis: its text is wider than its box.
+    await expect.poll(() => name.evaluate((element) => element.scrollWidth - element.clientWidth), { message: `cut off at ${width} px` }).toBeLessThanOrEqual(0);
+  }
+});
+
 test("the badge tells more on hover, and a click on it opens the runner's details as the row does", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await open(page, { path: "/runners", role: "admin", theme: "light", ready: `text=${HELD_RUNNER}`, edit: heldPlaces });

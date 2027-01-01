@@ -59,3 +59,15 @@
   - The whole reconciler suite was not run here, only its tests about unanswered runners.
 - **Evidence:**
   - `evidence.md`; the test results in `handoff-F.md`; `EXPLAIN QUERY PLAN` of the pool's query on the migrated schema.
+
+## T (Phase 6, GREEN) - 2027-01-01T12:05:45-07:00
+- **Decided:**
+  - PASS: the suite is GREEN with no blocking Tier 2 issue; no production change is asked of F.
+  - One browser test added: the marked row's runner name is not cut off at 360 to 1280 px.
+- **Assumed:**
+  - "Full suite" for Rust means F's targeted binaries, as the brief asks; CI runs the rest.
+- **Hedged:**
+  - The whole `gridops-reconciler` suite and the other test programs of `gridops-core` and `gridops-api` were not run here.
+  - The hidden badges depart from the wireframe; the judgement is left to U and S.
+- **Evidence:**
+  - `handoff-T-green.md`: the command results, and the mutations that each made a test fail.

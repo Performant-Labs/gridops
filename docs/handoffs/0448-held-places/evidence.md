@@ -52,3 +52,61 @@
   **Source:** `.github/workflows/ci.yml:246-246`
   **Verbatim excerpt:**
   >         run: cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unused_async_trait_impl
+
+- **Fact:** a runner is in service only with one of these statuses and no deletion, so the tests' `offline` runner must not count
+  **Source:** `crates/gridops-core/src/per_run.rs:150-158`
+  **Verbatim excerpt:**
+  > macro_rules! runner_in_service {
+  >     ($runner:literal) => {
+  >         concat!(
+  >             "(",
+  >             $runner,
+  >             ".deleted_at IS NULL AND ",
+  >             $runner,
+  >             ".status IN ('starting','online','idle','busy','paused','stopped'))"
+  >         )
+
+- **Fact:** a pool seeded without a maximum has 10, which the unreadable-count test reads back
+  **Source:** `migrations/0001_initial.sql:108-108`
+  **Verbatim excerpt:**
+  > 	`max_count` integer DEFAULT 10 NOT NULL,
+
+- **Fact:** the runners list's times, `unansweredSince` among them, are written as ISO strings with milliseconds
+  **Source:** `crates/gridops-api/src/resources.rs:6659-6663`
+  **Verbatim excerpt:**
+  > fn iso_optional(value: Option<i64>) -> Option<String> {
+  >     value
+  >         .and_then(chrono::DateTime::from_timestamp_millis)
+  >         .map(|date| date.to_rfc3339_opts(SecondsFormat::Millis, true))
+  > }
+
+- **Fact:** the sentence the pool-page tests wait for before they look at the notice
+  **Source:** `src/features/fleet/runner-limit.ts:27-34`
+  **Verbatim excerpt:**
+  > export function runnerLimitText({ automatic, machines, maxCount, runnersWithoutPlace }: PoolCapacity): string {
+  >   const places = machines.length > 0
+  >     ? `Places: ${machines.map((machine) => `${machine.name} ${machine.places}`).join(", ")}.`
+  >     : "No active machine has places for it.";
+  >   const beyond = runnersWithoutPlace > 0
+  >     ? ` ${automatic ? "The maximum includes" : "The pool has"} ${runnersWithoutPlace} ${runnersWithoutPlace === 1 ? "runner" : "runners"} beyond these places, such as on a machine that is draining.`
+  >     : "";
+  >   return `At most ${maxCount} ${maxCount === 1 ? "runner" : "runners"}, ${automatic ? "set by its machines" : "a fixed limit"}. ${places}${beyond}`;
+
+- **Fact:** the pool's page shows the capacity block only while the pool has an enabled profile
+  **Source:** `src/features/fleet/fleet-profile-section.tsx:326-326`
+  **Verbatim excerpt:**
+  >       {profile?.enabled ? <RunnerLimit poolId={poolId} /> : null}
+
+- **Fact:** the reconciler's log line the runbook quotes for the limit (no test covers the runbook's text)
+  **Source:** `crates/gridops-reconciler/src/unanswered.rs:416-416`
+  **Verbatim excerpt:**
+  >             tracing::warn!(pool = %pool.id, runner_id = %runner.id, runner = %runner.name, suspended = is_suspended, error = %error, "GitHub gives no answer about a fleet runner: limit reached; its place is no room for a run any more, and the runner stays");
+
+- **Fact:** the two log lines for a removal that fails or does not answer, which the runbook quotes and paraphrases
+  **Source:** `crates/gridops-reconciler/src/unanswered.rs:545-549`
+  **Verbatim excerpt:**
+  >             tracing::warn!(pool = %pool.id, runner_id = %runner.id, error = ?error, "GitHub did not remove the registration of a fleet runner it gives no answer about; keeping the runner");
+  >             Ok(false)
+  >         }
+  >         Err(_) => {
+  >             tracing::warn!(pool = %pool.id, runner_id = %runner.id, "GitHub did not say in time whether it removed the registration of a fleet runner; keeping the runner");
