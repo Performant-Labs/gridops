@@ -393,6 +393,29 @@ URL, state directory, a `PATH` that includes your Docker CLI, log file), then:
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.gridops.host-agent.plist
 ```
 
+The template's `ProcessType` is `Interactive`, as in the agent that
+`scripts/install.sh` installs: native jobs run inside the agent's process, and
+macOS must not slow them down. A copy made before #483 says `Background`, which
+gives the agent and its native jobs little CPU and slow disk access. To see
+which value a machine has:
+
+```sh
+plutil -extract ProcessType raw ~/Library/LaunchAgents/dev.gridops.host-agent.plist
+```
+
+To change `Background`, while the machine runs no job:
+
+```sh
+plutil -replace ProcessType -string Interactive ~/Library/LaunchAgents/dev.gridops.host-agent.plist
+plutil -lint ~/Library/LaunchAgents/dev.gridops.host-agent.plist
+launchctl bootout gui/$(id -u)/dev.gridops.host-agent
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.gridops.host-agent.plist
+```
+
+If the last command reports an error, the agent may still be stopping: wait a
+few seconds and run it again. `launchctl kickstart -k` is not enough, because it
+does not read the changed file.
+
 **Linux**: install `deploy/systemd/gridops-host-agent.service` to
 `/etc/systemd/system/`, set `GRIDOPS_FLEET_URL`, create the `gridops-agent`
 user, enroll once as that user, then:

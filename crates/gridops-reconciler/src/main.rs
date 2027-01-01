@@ -338,6 +338,7 @@ impl From<ListedManagerRunners> for ManagerRunners {
 
 /// Why the runner manager could not ask a provider for its runners.
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ProviderError {
     /// `unreachable`: refused, timed out or cut off, as when the Mac sleeps;
     /// it ends by itself. `error`: the agent answered but refused the manager
@@ -346,6 +347,12 @@ struct ProviderError {
     kind: String,
     #[serde(default)]
     message: String,
+    /// How long the manager waited for an agent that did not answer in time;
+    /// read with [`missed_time_limit`]. Kept as it came, so that an odd value
+    /// does not cost the pass the whole list. A manager from before #483
+    /// never sends it.
+    #[serde(default)]
+    time_limit_seconds: Value,
 }
 
 /// The event a pass records once when a provider becomes unavailable, and
@@ -407,11 +414,19 @@ impl ManagerView {
     /// fixed message per kind of failure. It reaches pool reasons and events,
     /// which the API serves to anyone who may read the pool, so it does not
     /// pass on the manager's own words, which may name the agent's internal
-    /// URL. Those go to the log (`unavailable_warning`).
+    /// URL. Those go to the log (`unavailable_warning`). Only the time limit an
+    /// agent missed is taken over, which is a number.
     fn unavailable_reason(&self, provider: &str) -> String {
         let label = provider_label(provider);
+        let missed_limit = self
+            .provider_errors
+            .get(provider)
+            .and_then(|error| missed_time_limit(&error.time_limit_seconds));
         match self.failure_kind(provider) {
-            "unreachable" => format!("{label} provider unavailable: its agent cannot be reached."),
+            "unreachable" => match missed_limit {
+                Some(missed) => format!("{label} provider unavailable: its agent {missed}."),
+                None => format!("{label} provider unavailable: its agent cannot be reached."),
+            },
             "error" => format!(
                 "{label} provider unavailable: its agent answered with an error; see the runner manager's log."
             ),
@@ -5500,12 +5515,23 @@ async fn manager_request<T: serde::de::DeserializeOwned>(
 }
 
 /// The reason a request that the manager could not pass on to the Tart agent
-/// is recorded with (`tart_agent_unavailable`), whatever the manager said. It
+/// is recorded with (`tart_agent_unavailable`), whatever the manager said,
+/// unless it names the time limit the agent missed (`missed_time_limit`). It
 /// reaches runner failure reasons, pool reasons and events, which the API
 /// serves to anyone who may read the pool, and a manager from before round 3
 /// of #122 says which URL it could not reach, so its words go to the log only.
 const TART_AGENT_UNAVAILABLE_REASON: &str =
     "Tart agent is unavailable: it could not be reached or stopped answering.";
+
+/// What is said of a Tart agent that did not answer within the manager's time
+/// limit, from the `timeLimitSeconds` the manager sent. `None` for anything
+/// but a whole number: the agent failed otherwise, or the manager is from
+/// before #483. Nothing else is passed on, as it could name the agent's URL.
+fn missed_time_limit(time_limit_seconds: &Value) -> Option<String> {
+    time_limit_seconds
+        .as_u64()
+        .map(|seconds| format!("did not answer within {seconds} seconds"))
+}
 
 /// What a failed manager request is recorded as: its status, the manager's
 /// error code and its reason, which is never left empty.
@@ -5524,11 +5550,18 @@ fn manager_failure(status: StatusCode, text: &str) -> String {
         .trim();
     let message = if code == "tart_agent_unavailable" {
         tracing::info!(%status, detail = %message, "the runner manager could not reach the Tart agent");
-        TART_AGENT_UNAVAILABLE_REASON
+        payload
+            .as_ref()
+            .and_then(|value| value.get("timeLimitSeconds"))
+            .and_then(missed_time_limit)
+            .map_or_else(
+                || TART_AGENT_UNAVAILABLE_REASON.to_owned(),
+                |missed| format!("Tart agent is unavailable: it {missed}."),
+            )
     } else if message.is_empty() {
-        "the runner manager answered without saying why"
+        "the runner manager answered without saying why".to_owned()
     } else {
-        message
+        message.to_owned()
     };
     format!(
         "runner manager request failed ({status}) [{code}]: {}",
@@ -5624,6 +5657,28 @@ fn host_capacity_exhausted(reason: Option<&str>) -> bool {
     reason.is_some_and(|reason| reason.contains("[host_capacity_exhausted]"))
 }
 
+/// A deferred start's reason without the transport prefix and error code.
+fn reason_message(reason: &str) -> &str {
+    reason
+        .split_once("]: ")
+        .map_or(reason, |(_, message)| message)
+}
+
+/// What the event of a pool that begins to wait says: that the host is full,
+/// unless its agent could not be asked at all, which says nothing about its
+/// capacity (#483).
+fn wait_message(reason: Option<&str>) -> String {
+    match reason {
+        Some(reason)
+            if reason.contains("[tart_agent_unavailable]")
+                || reason.contains("[provider_unavailable]") =>
+        {
+            format!("{} GridOps will ask again.", reason_message(reason))
+        }
+        _ => "The runner host has no safe capacity available; GridOps will retry without exceeding host limits.".to_owned(),
+    }
+}
+
 /// How a pool waits when its next runner was deferred.
 #[derive(Debug, PartialEq, Eq)]
 struct PoolWait {
@@ -5661,14 +5716,7 @@ fn pool_wait(reason: Option<&str>, full_provider: Option<&str>) -> PoolWait {
     };
     PoolWait {
         retry_after_ms,
-        reason: reason.map(|reason| {
-            reason
-                .split_once("]: ")
-                .map_or(reason, |(_, message)| message)
-                .chars()
-                .take(2_000)
-                .collect()
-        }),
+        reason: reason.map(|reason| reason_message(reason).chars().take(2_000).collect()),
     }
 }
 
@@ -5744,7 +5792,7 @@ async fn tell_pool_waits(
             Some(&pool.id),
             "warning",
             "Runner provisioning waiting",
-            "The runner host has no safe capacity available; GridOps will retry without exceeding host limits.",
+            &wait_message(reason),
             metadata,
         )
         .await?;

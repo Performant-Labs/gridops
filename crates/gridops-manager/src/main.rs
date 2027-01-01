@@ -275,6 +275,11 @@ enum ManagerError {
         code: &'static str,
         message: String,
     },
+    /// The Tart agent did not answer a read within `limit`. It is answered as
+    /// any other `tart_agent_unavailable`, with the limit beside it (#483).
+    TartAgentTimedOut {
+        limit: Duration,
+    },
     Internal(anyhow::Error),
 }
 
@@ -300,6 +305,17 @@ impl IntoResponse for ManagerError {
                 code,
                 message,
             } => return (status, Json(json!({ "code": code, "error": message }))).into_response(),
+            Self::TartAgentTimedOut { limit } => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "code": TART_AGENT_UNAVAILABLE_CODE,
+                        "error": TART_AGENT_UNAVAILABLE_MESSAGE,
+                        "timeLimitSeconds": limit.as_secs(),
+                    })),
+                )
+                    .into_response();
+            }
             Self::Internal(error) => {
                 tracing::error!(error = ?error, "runner manager request failed");
                 (
@@ -887,6 +903,9 @@ const TART_AGENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// wait minutes for it (#122).
 const TART_AGENT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The error code of every call the manager could not pass on to the agent.
+const TART_AGENT_UNAVAILABLE_CODE: &str = "tart_agent_unavailable";
+
 /// What the manager answers, whatever the cause, when the agent could not be
 /// reached or stopped answering. It is passed on to users (the API's `503`,
 /// pool reasons and events), so it names no URL, host or port; the cause
@@ -895,17 +914,22 @@ const TART_AGENT_UNAVAILABLE_MESSAGE: &str =
     "Tart agent is unavailable: it could not be reached or stopped answering.";
 
 /// The agent could not be reached, or stopped answering. reqwest's error
-/// names the agent's URL, so only the log gets it.
-fn tart_agent_unavailable(error: &reqwest::Error) -> ManagerError {
+/// names the agent's URL, so only the log gets it. `limit` is the call's own
+/// limit: when that ran out, the answer names it (`timeLimitSeconds`), so that
+/// a slow Mac is not taken for a full one (#483).
+fn tart_agent_unavailable(error: &reqwest::Error, limit: Option<Duration>) -> ManagerError {
     tracing::warn!(
         error = %error,
         timed_out = error.is_timeout(),
         cause = ?std::error::Error::source(error),
         "the Tart agent could not be reached or stopped answering"
     );
+    if let Some(limit) = limit.filter(|_| error.is_timeout()) {
+        return ManagerError::TartAgentTimedOut { limit };
+    }
     ManagerError::Upstream {
         status: StatusCode::SERVICE_UNAVAILABLE,
-        code: "tart_agent_unavailable".into(),
+        code: TART_AGENT_UNAVAILABLE_CODE.into(),
         message: TART_AGENT_UNAVAILABLE_MESSAGE.into(),
     }
 }
@@ -936,7 +960,7 @@ async fn tart_agent_response(
     request
         .send()
         .await
-        .map_err(|error| tart_agent_unavailable(&error))
+        .map_err(|error| tart_agent_unavailable(&error, limit))
 }
 
 /// A read from the agent (`GET`), given up after `TART_AGENT_READ_TIMEOUT`.
@@ -976,7 +1000,7 @@ async fn tart_agent_call(
     let text = response
         .text()
         .await
-        .map_err(|error| tart_agent_unavailable(&error))?;
+        .map_err(|error| tart_agent_unavailable(&error, limit))?;
     if !status.is_success() {
         let payload = serde_json::from_str::<Value>(&text).ok();
         let message = payload
@@ -1623,10 +1647,18 @@ async fn list_runners(
 /// sent something that does not parse, which needs someone to fix it.
 /// `message` is passed on to users, so it is fixed per kind, with the
 /// agent's status where it answered one; it names no URL, host or port, and
-/// the detail goes to the log.
+/// the detail goes to the log. A list that ran out of time also gives its
+/// limit, as `timeLimitSeconds`.
 fn provider_error(error: &ManagerError) -> Value {
+    if let ManagerError::TartAgentTimedOut { limit } = error {
+        return json!({
+            "kind": "unreachable",
+            "message": TART_AGENT_UNAVAILABLE_MESSAGE,
+            "timeLimitSeconds": limit.as_secs(),
+        });
+    }
     let (kind, message) = match error {
-        ManagerError::Upstream { code, .. } if code == "tart_agent_unavailable" => {
+        ManagerError::Upstream { code, .. } if code == TART_AGENT_UNAVAILABLE_CODE => {
             ("unreachable", TART_AGENT_UNAVAILABLE_MESSAGE.to_owned())
         }
         ManagerError::Upstream { status, code, .. } => (

@@ -37,3 +37,18 @@
   - Clippy and the format check are clean.
 
 - **Waiver:** the T-red commit asked the pre-commit hook to skip its type check (AFTERSIGHT_RED_COMMIT=T-red): its tests come before their code.
+
+## F (Phase 5, Implementation) - 2027-01-01T11:09:00-07:00
+- **Decided:**
+  - `Standard` for the Tart agent and `Interactive` for the host agent template, as A chose them.
+  - A separate manager error variant carries the limit. The reconciler takes only a whole number from it and builds the sentence itself.
+  - The waiting event gives the reason for `[tart_agent_unavailable]` and `[provider_unavailable]`; every other code keeps the capacity sentence.
+  - The installer is unchanged: it takes the value from the template, also on a re-run.
+- **Assumed:**
+  - `plutil -extract`, `plutil -replace`, `launchctl bootout` and `bootstrap` behave as documented here. They did not run on a Mac.
+- **Hedged:**
+  - One reconciler test outside this change missed its deadline in the full run and passed three times alone. It was not run on the code before this change.
+  - The pool page's "Waiting for host capacity" title stays; it is for the report.
+- **Evidence:**
+  - Manager 120 passed. Reconciler outage tests 25 passed; the whole crate 660 passed, 1 failed as above. Both installer tests passed; clippy and the format check are clean.
+  - Source facts are in `evidence.md`.

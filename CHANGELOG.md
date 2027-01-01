@@ -12,6 +12,12 @@ Known problems in the current release are in the README's
 
 ### Upgrading
 
+- **An installed Tart agent keeps running as a background process until you
+  change it.** Run `scripts/install-tart-agent.sh` again on the Mac, or change
+  the one value by hand: see
+  [An agent installed as a background process](docs/macos-runners.md#an-agent-installed-as-a-background-process).
+  A fleet agent installed by hand from `deploy/launchd/` has the same value: see
+  [Run as a service](docs/fleet-agent.md#run-as-a-service). (#483)
 - Migration `0070` adds a nullable column to runner pools, the size of a pool's
   in-memory `/tmp`. Every pool keeps 1024 MiB until it sets another. An older
   version refuses to start on a database that has it: see
@@ -322,6 +328,14 @@ Known problems in the current release are in the README's
 
 ### Fixed
 
+- **The Tart agent is no longer installed as a background process.** macOS gave it
+  so little CPU and disk access that its health check could miss the runner
+  manager's 5-second limit, and no macOS runner started on an idle Mac. The
+  launchd template now says `Standard`, and the fleet agent's says
+  `Interactive`, as its installer already did. (#483)
+- A macOS pool that waits because the Tart agent did not answer in time says so
+  in its event, with the time limit, instead of "The runner host has no safe
+  capacity available". (#483)
 - A restart of GridOps could keep a healthy machine out of use for 15 minutes:
   the runner starts it broke off counted as the machine's failures and closed
   its start gate. They are still retried, but no longer count, and fleet health
