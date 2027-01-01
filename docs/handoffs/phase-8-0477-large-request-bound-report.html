@@ -1,24 +1,24 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>#477 spec audit: visual report</title><style>
 body{font:16px/1.5 system-ui,sans-serif;margin:0 auto;max-width:1320px;padding:16px;color:#1a1a1a;background:#fff}
-.banner{border:3px solid #8a5a00;background:#fff4d6;padding:16px;border-radius:8px}.banner h1{margin:0;font-size:40px}
+.banner{border:3px solid #1d6b34;background:#e5f6ea;padding:16px;border-radius:8px}.banner h1{margin:0;font-size:40px}
 nav a{margin-right:16px}table{border-collapse:collapse;width:100%;margin:12px 0}th,td{border:1px solid #bbb;padding:6px 10px;text-align:left;vertical-align:top}
 img{max-width:100%;border:1px solid #bbb}.wipe{position:relative;margin:0 auto}.wipe img{display:block;width:100%;border:0}
 .wipe img.top{position:absolute;inset:0}input[type=range]{width:100%}
 </style></head><body>
-<div class="banner"><h1>ADVISORY-HOLD</h1>
-<p><strong>The product change passes.</strong> The hold is about two lines of the story's brief, which must not be published as they are (see <a href="#decide">What has to be decided</a>). It is not a visual or code fault.</p><ul>
-<li>1280&times;800: 81,845 pixels differ, 7.99% of the picture, all from the longer message</li>
-<li>768&times;1024: 106,760 pixels differ, 13.58% of the picture, all from the longer message</li>
+<div class="banner"><h1>PASS</h1>
+<p><strong>The change passes.</strong> The wording problem in the story's brief that held the first audit is fixed, and the branch's history no longer holds it. The code and the page are the same as in the first audit; the page was rendered again and matches.</p><ul>
+<li>1280&times;800: 81,843 pixels differ, 7.99% of the picture, all from the longer message</li>
+<li>768&times;1024: 106,758 pixels differ, 13.58% of the picture, all from the longer message</li>
 <li>360&times;800: 62,820 pixels differ, 21.81% of the picture, all from the longer message</li>
 </ul></div>
-<nav><a href="#see">What I see different</a><a href="#w1280">1280</a><a href="#w768">768</a><a href="#w360">360</a><a href="#table">Sections</a><a href="#decide">Decision</a></nav>
+<nav><a href="#see">What I see different</a><a href="#w1280">1280</a><a href="#w768">768</a><a href="#w360">360</a><a href="#table">Sections</a></nav>
 <h2 id="see">What I see different</h2><ul>
 <li>On a pool's Configuration page, the warning "1 runner is waiting for a machine" now says that the machine with room is kept for a larger runner. Before, it would have said "No machine can take it yet."</li>
 <li>The warning box is 20 px taller at 1280 and 768, and 60 px taller on a 360 px phone, where the message runs to several lines. Everything below it moves down by the same amount.</li>
 <li>Nothing above the box changed. No sideways scrolling and no cut-off text at any size.</li>
 <li>On a phone the message is long. It reads well, and shortening it is optional.</li></ul>
-<p>How the "before" picture was made: the only change in the page's code is this one message, so the page was shown a reason it does not know, which gives the same text as the earlier version. Both pictures use made-up data from the project's browser tests.</p>
+<p>How the "before" picture was made: the only change in the page's code is this one message, so the page was shown a reason it does not know, which gives the same text as the earlier version. Both pictures use made-up data from the project's browser tests. They were taken in the first audit; today's rendering differs only in the version label at the very top and in 2 pixels.</p>
 <h2 id="w1280">1280 &times; 800</h2><p>Drag to compare. Left of the handle: after the change. Right: before.</p>
 <div style="max-width:1280px;margin:0 auto"><div class="wipe"><img src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-1280-reference-20270101.png" alt="Before, 1280 px"><img class="top" src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-1280-live-20270101.png" alt="After, 1280 px" style="clip-path:inset(0 50% 0 0)"></div>
 <input type="range" min="0" max="100" value="50" aria-label="Compare before and after at 1280 px" oninput="this.previousElementSibling.querySelector('.top').style.clipPath='inset(0 '+(100-this.value)+'% 0 0)'"></div>
@@ -45,8 +45,4 @@ img{max-width:100%;border:1px solid #bbb}.wipe{position:relative;margin:0 auto}.
 <tr><td>Page above the warning</td><td>360</td><td>MATCH</td><td>Identical (0 pixels differ).</td><td></td></tr>
 <tr><td>Page below the warning</td><td>360</td><td>MATCH</td><td>Same content moved down 60 px (3 pixels differ once lined up; the fixed Save bar is left out).</td><td></td></tr>
 </table>
-<h2 id="decide">What has to be decided before anything is pushed</h2>
-<ol><li>Lines 91 and 93 of <code>docs/handoffs/0477-large-request-bound/brief.md</code> name a build machine and paths under a home directory. The repository is public, and the brief itself allows neutral words only.</li>
-<li>Reword the two lines, then rewrite the branch so that no commit still holds the old wording. The branch has not been pushed, so no force push is needed. The two commits that hold it are <code>1a24deae</code> and <code>d8590391</code>.</li>
-<li>Decide how to resume the run afterwards, since a rewrite changes the commit numbers.</li></ol>
 </body></html>
