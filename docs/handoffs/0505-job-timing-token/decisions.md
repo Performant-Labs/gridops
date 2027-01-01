@@ -96,3 +96,24 @@
 - **Evidence:**
   - The diff against 6c1c2f78, issue #505, the handoffs, and base and head builds captured at 360, 768 and 1280
     (`phase-8-job-timing-token-report.html`, `screenshots/cycle-1/`).
+
+## Relay restart 1 of 3, stage S - 10:26 AM MST (Baja)
+- **Decided:**
+  - The run stopped run-state-unrecorded: its line was cut short or changed in the relay (the SHA-256 the helper printed after it did not match). Restarted once with the same arguments and no resume argument.
+- **Evidence:**
+  - The stop text of the run; the tree was clean at HEAD 4da993be (s: ADVISORY-HOLD committed before).
+
+## S (Phase 8, Spec audit, round 2) - 2027-01-01T10:33:05-07:00
+- **Decided:**
+  - PASS. No blocking finding in the code, the tests, the docs or the screen.
+  - Headless evidence is accepted although this run's release asks for the Claude in Chrome tools, on the coordinating agent's
+    decision recorded on #505 (not a statement of the operator) and the upstream rule of Aftersight #5511.
+- **Assumed:**
+  - The coordinating agent may decide this deviation; the operator, who approves the merge, can refuse it.
+- **Hedged:**
+  - The screen was checked against recorded and stubbed API answers, not a running server.
+  - The Rust and web suites and the axe pass were not run again; T-green's results are relied on.
+  - The cost of `window_rows` for the new route is still not measured.
+- **Evidence:**
+  - The diff against 6c1c2f78, issue #505 and its comment, the handoffs, Aftersight commit 35b4eacd87, and base and head builds
+    captured again at 360, 768 and 1280, equal to round 1's captures.
