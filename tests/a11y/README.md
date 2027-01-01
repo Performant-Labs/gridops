@@ -19,6 +19,9 @@ answer every `/api/v1` request from `api-fixtures.json`. CI runs them in the web
 - `machine-io-rows.spec.ts` (#363): the machine page's "I/O pressure" and "Disk I/O" rows (a loaded measurement,
   made up) read in full at 1280 and 768 px, where the side panel's value column is narrow, and carry their text as
   the `title`. jsdom cannot see a clipped line, and `mobile.spec.ts` only renders phone widths.
+- `held-places.spec.ts` (#448): the row of a runner that keeps a place GitHub gives no answer about, at a phone's, a
+  tablet's and a desktop's width, and the pointer on its badge. `held-places.ts` holds the made-up answers, which
+  `mobile.spec.ts` uses too.
 - `mobile-checks.spec.ts`: each of those checks catching its problem on a small test page.
 
 ## Options

@@ -54,7 +54,7 @@ async fn a_token_reads_and_sets_the_pool_counts_and_the_change_is_audited() -> R
     assert_eq!(read.status(), StatusCode::OK);
     assert_eq!(
         read.json::<Value>().await?,
-        json!({"minCount": 0, "desiredCount": 6, "maxCount": 6, "automatic": false, "machines": [], "runnersWithoutPlace": 0, "emptyPlaces": {"waitingJobs": 0, "machines": []}})
+        json!({"minCount": 0, "desiredCount": 6, "maxCount": 6, "automatic": false, "machines": [], "runnersWithoutPlace": 0, "emptyPlaces": {"waitingJobs": 0, "machines": []}, "silentRunners": {"places": 0, "since": null}})
     );
 
     let saved = put(

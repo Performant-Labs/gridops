@@ -29,3 +29,20 @@
   - The field name `silentRunners` is kept as the brief orders it, although "silent" already describes machines.
 - **Evidence:**
   - `crates/gridops-core/src/fleet/admission.rs` inserts one allocation per resource domain; `crates/gridops-api/tests/fleet_http/pool_capacity.rs` compares the whole `GET` body; `src/routes/_app/index.tsx` uses `humanizeEvent`.
+
+## T (Phase 4, RED) - 2027-01-01T11:38:00-07:00
+- **Decided:**
+  - RED is valid: 5 API, 9 console and 14 browser tests fail on the missing behavior.
+  - The core read has no test of its own: the HTTP answer covers it and leaves the names in Rust to F.
+  - The runners list sends `unansweredPlaceHeld` and `unansweredSince`.
+  - The steps are compared word for word with the runbook, apart from the shape of quotes and bold.
+- **Assumed:**
+  - "Gone" is a deleted row and "out of service" a status outside `runner_in_service!`; neither counts while its room is still held.
+- **Hedged:**
+  - The tests read the details panel's time as `toLocaleString()` and the pool block's as `formatDateTime`, as handoff-D says; the wireframe draws both alike.
+  - The text of `docs/fleet-api.md`, the rest of the runbook and the changelog has no test.
+- **Evidence:**
+  - `crates/gridops-api/tests/fleet_http/held_places.rs`, `tests/held-places.test.ts`, `tests/a11y/held-places.spec.ts`, `tests/a11y/mobile.spec.ts`.
+  - A throwaway prototype passed every test, and three faults in it were each caught.
+
+- **Waiver:** the T-red commit asked the pre-commit hook to skip its type check (AFTERSIGHT_RED_COMMIT=T-red): its tests come before their code.
