@@ -125,28 +125,40 @@ export function runnerState(runner: Runner) {
   return runner.busy ? "busy" : runner.status;
 }
 
+/**
+ * From which width on a row shows its parts. An ordinary row goes by the window. The mark of a held
+ * place needs so much room that the runner's name would be cut off, so a marked row goes by its own
+ * width, which a pool's properties panel makes much smaller than the window; each part comes only
+ * when the ones before it and a name of about 20 characters fit. The details have all of them.
+ */
+const rowParts = {
+  ordinary: { row: "", jobUnderName: "", platform: "sm:inline-flex", persistent: "md:inline-flex", pool: "lg:block", destination: "xl:block", ciPlatform: "sm:inline-flex" },
+  // In a list as wide as the window, the first two widths are `sm` and `md` (the row's padding is 1.5rem).
+  marked: { row: "@container", jobUnderName: "@max-[38.5rem]:hidden", platform: "@min-[46.5rem]:inline-flex", persistent: "@min-[71rem]:inline-flex", pool: "@min-[51rem]:block", destination: "@min-[60rem]:block", ciPlatform: "@min-[65rem]:inline-flex" },
+};
+
 export function RunnerRow({ runner, showPool = true }: { runner: Runner; showPool?: boolean }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const parts = runner.unansweredPlaceHeld ? rowParts.marked : rowParts.ordinary;
   const state = runnerState(runner);
   const destination = runnerDestination(runner);
   return (
-    <div className={cn(listRowClassName, "relative pr-2")}>
+    <div className={cn(listRowClassName, "relative pr-2", parts.row)}>
       <RunnerDetails onOpenChange={setDetailsOpen} open={detailsOpen} runner={runner} />
       <Tooltip content={statusLabel(state)}><span className="relative inline-flex"><StatusBadge iconOnly status={state} /></span></Tooltip>
       <span className="min-w-0 shrink">
         <span className="block truncate font-mono text-xs font-medium text-foreground">{runner.name}</span>
         {/* The job and repository columns appear at wider breakpoints; below them they sit under the name. */}
-        <span className={cn("block truncate text-2xs text-muted-foreground md:hidden", runner.unansweredPlaceHeld && "max-sm:hidden")}>{runner.currentJobName ?? destination.text}</span>
-        {runner.unansweredPlaceHeld ? <PlaceHeldText className="block text-2xs font-medium text-foreground sm:hidden" /> : null}
+        <span className={cn("block truncate text-2xs text-muted-foreground md:hidden", parts.jobUnderName)}>{runner.currentJobName ?? destination.text}</span>
+        {runner.unansweredPlaceHeld ? <PlaceHeldText className="block text-2xs font-medium text-foreground @min-[38.5rem]:hidden" /> : null}
       </span>
-      {/* The mark of a held place needs the room of these two badges, or the runner's name is cut off; the details have both. */}
-      <Badge className={runner.unansweredPlaceHeld ? "hidden md:inline-flex" : "hidden sm:inline-flex"} dot={runner.provider === "tart" || runner.machine?.os === "macos" ? "bg-[#bb87fc]" : runner.machine?.os === "windows" ? "bg-warning" : "bg-info"}>{runnerPlatformLabel(runner)}</Badge>
-      <CiPlatformBadge className={runner.unansweredPlaceHeld ? "hidden xl:inline-flex" : "hidden sm:inline-flex"} runner={runner} />
-      {runner.ephemeral ? null : <Badge className="hidden md:inline-flex" variant="outline">persistent</Badge>}
+      <Badge className={cn("hidden", parts.platform)} dot={runner.provider === "tart" || runner.machine?.os === "macos" ? "bg-[#bb87fc]" : runner.machine?.os === "windows" ? "bg-warning" : "bg-info"}>{runnerPlatformLabel(runner)}</Badge>
+      <CiPlatformBadge className={cn("hidden", parts.ciPlatform)} runner={runner} />
+      {runner.ephemeral ? null : <Badge className={cn("hidden", parts.persistent)} variant="outline">persistent</Badge>}
       {runner.unansweredPlaceHeld ? (
         // The badge lies over the row's details button, to show its tooltip, so it passes a click on.
         <Tooltip content={`GitHub has given no answer about this runner since ${unansweredSince(runner)}. Its place is held. Open the row for the steps to clear it.`}>
-          <PlaceHeldBadge className="relative hidden cursor-default sm:inline-flex" onClick={() => setDetailsOpen(true)} />
+          <PlaceHeldBadge className="relative hidden cursor-default @min-[38.5rem]:inline-flex" onClick={() => setDetailsOpen(true)} />
         </Tooltip>
       ) : null}
       {runner.currentJobName ? (
@@ -160,9 +172,9 @@ export function RunnerRow({ runner, showPool = true }: { runner: Runner; showPoo
       <span className="flex-1" />
       {runner.machine ? <MachineLink className="hidden max-w-40 sm:block" machine={runner.machine} /> : null}
       {showPool ? (
-        <Link className="relative hidden max-w-40 truncate rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-selected hover:text-foreground lg:block" params={{ poolId: runner.poolId }} to="/runner-pools/$poolId">{runner.poolName}</Link>
+        <Link className={cn("relative hidden max-w-40 truncate rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-selected hover:text-foreground", parts.pool)} params={{ poolId: runner.poolId }} to="/runner-pools/$poolId">{runner.poolName}</Link>
       ) : null}
-      <span className="hidden w-36 shrink-0 truncate text-right text-xs text-faint xl:block" title={destination.title}>{destination.text}</span>
+      <span className={cn("hidden w-36 shrink-0 truncate text-right text-xs text-faint", parts.destination)} title={destination.title}>{destination.text}</span>
       <Tooltip content={runner.lastHeartbeatAt ? `Last heartbeat ${new Date(runner.lastHeartbeatAt).toLocaleString()}` : "No heartbeat yet"}>
         <span className="tabular relative w-10 shrink-0 text-right text-xs text-faint">{runner.lastHeartbeatAt ? formatAge(runner.lastHeartbeatAt) : "—"}</span>
       </Tooltip>

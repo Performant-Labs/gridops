@@ -94,3 +94,15 @@
   - A long runner name is cut on a marked row at 1024 and 1280 px; left to S.
 - **Evidence:**
   - `handoff-U.md`; screenshots in the run's e2e artifact folder.
+
+## F (round 2, S's rework) - 2027-01-01T12:42:00-07:00
+- **Decided:**
+  - A marked row shows its parts by its own width (container query), in a fixed order after the name and the mark; ordinary rows are unchanged.
+  - On the pool's Overview at 1024 and 1100 px the mark is the line under the name, as on a phone.
+- **Assumed:**
+  - A name of about 21 characters, as S measured, is the size to make room for.
+- **Hedged:**
+  - The "GitHub" and platform badges come later than the wireframe's "wide" suggests on the Overview; the details panel has both.
+  - The test for the Overview is T's and still missing.
+- **Evidence:**
+  - `handoff-F.md`, "Round 2": widths measured in the built console on both pages; ordinary rows compared with a build of the previous commit.
