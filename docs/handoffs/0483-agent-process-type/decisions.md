@@ -1,0 +1,20 @@
+# Decisions: #483 the Tart agent is installed as a background process
+
+## A (Phase 3, Up-front plan review) - 2027-01-01T10:52:00-07:00
+- **Decided:**
+  - PASS, no blocking finding.
+  - The time limit travels as an optional number, `timeLimitSeconds`, in the manager's existing `tart_agent_unavailable` answer. No new error code, and the manager's text is still not passed on.
+  - The event's sentence is chosen in `tell_pool_waits` by the code in the reason. The event name stays.
+  - `Standard` for the Tart agent, the value the issue proved. `Interactive` for the host agent template, as `scripts/install.sh` has it.
+  - `ProcessType` is not a setting the installer keeps, so running it again replaces `Background`.
+- **Assumed:**
+  - `launchctl kickstart -k` does not read an edited plist again. This is from general knowledge of launchd.
+  - `Standard` has light limits and `Interactive` none, as recalled from Apple's manual, which is not on this machine.
+- **Hedged:**
+  - What a restart of the agent does to a running VM was not checked; the documents should ask for an idle Mac.
+  - The pool page still says "Waiting for host capacity" beside the new reason. It is left for the report.
+  - The run directory has no reuse map; the review used the objects the brief names.
+- **Evidence:**
+  - Read the issue, both templates, both installers and their tests, the Tart installer workflow, and the manager, reconciler and API code that handles `tart_agent_unavailable`.
+  - Commit `e16ca0e1` gives the reason for `Interactive`.
+  - No test was run: there is no code yet.
