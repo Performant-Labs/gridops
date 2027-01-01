@@ -129,3 +129,10 @@
   - No build or test was run in this phase; T's results stand.
 - **Evidence:**
   - `git diff 40a5d6e3 40ba1234` on the source and tests, `git diff 6c1c2f78 40ba1234` on the production code; searches for other users of `RunnerRow` and for other container queries.
+
+## U, round 2 (2027-01-01)
+
+- **Decided:** PASS. The marked runner's name is whole on the pool's Overview and the Runners page at the widths walked.
+- **Assumed:** a seeded database without a reconciler or runner manager is enough to drive the console's reads and the Delete runner request.
+- **Hedged:** the events header overlap and the cut ordinary name at 1024 px on the Overview are left as not from this story; loading state not walked.
+- **Evidence:** `docs/handoffs/0448-held-places/handoff-U.md`, driven against the real API server.

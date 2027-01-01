@@ -1,67 +1,66 @@
-# Handoff-U: Phase 8 - Runners that keep a place GitHub gives no answer about (#448)
+# Handoff-U: Phase 8, round 2 - Runners that keep a place GitHub gives no answer about (#448)
 
 **Date:** 2027-01-01
 **Branch:** issue-0448-held-places
 **Issue:** #448
-**Handoff-T-green reviewed:** `docs/handoffs/0448-held-places/handoff-T-green.md`
-**Handoff-F reviewed:** `docs/handoffs/0448-held-places/handoff-F.md`
+**Handoff-T-green reviewed:** `docs/handoffs/0448-held-places/handoff-T-green.md` (round 2)
+**Handoff-F reviewed:** `docs/handoffs/0448-held-places/handoff-F.md` (with "Round 2")
+**Handoff-S reviewed:** `docs/handoffs/0448-held-places/handoff-S.md`
 **Approved wireframe:** `docs/handoffs/0448-held-places/wireframe.html`
 
-**Verdict: PASS.** No behavioral defect and no wireframe divergence that needs a fix.
+**Verdict: PASS.** S's defect is gone: the marked runner's name is whole on the pool's Overview. No behavioral defect and no wireframe divergence that needs a fix.
 
 ## T precondition
-Confirmed: T-green returned no blocking issue.
+Confirmed: T-green round 2 reported no blocking issue.
 
-## Run environment and its limit
-- Console: `npm run build` on this branch, served by `npx vite preview --host 127.0.0.1 --port 4448 --strictPort`; headless Chromium (Playwright).
-- API: **not the real server.** Every `/api/v1` answer was made up in the walkthrough script from `tests/a11y/api-fixtures.json` (role admin), with the new fields added per state.
-- Why: `cargo build -p gridops-api` failed here before compiling this change. The machine's shared compiler-cache server still points at the temp folder of another, finished run, and this run's hook refuses an override of the compiler wrapper. No workaround was used and the server was not touched. This is for the operator to fix; it would stop any later Rust build in this state.
-- So the real API's answers were not driven in the browser. They rest on T's `fleet_http` tests; I compared the field names and types in the diff of `profiles.rs`, `limits.rs` and `resources.rs` with what the console reads and what the made-up answers used.
-- Nothing live was called and no shared state changed. Nothing to restore.
-- Pages were reached by clicking the console's own links (client-side routing; no reload, checked by a window marker), then reloaded as a spot check.
+## Run environment
+- This round drove the **real API server** (the Rust build worked this time), not made-up answers: `cargo build -p gridops-api`, `npm run build`, then `gridops-api` serving `dist` on `127.0.0.1` (ports 4448 and 4449) with a throwaway SQLite database in the run's temp folder. Headless Chromium.
+- Settings: `GRIDOPS_FLEET_ALLOW_LOOPBACK_HTTP=true`, made-up session, encryption and client values, runner manager and GitHub proxy pointed at a closed port. The reconciler did not run.
+- Seed (written straight into the database): an admin and a read-only member; pools `pool-a` (one held runner, `linux-docker-7f3c9b02`, and one ordinary), `pool-b` (three held, one of them persistent), `pool-c` (one ordinary, with an answered mark in its events), `pool-d` (empty); one machine `machine-1`. Sign-in was by a seeded session cookie.
+- The first database used profile ids that are not UUIDs, so the Configuration tab said "Fleet returned an invalid response". That was the seed's fault; the second database (port 4449) was used for everything on that tab, the panel, the menu and phone widths.
+- Pages were reached by clicking the console's own links (checked by a window marker), then reloaded as a spot check.
+- Nothing live was called. Nothing to restore.
 
 ## Wireframe conformance
 | Screen / state | Result |
 | --- | --- |
-| A1 one place, A2 many | Matches: titles, "Since" / "The first since", link, steps; placed after the limit sentence and before the empty-places notice |
-| A3 none, field absent | Nothing added, no "0" |
-| A4 unreadable | "...is unknown right now." and no callout; with empty places also unreadable, both sentences follow each other |
-| Capacity request fails | Block absent, as before |
-| B1 wide row | Badge, warning dot, tooltip text match at 1280 px and above. Below 1280 px the "GitHub" badge, and below 768 px the platform badge, are hidden on marked rows (F's stated departure). Accepted: the wireframe draws "wide" only, and both values are in the panel |
-| B2 phone | Second line "No answer from GitHub · place held" |
-| B3 panel | Warning above the list with time, machine and steps; one scrolling area for warning and list; "You can't manage this runner..." when `canManage` is false |
-| B4 menu | Unchanged, confirm dialog unchanged |
-| B5 not marked | No badge, line or warning |
-| C, C2 events | Both titles, the extra line only under the first, dialog "Clear a runner by hand" with the three steps |
+| A1 one place, A2 many | Matches: titles, "Since" / "The first since", mark, link, the three steps |
+| A3 none, and field absent | Nothing added, no "0" |
+| A4 unreadable (real: events table out of reach) | "Whether runners GitHub gives no answer about hold places is unknown right now.", no callout |
+| Capacity request fails (forced) | The block is absent |
+| B1 wide row, B2 narrow | Mark as a badge, or as the line under the name where the row is narrow (F's stated departure; the Overview at 1024 px shows the line) |
+| B3 panel | Warning with time, machine and steps above the list; "You can't manage this runner..." for the read-only member |
+| B4 menu and confirm | Unchanged |
+| B5 not marked | No mark and no warning |
+| C events | Both titles, the extra line under the first only, the dialog with the three steps |
 
 ## State matrix walked
 | Control / state | Action | Observed | Result |
 | --- | --- | --- | --- |
-| Runners, one marked | sidebar link | 1 mark; the other rows as before | PASS |
-| Runners, many (3) | reload | 3 marks | PASS |
-| Runners, answered again (0) | wait for the refresh | mark gone without reload; still gone after navigating away and back | PASS |
+| Marked row, Runners page, pool-a and pool-b Overview | widths 360, 639, 640, 768, 900, 1023, 1024, 1100, 1279, 1280, 1366, 1440, 1615, 1920 | name shown whole, one mark, no page overflow (pool-a and Runners lines read in full; see Evidence) | PASS |
+| Rows, many / answered | answered event written while open | that mark left after the refresh, no reload; pool-b then says 2 places | PASS |
+| Row | click; Enter; close button; Escape | panel opens and closes | PASS |
 | Badge | hover; click | tooltip with the time; click opens the panel | PASS |
-| Row | Enter on the focused row; close button; Escape | panel opens and closes | PASS |
-| Unmarked row | open | no warning in the panel | PASS |
-| Menu, Delete runner | Cancel | no request sent | PASS |
-| Menu, Delete runner | Confirm | one `POST .../runners/{id}/action`, row and mark gone | PASS |
-| Pool settings: one, many, 0, null, absent, both unknown, with empty places, request failed | Runner pools, pool, Configuration | as in the conformance table; reload gives the same | PASS |
-| "Show the pool's runners" | click | pool Overview with the marked row and the events | PASS |
-| "How to clear it by hand" | click, Close; Enter, Escape | dialog opens and closes, focus returns, no event row expands or collapses | PASS |
-| Events, empty | reload | "No activity yet", no extra line | PASS |
-| Dashboard activity | open `/` | both event titles in words | PASS |
-| Loading state | not walked separately | nothing is added until the answer arrives | not asserted |
-
-**Widths.** Rows at 360, 639, 640, 768, 900, 1024, 1279, 1280 and 1440 px: one mark at each; the name `pool-a-7f3c` is never cut.
-**360 px, light and dark:** rows, panel, settings (one and many), activity, dialog; no sideways overflow.
-**Short screens** (360x640, 375x553, 320x568, 667x375, 844x390, 1280x600, 1280x500): the panel scrolls as one, so the warning, the steps and the list stay reachable.
+| Unmarked row | open | no warning | PASS |
+| Menu, Delete runner | Cancel | no request | PASS |
+| Menu, Delete runner | Confirm, with manager and GitHub unreachable | one `POST .../runners/{id}/action`, row and mark gone, pool-a's notice gone, no machine command | PASS |
+| Pool notice: one, many, zero, empty pool | Runner pools, pool, Configuration | as above; reload gives the same | PASS |
+| "Show the pool's runners" | click | pool Overview with the marked row and its name | PASS |
+| "How to clear it by hand" (Overview and Activity) | click, Close; Enter, Escape | dialog opens and closes, focus returns, no event row expands | PASS |
+| Events: marked, answered, none | | titles in words; empty pool says "No lifecycle events recorded yet." with no extra line | PASS |
+| Dashboard activity | open `/` | both titles in words | PASS |
+| 360 px, light and dark | rows, panel, notice, activity, dialog | no sideways overflow | PASS |
+| Loading state | not walked separately | | not asserted |
 
 ## Console
-No page error. The only console error is a 500 on `/api/v1/runner-pools/repositories` on the pool's Configuration tab: the recorded fixtures answer it so (it comes from GitHub), and the forced capacity failure adds its own.
+No page error and no dead component. Errors seen, none from this story's code: 503 on `/api/v1/fleet/health` on the dashboard and 500 on `/api/v1/runner-pools/repositories` on the Configuration tab (this made-up environment), and the forced 500 of the capacity request. The only overlays were dialogs the walkthrough opened.
 
 ## Findings
-None blocking. For S:
-- With a 20-character name (`linux-docker-7f3c9b02`) the marked row cuts the name by 28 px at 1024 px and 17 px at 1280 px, and at 1280 px also shows the machine and pool names shortened. Unmarked rows with more chips cut names the same way, and the panel has the full values.
+None blocking. Seen, and not from this story (its diff does not change the event columns or the ordinary row):
+- Pool Overview at 1024 px: the events table's "Details" and "Runner" headers overlap and the details text has no room.
+- Pool Overview at 1024 px: an ordinary row cuts `pool-a-ordinary` (72 of 108 px) and the machine name.
 
 ## Evidence
-Screenshots are in the run's e2e artifact folder under `u-screenshots/`, among them `runners-1280.png`, `runners-short-640.png`, `runners-short-1024.png`, `runners-long-1280.png`, `panel-1280.png`, `pool-one-1280.png`, `pool-many-1280.png`, `pool-null-1280.png`, `pool-overview-1280.png`, `activity-1280.png`, `events-dialog-1280.png`, `m-runners-light.png`, `m-runners-dark.png`, `m-panel-settled-light.png`, `m-panel-settled-dark.png`, `m-settings-1-light.png`, `m-activity-light.png`, `m-dialog-light.png` and `dashboard.png`. (`m-panel-light.png` and `m-panel-dark.png` were taken during the opening animation; use the `settled` ones.)
+In the run's e2e artifact folder, `u-screenshots/*/`: `pool-a-1024.png`, `pool-a-1280.png`, `runners-1280.png`, `panel-1280.png`, `panel-member.png`, `tooltip-1280.png`, `menu.png`, `events-dialog.png`, `activity-1280.png`, `settings-pool-*.png`, `m-runners-*.png`, `m-panel-*.png`, `m-activity-*.png`, `m-dialog-*.png`. Scratch in the run's temp folder: `settings-held-1280.png`, `m-settings-light.png`.
+
+Name width on the pool-a Overview, pixels shown of pixels needed: 199/199 at 360, 639, 1024, 1100; 151/151 at 640 to 1023 and 1279 to 1920.
