@@ -11,6 +11,7 @@ import { SettingsRow, SettingsSection, Switch, UnitField } from "~/components/se
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { SearchableSelect } from "~/components/ui/searchable-select";
+import { ClearRunnerSteps, PlaceHeldBadge } from "~/features/runners/held-place";
 import { useRefreshInterval } from "~/lib/use-refresh-interval";
 import { formatDateTime, formatRelativeTime } from "~/lib/utils";
 import { getPoolCapacity, getPoolProfile, getPoolQueue, savePoolProfile } from "./admin-api";
@@ -126,20 +127,39 @@ function RunnerLimit({ poolId }: { poolId: string }) {
     refetchInterval: refetchInterval ?? false,
   });
   if (!capacity.data) return null;
-  const { emptyPlaces } = capacity.data;
-  const notice = emptyPlacesNotice(emptyPlaces, (at) => formatDateTime(new Date(at).toISOString()));
+  const { emptyPlaces, silentRunners } = capacity.data;
+  const time = (at: number) => formatDateTime(new Date(at).toISOString());
+  const notice = emptyPlacesNotice(emptyPlaces, time);
   return (
     <div className="space-y-2 px-4 py-3">
       <p className="text-sm text-muted-foreground">
         {runnerLimitText(capacity.data)}
+        {silentRunners === null ? " Whether runners GitHub gives no answer about hold places is unknown right now." : null}
         {emptyPlaces === null ? " Whether places stand empty while jobs wait is unknown right now." : null}
       </p>
+      {silentRunners && silentRunners.since !== null ? <HeldPlaces places={silentRunners.places} poolId={poolId} since={time(silentRunners.since)} /> : null}
       {notice ? (
         <Callout title={notice.title} tone={notice.tone}>
           {notice.lines.map((line) => <span className="block" key={line}>{line}</span>)}
         </Callout>
       ) : null}
     </div>
+  );
+}
+
+/** The places that runners keep while GitHub gives no answer about them, and how to clear one by hand (#448). */
+function HeldPlaces({ places, poolId, since }: { places: number; poolId: string; since: string }) {
+  const one = places === 1;
+  return (
+    <Callout title={one ? "1 place is held by a runner GitHub gives no answer about" : `${places} places are held by runners GitHub gives no answer about`} tone="warning">
+      <p>
+        {one ? "Since" : "The first since"} {since}. {one ? "The" : "Each"} runner keeps its machine’s capacity until GitHub answers or the runner is removed.{" "}
+        In the runner lists {one ? "its row is" : "their rows are"} marked <PlaceHeldBadge className="align-middle" />.{" "}
+        <Link className="underline underline-offset-2" params={{ poolId }} to="/runner-pools/$poolId">Show the pool’s runners</Link>
+      </p>
+      <p className="mt-2 font-medium text-foreground">To clear {one ? "it" : "one"} by hand</p>
+      <ClearRunnerSteps />
+    </Callout>
   );
 }
 

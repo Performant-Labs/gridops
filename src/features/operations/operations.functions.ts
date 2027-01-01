@@ -60,6 +60,11 @@ export type Runner = {
   poolScope?: string;
   /** A GitLab runner's connection name; null otherwise or for a deleted connection, absent from an older server. */
   gitlabConnectionName?: string | null;
+  /**
+   * The runner is idle and keeps its place although GitHub gives no answer about it, and since when
+   * it is marked so (#448): set together, `false` and null otherwise, absent from an older server.
+   */
+  unansweredPlaceHeld?: boolean; unansweredSince?: string | null;
 };
 
 export type WorkflowRun = {

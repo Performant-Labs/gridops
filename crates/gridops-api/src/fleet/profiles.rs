@@ -152,7 +152,8 @@ pub(super) struct Capacity {
     runners_without_place: i64,
 }
 
-/// [`Capacity`] as it is read: also whether jobs wait while places stand empty (#461).
+/// [`Capacity`] as it is read: also whether jobs wait while places stand empty (#461), and the
+/// places of runners GitHub gives no answer about (#448).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct CapacityRead {
@@ -160,6 +161,8 @@ pub(super) struct CapacityRead {
     capacity: Capacity,
     /// `null` when it can't be read now, so it is unknown.
     empty_places: Option<WaitingBesideEmptyPlaces>,
+    /// `null` when it can't be read now, so it is unknown.
+    silent_runners: Option<limits::UnansweredPlaces>,
 }
 
 pub(super) async fn capacity(
@@ -179,9 +182,16 @@ pub(super) async fn capacity(
             |error| tracing::warn!(pool_id = %path.pool_id, %error, "could not read the pool's empty places"),
         )
         .ok();
+    let silent_runners = limits::unanswered_places(&state.database, &path.pool_id)
+        .await
+        .inspect_err(
+            |error| tracing::warn!(pool_id = %path.pool_id, %error, "could not read the places of runners GitHub gives no answer about"),
+        )
+        .ok();
     Ok(Json(CapacityRead {
         capacity,
         empty_places,
+        silent_runners,
     }))
 }
 

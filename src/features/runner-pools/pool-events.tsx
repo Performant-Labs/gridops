@@ -1,9 +1,13 @@
 import { Link } from "@tanstack/react-router";
+import { X } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { type RunnerPoolEvent, getRunnerPoolEvents } from "./runner-pools.functions";
 import { StatusDot } from "~/components/status-icon";
+import { Button } from "~/components/ui/button";
+import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "~/components/ui/dialog";
 import { Tooltip } from "~/components/ui/tooltip";
+import { ClearRunnerSteps } from "~/features/runners/held-place";
 import { useRefreshInterval, useRefreshSignal } from "~/lib/use-refresh-interval";
 import { cn, formatAge } from "~/lib/utils";
 
@@ -46,9 +50,18 @@ export function usePoolEvents(poolId: string, page: number) {
   return state;
 }
 
+/** Marks a runner that keeps its place although GitHub gives no answer about it (#448). */
+const NO_ANSWER_EVENT = "runner.github_unanswered_limit";
+
+/** Events whose name says too little in words. */
+const eventTitles: Record<string, string> = {
+  [NO_ANSWER_EVENT]: "GitHub gives no answer",
+  "runner.github_answered": "GitHub answers again",
+};
+
 /** Event names embed GitHub states such as "in_progress"; show them as words. */
 export function humanizeEvent(value: string) {
-  return value.replaceAll("_", " ");
+  return eventTitles[value] ?? value.replaceAll("_", " ");
 }
 
 const columns = "grid grid-cols-[14px_minmax(0,1fr)_64px] items-center gap-x-3 md:grid-cols-[14px_minmax(160px,220px)_minmax(0,1fr)_104px_64px]";
@@ -65,6 +78,29 @@ export function PoolEventTable({ events, stickyHeader = true }: { events: Runner
         <span className="text-right" role="columnheader">When</span>
       </div>
       {events.map((event) => <PoolEventRow event={event} key={event.id} />)}
+    </div>
+  );
+}
+
+/** What the event means for the runner's place, and the steps to clear it. Worded to stay true once GitHub has answered. */
+function PlaceHeldLine() {
+  return (
+    <div className="-mt-1 pr-4 pb-2 pl-[calc(1rem+14px+0.75rem)] text-xs leading-6 text-muted-foreground" role="row">
+      <span role="cell">
+        From then on the runner keeps its place until GitHub answers or the runner is removed.{" "}
+        <Dialog>
+          <DialogTrigger asChild>
+            <button className="text-foreground underline underline-offset-2" type="button">How to clear it by hand</button>
+          </DialogTrigger>
+          <DialogContent aria-describedby={undefined} className="max-w-md">
+            <header className="flex min-h-12 shrink-0 items-center gap-3 border-b border-border px-4">
+              <DialogTitle className="min-w-0 flex-1 text-sm font-medium">Clear a runner by hand</DialogTitle>
+              <DialogClose asChild><Button aria-label="Close" size="icon-sm" variant="ghost"><X /></Button></DialogClose>
+            </header>
+            <div className="overflow-y-auto px-4 py-3 text-sm text-muted-foreground"><ClearRunnerSteps /></div>
+          </DialogContent>
+        </Dialog>
+      </span>
     </div>
   );
 }
@@ -99,6 +135,7 @@ function PoolEventRow({ event }: { event: RunnerPoolEvent }) {
           <time className="tabular text-right text-xs text-faint" dateTime={event.createdAt} role="cell">{formatAge(event.createdAt)}</time>
         </Tooltip>
       </div>
+      {event.event === NO_ANSWER_EVENT ? <PlaceHeldLine /> : null}
       {open ? (
         <div className="space-y-2 px-4 pb-3 md:pl-[calc(1rem+14px+0.75rem)]">
           <p className="text-sm text-muted-foreground md:hidden">{event.message}</p>

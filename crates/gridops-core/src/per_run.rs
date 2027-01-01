@@ -271,12 +271,59 @@ pub const GITHUB_ANSWERS_AGAIN_EVENT: &str = "runner.github_answered";
 macro_rules! github_gives_no_answer {
     ($runner:literal) => {
         concat!(
-            "EXISTS (SELECT 1 FROM runner_events unanswered WHERE unanswered.runner_id=",
+            "EXISTS (SELECT 1 FROM ",
+            $crate::github_gives_no_answer!(@marks $runner),
+            ")"
+        )
+    };
+    (@marks $runner:literal) => {
+        concat!(
+            "runner_events unanswered WHERE unanswered.runner_id=",
             $runner,
             ".id AND unanswered.event='runner.github_unanswered_limit'
                AND NOT EXISTS (SELECT 1 FROM runner_events answered
                  WHERE answered.runner_id=unanswered.runner_id AND answered.event='runner.github_answered'
-                   AND answered.created_at>=unanswered.created_at))"
+                   AND answered.created_at>=unanswered.created_at)"
+        )
+    };
+}
+
+/// SQL: when `runners` row `$runner` was marked so
+/// ([`github_gives_no_answer!`](crate::github_gives_no_answer)), in milliseconds: the
+/// earliest mark without an answer since, and NULL for a runner that is not marked.
+/// Binds nothing.
+#[macro_export]
+macro_rules! github_gives_no_answer_since {
+    ($runner:literal) => {
+        concat!(
+            "(SELECT MIN(unanswered.created_at) FROM ",
+            $crate::github_gives_no_answer!(@marks $runner),
+            ")"
+        )
+    };
+}
+
+/// SQL: `runners` row `$runner` keeps a place GitHub gives no answer about (#448): it
+/// is in service and idle, it is marked
+/// ([`github_gives_no_answer!`](crate::github_gives_no_answer)), and its placement
+/// holds capacity that is not released. What the pool's page counts and the runners
+/// list marks. It only tells: the runner may have a job, so nothing is removed for it.
+/// Binds nothing.
+#[macro_export]
+macro_rules! keeps_an_unanswered_place {
+    ($runner:literal) => {
+        concat!(
+            "(",
+            $crate::runner_in_service!($runner),
+            " AND ",
+            $runner,
+            ".busy=0 AND ",
+            $crate::github_gives_no_answer!($runner),
+            " AND EXISTS (SELECT 1 FROM workload_placements placed
+               JOIN capacity_allocations held ON held.placement_id=placed.id AND held.state!='released'
+              WHERE placed.workload_id=",
+            $runner,
+            ".id))"
         )
     };
 }

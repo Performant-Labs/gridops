@@ -1,7 +1,8 @@
 import { Link } from "@tanstack/react-router";
 import { MoreHorizontal, Pause, Play, RefreshCw, RotateCcw, Server, Square, Terminal, Trash2 } from "lucide-react";
+import { useState } from "react";
 
-import { listRowClassName, rowActionClassName } from "~/components/page";
+import { Callout, listRowClassName, rowActionClassName } from "~/components/page";
 import { StatusBadge, statusLabel } from "~/components/status-icon";
 import { Badge } from "~/components/ui/badge";
 import { Button, buttonVariants } from "~/components/ui/button";
@@ -13,6 +14,7 @@ import { getPlatform, platformForPool } from "~/features/platform-connections/re
 import { runnerAction } from "~/features/runner-pools/runner-pools.functions";
 import { useAction } from "~/lib/use-action";
 import { cn, formatAge } from "~/lib/utils";
+import { ClearRunnerSteps, PlaceHeldBadge, PlaceHeldText } from "./held-place";
 
 const osLabel = { linux: "Linux", macos: "macOS", windows: "Windows" } as const;
 
@@ -35,7 +37,7 @@ export function MachineLink({ className, machine, platform = false }: { classNam
 }
 
 /** Opens a side panel with what the runner is, where it runs and what it's doing. */
-function RunnerDetails({ runner }: { runner: Runner }) {
+function RunnerDetails({ onOpenChange, open, runner }: { onOpenChange: (open: boolean) => void; open: boolean; runner: Runner }) {
   const state = runnerState(runner);
   const destination = runnerDestination(runner);
   const rows: Array<[string, React.ReactNode]> = [
@@ -56,7 +58,7 @@ function RunnerDetails({ runner }: { runner: Runner }) {
     ["Last heartbeat", runner.lastHeartbeatAt ? `${formatAge(runner.lastHeartbeatAt)} ago` : "None yet"],
   ];
   return (
-    <Dialog>
+    <Dialog onOpenChange={onOpenChange} open={open}>
       <DialogTrigger asChild>
         <button aria-label={`Show details for ${runner.name}`} className="absolute inset-0 outline-none" data-list-row="" type="button" />
       </DialogTrigger>
@@ -66,6 +68,7 @@ function RunnerDetails({ runner }: { runner: Runner }) {
         description={runner.failureReason ?? undefined}
         heading={<span className="font-mono">{runner.name}</span>}
       >
+        {runner.unansweredPlaceHeld ? <PlaceHeldNotice runner={runner} /> : null}
         <dl className="grid grid-cols-[8rem_1fr] gap-x-4 gap-y-2.5 overflow-y-auto px-5 py-4 text-sm">
           {rows.map(([label, value]) => (
             <div className="contents" key={label}>
@@ -79,6 +82,25 @@ function RunnerDetails({ runner }: { runner: Runner }) {
   );
 }
 
+/** When the runner was marked as one GitHub gives no answer about, in words. */
+function unansweredSince(runner: Runner) {
+  return runner.unansweredSince ? new Date(runner.unansweredSince).toLocaleString() : "an unknown time";
+}
+
+/** GitHub gives no answer about the runner and its place is held: since when, and how to clear it by hand (#448). */
+function PlaceHeldNotice({ runner }: { runner: Runner }) {
+  return (
+    <div className="px-5 pt-4">
+      <Callout title="GitHub gives no answer about this runner" tone="warning">
+        <p>Since {unansweredSince(runner)}. Its place is held: it keeps its capacity on {runner.machine?.name ?? "its machine"} until GitHub answers or the runner is removed.</p>
+        <p className="mt-2 font-medium text-foreground">To clear it by hand</p>
+        <ClearRunnerSteps />
+        {runner.canManage ? null : <p className="mt-2">You can’t manage this runner. Ask someone who can to delete it.</p>}
+      </Callout>
+    </div>
+  );
+}
+
 /** The CI platform the runner registers with, from the platform registry, with its page there when the platform links one. */
 function RunnerCiPlatform({ runner }: { runner: Runner }) {
   const platform = getPlatform(runner.platform);
@@ -89,9 +111,9 @@ function RunnerCiPlatform({ runner }: { runner: Runner }) {
 }
 
 /** The runner's CI platform as a badge, named and styled by the platform registry. */
-function CiPlatformBadge({ runner }: { runner: Runner }) {
+function CiPlatformBadge({ className, runner }: { className: string; runner: Runner }) {
   const platform = getPlatform(runner.platform);
-  return <Badge className="relative hidden sm:inline-flex" dot={platform.badgeDotClassName ?? "bg-faint"} variant="outline">{platform.name}</Badge>;
+  return <Badge className={cn("relative", className)} dot={platform.badgeDotClassName ?? "bg-faint"} variant="outline">{platform.name}</Badge>;
 }
 
 /** Where the runner registers, as the platform that owns its pool's scope shows it. */
@@ -103,21 +125,42 @@ export function runnerState(runner: Runner) {
   return runner.busy ? "busy" : runner.status;
 }
 
+/**
+ * From which width on a row shows its parts. An ordinary row goes by the window. The mark of a held
+ * place needs so much room that the runner's name would be cut off, so a marked row goes by its own
+ * width, which a pool's properties panel makes much smaller than the window; each part comes only
+ * when the ones before it and a name of about 20 characters fit. The details have all of them.
+ */
+const rowParts = {
+  ordinary: { row: "", jobUnderName: "", platform: "sm:inline-flex", persistent: "md:inline-flex", pool: "lg:block", destination: "xl:block", ciPlatform: "sm:inline-flex" },
+  // In a list as wide as the window, the first two widths are `sm` and `md` (the row's padding is 1.5rem).
+  marked: { row: "@container", jobUnderName: "@max-[38.5rem]:hidden", platform: "@min-[46.5rem]:inline-flex", persistent: "@min-[71rem]:inline-flex", pool: "@min-[51rem]:block", destination: "@min-[60rem]:block", ciPlatform: "@min-[65rem]:inline-flex" },
+};
+
 export function RunnerRow({ runner, showPool = true }: { runner: Runner; showPool?: boolean }) {
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const parts = runner.unansweredPlaceHeld ? rowParts.marked : rowParts.ordinary;
   const state = runnerState(runner);
   const destination = runnerDestination(runner);
   return (
-    <div className={cn(listRowClassName, "relative pr-2")}>
-      <RunnerDetails runner={runner} />
+    <div className={cn(listRowClassName, "relative pr-2", parts.row)}>
+      <RunnerDetails onOpenChange={setDetailsOpen} open={detailsOpen} runner={runner} />
       <Tooltip content={statusLabel(state)}><span className="relative inline-flex"><StatusBadge iconOnly status={state} /></span></Tooltip>
       <span className="min-w-0 shrink">
         <span className="block truncate font-mono text-xs font-medium text-foreground">{runner.name}</span>
         {/* The job and repository columns appear at wider breakpoints; below them they sit under the name. */}
-        <span className="block truncate text-2xs text-muted-foreground md:hidden">{runner.currentJobName ?? destination.text}</span>
+        <span className={cn("block truncate text-2xs text-muted-foreground md:hidden", parts.jobUnderName)}>{runner.currentJobName ?? destination.text}</span>
+        {runner.unansweredPlaceHeld ? <PlaceHeldText className="block text-2xs font-medium text-foreground @min-[38.5rem]:hidden" /> : null}
       </span>
-      <Badge className="hidden sm:inline-flex" dot={runner.provider === "tart" || runner.machine?.os === "macos" ? "bg-[#bb87fc]" : runner.machine?.os === "windows" ? "bg-warning" : "bg-info"}>{runnerPlatformLabel(runner)}</Badge>
-      <CiPlatformBadge runner={runner} />
-      {runner.ephemeral ? null : <Badge className="hidden md:inline-flex" variant="outline">persistent</Badge>}
+      <Badge className={cn("hidden", parts.platform)} dot={runner.provider === "tart" || runner.machine?.os === "macos" ? "bg-[#bb87fc]" : runner.machine?.os === "windows" ? "bg-warning" : "bg-info"}>{runnerPlatformLabel(runner)}</Badge>
+      <CiPlatformBadge className={cn("hidden", parts.ciPlatform)} runner={runner} />
+      {runner.ephemeral ? null : <Badge className={cn("hidden", parts.persistent)} variant="outline">persistent</Badge>}
+      {runner.unansweredPlaceHeld ? (
+        // The badge lies over the row's details button, to show its tooltip, so it passes a click on.
+        <Tooltip content={`GitHub has given no answer about this runner since ${unansweredSince(runner)}. Its place is held. Open the row for the steps to clear it.`}>
+          <PlaceHeldBadge className="relative hidden cursor-default @min-[38.5rem]:inline-flex" onClick={() => setDetailsOpen(true)} />
+        </Tooltip>
+      ) : null}
       {runner.currentJobName ? (
         runner.currentRunId ? (
           <Link className="relative hidden min-w-0 max-w-64 items-center gap-1.5 truncate rounded-full border border-info/30 bg-info/10 px-2 py-0.5 text-2xs font-medium text-info-text hover:bg-info/15 md:inline-flex" params={{ runId: String(runner.currentRunId) }} to="/workflow-runs/$runId">
@@ -129,9 +172,9 @@ export function RunnerRow({ runner, showPool = true }: { runner: Runner; showPoo
       <span className="flex-1" />
       {runner.machine ? <MachineLink className="hidden max-w-40 sm:block" machine={runner.machine} /> : null}
       {showPool ? (
-        <Link className="relative hidden max-w-40 truncate rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-selected hover:text-foreground lg:block" params={{ poolId: runner.poolId }} to="/runner-pools/$poolId">{runner.poolName}</Link>
+        <Link className={cn("relative hidden max-w-40 truncate rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-selected hover:text-foreground", parts.pool)} params={{ poolId: runner.poolId }} to="/runner-pools/$poolId">{runner.poolName}</Link>
       ) : null}
-      <span className="hidden w-36 shrink-0 truncate text-right text-xs text-faint xl:block" title={destination.title}>{destination.text}</span>
+      <span className={cn("hidden w-36 shrink-0 truncate text-right text-xs text-faint", parts.destination)} title={destination.title}>{destination.text}</span>
       <Tooltip content={runner.lastHeartbeatAt ? `Last heartbeat ${new Date(runner.lastHeartbeatAt).toLocaleString()}` : "No heartbeat yet"}>
         <span className="tabular relative w-10 shrink-0 text-right text-xs text-faint">{runner.lastHeartbeatAt ? formatAge(runner.lastHeartbeatAt) : "—"}</span>
       </Tooltip>

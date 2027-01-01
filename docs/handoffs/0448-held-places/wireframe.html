@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>#448 wireframe: runners that keep a place GitHub gives no answer about</title>
+<style>
+  body { font: 14px/1.45 system-ui, sans-serif; color: #111; background: #fff; margin: 0; padding: 24px; max-width: 980px; }
+  h1 { font-size: 18px; } h2 { font-size: 15px; border-top: 2px solid #111; padding-top: 12px; margin-top: 36px; }
+  h3 { font-size: 13px; margin: 18px 0 6px; }
+  .frame { border: 1px solid #555; border-radius: 6px; margin: 6px 0; }
+  .pad { padding: 10px 14px; }
+  .muted { color: #555; font-size: 12px; }
+  .callout { border: 1px solid #555; background: #f3f3f3; border-radius: 6px; padding: 8px 12px; margin: 8px 0; }
+  .callout b.t { display: block; }
+  ol.steps { margin: 2px 0 0; padding-left: 20px; }
+  .badge { border: 1px solid #555; border-radius: 10px; padding: 0 8px; font-size: 12px; white-space: nowrap; }
+  .badge.new { border: 2px solid #111; font-weight: 600; }
+  .row { display: flex; gap: 10px; align-items: center; border-bottom: 1px solid #bbb; padding: 8px 14px; }
+  .row:last-child { border-bottom: 0; }
+  .grow { flex: 1; }
+  .mono { font-family: ui-monospace, monospace; font-size: 12px; }
+  .link { text-decoration: underline; }
+  .sheet { max-width: 448px; }
+  .phone { max-width: 360px; }
+  dl { display: grid; grid-template-columns: 8rem 1fr; gap: 4px 12px; margin: 0; } dt { color: #555; } dd { margin: 0; }
+  .ev { display: grid; grid-template-columns: 14px 190px 1fr 80px 40px; column-gap: 10px; border-bottom: 1px solid #bbb; padding: 7px 14px; }
+  .ev span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .ev .extra { grid-column: 2 / -1; white-space: normal; font-size: 12px; color: #333; }
+  .menu { border: 1px solid #555; border-radius: 6px; width: 190px; padding: 4px 0; margin-left: auto; }
+  .menu div { padding: 2px 12px; }
+  .note { border-left: 3px solid #888; padding: 2px 10px; font-size: 12px; color: #333; margin: 6px 0 12px; }
+  table { border-collapse: collapse; font-size: 12px; } td, th { border: 1px solid #888; padding: 4px 8px; vertical-align: top; text-align: left; }
+</style>
+</head>
+<body>
+<h1>#448 &mdash; Runners that keep a place GitHub gives no answer about (low-fi)</h1>
+<p class="muted">Structure, labels and copy only. Names and times are made up. Thick-bordered badges and new callouts are the additions; everything else exists today.</p>
+
+<h2>0. The steps (one shared text, used in every place below and in docs/per-run-runners.md)</h2>
+<div class="frame pad" id="steps">
+  <ol class="steps">
+    <li>Check that the runner has no job: its output in GridOps, or the repository&rsquo;s Actions page on GitHub. GridOps can&rsquo;t tell.</li>
+    <li>If the installation is suspended, end the suspension if you want the runner back. Its place counts again at the next answer.</li>
+    <li>Otherwise use <b>Delete runner</b> in the runner&rsquo;s menu. This works while GitHub fails, and GridOps tries to remove the registration again later. <b>It also stops a job that is running.</b></li>
+  </ol>
+</div>
+<div class="note">The three steps never change by state. No button inside the steps removes or stops anything.</div>
+
+<h2>A. Pool page: Settings tab &rarr; Fleet execution &rarr; capacity lines</h2>
+
+<h3>A1. One place held</h3>
+<div class="frame pad">
+  <div class="muted">At most 4 runners, set by its machines. Places: machine-1 2, machine-2 2.</div>
+  <div class="callout">
+    <b class="t">&#9888; 1 place is held by a runner GitHub gives no answer about</b>
+    <div>Since 14 Mar 2027, 09:12. The runner keeps its machine&rsquo;s capacity until GitHub answers or the runner is removed. In the runner lists its row is marked <span class="badge new">No answer from GitHub &middot; place held</span>. <span class="link">Show the pool&rsquo;s runners</span></div>
+    <div style="margin-top:8px"><b>To clear it by hand</b></div>
+    <ol class="steps">
+      <li>Check that the runner has no job: its output in GridOps, or the repository&rsquo;s Actions page on GitHub. GridOps can&rsquo;t tell.</li>
+      <li>If the installation is suspended, end the suspension if you want the runner back. Its place counts again at the next answer.</li>
+      <li>Otherwise use <b>Delete runner</b> in the runner&rsquo;s menu. This works while GitHub fails, and GridOps tries to remove the registration again later. <b>It also stops a job that is running.</b></li>
+    </ol>
+  </div>
+  <div class="callout">
+    <b class="t">&#9888; 1 place is empty while 2 jobs wait</b>
+    <div class="muted">(existing notice, unchanged; shown only when it applies, below the new one)</div>
+  </div>
+</div>
+<div class="note"><span class="link">Show the pool&rsquo;s runners</span>: a link, goes to the pool&rsquo;s Overview tab. The count comes from <code>silentRunners</code> in the capacity answer; refreshed with the rest of this block (10 s).</div>
+
+<h3>A2. Many places held</h3>
+<div class="frame pad">
+  <div class="callout">
+    <b class="t">&#9888; 3 places are held by runners GitHub gives no answer about</b>
+    <div>The first since 14 Mar 2027, 09:12. Each runner keeps its machine&rsquo;s capacity until GitHub answers or the runner is removed. In the runner lists their rows are marked <span class="badge new">No answer from GitHub &middot; place held</span>. <span class="link">Show the pool&rsquo;s runners</span></div>
+    <div style="margin-top:8px"><b>To clear one by hand</b></div>
+    <div class="muted">[ the three steps of section 0, as in A1 ]</div>
+  </div>
+</div>
+
+<h3>A3. None (count 0): nothing is added</h3>
+<div class="frame pad"><div class="muted">At most 4 runners, set by its machines. Places: machine-1 2, machine-2 2.</div></div>
+
+<h3>A4. The count could not be read (<code>silentRunners</code> is <code>null</code>)</h3>
+<div class="frame pad"><div class="muted">At most 4 runners, set by its machines. Places: machine-1 2, machine-2 2. Whether runners GitHub gives no answer about hold places is unknown right now.</div></div>
+<div class="note">No callout and no steps. Never shown as 0. If both reads failed, both &ldquo;unknown right now&rdquo; sentences follow each other. Loading and a failed capacity request stay as today (the block is absent). A server that doesn&rsquo;t send the field adds nothing.</div>
+
+<h2>B. Runner row (Runners page and the pool&rsquo;s Overview)</h2>
+
+<h3>B1. Marked runner beside an ordinary one (wide)</h3>
+<div class="frame">
+  <div class="row"><span>&#9679;</span><span class="mono">pool-a-7f3c</span><span class="badge">Linux &middot; x64</span><span class="badge">GitHub</span><span class="badge new">&#9888; No answer from GitHub &middot; place held</span><span class="grow"></span><span class="muted">machine-1</span><span class="muted">3h</span><span>&#8943;</span></div>
+  <div class="row"><span>&#9679;</span><span class="mono">pool-a-91be</span><span class="badge">Linux &middot; x64</span><span class="badge">GitHub</span><span class="grow"></span><span class="muted">machine-2</span><span class="muted">6s</span><span>&#8943;</span></div>
+</div>
+<div class="note">Badge tooltip: &ldquo;GitHub has given no answer about this runner since 14 Mar 2027, 09:12. Its place is held. Open the row for the steps to clear it.&rdquo; The badge is not a control: clicking it or the row opens the details panel (B3). The runner stays in its status group (Idle); status icon unchanged.</div>
+
+<h3>B2. Narrow (phone): the badge is hidden, the line under the name says it</h3>
+<div class="frame phone">
+  <div class="row"><span>&#9679;</span><span><span class="mono">pool-a-7f3c</span><br><span class="muted"><b>&#9888; No answer from GitHub &middot; place held</b></span></span><span class="grow"></span><span class="muted">3h</span><span>&#8943;</span></div>
+</div>
+<div class="note">Below the <code>sm</code> width the second line replaces the job/repository text for a marked runner. From <code>sm</code> up the badge shows (and under <code>md</code> the second line keeps the repository, as today).</div>
+
+<h3>B3. Details panel of a marked runner</h3>
+<div class="frame sheet">
+  <div class="row"><b class="mono">pool-a-7f3c</b><span class="grow"></span><span class="badge">View logs</span><span>&#10005;</span></div>
+  <div class="pad">
+    <div class="callout">
+      <b class="t">&#9888; GitHub gives no answer about this runner</b>
+      <div>Since 14 Mar 2027, 09:12. Its place is held: it keeps its capacity on machine-1 until GitHub answers or the runner is removed.</div>
+      <div style="margin-top:8px"><b>To clear it by hand</b></div>
+      <ol class="steps">
+        <li>Check that the runner has no job: its output in GridOps, or the repository&rsquo;s Actions page on GitHub. GridOps can&rsquo;t tell.</li>
+        <li>If the installation is suspended, end the suspension if you want the runner back. Its place counts again at the next answer.</li>
+        <li>Otherwise use <b>Delete runner</b> in the runner&rsquo;s menu. This works while GitHub fails, and GridOps tries to remove the registration again later. <b>It also stops a job that is running.</b></li>
+      </ol>
+    </div>
+    <dl><dt>Status</dt><dd>Idle</dd><dt>Platform</dt><dd>Linux &middot; x64</dd><dt>Runs on</dt><dd>machine-1</dd><dt>Pool</dt><dd>pool-a</dd><dt>Current job</dt><dd>None</dd></dl>
+    <div class="muted">(other rows unchanged)</div>
+  </div>
+</div>
+<div class="note">The callout is above the property list, in the same scrolling area, and wraps (the list&rsquo;s values truncate, so the steps must not be list rows). View logs is the existing button (step 1). A viewer who can&rsquo;t manage the runner (<code>canManage</code> false, no &#8943; menu) sees one more line under the steps: &ldquo;You can&rsquo;t manage this runner. Ask someone who can to delete it.&rdquo;</div>
+
+<h3>B4. Row menu: unchanged</h3>
+<div class="menu"><div>View logs</div><div class="muted">Pause / Stop / Restart / Rebuild (as today)</div><div><b>Delete runner</b></div></div>
+<div class="note">Delete runner keeps its label, its enabled state and its confirm dialog. The warning that it also stops a running job is in step 3 beside it.</div>
+
+<h3>B5. No mark</h3>
+<div class="note">A runner that is busy, was answered since, whose place is released, or that is gone shows no badge, no second line and no callout: the row and panel are exactly as today.</div>
+
+<h2>C. Pool Events (Overview &ldquo;Recent activity&rdquo; and the Activity tab)</h2>
+<div class="frame">
+  <div class="ev muted"><span></span><span>Event</span><span>Details</span><span>Runner</span><span>When</span></div>
+  <div class="ev"><span>&#9679;</span><span><b>GitHub answers again</b></span><span>GitHub answers again about runner pool-a-52d0. Its place counts as before.</span><span class="mono">52d0a1c4</span><span>5m</span></div>
+  <div class="ev"><span>&#9679;</span><span><b>GitHub gives no answer</b></span><span>GitHub has given no answer about runner pool-a-7f3c ... Last error: ...</span><span class="mono">7f3c9b02</span><span>3h</span>
+    <span class="extra">From then on the runner keeps its place until GitHub answers or the runner is removed. <span class="link">How to clear it by hand</span></span></div>
+</div>
+<div class="note">Only the two event titles change (from <code>runner.github_unanswered_limit</code> and <code>runner.github_answered</code>); messages, level dots and metadata stay. The extra line is always visible (no expanding, also on a phone) and only on &ldquo;GitHub gives no answer&rdquo;. It is worded for history, so it stays true on an old event that was answered later. <b>How to clear it by hand</b>: a link-styled button that opens the dialog below; it does not expand the event row; never disabled.</div>
+
+<h3>C2. Dialog opened from an event</h3>
+<div class="frame sheet">
+  <div class="row"><b>Clear a runner by hand</b><span class="grow"></span><span>&#10005;</span></div>
+  <div class="pad">
+    <ol class="steps">
+      <li>Check that the runner has no job: its output in GridOps, or the repository&rsquo;s Actions page on GitHub. GridOps can&rsquo;t tell.</li>
+      <li>If the installation is suspended, end the suspension if you want the runner back. Its place counts again at the next answer.</li>
+      <li>Otherwise use <b>Delete runner</b> in the runner&rsquo;s menu. This works while GitHub fails, and GridOps tries to remove the registration again later. <b>It also stops a job that is running.</b></li>
+    </ol>
+  </div>
+</div>
+<div class="note">Empty, loading and error states of the events table stay as today.</div>
+
+<h2>State summary</h2>
+<table>
+  <tr><th>State</th><th>Pool capacity block</th><th>Row and panel</th><th>Events</th></tr>
+  <tr><td>None marked</td><td>nothing added</td><td>nothing added</td><td>no such events, or only history</td></tr>
+  <tr><td>One holds a place</td><td>A1</td><td>B1&ndash;B3 on that runner</td><td>C</td></tr>
+  <tr><td>Several</td><td>A2</td><td>B1&ndash;B3 on each</td><td>C, one pair per runner</td></tr>
+  <tr><td>Answered again</td><td>count drops; gone at 0</td><td>mark gone</td><td>&ldquo;GitHub answers again&rdquo;</td></tr>
+  <tr><td>Deleted by hand</td><td>count drops; gone at 0</td><td>row gone</td><td>earlier events remain</td></tr>
+  <tr><td>Count unreadable</td><td>A4</td><td>from the runners list, independent</td><td>independent</td></tr>
+</table>
+</body>
+</html>

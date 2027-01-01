@@ -2067,7 +2067,7 @@ pub async fn runners(
     .fetch_one(&state.database)
     .await?;
     let (page, offset) = bounded_pagination(requested_page, total, per_page);
-    let rows = sqlx::query(
+    let rows = sqlx::query(concat!(
         r#"SELECT r.id,r.name,r.provider,r.ci_platform,r.status,r.busy,r.ephemeral,r.os,r.architecture,r.container_id,
           r.github_runner_id,r.bitbucket_runner_uuid,r.gitlab_runner_id,r.failure_reason,r.registered_at,r.last_heartbeat_at,r.created_at,
           gc.name AS gitlab_connection_name,gc.base_url AS gitlab_base_url,gc.scope_path AS gitlab_scope_path,
@@ -2080,7 +2080,12 @@ pub async fn runners(
                   AND manage.permission='admin')
           ) THEN 'admin' ELSE 'read' END AS installation_permission,
           repo.full_name AS repository,wj.name AS current_job_name,wj.run_id AS current_run_id,
-          fh.id AS machine_id,fh.name AS machine_name,hb.runtime_kind AS machine_runtime,hb.execution_os AS machine_os,hb.architecture AS machine_arch
+          fh.id AS machine_id,fh.name AS machine_name,hb.runtime_kind AS machine_runtime,hb.execution_os AS machine_os,hb.architecture AS machine_arch,
+          CASE WHEN "#,
+        gridops_core::keeps_an_unanswered_place!("r"),
+        " THEN ",
+        gridops_core::github_gives_no_answer_since!("r"),
+        r#" END AS unanswered_since
         FROM runners r JOIN runner_pools p ON p.id=r.pool_id
         LEFT JOIN workload_placements wp ON wp.id=(SELECT latest.id FROM workload_placements latest
           WHERE latest.workload_id=r.id ORDER BY latest.generation DESC LIMIT 1)
@@ -2098,8 +2103,8 @@ pub async fn runners(
               AND NOT EXISTS (SELECT 1 FROM user_installations access
                 WHERE access.user_id=? AND access.installation_id=mapped.installation_id)
           )
-        ORDER BY r.created_at DESC LIMIT ? OFFSET ?"#,
-    )
+        ORDER BY r.created_at DESC LIMIT ? OFFSET ?"#
+    ))
     .bind(&user.id)
     .bind(&pool)
     .bind(&pool)
@@ -2129,6 +2134,8 @@ pub async fn runners(
         "accountLogin": row.get::<String,_>("account_login"), "repository": row.try_get::<Option<String>,_>("repository").ok().flatten(),
         "currentJobName": row.try_get::<Option<String>,_>("current_job_name").ok().flatten(), "currentRunId": row.try_get::<Option<i64>,_>("current_run_id").ok().flatten(),
         "machine": machine_json(row),
+        // The runner keeps a place GitHub gives no answer about, and since when it is marked so (#448).
+        "unansweredPlaceHeld": row.get::<Option<i64>,_>("unanswered_since").is_some(), "unansweredSince": iso_optional(row.get("unanswered_since")),
         "canManage": user.role == "admin" || row.get::<String,_>("installation_permission") == "admin",
     })).collect::<Vec<_>>();
     Ok(paginated_page(&items, total, page, per_page))

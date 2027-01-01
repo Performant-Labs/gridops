@@ -21,6 +21,7 @@ import { mkdirSync } from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
 
 import { type EditAnswer, open, Replaced, saveRecordingAfterAll, type Role, type Theme } from "./api";
+import { HELD_MARK, HELD_RUNNER, heldPlaces } from "./held-places";
 import { findMobileProblems, saveScreens } from "./mobile-checks";
 
 const SHOTS = process.env.GRIDOPS_MOBILE_SHOTS;
@@ -344,6 +345,10 @@ export const SCREENS: Screen[] = [
     await expect(page.locator("[data-reason-hint]:visible")).toHaveCount(7);
     await expect(page.getByText("Its pool has room and will start or free a runner for it.")).toBeVisible();
   } }] },
+  // #448: a runner that keeps a place GitHub gives no answer about.
+  { issue: 448, route: "_app/runners.tsx", path: "/runners", ready: `#main :text-is("${HELD_MARK}"):visible`, variant: "place held", edit: heldPlaces, states: [{ name: "the runner's details open", act: dialog(`Show details for ${HELD_RUNNER}`) }] },
+  { issue: 448, route: "_app/runner-pools.$poolId.activity.tsx", path: `${POOL}/activity`, ready: '#main :text-is("GitHub gives no answer"):visible', variant: "place held", edit: heldPlaces, states: [{ name: "the steps open", act: dialog("How to clear it by hand") }] },
+  { issue: 448, route: "_app/runner-pools.$poolId.settings.tsx", path: `${POOL}/settings`, ready: '#main :text-is("1 place is held by a runner GitHub gives no answer about"):visible', variant: "place held", edit: heldPlaces },
   // #275: workflow runs, a run's page and live logs.
   { issue: 275, route: "_app/workflow-runs.index.tsx", path: "/workflow-runs", ready: heading("Workflow runs") },
   { issue: 275, route: "_app/workflow-runs.index.tsx", path: "/workflow-runs", ready: heading("Workflow runs"), variant: "long", edit: longRuns, states: [{ name: "waiting and priority shown", act: async (page) => {

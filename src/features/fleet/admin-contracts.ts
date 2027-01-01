@@ -142,6 +142,8 @@ export const poolCapacitySchema = z.object({
     waitingJobs: z.number().int().nonnegative(),
     machines: z.array(z.object({ hostId: fleetIdSchema, name: z.string(), places: z.number().int().positive(), since: safeInteger, cause: z.string() })),
   }).nullish(),
+  // The places of idle runners GitHub gives no answer about, and the earliest mark (#448). null: unknown; an older server doesn't send it.
+  silentRunners: z.object({ places: z.number().int().nonnegative(), since: safeInteger.nullable() }).nullish(),
 });
 export type PoolCapacity = z.infer<typeof poolCapacitySchema>;
 export type QueuedRunner = z.infer<typeof queuedRunnerSchema>;
