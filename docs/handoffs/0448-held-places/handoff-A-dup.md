@@ -1,34 +1,34 @@
-# Handoff-A-dup: Phase 7 - Runners that keep a place GitHub gives no answer about (#448)  (anti-duplication gate)
+# Handoff-A-dup: Phase 7 - Runners that keep a place GitHub gives no answer about (#448)  (anti-duplication gate, round 2)
 
 **Date:** 2027-01-01
 **Branch:** issue-0448-held-places
-**Diff base:** 6c1c2f78   **Diff head:** cc27f53e
+**Diff base:** 6c1c2f78   **Diff head:** 40ba1234
 **Reuse map:** none in this run; the brief and `handoff-A.md` name the objects to extend
 **Verdict:** PASS
 
 ## Summary
 
-F extended the objects the brief and the plan review named, and built no parallel path. The pool's count and the runners list use one SQL predicate, and the #434 rule is shared with the new time read, not restated. The one new file, `src/features/runners/held-place.tsx`, is the shared home for the steps that the plan review asked for (finding 9).
+F extended the objects the brief and the plan review named, and the rework built no parallel path. Since the round 1 gate (`40a5d6e3`) the only production change is in `src/features/runners/runner-row.tsx`: the existing `RunnerRow` takes its parts' breakpoints from one local table, `rowParts`, with an ordinary and a marked entry. There is no second row component, and no new file, dependency or shared helper.
 
 ## What was checked
 
-| Named object | How the change extends it |
+| Named object or change | How it stands |
 |---|---|
-| `github_gives_no_answer!` (`crates/gridops-core/src/per_run.rs`) | Its event conditions moved to an internal `@marks` arm that `github_gives_no_answer_since!` shares. The conditions are the same text, so the rule is written once. |
-| "Holds a place" | `keeps_an_unanswered_place!` composes `runner_in_service!`, `busy=0`, the #434 rule and a held allocation. `limits.rs` and `resources.rs` both use it. |
-| Pool reads (`crates/gridops-core/src/fleet/limits.rs`) | `unanswered_places` sits beside `runners_without_place`. `RUNNERS_BY_MACHINE` is unchanged. |
-| Capacity answer (`crates/gridops-api/src/fleet/profiles.rs`) | `silentRunners` is on `CapacityRead` beside `empty_places`, read the same way. `PUT` and its audit are unchanged. |
-| Runners list (`crates/gridops-api/src/resources.rs`) | One column added to the existing query. No second endpoint or query. |
-| Console | `RunnerLimit`, `RunnerRow`, `RunnerDetails`, `PoolEventTable` and `humanizeEvent` are extended in place. `Callout`, `Badge`, `Tooltip` and `Dialog` are reused. The dialog header follows the one in `src/routes/_app/workflow-runs.$runId.tsx`. |
+| `RunnerRow` (rework) | Extended in place. Both lists that show runners (`runners.tsx`, `runner-pools.$poolId.index.tsx`) still use this one component. |
+| Marked row's widths (rework) | Container variants, which the Tailwind 4 in use provides. `src/features/dashboard/queued-jobs.tsx` already sizes a child by its container (`[container-type:inline-size]`). The ordinary entry of `rowParts` carries the classes the row had before. |
+| The #434 rule (`github_gives_no_answer!`, `crates/gridops-core/src/per_run.rs`) | Written once; the time read shares its `@marks` arm. |
+| "Holds a place" | `keeps_an_unanswered_place!` serves both `unanswered_places` in `fleet/limits.rs` and the runners list in `resources.rs`. |
+| Capacity answer | `silentRunners` on `CapacityRead` beside `empty_places`, read the same way. |
+| Steps and event titles | The steps are in `ClearRunnerSteps` only, used by all three places. The two titles are in `humanizeEvent`. |
 
-The three steps appear once in the console (`ClearRunnerSteps`), used by all three places. The two event titles are in `humanizeEvent` only, so the dashboard and the pool's Events name them alike. The diff touches no file the brief keeps away from, and adds no route, migration, dependency or machine command. No rework cycle preceded this gate.
+No Rust file changed in the rework.
 
 ## Findings
 
 | # | Severity | File:line | Finding | Suggested fix |
 |---|---|---|---|---|
 
-No duplication; extension is clean.
+No duplication; extension is clean. No architectural drift came in with the rework.
 
 ## Notes for F
 

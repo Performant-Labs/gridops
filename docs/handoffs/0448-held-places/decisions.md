@@ -119,3 +119,13 @@
   - The whole `gridops-reconciler` suite and the other test programs of `gridops-core` and `gridops-api` were not run here.
 - **Evidence:**
   - `handoff-T-green.md`: both new tests fail on the row from `b3aaf7dd` and pass on F's; command results.
+
+## A (Phase 7, Anti-duplication gate, round 2) - 2027-01-01T12:51:52-07:00
+- **Decided:**
+  - PASS, no finding: the rework extends `RunnerRow` in place and builds no second row component or other parallel path.
+- **Assumed:**
+  - With no reuse map in this run, the brief and `handoff-A.md` name the objects to extend.
+- **Hedged:**
+  - No build or test was run in this phase; T's results stand.
+- **Evidence:**
+  - `git diff 40a5d6e3 40ba1234` on the source and tests, `git diff 6c1c2f78 40ba1234` on the production code; searches for other users of `RunnerRow` and for other container queries.
