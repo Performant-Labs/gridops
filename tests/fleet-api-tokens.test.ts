@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApiToken, listApiTokens, revokeApiToken } from "../src/features/fleet/admin-api";
 import {
-  apiTokenListSchema, apiTokenResultSchema, createApiTokenRequestSchema, createApiTokenResultSchema,
+  apiTokenListSchema, apiTokenResultSchema, apiTokenScopes, createApiTokenRequestSchema, createApiTokenResultSchema,
 } from "../src/features/fleet/admin-contracts";
 import {
   REPLAYED_MESSAGE, apiTokenState, attemptFor, createErrorMessage, createFlowReducer, emptyTokenForm,
@@ -173,6 +173,18 @@ describe("API token form validation", () => {
       ok: true, request: { name: "recover-bot", scopes: ["fleet:read", "fleet:approve", "fleet:recover"], expiresInDays: 30 },
     });
     for (const scopes of [["pools:write"], ["fleet:admin"], ["pools"], ["fleet:recovery"]]) {
+      expect(createApiTokenRequestSchema.safeParse({ ...request, scopes }).success, scopes.join()).toBe(false);
+    }
+  });
+
+  it("knows timing:read, last in the server's stored order", () => {
+    expect(apiTokenScopes).toEqual([
+      "fleet:read", "fleet:enroll", "fleet:approve", "fleet:operate", "fleet:retire", "pools:read", "pools:manage",
+      "fleet:recover", "timing:read",
+    ]);
+    expect(createApiTokenRequestSchema.safeParse({ ...request, scopes: ["timing:read"] }).success).toBe(true);
+    expect(apiTokenListSchema.safeParse({ items: [{ ...token, scopes: ["fleet:recover", "timing:read"] }] }).success).toBe(true);
+    for (const scopes of [["timing"], ["timing:write"]]) {
       expect(createApiTokenRequestSchema.safeParse({ ...request, scopes }).success, scopes.join()).toBe(false);
     }
   });

@@ -31,6 +31,7 @@ const scopeDetails: Record<ApiTokenScope, string> = {
   "pools:read": "Read runner pools, their events and capacity, and the pool form’s options.",
   "pools:manage": "Create, edit and remove runner pools, with the form’s validation. Add pools:read to list them.",
   "fleet:recover": "Issue a one-time recovery code to bring a quarantined machine back. The code is a credential; not included in any other scope.",
+  "timing:read": "Read how many CI jobs each pool ran, how long they waited and how long they took. Nothing else; not included in fleet:read.",
 };
 
 export function CreateTokenSection() {

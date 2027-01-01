@@ -20,11 +20,14 @@
 # Reads GRIDOPS_URL and GRIDOPS_API_TOKEN from the environment, never from
 # arguments; refuses non-HTTPS URLs unless GRIDOPS_ALLOW_INSECURE=1. On
 # failure exits 1 and prints the fleet error code on stderr. The token is
-# never echoed; the enrollment code goes to stdout only.
+# never echoed and never on a command line, where other users could read it:
+# curl gets it through its config on stdin. The enrollment code goes to
+# stdout only.
 #
 # Settings:
 #   GRIDOPS_URL               GridOps address (required, HTTPS)
-#   GRIDOPS_API_TOKEN         a gat_ token (required)
+#   GRIDOPS_API_TOKEN         a gat_ token (required); one with a double quote,
+#                             a backslash or a control character is refused
 #   GRIDOPS_POLL_SECONDS      poll interval for waiting steps (default 2)
 #   GRIDOPS_TIMEOUT_SECONDS   give up waiting after (default 300)
 #   GRIDOPS_ALLOW_INSECURE=1  allow http URLs (loopback development only)
@@ -40,6 +43,11 @@ die() { printf 'fleet-enroll-bot: %s\n' "$*" >&2; exit 1; }
 
 [ -n "$URL" ] || die "GRIDOPS_URL is required"
 [ -n "$TOKEN" ] || die "GRIDOPS_API_TOKEN is required"
+# request puts the token in a quoted curl config value, which cannot carry
+# these as they are.
+case "$TOKEN" in
+  *[[:cntrl:]]*|*\"*|*\\*) die "GRIDOPS_API_TOKEN must not contain a double quote, a backslash, a line break or another control character" ;;
+esac
 case "$URL" in
   https://*) ;;
   http://*)
@@ -55,20 +63,21 @@ API="$URL/api/v1/fleet"
 
 # request <method> <path> [idempotency-key] [json-body]
 # Prints the response body on stdout when 2xx; on any other status prints
-# the fleet error code on stderr and exits 1.
+# the fleet error code on stderr and exits 1. The token goes to curl through
+# its config on stdin; printf is built into sh, so no process gets it as an
+# argument.
 request() {
   method=$1
   path=$2
   key=${3:-}
   body=${4:-}
-  set -- curl -sS -X "$method" "$API$path" \
-    -H "Authorization: Bearer $TOKEN" \
+  set -- curl -sS -K - -X "$method" "$API$path" \
     -H 'Content-Type: application/json' \
     --connect-timeout 10 --max-time 30 \
     -w '\n%{http_code}'
   [ -z "$key" ] || set -- "$@" -H "Idempotency-Key: $key"
   [ -z "$body" ] || set -- "$@" -d "$body"
-  response=$("$@" 2>&1) || die "request to $path failed"
+  response=$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | "$@" 2>&1) || die "request to $path failed"
   status=$(printf '%s' "$response" | tail -n1)
   payload=$(printf '%s' "$response" | sed '$d')
   case "$status" in
