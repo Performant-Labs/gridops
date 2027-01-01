@@ -82,6 +82,9 @@ on:
     secrets:
       ZAI_API_KEY:
         required: false
+      # Needed only when .agents/pr-review.yml sets `pr_agent.provider: synthetic`.
+      SYNTHETIC_API_KEY:
+        required: false
       # DEPRECATED and UNUSED since the 2026-11 GLM switch (playbook#978): no step reads it, so no
       # review can spend DeepSeek money. It stays declared only because callers still pass it, and a
       # caller passing an undeclared secret fails before any job starts. Remove it once no caller's
@@ -198,6 +201,7 @@ jobs:
               'score_labels', 'score_banner', 'status_check', 'skip_paths',
               'skip_docs_only', 'claude_model', 'claude_high_stakes_model',
               'repo_context_files', 'repo_context_max_lines', 'num_max_findings',
+              'provider',
           }
           KNOWN_PROJECT = {'name', 'timezone'}
 
@@ -218,14 +222,26 @@ jobs:
           if isinstance(proj, dict):
               warn('project key(s)', proj.keys(), KNOWN_PROJECT)
 
-          model    = pa.get('model', 'openai/glm-5.3')
+          # ── Provider of the API backend ─────────────────────────────────────
+          # zai (DEFAULT): GLM on the z.ai Coding Plan. synthetic: GLM-5.3 on Synthetic's OpenAI-compatible
+          # endpoint, with no fallback model unless `fallback_model` names one (on the same endpoint).
+          provider = pa.get('provider', 'zai')
+          API_BASES = {
+              'zai': 'https://api.z.ai/api/coding/paas/v4',
+              'synthetic': 'https://api.synthetic.new/openai/v1',
+          }
+          if provider not in API_BASES:
+              print('::error file=.agents/pr-review.yml::pr_agent.provider must be "zai" or '
+                    f'"synthetic", got "{provider}".')
+              sys.exit(1)
+          synthetic = provider == 'synthetic'
+          model    = pa.get('model', 'openai/hf:zai-org/GLM-5.3' if synthetic else 'openai/glm-5.3')
           hs_model = pa.get('high_stakes_model', model)
-          # The fallback is glm-5.3-flash on the same z.ai GLM Coding Plan as the primary (same
-          # OPENAI.KEY / OPENAI.API_BASE), so a glm-5.3 timeout or HTTP 429 never spends
-          # DeepSeek money. It was deepseek/deepseek-flash until the 2026-11 GLM switch. The PR-Agent
-          # steps no longer receive DEEPSEEK_API_KEY, so a deepseek/* model here fails rather than
-          # spends. "Report model used" shows when a fallback answered.
-          fb       = pa.get('fallback_model', 'openai/glm-5.3-flash')
+          # zai: the fallback is glm-5.3-flash on the same z.ai GLM Coding Plan as the primary (same
+          # OPENAI.KEY / OPENAI.API_BASE). synthetic: no other model, unless `fallback_model` names one
+          # on the same endpoint. No step receives DEEPSEEK_API_KEY, so a deepseek/* model fails rather
+          # than spends. "Report model used" shows when a fallback answered.
+          fb       = pa.get('fallback_model', model if synthetic else 'openai/glm-5.3-flash')
           # Only emit a fallback if it's set and differs from the primary.
           fallback_models = json.dumps([fb]) if fb and fb != model else json.dumps([model])
 
@@ -287,6 +303,8 @@ jobs:
           def w(k, v): out.write(f'{k}={v}\n')
 
           w('backend',         backend)
+          w('provider',        provider)
+          w('api_base',        API_BASES[provider])
           w('model',           model)
           w('hs_model',        hs_model)
           w('hs_label',        pa.get('high_stakes_label', 'high-stakes'))
@@ -663,6 +681,17 @@ jobs:
           CONFIG__PROPAGATE_TOOL_ERRORS: "true"
         run: pr-agent-cli-handlers action
 
+      # Fail closed: without this, a missing Synthetic key would send the z.ai key to Synthetic.
+      - name: Require the Synthetic key for provider synthetic
+        if: steps.gate.outputs.should_skip != 'true' && steps.cfg.outputs.backend == 'api' && steps.cfg.outputs.provider == 'synthetic'
+        env:
+          SYNTHETIC_KEY_SET: ${{ secrets.SYNTHETIC_API_KEY != '' }}
+        run: |
+          if [[ "$SYNTHETIC_KEY_SET" != "true" ]]; then
+            echo "::error::SYNTHETIC_API_KEY did not reach the review workflow; pass it in the caller's secrets."
+            exit 1
+          fi
+
       # ── PR-Agent review (API key, fallback) ────────────────────────────────────────────
       # Pinned by SHA (the `uses:` lines below; their trailing comment names the tag).
       # qodo-ai/pr-agent is now The-PR-Agent/pr-agent; GitHub redirects the old name.
@@ -699,8 +728,8 @@ jobs:
         continue-on-error: true
         uses: qodo-ai/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b  # v0.50.0
         env:
-          OPENAI.KEY: ${{ secrets.ZAI_API_KEY }}
-          OPENAI.API_BASE: https://api.z.ai/api/coding/paas/v4
+          OPENAI.KEY: ${{ steps.cfg.outputs.provider == 'synthetic' && secrets.SYNTHETIC_API_KEY || secrets.ZAI_API_KEY }}
+          OPENAI.API_BASE: ${{ steps.cfg.outputs.api_base }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CONFIG.MODEL: ${{ steps.cfg.outputs.model }}
           # max_tokens is the context window: CUSTOM_MODEL_MAX_TOKENS sizes a model PR-Agent's
@@ -746,8 +775,8 @@ jobs:
         continue-on-error: true
         uses: qodo-ai/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b  # v0.50.0
         env:
-          OPENAI.KEY: ${{ secrets.ZAI_API_KEY }}
-          OPENAI.API_BASE: https://api.z.ai/api/coding/paas/v4
+          OPENAI.KEY: ${{ steps.cfg.outputs.provider == 'synthetic' && secrets.SYNTHETIC_API_KEY || secrets.ZAI_API_KEY }}
+          OPENAI.API_BASE: ${{ steps.cfg.outputs.api_base }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CONFIG.MODEL: ${{ steps.cfg.outputs.hs_model }}
@@ -825,8 +854,8 @@ jobs:
         continue-on-error: true
         uses: qodo-ai/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b  # v0.50.0
         env: &again-review-env
-          OPENAI.KEY: ${{ secrets.ZAI_API_KEY }}
-          OPENAI.API_BASE: https://api.z.ai/api/coding/paas/v4
+          OPENAI.KEY: ${{ steps.cfg.outputs.provider == 'synthetic' && secrets.SYNTHETIC_API_KEY || secrets.ZAI_API_KEY }}
+          OPENAI.API_BASE: ${{ steps.cfg.outputs.api_base }}
           ANTHROPIC_API_KEY: ${{ steps.labels.outputs.high_stakes == 'true' && secrets.ANTHROPIC_API_KEY || '' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CONFIG.MODEL: ${{ steps.labels.outputs.high_stakes == 'true' && steps.cfg.outputs.hs_model || steps.cfg.outputs.model }}

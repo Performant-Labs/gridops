@@ -66,7 +66,7 @@ jobs:
       statuses: write
     secrets:
       ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
-      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      SYNTHETIC_API_KEY: ${{ secrets.SYNTHETIC_API_KEY }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       # No CLAUDE_CODE_OAUTH_TOKEN on purpose: with it the workflow runs the Claude Code CLI and
       # ignores the GLM model in .agents/pr-review.yml. Add it back to return to the Claude reviewer.
