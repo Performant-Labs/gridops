@@ -1,0 +1,52 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>#477 spec audit: visual report</title><style>
+body{font:16px/1.5 system-ui,sans-serif;margin:0 auto;max-width:1320px;padding:16px;color:#1a1a1a;background:#fff}
+.banner{border:3px solid #8a5a00;background:#fff4d6;padding:16px;border-radius:8px}.banner h1{margin:0;font-size:40px}
+nav a{margin-right:16px}table{border-collapse:collapse;width:100%;margin:12px 0}th,td{border:1px solid #bbb;padding:6px 10px;text-align:left;vertical-align:top}
+img{max-width:100%;border:1px solid #bbb}.wipe{position:relative;margin:0 auto}.wipe img{display:block;width:100%;border:0}
+.wipe img.top{position:absolute;inset:0}input[type=range]{width:100%}
+</style></head><body>
+<div class="banner"><h1>ADVISORY-HOLD</h1>
+<p><strong>The product change passes.</strong> The hold is about two lines of the story's brief, which must not be published as they are (see <a href="#decide">What has to be decided</a>). It is not a visual or code fault.</p><ul>
+<li>1280&times;800: 81,845 pixels differ, 7.99% of the picture, all from the longer message</li>
+<li>768&times;1024: 106,760 pixels differ, 13.58% of the picture, all from the longer message</li>
+<li>360&times;800: 62,820 pixels differ, 21.81% of the picture, all from the longer message</li>
+</ul></div>
+<nav><a href="#see">What I see different</a><a href="#w1280">1280</a><a href="#w768">768</a><a href="#w360">360</a><a href="#table">Sections</a><a href="#decide">Decision</a></nav>
+<h2 id="see">What I see different</h2><ul>
+<li>On a pool's Configuration page, the warning "1 runner is waiting for a machine" now says that the machine with room is kept for a larger runner. Before, it would have said "No machine can take it yet."</li>
+<li>The warning box is 20 px taller at 1280 and 768, and 60 px taller on a 360 px phone, where the message runs to several lines. Everything below it moves down by the same amount.</li>
+<li>Nothing above the box changed. No sideways scrolling and no cut-off text at any size.</li>
+<li>On a phone the message is long. It reads well, and shortening it is optional.</li></ul>
+<p>How the "before" picture was made: the only change in the page's code is this one message, so the page was shown a reason it does not know, which gives the same text as the earlier version. Both pictures use made-up data from the project's browser tests.</p>
+<h2 id="w1280">1280 &times; 800</h2><p>Drag to compare. Left of the handle: after the change. Right: before.</p>
+<div style="max-width:1280px;margin:0 auto"><div class="wipe"><img src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-1280-reference-20270101.png" alt="Before, 1280 px"><img class="top" src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-1280-live-20270101.png" alt="After, 1280 px" style="clip-path:inset(0 50% 0 0)"></div>
+<input type="range" min="0" max="100" value="50" aria-label="Compare before and after at 1280 px" oninput="this.previousElementSibling.querySelector('.top').style.clipPath='inset(0 '+(100-this.value)+'% 0 0)'"></div>
+<h3>Differences in red</h3><img src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-1280-diff-20270101.png" alt="Differences at 1280 px">
+<h3>Side by side (after, before)</h3><img src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-1280-composite-20270101.png" alt="After and before at 1280 px">
+<h2 id="w768">768 &times; 1024</h2><p>Drag to compare. Left of the handle: after the change. Right: before.</p>
+<div style="max-width:768px;margin:0 auto"><div class="wipe"><img src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-768-reference-20270101.png" alt="Before, 768 px"><img class="top" src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-768-live-20270101.png" alt="After, 768 px" style="clip-path:inset(0 50% 0 0)"></div>
+<input type="range" min="0" max="100" value="50" aria-label="Compare before and after at 768 px" oninput="this.previousElementSibling.querySelector('.top').style.clipPath='inset(0 '+(100-this.value)+'% 0 0)'"></div>
+<h3>Differences in red</h3><img src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-768-diff-20270101.png" alt="Differences at 768 px">
+<h3>Side by side (after, before)</h3><img src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-768-composite-20270101.png" alt="After and before at 768 px">
+<h2 id="w360">360 &times; 800</h2><p>Drag to compare. Left of the handle: after the change. Right: before.</p>
+<div style="max-width:360px;margin:0 auto"><div class="wipe"><img src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-360-reference-20270101.png" alt="Before, 360 px"><img class="top" src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-360-live-20270101.png" alt="After, 360 px" style="clip-path:inset(0 50% 0 0)"></div>
+<input type="range" min="0" max="100" value="50" aria-label="Compare before and after at 360 px" oninput="this.previousElementSibling.querySelector('.top').style.clipPath='inset(0 '+(100-this.value)+'% 0 0)'"></div>
+<h3>Differences in red</h3><img src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-360-diff-20270101.png" alt="Differences at 360 px">
+<h3>Side by side (after, before)</h3><img src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-360-composite-20270101.png" alt="After and before at 360 px">
+<h2 id="table">Sections</h2><table><tr><th>Section</th><th>Viewport</th><th>Status</th><th>Description</th><th>Crop</th></tr>
+<tr><td>Waiting warning</td><td>1280</td><td>DELTA (intended)</td><td>New, longer message; the box is 20 px taller.</td><td><img width="300" src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-callout-1280-crop-20270101.png" alt="Difference crop at 1280 px"></td></tr>
+<tr><td>Page above the warning</td><td>1280</td><td>MATCH</td><td>Identical (0 pixels differ).</td><td></td></tr>
+<tr><td>Page below the warning</td><td>1280</td><td>MATCH</td><td>Same content moved down 20 px (38 pixels differ once lined up; the fixed Save bar is left out).</td><td></td></tr>
+<tr><td>Waiting warning</td><td>768</td><td>DELTA (intended)</td><td>New, longer message; the box is 20 px taller.</td><td><img width="300" src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-callout-768-crop-20270101.png" alt="Difference crop at 768 px"></td></tr>
+<tr><td>Page above the warning</td><td>768</td><td>MATCH</td><td>Identical (0 pixels differ).</td><td></td></tr>
+<tr><td>Page below the warning</td><td>768</td><td>MATCH</td><td>Same content moved down 20 px (38 pixels differ once lined up; the fixed Save bar is left out).</td><td></td></tr>
+<tr><td>Waiting warning</td><td>360</td><td>DELTA (intended)</td><td>New, longer message; the box is 60 px taller.</td><td><img width="300" src="0477-large-request-bound/screenshots/cycle-1/t3-pool-settings-callout-360-crop-20270101.png" alt="Difference crop at 360 px"></td></tr>
+<tr><td>Page above the warning</td><td>360</td><td>MATCH</td><td>Identical (0 pixels differ).</td><td></td></tr>
+<tr><td>Page below the warning</td><td>360</td><td>MATCH</td><td>Same content moved down 60 px (3 pixels differ once lined up; the fixed Save bar is left out).</td><td></td></tr>
+</table>
+<h2 id="decide">What has to be decided before anything is pushed</h2>
+<ol><li>Lines 91 and 93 of <code>docs/handoffs/0477-large-request-bound/brief.md</code> name a build machine and paths under a home directory. The repository is public, and the brief itself allows neutral words only.</li>
+<li>Reword the two lines, then rewrite the branch so that no commit still holds the old wording. The branch has not been pushed, so no force push is needed. The two commits that hold it are <code>1a24deae</code> and <code>d8590391</code>.</li>
+<li>Decide how to resume the run afterwards, since a rewrite changes the commit numbers.</li></ol>
+</body></html>
