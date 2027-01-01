@@ -415,6 +415,71 @@ async fn of_two_waiting_platforms_the_older_holds_and_the_other_after_it() -> Re
     fleet.close().await
 }
 
+/// Room can come back while a slice runs, here as the first small request is told why it
+/// waits. The held platform then gets its place from the scan itself, and the next platform's
+/// machine is held before the scan goes on: the place left there is not for a small request.
+#[tokio::test]
+async fn a_platform_placed_by_the_scan_hands_the_hold_on_in_the_same_slice() -> Result<()> {
+    let fleet = Fleet::full().await?;
+    fleet
+        .pool("younger", "40000000-0000-4000-8000-000000000022", 4, "{}")
+        .await?;
+    fleet.ask(LARGE).await?;
+    assert_eq!(fleet.slice().await?, NOBODY);
+    fleet.later(5).await?;
+    fleet.ask("younger").await?;
+    assert_eq!(fleet.slice().await?, NOBODY);
+    fleet.an_hour_passes().await?;
+    let first = fleet.ask_before_all(SMALL).await?;
+    let next = fleet.ask(SMALL).await?;
+    fleet.finish(A, 1).await?;
+    // Three more places of `A` and one of `B` come back.
+    let mut ending = Vec::new();
+    for (machine, count) in [(A, 3), (B, 1)] {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT p.id FROM workload_placements p JOIN workload_intents i ON i.id=p.intent_id
+              WHERE p.host_id=? AND i.pool_id=? AND p.state='running' ORDER BY p.rowid LIMIT ?",
+        )
+        .bind(machine)
+        .bind(SMALL)
+        .bind(count)
+        .fetch_all(&fleet.database.pool)
+        .await?;
+        ending.extend(ids);
+    }
+    let ending = format!("'{}'", ending.join("','"));
+    fleet
+        .run(format!(
+            "CREATE TRIGGER room_comes_back AFTER UPDATE OF reason_code ON workload_intents
+               WHEN NEW.id='{first}'
+             BEGIN
+               UPDATE workload_placements
+                  SET local_absence_proven_at=1,delayed_starts_excluded_at=1,state='cleaned'
+                WHERE id IN ({ending});
+               UPDATE capacity_allocations SET state='released',released_at=1
+                WHERE state!='released' AND placement_id IN ({ending});
+             END;"
+        ))
+        .await?;
+    assert_eq!(fleet.slice().await?, ["large@A"]);
+    let running: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT p.host_id,COUNT(*) FROM workload_placements p
+           JOIN workload_intents i ON i.id=p.intent_id
+          WHERE i.pool_id=? AND p.state='running' GROUP BY p.host_id ORDER BY p.host_id",
+    )
+    .bind(SMALL)
+    .fetch_all(&fleet.database.pool)
+    .await?;
+    assert_eq!(
+        running,
+        [(A.to_owned(), 4), (B.to_owned(), 7)],
+        "room came back"
+    );
+    assert_eq!(fleet.held().await?, ["younger@B"]);
+    assert_eq!(fleet.reason(&next).await?, HELD);
+    fleet.close().await
+}
+
 /// The older platform can't be served by waiting: no machine is held for it, and it doesn't
 /// keep the younger one from its turn.
 #[tokio::test]

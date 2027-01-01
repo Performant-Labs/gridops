@@ -28,3 +28,9 @@
 - **Assumed:** a pool asks again for an expired request within a few passes of 30 seconds.
 - **Hedged:** the second decision inside one slice (the platform a machine is held for is placed during the scan itself) is written but has no test.
 - **Evidence:** all 25 tests of T pass, and with them `fleet::`, `fleet_schema`, `pool_delete`, `per_run` and `given_up`; clippy and fmt are clean. See `handoff-F.md` and `evidence.md`.
+
+## T (Phase 7, GREEN) — 2027-01-01 11:57 AM MST
+- **Decided:** PASS. No production code has to change. One test added for the path F left untested (the hold decided again inside one slice). `serve_ahead`'s test-only function stays.
+- **Assumed:** the module runs the brief names are enough here; CI runs the full suites and the browser tests.
+- **Hedged:** that the added test would fail without the second decision is read from the code, not run. One line of `brief.md` names a build machine and home-directory paths; the repository is public, so it and the branch history need a fix before the first push.
+- **Evidence:** `handoff-T-green.md`: 283 fleet tests, 18 schema, 10 pool deletion, 267 per_run, 11 given_up and 33 web tests pass; clippy, fmt and eslint are clean; the query plan of the new read uses the queue index.
