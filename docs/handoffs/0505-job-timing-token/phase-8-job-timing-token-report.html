@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>#505 job timing token right: visual report</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 1320px; padding: 16px; color: #1d1d22; }
+  h1 { font-size: 22px; } h2 { font-size: 18px; margin-top: 32px; }
+  .banner { border: 3px solid #a66a00; background: #fff6e0; padding: 12px 16px; border-radius: 8px; }
+  .banner strong { display: block; font-size: 30px; }
+  nav a { margin-right: 14px; }
+  table { border-collapse: collapse; width: 100%; } th, td { border: 1px solid #ccc; padding: 6px 8px; vertical-align: top; text-align: left; }
+  img { max-width: 100%; height: auto; }
+  .box { max-height: 80vh; overflow: auto; border: 1px solid #ccc; }
+  .wipe { position: relative; margin: 0 auto; }
+  .wipe img { display: block; width: 100%; }
+  .wipe img.top { position: absolute; inset: 0; clip-path: inset(0 50% 0 0); }
+  input[type=range] { width: 100%; }
+</style>
+</head>
+<body>
+<h1>#505: a read-only token right for CI job timing</h1>
+
+<div class="banner">
+  <strong>ADVISORY-HOLD</strong>
+  The hold is about the audit tool, not the change. The role document of this run's release requires the Claude in Chrome
+  browser tools, which this session does not have. The pictures below come from headless Playwright. No blocking finding was
+  found. To clear the hold, accept the headless evidence on the issue.
+  <p>Top of the page as first seen: 0 pixels differ at 360x800, 768x1024 and 1280x800. Whole page (3200 px tall captures):
+  360: 57,357 pixels (4.98%). 768: 58,225 pixels (2.37%). 1280: 58,225 pixels (1.42%).</p>
+</div>
+
+<nav><a href="#diff">What is different</a><a href="#w360">360</a><a href="#w768">768</a><a href="#w1280">1280</a><a href="#table">Sections</a><a href="#states">States</a></nav>
+
+<h2 id="diff">What I see different</h2>
+<ul>
+  <li>Settings, API tokens: the "Create a token" form has one more switch, <code>timing:read</code>, at the end of the list, with a two to six line description.</li>
+  <li>Everything below it (expiry, the Create button, the token list) sits one row lower. Nothing else changed.</li>
+  <li>No sideways scrolling at any of the three widths, and no console error or failed request.</li>
+</ul>
+
+<h2 id="w360">360 wide</h2>
+<p>Drag: left of the line is the new build, right is the base.</p>
+<input type="range" min="0" max="100" value="50" aria-label="Wipe at 360" data-for="c360">
+<div class="box"><div class="wipe" style="max-width:360px"><img src="screenshots/cycle-1/t3-tokens-360-base.png" alt="Base at 360"><img class="top" id="c360" src="screenshots/cycle-1/t3-tokens-360-head.png" alt="New build at 360"></div></div>
+<h3>Difference (red)</h3><div class="box"><img src="screenshots/cycle-1/t3-tokens-360-diff.png" alt="Difference at 360"></div>
+<h3>Side by side (new, base)</h3><div class="box"><img src="screenshots/cycle-1/t3-tokens-360-composite.png" alt="Side by side at 360"></div>
+
+<h2 id="w768">768 wide</h2>
+<input type="range" min="0" max="100" value="50" aria-label="Wipe at 768" data-for="c768">
+<div class="box"><div class="wipe" style="max-width:768px"><img src="screenshots/cycle-1/t3-tokens-768-base.png" alt="Base at 768"><img class="top" id="c768" src="screenshots/cycle-1/t3-tokens-768-head.png" alt="New build at 768"></div></div>
+<h3>Difference (red)</h3><div class="box"><img src="screenshots/cycle-1/t3-tokens-768-diff.png" alt="Difference at 768"></div>
+<h3>Side by side (new, base)</h3><div class="box"><img src="screenshots/cycle-1/t3-tokens-768-composite.png" alt="Side by side at 768"></div>
+
+<h2 id="w1280">1280 wide</h2>
+<input type="range" min="0" max="100" value="50" aria-label="Wipe at 1280" data-for="c1280">
+<div class="box"><div class="wipe" style="max-width:1280px"><img src="screenshots/cycle-1/t3-tokens-1280-base.png" alt="Base at 1280"><img class="top" id="c1280" src="screenshots/cycle-1/t3-tokens-1280-head.png" alt="New build at 1280"></div></div>
+<h3>Difference (red)</h3><div class="box"><img src="screenshots/cycle-1/t3-tokens-1280-diff.png" alt="Difference at 1280"></div>
+<h3>Side by side (new, base)</h3><div class="box"><img src="screenshots/cycle-1/t3-tokens-1280-composite.png" alt="Side by side at 1280"></div>
+
+<h2 id="table">Sections</h2>
+<table>
+  <tr><th>Section</th><th>Width</th><th>Status</th><th>Description</th><th>Crop of the difference</th></tr>
+  <tr><td>Scope list</td><td>360</td><td>DELTA (wanted)</td><td>New last switch; what follows moves down.</td><td><img src="screenshots/cycle-1/t3-tokens-scopes-360-crop-20270101.png" alt="Difference crop at 360"></td></tr>
+  <tr><td>Scope list</td><td>768</td><td>DELTA (wanted)</td><td>New last switch; what follows moves down.</td><td><img src="screenshots/cycle-1/t3-tokens-scopes-768-crop-20270101.png" alt="Difference crop at 768"></td></tr>
+  <tr><td>Scope list</td><td>1280</td><td>DELTA (wanted)</td><td>New last switch; what follows moves down.</td><td><img src="screenshots/cycle-1/t3-tokens-scopes-1280-crop-20270101.png" alt="Difference crop at 1280"></td></tr>
+  <tr><td>Header, navigation, name field, eight earlier scopes</td><td>all</td><td>MATCH</td><td>No change.</td><td></td></tr>
+</table>
+
+<h2 id="states">States of the new switch</h2>
+<p>Turned on with the keyboard (360, light):</p>
+<img src="screenshots/cycle-1/t3-tokens-state-checked-360-light.png" alt="The new switch turned on at 360">
+<p>After creating a token with it (1280, dark; the secret shown is made up for the capture):</p>
+<img src="screenshots/cycle-1/t3-tokens-state-created-1280-dark.png" alt="New token dialog naming timing:read">
+
+<script>
+  for (const range of document.querySelectorAll("input[type=range]")) {
+    range.addEventListener("input", () => {
+      document.getElementById(range.dataset.for).style.clipPath = `inset(0 ${100 - range.value}% 0 0)`;
+    });
+  }
+</script>
+</body>
+</html>

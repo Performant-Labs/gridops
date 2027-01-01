@@ -83,3 +83,16 @@
 - **Evidence:**
   - Read the production diff from 6c1c2f78 to c60077b1, `health.rs` up to `compute`, and searched for second copies of the
     cache rules and the scope lists. Nothing was built or run.
+
+## S (Phase 8, Spec audit) - 2027-01-01
+- **Decided:**
+  - ADVISORY-HOLD, only because the release's role document requires the Claude in Chrome tools, which are not available.
+  - No blocking finding in the code, the tests, the docs or the screen.
+- **Assumed:**
+  - The acceptance of headless evidence recorded on #502 is for that issue only; #505 has no comment.
+- **Hedged:**
+  - The screen was checked in headless Chromium against recorded API answers, not a running server.
+  - The Rust and web suites were not run again; T-green's results are relied on.
+- **Evidence:**
+  - The diff against 6c1c2f78, issue #505, the handoffs, and base and head builds captured at 360, 768 and 1280
+    (`phase-8-job-timing-token-report.html`, `screenshots/cycle-1/`).
