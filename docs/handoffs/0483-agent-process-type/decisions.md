@@ -18,3 +18,22 @@
   - Read the issue, both templates, both installers and their tests, the Tart installer workflow, and the manager, reconciler and API code that handles `tart_agent_unavailable`.
   - Commit `e16ca0e1` gives the reason for `Interactive`.
   - No test was run: there is no code yet.
+
+## T (Phase 4, RED) - 2027-01-01T10:59:05-07:00
+- **Decided:**
+  - Six Rust tests and three shell checks, all failing on the behavior that is missing.
+  - The tests pin the phrase `did not answer within <n> seconds`, in the event, its reason and the pool's reason.
+  - The reconciler tests use a limit of 7 seconds, so a fixed 5 in the reconciler fails.
+  - The runner list's `timeLimitSeconds` is tested as well. Without it a host-first pool would not name the limit.
+  - Cases that hold today (no field for a refused connection, a full host still speaks of capacity) are part of a failing test, not tests of their own.
+- **Assumed:**
+  - `Standard` and `Interactive` as A chose them.
+- **Hedged:**
+  - No test reads the documents or the CHANGELOG; they are left to the review.
+  - Nothing ran on a Mac.
+- **Evidence:**
+  - Manager 13 passed, 2 failed; reconciler 21 passed, 4 failed; Tart installer test 2 failed; host installer test 1 failed. The outputs are in `handoff-T-red.md`.
+  - With only the missing expectations relaxed, all Rust outage tests passed. The files were then restored.
+  - Clippy and the format check are clean.
+
+- **Waiver:** the T-red commit asked the pre-commit hook to skip its type check (AFTERSIGHT_RED_COMMIT=T-red): its tests come before their code.
