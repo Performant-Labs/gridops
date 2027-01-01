@@ -106,3 +106,16 @@
   - The test for the Overview is T's and still missing.
 - **Evidence:**
   - `handoff-F.md`, "Round 2": widths measured in the built console on both pages; ordinary rows compared with a build of the previous commit.
+
+## T (Phase 7, GREEN, round 2) - 2027-01-01T12:50:14-07:00
+- **Decided:**
+  - PASS: the suite is GREEN and no production change is asked of F.
+  - The width test now runs on the Runners page and on the pool's Overview, at 360 to 1366 px, with a 21-character name.
+  - A cut name on a marked row that also has a failure reason is advisory, not blocking.
+- **Assumed:**
+  - 21 characters is the name length to hold, as S and F used.
+- **Hedged:**
+  - The widths between the tested ones were read by a probe, not held by a test.
+  - The whole `gridops-reconciler` suite and the other test programs of `gridops-core` and `gridops-api` were not run here.
+- **Evidence:**
+  - `handoff-T-green.md`: both new tests fail on the row from `b3aaf7dd` and pass on F's; command results.

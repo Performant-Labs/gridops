@@ -4,11 +4,13 @@ import type { EditAnswer } from "./api";
 const POOL_ID = "0f000004-0000-4000-8000-000000000001";
 const SINCE = "2026-11-26T17:12:00.000Z";
 
-export const HELD_RUNNER = "pool-a-7f3c";
+export const HELD_POOL_PATH = `/runner-pools/${POOL_ID}`;
+/** 21 characters: about the longest name the marked row makes room for, so a narrower row shows. */
+export const HELD_RUNNER = "linux-docker-7f3c9b02";
 export const HELD_MARK = "No answer from GitHub · place held";
 export const HELD_REPOSITORY = "acme/held-by-hand";
 
-/** The first runner of the list is marked; the pool's count, and its events, say so too. */
+/** The first runner of each list (all, and the pool's own) is marked; the pool's count, and its events, say so too. */
 export const heldPlaces: EditAnswer = (path, body) => {
   const pathname = path.split("?")[0];
   if (pathname === "/api/v1/runners") {

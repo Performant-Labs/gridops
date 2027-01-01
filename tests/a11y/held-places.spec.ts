@@ -6,7 +6,7 @@
 import { expect, test } from "@playwright/test";
 
 import { open } from "./api";
-import { HELD_MARK, HELD_REPOSITORY, HELD_RUNNER, heldPlaces } from "./held-places";
+import { HELD_MARK, HELD_POOL_PATH, HELD_REPOSITORY, HELD_RUNNER, heldPlaces } from "./held-places";
 
 test("the mark shows once at every width, in place of the repository only on a phone", async ({ page }) => {
   await open(page, { path: "/runners", role: "admin", theme: "light", ready: `text=${HELD_RUNNER}`, edit: heldPlaces });
@@ -17,15 +17,24 @@ test("the mark shows once at every width, in place of the repository only on a p
   }
 });
 
-test("the mark leaves the runner's name readable at every width", async ({ page }) => {
-  await open(page, { path: "/runners", role: "admin", theme: "light", ready: `text=${HELD_RUNNER}`, edit: heldPlaces });
-  for (const width of [360, 640, 768, 1024, 1280]) {
-    await page.setViewportSize({ width, height: 900 });
-    const name = page.getByText(HELD_RUNNER, { exact: true }).filter({ visible: true });
-    // A cut-off name ends in an ellipsis: its text is wider than its box.
-    await expect.poll(() => name.evaluate((element) => element.scrollWidth - element.clientWidth), { message: `cut off at ${width} px` }).toBeLessThanOrEqual(0);
-  }
-});
+// The pool's Overview shares the window with its properties panel, so its rows are much narrower than
+// the Runners page's at the same window width.
+for (const { place, path } of [{ place: "the Runners page", path: "/runners" }, { place: "the pool's Overview", path: HELD_POOL_PATH }]) {
+  test(`the mark leaves the runner's name readable at every width on ${place}`, async ({ page }) => {
+    // Opened wide: a name squeezed to nothing counts as hidden, and `open` would wait for it in vain.
+    await page.setViewportSize({ width: 1920, height: 900 });
+    await open(page, { path, role: "admin", theme: "light", ready: `text=${HELD_RUNNER}`, edit: heldPlaces });
+    const name = page.getByText(HELD_RUNNER, { exact: true });
+    for (const width of [360, 640, 768, 1024, 1100, 1280, 1366]) {
+      await page.setViewportSize({ width, height: 900 });
+      await expect(page.getByText(HELD_MARK).filter({ visible: true }), `the mark at ${width} px`).toHaveCount(1);
+      // A cut-off name ends in an ellipsis: its text is wider than its box, which may have no width left.
+      await expect
+        .poll(() => name.evaluate((element) => element.clientWidth > 0 && element.scrollWidth <= element.clientWidth), { message: `the name is cut off at ${width} px` })
+        .toBe(true);
+    }
+  });
+}
 
 test("the badge tells more on hover, and a click on it opens the runner's details as the row does", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });

@@ -110,3 +110,18 @@
   >         }
   >         Err(_) => {
   >             tracing::warn!(pool = %pool.id, runner_id = %runner.id, "GitHub did not say in time whether it removed the registration of a fleet runner; keeping the runner");
+
+- **Fact:** the pool's Overview reads its runners from the runners list filtered by pool, so the browser tests' made-up list marks a runner there too
+  **Source:** `src/features/operations/operations.functions.ts:205-205`
+  **Verbatim excerpt:**
+  >   api<PaginatedPage<Runner>>(`${paginatedUrl("/api/v1/runners", page)}${pool ? `&pool=${encodeURIComponent(pool)}` : ""}`);
+
+- **Fact:** the pool's Overview draws the same row, without the pool's name
+  **Source:** `src/routes/_app/runner-pools.$poolId.index.tsx:88-88`
+  **Verbatim excerpt:**
+  >               {group.runners.map((runner) => <RunnerRow key={runner.id} runner={runner} showPool={false} />)}
+
+- **Fact:** from the `lg` window width on, the Overview's properties panel takes 296 px beside the list, so its rows are narrower than the Runners page's
+  **Source:** `src/components/page.tsx:256-256`
+  **Verbatim excerpt:**
+  >   return <aside className={cn("w-full shrink-0 border-t border-border lg:w-[296px] lg:border-l lg:border-t-0", className)}><div className="space-y-6 p-4 lg:sticky lg:top-0">{children}</div></aside>;
