@@ -1,6 +1,6 @@
 # [#448](https://github.com/Performant-Labs/gridops/issues/448) A runner whose registration GitHub neither shows nor removes keeps its machine's capacity
 
-- Title (Conventional Commit): feat(fleet): show the runners that keep a place GitHub gives no answer about, with the steps to clear one by hand
+- Title (Conventional Commit): feat(fleet): show runners that keep a place GitHub gives no answer about, with steps to clear
 - Closes (PR body): #448
 - Rigor: in-session
 - UI surface: yes (the pool's page and the runner's row in the console)
