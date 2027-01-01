@@ -607,6 +607,37 @@ async fn a_workload_that_appears_during_a_deletion_stops_it() -> Result<()> {
     db.close().await
 }
 
+/// A pool that waited for room on a machine (#477) is deleted like any other. Its wait goes
+/// with it, and the other pools' waits stay.
+#[tokio::test]
+async fn a_pool_that_waits_for_room_is_deleted_with_its_wait() -> Result<()> {
+    let db = Db::new(SMALL).await?;
+    let waits: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='fleet_room_waits')",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(waits, "the waits for room are recorded");
+    for pool in [POOL, OTHER] {
+        sqlx::query(
+            "INSERT INTO fleet_room_waits (profile_id,pool_id,waiting_since,seen_at,held_host_id)
+             VALUES (?1 || '-profile',?1,1,1,?2)",
+        )
+        .bind(pool)
+        .bind(HOST)
+        .execute(&db.pool)
+        .await?;
+    }
+    let other = pool_rows(&db.pool, OTHER).await?;
+    assert!(delete_pool(&db.pool, POOL).await?);
+    db.assert_only_the_pool_is_gone(&other).await?;
+    let left: Vec<String> = sqlx::query_scalar("SELECT pool_id FROM fleet_room_waits")
+        .fetch_all(&db.pool)
+        .await?;
+    assert_eq!(left, [OTHER]);
+    db.close().await
+}
+
 /// A deletion's live check narrows its search by state before it asks the one
 /// list of finished states every liveness check shares, so the narrowing must
 /// not skip a live one: with its capacity released, a placement counts as live

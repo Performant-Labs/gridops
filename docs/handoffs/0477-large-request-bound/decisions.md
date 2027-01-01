@@ -14,3 +14,11 @@
 - **Assumed:** W-13 is a gap in wording, not in intent, since the brief passes over a paused pool and says nothing is held for a request that can never fit.
 - **Hedged:** the 5 minute grace is judged enough from reading only (an expired request does not pause its pool); the brief asks the stage to check it against the reconcile pass.
 - **Evidence:** read the amended brief, `admission.rs`, its shared and lock tests, the reconciler's pass, its expiry and its provisioning failure policy, `warm_runner.rs`, `empty_places.rs`, `given_up.rs`, migration 0022 and the docs that name #477. No build or test was run.
+
+## T (Phase 4, RED) — 2027-01-01 11:14 AM MST
+- **Decided:** 25 tests (22 admission, 1 schema, 1 pool deletion, 1 web), all failing on the missing rule. The made-up clock moves the stored times into the past instead of calling a test-only entry with a given `now`, so the tests run, and fail on behaviour, before any code exists. The grace is pinned as a range (shut after 4 minutes, open within 28), since the brief allows more than 5. W-14 has a test too.
+- **Assumed:** `held_host_id` is set only on the row that holds a machine; a place given in a platform's turn counts in the slice's `admitted`.
+- **Hedged:** that all tests can pass together is checked by reading only. Clippy did not run: the build machine's shared compile cache fails.
+- **Evidence:** `handoff-T-red.md`: 25 failed on their assertions; 71 `fleet::admission`, 17 `fleet_schema` and 9 `pool_delete` tests pass; every setup step ran without an error on the code as it is.
+
+- **Waiver:** the T-red commit asked the pre-commit hook to skip its type check (AFTERSIGHT_RED_COMMIT=T-red): its tests come before their code.
