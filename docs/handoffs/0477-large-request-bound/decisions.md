@@ -40,3 +40,7 @@
 - **Assumed:** the brief's file list stands for the Reuse map, as at the plan review.
 - **Hedged:** judged by reading; no build or test was run here.
 - **Evidence:** read `admission_hold.rs`, the diff of `admission.rs`, the other code, migration and doc changes, the consumers of queue reasons, and a trial merge with current master (no conflict). `brief.md` still holds the line T-green reported (a build machine's name, home-directory paths); it needs handling before the first push.
+
+## Run restarts — 2027-01-01
+- **Restart 1 of 3 (load step), 12:09 PM MST:** the run stopped `run-state-unrecorded` and its text said the line was cut short or changed in the relay. Started again with the same arguments and no resume argument. Earlier, at 12:08 PM MST, one run stopped `secret-left-on-disk` on library files in a Vite cache; the operator side compared them with the installed packages and cleared it, and that run was started again at 12:09 PM MST with the same arguments.
+- **Stop after restart:** the spec audit returned ADVISORY-HOLD (two lines of the brief hold neutral-word defects); reported to the operator, not restarted.
