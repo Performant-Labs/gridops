@@ -16,3 +16,16 @@
 - **Evidence:**
   - `src/features/fleet/fleet-profile-section.tsx`, `src/features/fleet/runner-limit.ts`, `src/features/runners/runner-row.tsx`, `src/features/runner-pools/pool-events.tsx`, `crates/gridops-api/src/fleet/profiles.rs`, `crates/gridops-core/src/per_run.rs`, `docs/per-run-runners.md`.
   - `wireframe.html` rendered with Playwright Chromium and inspected.
+
+## A (Phase 3, Up-front plan review) - 2027-01-01T11:25:01-07:00
+- **Decided:**
+  - PASS, no blocking finding: the plan extends existing objects and needs no route, migration or change in `fleet/mod.rs`.
+  - One shared SQL predicate in `gridops-core` decides "holds a place" for both the pool count and the runners list; the mark's time comes from beside `github_gives_no_answer!`.
+  - `silentRunners` goes on `CapacityRead` only, so the `PUT` answer and the audit do not change.
+- **Assumed:**
+  - "Holds a place" means an unreleased allocation, not every row `RUNNERS_BY_MACHINE` reads.
+  - The keys of `silentRunners` are `places` and `since`; the runners list gives the time as an ISO string.
+- **Hedged:**
+  - The field name `silentRunners` is kept as the brief orders it, although "silent" already describes machines.
+- **Evidence:**
+  - `crates/gridops-core/src/fleet/admission.rs` inserts one allocation per resource domain; `crates/gridops-api/tests/fleet_http/pool_capacity.rs` compares the whole `GET` body; `src/routes/_app/index.tsx` uses `humanizeEvent`.
