@@ -66,3 +66,16 @@
 - **Evidence:**
   - Manager 120 passed. Reconciler 660 passed, 1 failed, 4 ignored; its 25 outage tests passed. Both installer tests passed. Clippy and the format check are clean.
   - Outputs are summarized in `handoff-T-green.md`.
+
+## A (Phase 7, Anti-duplication gate) - 2027-01-01T11:35:00-07:00
+- **Decided:**
+  - PASS, no blocking finding. F extended the named objects and built no parallel path.
+  - The separate manager error variant is accepted: the up-front review allowed it.
+  - Two warnings on the manager's error handling, neither needing follow-up.
+- **Assumed:**
+  - The run directory has no reuse map; the objects named in the brief and `handoff-A.md` stand for it.
+- **Hedged:**
+  - The pool page's capacity title stays; it is for the report.
+- **Evidence:**
+  - Read the diff from 6c1c2f78 to 596d2bfe and searched the manager, reconciler and API for other readers of the error and the event.
+  - No build or test was run: this review is by reading.
