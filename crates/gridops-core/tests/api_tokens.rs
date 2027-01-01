@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use gridops_core::api_tokens::{ApiTokenError, ApiTokenScope, ApiTokenService};
 use gridops_core::connect_database_path;
 use gridops_core::fleet::registry::RegistryClock;
@@ -435,6 +435,70 @@ async fn existing_tokens_keep_their_scopes_and_new_scopes_round_trip() -> Result
             ApiTokenScope::PoolsManage,
         ]
     );
+    Ok(())
+}
+
+/// #505: `timing:read` is a scope of its own, stored and returned after every
+/// earlier one; a token with all the earlier ones keeps their order and does
+/// not hold it.
+#[tokio::test]
+async fn timing_read_sorts_last_and_no_other_scope_holds_it() -> Result<()> {
+    let timing = ApiTokenScope::parse("timing:read").context("timing:read is not a token scope")?;
+    assert_eq!(timing.as_str(), "timing:read");
+    assert_eq!(serde_json::to_string(&timing)?, "\"timing:read\"");
+    for unknown in ["timing", "timing:write", "timing:readonly", "Timing:read"] {
+        assert!(ApiTokenScope::parse(unknown).is_none(), "{unknown}");
+    }
+
+    let fixture = Fixture::new().await?;
+    let earlier = [
+        ApiTokenScope::FleetRecover,
+        ApiTokenScope::PoolsManage,
+        ApiTokenScope::PoolsRead,
+        ApiTokenScope::FleetRetire,
+        ApiTokenScope::FleetOperate,
+        ApiTokenScope::FleetApprove,
+        ApiTokenScope::FleetEnroll,
+        ApiTokenScope::FleetRead,
+    ];
+    let earlier_stored = "\"fleet:read\",\"fleet:enroll\",\"fleet:approve\",\"fleet:operate\",\"fleet:retire\",\"pools:read\",\"pools:manage\",\"fleet:recover\"";
+    let mut with_timing = vec![timing];
+    with_timing.extend(earlier);
+    for (name, scopes, stored, holds_timing) in [
+        (
+            "earlier",
+            earlier.to_vec(),
+            format!("[{earlier_stored}]"),
+            false,
+        ),
+        (
+            "with-timing",
+            with_timing,
+            format!("[{earlier_stored},\"timing:read\"]"),
+            true,
+        ),
+    ] {
+        let receipt = fixture
+            .service
+            .create(
+                &fixture.user_id,
+                name,
+                &scopes,
+                fixture.clock.now_millis() + DAY,
+            )
+            .await?;
+        let row: String = sqlx::query_scalar("SELECT scopes_json FROM api_tokens WHERE id=?")
+            .bind(receipt.token_id())
+            .fetch_one(&fixture.pool)
+            .await?;
+        assert_eq!(row, stored, "{name}");
+        let authenticated = fixture.service.authenticate(receipt.expose()).await?;
+        assert_eq!(
+            authenticated.scopes.contains(&timing),
+            holds_timing,
+            "{name}"
+        );
+    }
     Ok(())
 }
 

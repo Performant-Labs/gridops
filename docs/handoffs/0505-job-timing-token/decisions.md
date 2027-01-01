@@ -25,3 +25,21 @@
   - The cost of `window_rows` for the new route is still not measured; the 2 s limit and the 30 s cache bound it.
 - **Evidence:**
   - Read the amended brief, #505 and the files under "Patterns referenced" in `handoff-A.md`. Nothing was built or run.
+
+## T (Phase 4, RED) - 2027-01-01T09:31:46-07:00
+- **Decided:**
+  - RED is valid: 13 Rust and 2 web tests, each failing on the missing scope or route.
+  - Tests use `ApiTokenScope::parse("timing:read")` and no symbol F will add, so the crates compile and each test fails alone.
+  - The fake's rows, counter and read are test code and are written now; F adds one delegating line.
+  - The walk test has one named exception: the enrollment status route demands `fleet:read`, not the documented `fleet:enroll`.
+- **Assumed:**
+  - That mismatch stays out of #505, because the brief keeps every existing scope as it is. It needs its own issue.
+- **Hedged:**
+  - A health test from #240 is timing-sensitive: it failed once in 5 full runs with the new tests and once in 4 without them.
+    It was not run at the base commit.
+  - Docs prose, `CHANGELOG.md` and the log line's name have no test.
+- **Evidence:**
+  - `cargo test`, `cargo fmt --check`, `cargo clippy`, `vitest`, `eslint` and `tsc`; results are in `handoff-T-red.md`.
+  - A throwaway implementation in a scratch copy turned all 15 tests green; nothing of it is in the worktree.
+
+- **Waiver:** the T-red commit asked the pre-commit hook to skip its type check (AFTERSIGHT_RED_COMMIT=T-red): its tests come before their code.

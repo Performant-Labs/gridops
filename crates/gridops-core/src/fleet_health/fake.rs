@@ -38,10 +38,10 @@ use crate::fleet::{
 
 use super::{
     CategoryUsage, Concern, ConcernSubject, FleetHealth, FleetHealthInputs, FleetHealthSource,
-    FleetLiveStats, FleetSummary, HOUR_MILLIS, HealthTargets, HealthWindow, Histogram, HostHealth,
-    HostInfo, HostLiveStats, HostSpeed, HourlyHostRow, HourlyJobRow, HourlyUsage, JobCategory,
-    LiveHealth, OldestQueued, PoolQueue, RollupHost, ScoreComponent, Severity, SpeedKey,
-    SpeedResult, TrendPoint, WindowedHealth, assemble, score,
+    FleetLiveStats, FleetSummary, HISTOGRAM_BUCKETS, HOUR_MILLIS, HealthTargets, HealthWindow,
+    Histogram, HostHealth, HostInfo, HostLiveStats, HostSpeed, HourlyHostRow, HourlyJobRow,
+    HourlyUsage, JobCategory, LiveHealth, OldestQueued, PoolQueue, RollupHost, ScoreComponent,
+    Severity, SpeedKey, SpeedResult, TrendPoint, UNMANAGED, WindowedHealth, assemble, score,
 };
 
 /// When the fixture was generated: 2026-11-20 23:00 UTC.
@@ -1106,9 +1106,87 @@ pub fn fixture(window: HealthWindow) -> FleetHealth {
     assemble(window, FIXTURE_NOW, windowed_part(window), live_part())
 }
 
+/// The pools of [`timing_rows`] with jobs, in id order.
+pub const TIMING_POOLS: [&str; 2] = [
+    "7c9e6679-7425-40de-944b-e07fc1f90a01",
+    "7c9e6679-7425-40de-944b-e07fc1f90a02",
+];
+/// A pool of [`timing_rows`] whose only row counts no job.
+const IDLE_POOL: &str = "7c9e6679-7425-40de-944b-e07fc1f90a03";
+
+/// The job rows behind the job timing route's tests (#505), apart from the
+/// health fixture's: the second pool first, the first pool in two categories
+/// and on two machines, a pool with no job, and an unmanaged runner's jobs.
+/// All in the hour before [`FIXTURE_NOW`], which every window then covers.
+#[must_use]
+pub fn timing_rows() -> Vec<HourlyJobRow> {
+    use JobCategory::{Build, Other, Test};
+    let managed = |host: &str| RollupHost::Managed(host.to_owned());
+    [
+        (
+            managed(HOST_I),
+            TIMING_POOLS[1],
+            Test,
+            4,
+            [1, 1, 1, 1, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 1, 1, 2],
+        ),
+        (
+            managed(HOST_I),
+            TIMING_POOLS[0],
+            Test,
+            5,
+            [3, 1, 0, 0, 0, 0, 0, 0, 1],
+            [0, 0, 1, 1, 1, 2, 0, 0, 0],
+        ),
+        (
+            managed(HOST_J),
+            TIMING_POOLS[0],
+            Build,
+            2,
+            [1, 0, 1, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 1, 1, 0, 0],
+        ),
+        (
+            managed(HOST_I),
+            IDLE_POOL,
+            Other,
+            0,
+            [0; HISTOGRAM_BUCKETS],
+            [0; HISTOGRAM_BUCKETS],
+        ),
+        (
+            RollupHost::Unmanaged,
+            UNMANAGED,
+            Test,
+            6,
+            [6, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 6, 0, 0, 0, 0, 0, 0, 0],
+        ),
+    ]
+    .into_iter()
+    .map(
+        |(host, pool, category, jobs, wait, duration)| HourlyJobRow {
+            hour: FIXTURE_NOW - HOUR_MILLIS,
+            host,
+            pool_id: pool.to_owned(),
+            category,
+            job_count: jobs,
+            completed_count: jobs,
+            infra_failure_count: 0,
+            duration_ms_sum: 0,
+            cpu_seconds_sum: 0.0,
+            wait_histogram: wait,
+            duration_histogram: duration,
+        },
+    )
+    .collect()
+}
+
 struct State {
     windowed_calls: AtomicUsize,
     live_calls: AtomicUsize,
+    timing_calls: AtomicUsize,
     failing: AtomicBool,
     held: watch::Sender<bool>,
 }
@@ -1126,6 +1204,7 @@ impl Default for FakeFleetHealthSource {
             state: Arc::new(State {
                 windowed_calls: AtomicUsize::new(0),
                 live_calls: AtomicUsize::new(0),
+                timing_calls: AtomicUsize::new(0),
                 failing: AtomicBool::new(false),
                 held: watch::Sender::new(false),
             }),
@@ -1139,6 +1218,7 @@ impl std::fmt::Debug for FakeFleetHealthSource {
             .debug_struct("FakeFleetHealthSource")
             .field("windowed_calls", &self.windowed_calls())
             .field("live_calls", &self.live_calls())
+            .field("timing_calls", &self.timing_calls())
             .finish_non_exhaustive()
     }
 }
@@ -1154,6 +1234,24 @@ impl FakeFleetHealthSource {
     #[must_use]
     pub fn live_calls(&self) -> usize {
         self.state.live_calls.load(Ordering::SeqCst)
+    }
+
+    /// Calls of [`Self::read_timing_rows`], counted when they start.
+    #[must_use]
+    pub fn timing_calls(&self) -> usize {
+        self.state.timing_calls.load(Ordering::SeqCst)
+    }
+
+    /// The fake's answer to the source's read of the window's job rows
+    /// (#505): [`timing_rows`], with the same call count, failure on demand
+    /// and hold as the other reads.
+    ///
+    /// # Errors
+    /// The fake was told to fail ([`Self::set_failing`]).
+    pub async fn read_timing_rows(&self) -> anyhow::Result<Vec<HourlyJobRow>> {
+        self.state.timing_calls.fetch_add(1, Ordering::SeqCst);
+        self.pass().await?;
+        Ok(timing_rows())
     }
 
     /// Makes every later call fail (`true`) or succeed (`false`).

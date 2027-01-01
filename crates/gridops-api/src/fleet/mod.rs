@@ -45,6 +45,9 @@ mod health_test_support;
 mod health_wiring_tests;
 #[cfg(test)]
 mod job_categories_contract_tests;
+// #505: the job timing route's contract, against the fake and the database.
+#[cfg(test)]
+mod job_timing_contract_tests;
 // #397: fleet health's start-gate warning after a lift (the 30 s cache).
 #[cfg(test)]
 mod start_gate_lift_health_tests;
